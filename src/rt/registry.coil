@@ -1,6 +1,7 @@
 ;;; A Var is a stable cell. Definitions change its root without invalidating
 ;;; references already held by compiled code. Thread bindings shadow roots.
 (module clj.registry)
+(import "clj.invoke" :as inv)
 (import "clj.value" :as v)
 (import "clj.collections" :as coll)
 (import "clj.heap" :as gc)
@@ -33,6 +34,13 @@
               var (v/make v/VAR 0 v/UNBOUND space nm id)]
           (v/set-meta! var (coll/field! (coll/field! (coll/map-new) "ns" space) "name" nm))
           (v/add! table (v/a nm) var)))))
+; Optional Var hooks allow root installation and thread binding to use
+; the same validator as alter-var-root. The hooks are installed at startup.
+(defn root-hook [] (-> (ptr u64)) (p/alloc-static u64))
+(defn binding-hook [] (-> (ptr u64)) (p/alloc-static u64))
+(defn set-root! [(var u64) (value u64)] (-> u64)
+  (if (= 0 (load (root-hook))) (do (v/put-a! var value) value)
+      (inv/execute (load (root-hook)) var [value])))
 (defn define! [(var u64) (value u64) (meta u64) (macro bool)] (-> u64)
   (let [m (if (v/is? meta v/MAP) meta (coll/map-new))
         mm (coll/field! (coll/field! m "ns" (v/b var)) "name" (v/c var))
@@ -41,8 +49,7 @@
         private (v/truth? (coll/field-of mm "private"))]
     (v/set-meta! var (if macro (coll/field! mm "macro" v/TRUE) mm))
     (v/set-length! var (+ (if dyn DYNAMIC 0) (+ (if is-macro MACRO 0) (if private PRIVATE 0))))
-    (when (!= v/ABSENT value) (v/put-a! var value))
-    var))
+    (if (and (!= v/ABSENT value) (= v/FAIL (set-root! var value))) v/FAIL var)))
 (defn root! [(ns String) (nm String) (value u64)] (-> u64)
   (let [var (declare! ns nm)] (v/put-a! var value) var))
 (defn dynamic! [(nm String) (value u64)] (-> u64)
@@ -50,10 +57,26 @@
     (v/set-length! var DYNAMIC)
     (v/set-meta! var (coll/field! (v/meta var) "dynamic" v/TRUE)) var))
 (defn push-frame! [(bindings u64)] (-> u64)
-  (store! (stack) (v/two v/BOX bindings (load (stack)))) v/NIL)
+  (if (not (v/is? bindings v/MAP)) (v/type-error! "Expected map of thread bindings")
+    (if (and (!= 0 (load (binding-hook))) (= v/FAIL (inv/execute (load (binding-hook)) bindings []))) v/FAIL
+    (let [ns (find-var "clojure.core" "*ns*") val (coll/lookup bindings ns 0)]
+      (store! (stack) (v/make v/BOX 0 bindings (load (stack)) (if (v/is? val v/NS) (load (current)) 0) 0))
+      (when (v/is? val v/NS) (store! (current) val)) v/NIL))))
+(defn bindings [] (-> u64)
+  (let [(mut node) (load (stack)) (mut out) (coll/map-new)]
+    (while (!= 0 node)
+      (let [m (v/a node) kv (coll/pairs m)]
+        (for [i (range 0 (v/length m))]
+          (let [k (v/at kv (* 2 i))]
+            (when (= 0 (coll/find-pair out k))
+              (set! out (coll/assoc out k (v/at kv (+ 1 (* 2 i)))))))))
+      (set! node (v/b node)))
+    out))
 (defn pop-frame! [] (-> u64)
   (if (= (load (stack)) 0) (v/error! "java.lang.IllegalStateException" "Pop without matching push")
-      (do (store! (stack) (v/b (load (stack)))) v/NIL)))
+      (let [fr (load (stack))]
+        (when (!= 0 (v/c fr)) (store! (current) (v/c fr)))
+        (store! (stack) (v/b fr)) v/NIL)))
 (defn frame [(var u64)] (-> u64)
   (block :found
     (let [(mut node) (load (stack))]
@@ -68,7 +91,9 @@
 (defn set-binding! [(var u64) (val u64)] (-> u64)
   (let [f (frame var)]
     (if (= f 0) (v/error! "java.lang.IllegalStateException" "Can't change/establish root binding of Var with set")
-        (do (v/put-a! f (coll/assoc (v/a f) var val)) val))))
+        (do (v/put-a! f (coll/assoc (v/a f) var val))
+            (when (and (v/is? val v/NS) (= var (find-var "clojure.core" "*ns*"))) (store! (current) val))
+            val))))
 (defn read-var [(var u64)] (-> u64)
   (let [x (value var)] (if (= x v/UNBOUND) (v/one v/UNBOUND-VAR var) x)))
 (defn core [(name String)] (-> u64) (value (find-var "clojure.core" name)))

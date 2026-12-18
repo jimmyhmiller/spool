@@ -1,0 +1,234 @@
+;;; The namespace registry is shared by the reader, macro expander, compiler
+;;; and loader. Aliases point to namespace objects, refers to actual Vars.
+(module clj.namespace)
+(import "clj.value" :as v)
+(import "clj.refs" :as refs)
+(import "clj.heap" :as gc)
+(import "clj.collections" :as col)
+(import "clj.forms" :as forms)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
+(import "clj.eval" :as ev)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
+(import "coil.slice" :use [subslice])
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "coil.result" :use *)
+
+(defn loading [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn loaded [] (-> u64) (refs/read-ref (reg/core "*loaded-libs*")))
+(defn add-loaded! [(sym u64)] (-> void)
+  (let [r (reg/core "*loaded-libs*") libs (col/assoc (loaded) sym sym)]
+    (if (= 0 (load (refs/txn)))
+        (do (store! (refs/clock) (+ 1 (load (refs/clock)))) (refs/commit-value! r libs (load (refs/clock))))
+        (do (refs/write! r "ref-set" libs []) (do)))))
+(defn roots [] (-> (ptr u64)) (p/alloc-static u64))
+(defn environment [(key String)] (-> String)
+  (match (os/get-env (gc/byte-allocator) key)
+    (Ok [value] (match value (Some [s] s) (None [] ""))) (Err [_] "")))
+(defn home [(name String)] (-> u64)
+  (let [root (environment "COIL_CLOJURE_HOME")]
+    (if (= root "") (v/text name) (v/qualified root name))))
+(defn exists? [(s String)] (-> bool)
+  (match (fs/exists? (gc/byte-allocator) s) (Ok [b] b) (Err [_] false)))
+(defn add-root! [(path String)] (-> void)
+  (for [s (split path ":")]
+    (when (> (len s) 0) (v/append! (load (roots)) (v/text s)))))
+(defn file-name [(name String)] (-> u64)
+  (let [(mut path) (utf/builder)]
+    (for [c name] (push! (mut path) (cond (= c 46) (: 47 u8) (= c 45) (: 95 u8) :else c)))
+    (v/finish! (mut path))))
+(defn locate [(path String)] (-> u64)
+  (block :found
+    (for [root (v/view (load (roots)))]
+      (let [base (v/qualified (v/string root) path)]
+        (for [ext [".clj" ".cljc"]]
+          (let [target (v/join (v/string base) ext)]
+            (when (exists? (v/string target)) (return-from :found target))))))
+    0))
+(defn space [(x u64)] (-> u64)
+  (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x))))
+(defn need-space [(x u64)] (-> u64)
+  (let [ns (space x)]
+    (if (= 0 ns) (v/error! "java.lang.Exception" (v/string (v/join "No namespace: " (v/string x)))) ns)))
+(defn ns-map [(ns u64) (kind String)] (-> u64)
+  (block :end
+    (when (= ns v/FAIL) (return-from :end ns))
+    (let [(mut out) (col/map-new) here (reg/ns-name ns) all (= kind "ns-map")
+          alias (= kind "ns-aliases") tab (if alias (v/c ns) (v/d ns))]
+      (when (or all (= kind "ns-refers"))
+        (unless (= here "clojure.core")
+          (for [vr (v/view (reg/each (v/b (reg/ensure-ns "clojure.core"))))]
+            (let [key (v/c vr)]
+              (when (and (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
+                (set! out (col/assoc out key vr)))))))
+      (when (or alias all (= kind "ns-refers") (= kind "ns-imports"))
+        (for [i (range 0 (p/cast i64 (v/b tab)))]
+          (let [nm (v/item tab (* i 2)) val (v/item tab (+ 1 (* i 2)))]
+            (when (and (!= val 0) (!= val v/ABSENT)
+                       (or alias all (if (= kind "ns-imports") (v/is? val v/CLASS) (v/is? val v/VAR))))
+              (set! out (col/assoc out (v/symbol "" (v/string nm)) val))))))
+      (when (or all (= kind "ns-interns") (= kind "ns-publics"))
+        (for [vr (v/view (reg/each (v/b ns)))]
+          (unless (and (= kind "ns-publics") (!= 0 (& (v/length vr) reg/PRIVATE)))
+            (set! out (col/assoc out (v/c vr) vr)))))
+      out)))
+(defn alias! [(alias u64) (ns u64)] (-> u64)
+  (if (= ns v/FAIL) ns
+      (let [tab (v/c (load (reg/current))) prev (v/lookup tab (v/string alias))]
+        (if (and (!= prev 0) (!= prev ns))
+          (v/error! "java.lang.IllegalStateException" (v/string (v/join "Alias already exists: " (v/string alias))))
+          (do (v/add! tab alias ns) 0)))))
+(defn member? [(coll u64) (key u64)] (-> bool)
+  (block :found
+    (let [(mut s) (col/seq coll)]
+      (while (and (!= 0 s) (!= v/FAIL s))
+        (when (col/equal? (col/first-of s) key) (return-from :found true)) (set! s (col/next-of s)))) false))
+(defn refer! [(ns u64) (opts u64) (core bool)] (-> u64)
+  (block :done
+    (when (or (= v/FAIL ns) (= v/FAIL opts)) (return-from :done v/FAIL))
+    (let [to (load (reg/current)) table (v/d to) ren (col/field-of opts "rename")
+          excluded (col/field-of opts "exclude") ref (col/field-of opts "refer")
+          only (if (or (= 0 ref) (= ref (v/kw "all"))) (col/field-of opts "only") ref)]
+      (when (!= 0 only)
+        (let [(mut s) (col/seq only)]
+          (while (!= 0 s)
+            (when (= v/FAIL s) (return-from :done s))
+            (let [nm (v/string (col/first-of s)) vr (v/lookup (v/b ns) nm)]
+              (when (or (= 0 vr) (!= 0 (& (v/length vr) reg/PRIVATE)))
+                (let [msg (if (= 0 vr) (v/join nm " does not exist")
+                             (v/join (v/string (v/qualified (reg/ns-name ns) nm)) " is not public"))]
+                  (return-from :done (v/error! "java.lang.IllegalAccessError" (v/string msg))))))
+            (set! s (col/next-of s)))))
+      (unless (and core (= ren 0) (= excluded 0) (= only 0))
+        (for [vr (v/view (reg/each (v/b ns)))]
+          (let [k (v/c vr) name (v/string k) alias (col/get-key ren k 0)
+                skip (or (!= 0 (& (v/length vr) reg/PRIVATE))
+                         (and (!= only 0) (not (member? only k))) (member? excluded k))]
+            (when (and core (or skip (!= alias 0))) (v/add! table k v/ABSENT))
+            (unless skip
+              (let [key (if (= alias 0) k alias) old (v/lookup table (v/string key))]
+                (when (and (v/is? old v/VAR) (!= old vr) (!= "clojure.core" (reg/ns-name (v/b old))))
+                  (return-from :done (v/error! "java.lang.IllegalStateException" (v/string (v/join name " already refers to a different Var")))))
+                (unless (and core (= alias 0)) (v/add! table key vr))))))) 0)))
+(defn scoped-load! [(path u64)] (-> u64)
+  (let [ns (reg/find-var "clojure.core" "*ns*")]
+    (reg/push-frame! (col/assoc (col/map-new) ns (load (reg/current))))
+    (let [result (ev/file! path)] (reg/pop-frame!) result)))
+(defn ensure-lib! [(lib u64) (force bool)] (-> u64)
+  (block :done
+    (let [name (v/string lib) old (space lib) sym (v/symbol "" name)]
+      (when (and (not force) (!= 0 old) (!= 0 (col/get-key (loaded) sym 0))) (return-from :done old))
+      (when (member? (load (loading)) sym)
+        (return-from :done (v/error! "java.lang.RuntimeException" (v/string (v/join "Cyclic load dependency: " name)))))
+      (let [resource (file-name name) file (locate (v/string resource))]
+        (when (= file 0)
+          (when (and (!= 0 old) (not force) (> (v/length (v/b old)) 0)) (return-from :done old))
+          (return-from :done (v/error! "java.io.FileNotFoundException" (v/string (v/join "Could not locate " (v/string (v/join (v/string resource) ".clj on classpath")))))))
+        (let [prior (load (loading))]
+          (store! (loading) (col/cons sym prior))
+          (let [val (scoped-load! file) ns (space lib)]
+            (store! (loading) prior)
+            (when (= val v/FAIL)
+              (when (= old 0) (v/add! (load (reg/namespaces)) lib 0))
+              (return-from :done val))
+            (when (= 0 ns) (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " name)))))
+            (add-loaded! sym) ns))))))
+(defn require-spec! [(prefix String) (spec u64) (use bool) (reload bool)] (-> u64)
+  (block :done
+    (let [seq? (col/sequential? spec) lib (if seq? (col/first spec) spec)
+          args (if seq? (col/next spec) 0)
+          sym (if (= prefix "") lib (v/symbol "" (v/string (ty/local-name prefix (v/string lib)))))]
+      (unless (v/is? sym v/SYM) (return-from :done (v/illegal! "Library name must be a symbol")))
+      (when (and (!= 0 args) (not (v/is? (col/first-of args) v/KEY)))
+        (let [(mut s) args]
+          (while (!= 0 s)
+            (when (= v/FAIL (require-spec! (v/string sym) (col/first-of s) use reload)) (return-from :done v/FAIL))
+            (set! s (col/next-of s))) (return-from :done 0)))
+      (let [buf (col/collect args) opts (col/from-pairs (v/view buf) false)]
+        (when (= opts v/FAIL) (return-from :done v/FAIL))
+        (let [alias (col/field-of opts "as") only-alias (col/field-of opts "as-alias")
+              ns (if (!= 0 only-alias) (reg/ensure-ns (v/string sym)) (ensure-lib! sym reload))]
+          (when (= ns v/FAIL) (return-from :done ns))
+          (when (!= alias 0) (when (= v/FAIL (alias! alias ns)) (return-from :done v/FAIL)))
+          (when (!= only-alias 0) (when (= v/FAIL (alias! only-alias ns)) (return-from :done v/FAIL)))
+          (if (or use (!= 0 (col/field-of opts "refer")) (!= 0 (col/field-of opts "only")))
+              (refer! ns opts false) 0))))))
+(defn requiring [(xs (slice u64)) (use bool)] (-> u64)
+  (block :done
+    (let [(mut reload) false]
+      (for [x xs]
+        (when (or (= x (v/kw "reload")) (= x (v/kw "reload-all"))) (set! reload true)))
+      (for [x xs]
+        (unless (v/is? x v/KEY)
+          (when (= v/FAIL (require-spec! "" x use reload)) (return-from :done v/FAIL))))
+      0)))
+(defn resolve [(ns u64) (sym u64)] (-> u64)
+  (if (= ns v/FAIL) ns
+    (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
+      (cond (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)) (v/a vr)
+            (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (ty/resolve here (v/string sym))
+            :else 0))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)
+        here (load (reg/current))]
+    (cond
+      (= name "refer-clojure") (refer! (reg/ensure-ns "clojure.core") (col/from-pairs xs false) true)
+      (= name "refer") (if (= n 0) (v/arity! n name)
+                         (refer! (need-space x) (col/from-pairs (subslice xs 1 n) false) false))
+      (= name "require") (requiring xs false)
+      (= name "use") (requiring xs true)
+      (= name "loaded-libs") (loaded)
+      (= name "requiring-resolve")
+      (cond (or (not (v/is? x v/SYM)) (= 0 (v/b x))) (v/illegal! "Not a qualified symbol")
+            (!= 0 (resolve here x)) (resolve here x)
+            (= v/FAIL (ensure-lib! (v/symbol "" (v/string (v/b x))) false)) v/FAIL
+            :else (resolve here x))
+      (= name "load")
+      (block :done
+        (for [v xs]
+          (let [s (v/string v) file (locate (if (utf/starts? s "/") (sub s 1 (len s)) s))]
+            (when (= file 0) (return-from :done (v/error! "java.io.FileNotFoundException" s)))
+            (when (= (scoped-load! file) v/FAIL) (return-from :done v/FAIL)))) 0)
+      (= name "alias") (alias! x (need-space y))
+      (= name "ns-unalias")
+      (let [ns (need-space x)]
+        (if (= ns v/FAIL) ns (do (v/add! (v/c ns) y 0) 0)))
+      (= name "ns-unmap")
+      (let [ns (need-space x)]
+        (if (= ns v/FAIL) ns (do (v/add! (v/b ns) y 0) (v/add! (v/d ns) y v/ABSENT) 0)))
+      (= name "remove-ns")
+      (let [old (space x)]
+        (if (= (v/string x) "clojure.core") (v/illegal! "Cannot remove clojure.core ns")
+          (do (v/add! (load (reg/namespaces)) x 0) old)))
+      (= name "all-ns") (col/seq (vec/from-buffer (reg/each (load (reg/namespaces)))))
+      (= name "intern")
+      (let [ns (need-space x)]
+        (cond (= ns v/FAIL) ns
+              (or (not (v/is? y v/SYM)) (!= 0 (v/b y))) (v/illegal! "Can't intern namespace-qualified symbol")
+              :else (let [vr (reg/declare! (reg/ns-name ns) (v/string y))]
+                      (when (!= 0 (v/meta y)) (v/set-meta! vr (forms/merge (v/meta vr) (v/meta y))))
+                      (when (>= n 3) (v/put-a! vr z)) vr)))
+      (= name "find-var")
+      (if (and (v/is? x v/SYM) (!= 0 (v/b x)))
+        (reg/find-var (v/string (v/b x)) (v/string (v/c x))) (v/illegal! "Symbol must be namespace-qualified"))
+      (= name "resolve") (resolve here (if (= n 2) y x))
+      (= name "ns-resolve") (resolve (need-space x) (if (= n 3) z y))
+      (= name "ns-name") (let [ns (need-space x)] (if (= v/FAIL ns) ns (v/a ns)))
+      :else (ns-map (need-space x) name))))
+(defn loaded! [] (-> void)
+  (for [ns (v/view (reg/each (load (reg/namespaces))))]
+    (when (> (v/length (v/b ns)) 0)
+      (let [k (v/a ns)] (add-loaded! k)))))
+(defn init! [] (-> void)
+  (gc/root! (loading)) (gc/root! (roots))
+  (store! (roots) (v/buffer 8)) (reg/dynamic! "*loaded-libs*" (refs/make-ref v/REF (col/set-new) []))
+  (add-root! (environment "JOLT_PATH")) (add-root! (environment "CLASSPATH"))
+  (add-root! ".:src") (add-root! (v/string (home "stdlib")))
+  (bind/core! "ns-name resolve ns-resolve find-var ns-map ns-publics ns-aliases ns-unmap ns-unalias ns-refers ns-interns ns-imports all-ns remove-ns alias refer refer-clojure require requiring-resolve use load loaded-libs intern" (fnptr-of op)))

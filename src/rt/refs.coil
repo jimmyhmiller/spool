@@ -1,0 +1,327 @@
+;;; Reference types share validators and watches. Versions of a Ref live
+;;; on an immutable history chain. Each transaction reads a fixed snapshot
+;;; and keeps private writes until all its validators have succeeded.
+(module clj.refs)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.registry" :as reg)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+(defn hooks [] (-> (ptr u64)) (p/alloc-static u64))
+(defn clock [] (-> (ptr i64)) (p/alloc-static i64))
+(defn txn [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn illegal-state! [(msg String)] (-> u64) (v/error! "java.lang.IllegalStateException" msg))
+(defn null! [] (-> u64) (v/error! "java.lang.NullPointerException" "Reference is nil"))
+(defn iref? [(x u64)] (-> bool)
+  (let [t (v/tag x)] (or (= t v/ATOM) (= t v/VAR) (= t v/REF) (= t v/AGENT))))
+(defn aux [(x u64)] (-> u64)
+  (if (v/is? x v/VAR) (col/lookup (load (hooks)) x 0) x))
+(defn ensure-aux! [(x u64)] (-> u64)
+  (let [old (aux x)]
+    (if (!= old 0) old
+        (let [h (v/make v/BOX 0 0 0 (v/one v/BOX (col/map-new)) 0)]
+          (store! (hooks) (col/assoc (load (hooks)) x h)) h))))
+(defn validate! [(f u64) (val u64)] (-> u64)
+  (if (= f 0) val
+      (let [ok (inv/one f val)]
+        (cond
+          (= ok v/FAIL)
+          (let [ex (load (v/pending)) cl (ty/of ex)]
+            (if (or (ty/isa? cl "java.lang.RuntimeException") (ty/isa? cl "java.lang.Error")
+                    (not (ty/isa? cl "java.lang.Exception"))) v/FAIL
+                (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.IllegalStateException")
+                                      (v/intern "Invalid reference state") 0 ex))))
+          (not (v/truth? ok)) (illegal-state! "Invalid reference state")
+          :else val))))
+(defn validate-ref! [(x u64) (val u64)] (-> u64)
+  (let [h (aux x)] (if (= h 0) val (validate! (v/b h) val))))
+(defn watches [(x u64)] (-> u64)
+  (let [h (aux x)] (if (= h 0) (col/map-new) (v/a (v/c h)))))
+(defn notify! [(x u64) (old u64) (val u64)] (-> u64)
+  (block :done
+    (let [h (aux x)]
+      (when (= 0 h) (return-from :done 0))
+      (let [ws (v/a (v/c h)) kv (col/pairs ws)]
+        (for [i (range 0 (v/length ws))]
+          (let [k (v/at kv (* 2 i)) f (v/at kv (+ 1 (* 2 i)))]
+            (when (= v/FAIL (inv/apply f [k x old val])) (return-from :done v/FAIL))))))
+    0))
+(defn publish! [(x u64) (val u64)] (-> u64)
+  (let [old (v/a x)]
+    (v/put-a! x val)
+    (if (= v/FAIL (notify! x old val)) v/FAIL val)))
+(defn set-root :cc (cc/NativeCc::C) [(x u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [y (load argv)]
+    (if (= v/FAIL (validate-ref! x y)) v/FAIL (publish! x y))))
+(defn check-bindings :cc (cc/NativeCc::C) [(bindings u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [ps (col/pairs bindings)]
+      (for [i (range 0 (v/length bindings))]
+        (let [vr (v/at ps (* 2 i))]
+          (unless (v/is? vr v/VAR) (return-from :done (v/type-error! "Expected a Var")))
+          (when (= 0 (& (v/length vr) reg/DYNAMIC))
+            (return-from :done (illegal-state! "Can't dynamically bind non-dynamic var")))
+          (when (= v/FAIL (validate-ref! vr (v/at ps (+ 1 (* 2 i))))) (return-from :done v/FAIL)))))
+    0))
+(defn option [(xs (slice u64)) (nm String) (d u64)] (-> u64)
+  (block :done
+    (let [k (v/kw nm) (mut i) (len xs)]
+      (when (!= 0 (% i 2))
+        (set! i (- i 1))
+        (let [val (col/get-key (get xs i) k v/ABSENT)]
+          (when (!= val v/ABSENT) (return-from :done val))))
+      (while (>= i 2)
+        (set! i (- i 2))
+        (when (= (get xs i) k) (return-from :done (get xs (+ i 1))))))
+    d))
+(defn make-ref [(tag i64) (val u64) (opts (slice u64))] (-> u64)
+  (let [md (option opts "meta" 0) validator (option opts "validator" 0)
+        minimum (option opts "min-history" (v/small 0)) maximum (option opts "max-history" (v/small 10))]
+    (cond
+      (and (!= md 0) (not (v/is? md v/MAP))) (v/type-error! "Metadata must be a map")
+      (and (= tag v/REF) (not (and (v/is? minimum v/LONG) (v/is? maximum v/LONG)))) (v/type-error! "Expected integer history")
+      (= v/FAIL (validate! validator val)) v/FAIL
+      :else
+      (let [history (if (= tag v/REF) (v/make v/BOX 0 minimum maximum 0 0) 0)
+            r (v/make tag (load (clock)) val validator (v/one v/BOX (col/map-new)) history)]
+        (v/set-meta! r md) r))))
+(defn method [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [y (arg args 0) z (arg args 1) t (v/tag x) n (len args)]
+    (cond
+      (or (= nm "deref") (and (= nm "get") (= 0 n)) (= nm "getAsBoolean")
+          (= nm "getAsInt") (= nm "getAsLong") (= nm "getAsDouble"))
+      (if (or (!= 0 n) (not (or (iref? x) (= t v/VOLATILE) (= t v/REDUCED) (= t v/DELAY))))
+          (v/illegal! "No matching deref method")
+          (let [val (deref x args)]
+            (cond (= val v/FAIL) val (= nm "getAsBoolean") (v/boolean (v/truth? val))
+                  (= nm "getAsInt") (inv/one (reg/core "int") val)
+                  (= nm "getAsLong") (inv/one (reg/core "long") val)
+                  (= nm "getAsDouble") (inv/one (reg/core "double") val)
+                  :else val)))
+      (or (= nm "swap") (= nm "swapVals") (= nm "reset") (= nm "resetVals") (= nm "compareAndSet"))
+      (let [swap (or (= nm "swap") (= nm "swapVals"))
+            op (cond (= nm "swap") "swap!" (= nm "reset") "reset!" (= nm "compareAndSet") "compare-and-set!"
+                     (= nm "swapVals") "swap-vals!" :else "reset-vals!")]
+        (cond (or (!= t v/ATOM) (if swap (or (< n 1) (> n 4)) (!= n (if (= nm "compareAndSet") 2 1))))
+              (v/illegal! "No matching Atom method")
+              (!= 4 n) (atomic! x op args)
+              :else (let [buf (v/buffer 5)]
+                      (for [i (range 0 3)] (v/append! buf (get args i)))
+                      (if (= v/FAIL (col/append-all! buf (get args 3))) v/FAIL (atomic! x op (v/view buf))))))
+      (and (= t v/REF) (or (= nm "set") (= nm "touch") (= nm "alter") (= nm "commute")))
+      (cond (and (= nm "set") (= n 1)) (write! x "ref-set" y [])
+            (and (= nm "touch") (= n 0)) (if (= v/FAIL (write! x "ensure" 0 [])) v/FAIL 0)
+            (and (= n 2) (or (= nm "alter") (= nm "commute")))
+            (let [b (col/collect z)] (if (= b v/FAIL) b (write! x nm y (v/view b))))
+            :else (v/illegal! "No matching Ref method"))
+      (and (= t v/REF) (= nm "getMinHistory")) (v/a (v/d x))
+      (and (= t v/REF) (= nm "getMaxHistory")) (v/b (v/d x))
+      (and (= t v/REF) (= nm "getHistoryCount")) (v/integer (v/length (v/d x)))
+      (and (= t v/REF) (= nm "setMinHistory")) (inv/two (reg/core "ref-min-history") x y)
+      (and (= t v/REF) (= nm "setMaxHistory")) (inv/two (reg/core "ref-max-history") x y)
+      (and (= t v/REF) (= nm "trimHistory")) (do (v/put-c! (v/d x) 0) (v/set-length! (v/d x) 0) 0)
+      (not (iref? x)) v/ABSENT
+      (or (and (or (= nm "addWatch") (= nm "notifyWatches")) (!= 2 n))
+          (and (or (= nm "getValidator") (= nm "getWatches")) (!= 0 n))
+          (and (or (= nm "setValidator") (= nm "removeWatch")) (!= 1 n)))
+      (v/illegal! "Wrong number of arguments to IRef method")
+      (= nm "getWatches") (watches x)
+      (= nm "notifyWatches") (notify! x y z)
+      (or (= nm "addWatch") (= nm "removeWatch"))
+      (let [w (v/c (ensure-aux! x))]
+        (v/put-a! w (if (= nm "removeWatch") (col/dissoc (v/a w) y) (col/assoc (v/a w) y z))) x)
+      (= nm "getValidator") (let [h (aux x)] (if (= 0 h) 0 (v/b h)))
+      (= nm "setValidator")
+      (if (and (!= v/UNBOUND (v/a x)) (= v/FAIL (validate! y (v/a x)))) v/FAIL
+          (do (v/put-b! (ensure-aux! x) y) 0))
+      :else v/ABSENT)))
+(defn transform [(f u64) (val u64) (args (slice u64))] (-> u64)
+  (cond (= 0 (len args)) (inv/one f val)
+        (= 1 (len args)) (inv/two f val (get args 0))
+        :else (let [buf (v/buffer (+ 1 (len args)))]
+                (v/append! buf val)
+                (for [a args] (v/append! buf a)) (inv/apply f (v/view buf)))))
+(defn atomic! [(x u64) (op String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [cas (= op "compare-and-set!") swap (or (= op "swap!") (= op "swap-vals!"))
+          pair (or (= op "reset-vals!") (= op "swap-vals!")) y (arg args 0)]
+      (when (or (and cas (!= 2 (len args))) (and (not swap) (not cas) (!= 1 (len args))) (= 0 (len args)))
+        (return-from :done (v/arity! (+ 1 (len args)) op)))
+      (while true
+        (let [old (v/a x)]
+          (when (and cas (!= old y)) (return-from :done v/FALSE))
+          (let [val (cond swap (transform y old (subslice args 1 (len args))) cas (get args 1) :else y)]
+            (when (or (= val v/FAIL) (= (validate! (v/b x) val) v/FAIL)) (return-from :done v/FAIL))
+            ; The user function or validator may itself have released the
+            ; runtime lock. A swap retries if the old identity has changed.
+            (when (or (and (not cas) (not swap)) (= (v/a x) old))
+              (let [prev (v/a x)]
+                (when (= v/FAIL (publish! x val)) (return-from :done v/FAIL))
+                (return-from :done (cond cas v/TRUE pair (vec/from [prev val]) :else val))))))))
+    v/FAIL))
+
+; A transaction holds a vector of entries, post-commit actions, a retry flag
+; and its starting clock. Each entry retains the Ref, observed value, latest
+; local value, commute actions and mode (read, ensured, set, commute).
+(const READ 0)
+(const ENSURED 1)
+(const WRITE 2)
+(const COMMUTE 3)
+(defn entry! [(tx u64) (r u64)] (-> u64)
+  (block :done
+    (for [e (v/view (v/a tx))] (when (= r (v/a e)) (return-from :done e)))
+    (let [(mut ver) (v/length r) (mut val) (v/a r) hist (v/d r) (mut h) (v/c hist)]
+      (while (> ver (v/length tx))
+        (when (= h 0)
+          (v/put-d! hist v/TRUE) (v/put-c! tx v/TRUE)
+          (return-from :done (illegal-state! "Stale transaction snapshot")))
+        (set! ver (v/length h)) (set! val (v/a h)) (set! h (v/b h)))
+      (let [e (v/make v/BOX READ r val val 0)]
+        (v/append! (v/a tx) e) e))))
+(defn read-ref [(r u64)] (-> u64)
+  (let [tx (load (txn))]
+    (if (= tx 0) (v/a r) (let [e (entry! tx r)] (if (= e v/FAIL) v/FAIL (v/c e))))))
+(defn after-commit! [(f u64)] (-> void) (v/append! (v/b (load (txn))) f))
+(defn write! [(r u64) (op String) (f u64) (args (slice u64))] (-> u64)
+  (let [tx (load (txn))]
+    (cond (= 0 tx) (illegal-state! "No transaction running")
+          (not (v/is? r v/REF)) (v/type-error! "Expected a Ref")
+          :else
+          (let [e (entry! tx r)]
+            (cond (= e v/FAIL) v/FAIL
+                  (= op "ensure") (do (when (= READ (v/length e)) (v/set-length! e ENSURED)) (v/c e))
+                  (and (!= op "commute") (!= (v/d e) 0)) (illegal-state! "Can't set after commute")
+                  :else
+                  (let [val (if (= op "ref-set") f (transform f (v/c e) args))]
+                    (unless (= v/FAIL val)
+                      (v/put-c! e val)
+                      (if (= op "commute")
+                          (do
+                            (when (= (v/d e) 0) (v/put-d! e (v/buffer 2)))
+                            (let [buf (v/buffer (len args))]
+                              (for [a args] (v/append! buf a))
+                              (v/append! (v/d e) (v/two v/BOX f buf)))
+                            (unless (= WRITE (v/length e)) (v/set-length! e COMMUTE)))
+                          (v/set-length! e WRITE)))
+                    val))))))
+(defn commit-value! [(r u64) (val u64) (stamp i64)] (-> void)
+  (let [hist (v/d r) n (v/length hist)
+        grow (or (< n (v/number (v/a hist))) (and (!= 0 (v/d hist)) (< n (v/number (v/b hist)))))
+        cap (if grow (+ n 1) n)]
+    (when grow (v/put-d! hist 0) (v/set-length! hist cap))
+    (when (> cap 0)
+      (let [h (v/make v/BOX (v/length r) (v/a r) (v/c hist) 0 0) (mut tail) h]
+        (for [i (range 1 cap)] (set! tail (v/b tail)))
+        (v/put-b! tail 0)
+        (v/put-c! hist h)))
+    (v/set-length! r stamp) (v/put-a! r val)))
+(defn commit! [(tx u64)] (-> u64)
+  (block :done
+    (let [entries (v/a tx) stamp (load (clock))]
+      (for [e (v/view entries)]
+        (let [r (v/a e) mode (v/length e)]
+          (when (and (or (= mode WRITE) (= mode ENSURED)) (> (v/length r) (v/length tx)))
+            (return-from :done v/ABSENT))
+          (when (= mode COMMUTE)
+            (v/put-b! e (v/a r)) (v/put-c! e (v/a r))
+            (for [action (v/view (v/d e))]
+              (let [val (transform (v/a action) (v/c e) (v/view (v/b action)))]
+                (when (= v/FAIL val) (return-from :done v/FAIL))
+                (v/put-c! e val))))))
+      (for [e (v/view entries)]
+        (when (and (>= (v/length e) WRITE) (= v/FAIL (validate-ref! (v/a e) (v/c e))))
+          (return-from :done v/FAIL)))
+      ; No user code may run between this check and publication.
+      (when (!= stamp (load (clock))) (return-from :done v/ABSENT))
+      (store! (clock) (+ stamp 1))
+      (for [e (v/view entries)]
+        (when (>= (v/length e) WRITE) (commit-value! (v/a e) (v/c e) (+ stamp 1))))
+      (store! (txn) 0)
+      (for [e (v/view entries)]
+        (when (and (>= (v/length e) WRITE) (= v/FAIL (notify! (v/a e) (v/b e) (v/c e))))
+          (return-from :done v/FAIL)))
+      (for [act (v/view (v/b tx))] (when (= v/FAIL (inv/zero act)) (return-from :done v/FAIL))))
+    v/TRUE))
+(defn sync! [(f u64)] (-> u64)
+  (block :done
+    (when (!= 0 (load (txn))) (return-from :done (inv/zero f)))
+    (for [attempt (range 0 10000)]
+      (let [tx (v/make v/BOX (load (clock)) (v/buffer 4) (v/buffer 4) 0 0)]
+        (store! (txn) tx)
+        (let [result (inv/zero f)
+              status (cond (!= 0 (v/c tx)) (do (v/take-error!) v/ABSENT)
+                           (= result v/FAIL) v/FAIL :else (commit! tx))]
+          (store! (txn) 0)
+          (when (!= status v/ABSENT) (return-from :done (if (= status v/FAIL) v/FAIL result))))))
+    (illegal-state! "Transaction failed after reaching retry limit")))
+
+(defn deref [(x u64) (args (slice u64))] (-> u64)
+  (let [t (v/tag x)]
+    (cond
+      (= t v/VAR) (reg/read-var x)
+      (= t v/REF) (read-ref x)
+      (or (= t v/REDUCED) (= t v/ATOM) (= t v/VOLATILE) (= t v/AGENT)) (v/a x)
+      (= t v/DELAY) (col/delay! x)
+      (= x 0) (null!)
+      (!= 0 (ty/method x "deref")) (ty/call x (ty/method x "deref") args)
+      :else (v/type-error! "Expected IDeref"))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)
+        args (if (= n 0) xs (subslice xs 1 n))]
+    (cond
+      (= nm "get-thread-bindings") (reg/bindings)
+      (= nm "__txn-running?") (v/boolean (!= (load (txn)) 0))
+      (= 0 n) (v/arity! n nm)
+      (= nm "__sync-call") (sync! x)
+      (= nm "ref?") (v/boolean (= t v/REF))
+      (= nm "__thread-bound?") (v/boolean (!= 0 (reg/frame x)))
+      (= nm "atom") (make-ref v/ATOM x args)
+      (= nm "ref") (make-ref v/REF x args)
+      (= nm "deref") (if (or (= n 1) (= n 3)) (deref x args) (v/arity! n nm))
+      (= x 0) (null!)
+      (or (= nm "ref-min-history") (= nm "ref-max-history") (= nm "ref-history-count"))
+      (cond (or (> n 2) (and (= nm "ref-history-count") (!= n 1))) (v/arity! n nm)
+            (!= t v/REF) (v/type-error! "Expected a Ref")
+            (= nm "ref-history-count") (v/integer (v/length (v/d x)))
+            (= n 1) (if (= nm "ref-min-history") (v/a (v/d x)) (v/b (v/d x)))
+            (not (v/is? y v/LONG)) (v/type-error! "Expected integer history")
+            :else (do (if (= nm "ref-min-history") (v/put-a! (v/d x) y) (v/put-b! (v/d x) y)) x))
+      (or (= nm "ref-set") (= nm "ensure") (= nm "alter") (= nm "commute"))
+      (if (or (and (= nm "ensure") (!= n 1)) (and (= nm "ref-set") (!= n 2))
+              (and (!= nm "ensure") (< n 2))) (v/arity! n nm)
+          (write! x nm y (if (< n 2) args (subslice xs 2 n))))
+      (= nm "vreset!") (if (= t v/VOLATILE) (do (v/put-a! x y) y) (v/type-error! "Expected volatile"))
+      (and (not (iref? x)) (!= t v/NS)) (v/type-error! "Expected a reference")
+      (or (= nm "reset-meta!") (= nm "alter-meta!") (= nm "alter-var-root"))
+      (cond (< n 2) (v/arity! n nm)
+            (= nm "alter-var-root")
+            (if (!= t v/VAR) (v/type-error! "Expected Var")
+                (let [val (transform y (if (= v/UNBOUND (v/a x)) (v/one v/UNBOUND-VAR x) (v/a x)) (subslice xs 2 n))]
+                  (if (= val v/FAIL) val (reg/set-root! x val))))
+            :else
+            (let [val (if (= nm "reset-meta!") y (transform y (v/meta x) (subslice xs 2 n)))]
+              (cond (= val v/FAIL) v/FAIL
+                    (and (!= val 0) (not (v/is? val v/MAP))) (v/type-error! "Metadata must be a map")
+                    :else (do (v/set-meta! x val) val))))
+      (= t v/NS) (v/type-error! "Expected IRef")
+      (= nm "add-watch") (if (= n 3) (method x "addWatch" args) (v/arity! n nm))
+      (= nm "remove-watch") (if (= n 2) (method x "removeWatch" args) (v/arity! n nm))
+      (= nm "set-validator!") (if (= n 2) (method x "setValidator" args) (v/arity! n nm))
+      (= nm "get-validator") (if (= n 1) (method x "getValidator" args) (v/arity! n nm))
+      (= t v/ATOM) (atomic! x nm args)
+      :else (v/type-error! "Expected Atom"))))
+(defn install! [] (-> void)
+  (bind/core! "atom ref ref? __sync-call __txn-running? ref-set ensure commute alter ref-min-history ref-max-history ref-history-count deref reset! swap! compare-and-set! swap-vals! reset-vals! vreset! alter-var-root reset-meta! alter-meta! add-watch remove-watch set-validator! get-validator __thread-bound? get-thread-bindings" (fnptr-of op)))
+(defn init! [] (-> void)
+  (gc/root! (hooks)) (gc/root! (txn))
+  (store! (hooks) (col/map-new))
+  (store! (reg/root-hook) (bind/address (fnptr-of set-root)))
+  (store! (reg/binding-hook) (bind/address (fnptr-of check-bindings)))
+  (install!))
