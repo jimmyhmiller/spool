@@ -37,7 +37,16 @@
           (set! pos (+ pos n)))))
     0))
 (defn hook [] (-> (ptr u64)) (p/alloc-static u64))
+(defn route [] (-> (ptr u64)) (p/alloc-static u64))
+; A nested with-out-str temporarily binds a different writer. The hook
+; only handles the exact writer for which the route was installed.
 (defn append! [(w u64) (s u64)] (-> u64)
+  (if (and (!= s v/FAIL) (!= 0 w) (!= 0 (load (hook))) (= w (reg/value (load (route))))
+           (= w (reg/core "*out*")))
+    (let [r (inv/one (load (hook)) s)]
+      (cond (= r v/FAIL) v/FAIL (v/truth? r) 0 :else (write-to! w s)))
+    (write-to! w s)))
+(defn write-to! [(w u64) (s u64)] (-> u64)
   (cond (= s v/FAIL) v/FAIL
         (v/is? w v/WRITER)
         (cond (!= 0 (v/c w)) (inv/three (v/c w) w (v/kw "write") s)
@@ -47,9 +56,6 @@
         (v/is? w v/STRING-BUILDER) (do (tb/append! w s) w)
         (!= 0 (ty/method w "write")) (inv/two (ty/method w "write") w s)
         (!= 0 (ty/method w "-write")) (inv/two (ty/method w "-write") w s)
-        (and (!= 0 (load (hook))) (= w (reg/core "*out*")))
-        (let [r (inv/one (load (hook)) s)]
-          (cond (= r v/FAIL) v/FAIL (v/truth? r) 0 :else (v/type-error! "Expected writer")))
         :else (v/type-error! "Expected writer")))
 (defn flush! [(w u64)] (-> u64)
   (cond (and (v/is? w v/WRITER) (!= 0 (v/c w))) (inv/three (v/c w) w (v/kw "flush") 0)
@@ -97,10 +103,11 @@
           :else (dg/render-real! (mut buf) f (v/is? x v/FLOAT)))))
 (defn limit [(name String)] (-> i64)
   (let [v (reg/core name)] (if (v/is? v v/LONG) (v/number v) -1)))
-(defstruct Style [(readable bool) (meta bool) (level i64) (length i64) (active u64)])
+(defstruct Style [(dup bool) (readable bool) (meta bool) (level i64) (length i64) (active u64)])
 (defn style [(readable bool)] (-> Style)
-  (Style :readable readable :meta (and readable (v/truth? (reg/core "*print-meta*")))
-         :level (limit "*print-level*") :length (limit "*print-length*") :active 0))
+  (let [dup (v/truth? (reg/core "*print-dup*"))]
+    (Style :dup dup :readable (or dup readable) :meta (or dup (and readable (v/truth? (reg/core "*print-meta*"))))
+           :level (if dup -1 (limit "*print-level*")) :length (if dup -1 (limit "*print-length*")) :active 0)))
 (defn tag [(x u64)] (-> u64)
   (let [t (v/tag x)]
     (cond (= 0 x) 0 (ty/instance? x) (v/a x)
@@ -216,13 +223,13 @@
     (when (= x v/FAIL) (return-from :done v/FAIL))
     (when (and (> depth 64) (sched/near-limit?)) (return-from :done (stack-overflow!)))
     (let [t (v/tag x) read (and (.readable style) (not str?))]
-      (when (and allow-custom (not str?))
-        (let [method (custom x)]
+      (when (or (and allow-custom (not str?)) (and (.dup style) str? (or (col/sequential? x) (col/dict? x) (= t v/RECORD))))
+        (let [method (if (.dup style) (reg/core "print-dup") (custom x))]
           (when (!= 0 method)
             (let [w (capture) result (inv/two method x w)]
               (when (= result v/FAIL) (return-from :done result))
               (push-str! (mut out) (v/string (captured w))) (return-from :done 0)))))
-      (when (and (.meta style) (not str?) (!= 0 (v/meta x)) (!= t v/VAR))
+      (when (and (.meta style) (not str?) (!= t v/VAR) (v/is? (v/meta x) v/MAP) (> (v/length (v/meta x)) 0))
         (push! (mut out) 94)
         (let [md (v/meta x) tag (col/field-of md "tag")
               printed (if (and (= 1 (v/length md)) (!= tag 0)) tag md)]
@@ -305,6 +312,10 @@
         (if (= f 0) (append! w (string x)) (inv/two f w (string x))))
       (= op "__type-tag") (tag x)
       (= op "__set-pprint-write-hook!") (do (store! (hook) x) 0)
+      (= op "__with-pprint-routing")
+      (let [m (col/assoc (col/map-new) (load (route)) (reg/core "*out*"))]
+        (if (= v/FAIL (reg/push-frame! m)) v/FAIL
+            (let [res (inv/zero x)] (reg/pop-frame!) res)))
       (= op "__with-out-str")
       (let [w (capture) var (reg/find-var "clojure.core" "*out*")]
         (reg/push-frame! (col/assoc (col/map-new) var w))
@@ -314,9 +325,11 @@
       :else (panic "unknown printing operation {}" op))))
 (defn init! [] (-> void)
   (gc/root! (hook))
+  (reg/private-dynamic! (route) "pprint writer" 0)
   (reg/dynamic! "*out*" (v/make v/WRITER 1 0 0 0 0))
   (reg/dynamic! "*err*" (v/make v/WRITER 2 0 0 0 0))
   (reg/dynamic! "*flush-on-newline*" v/TRUE)
+  (reg/dynamic! "*verbose-defrecords*" v/FALSE)
   (reg/dynamic! "*print-dup*" v/FALSE)
   (reg/dynamic! "*print-namespace-maps*" v/TRUE)
-  (bind/core! "str __pr-str1 __pr-to __pr-out __print-out __append __with-out-str __type-tag __set-pprint-write-hook! flush" (fnptr-of io)))
+  (bind/core! "str __pr-str1 __pr-to __pr-out __print-out __append __with-out-str __type-tag __set-pprint-write-hook! __with-pprint-routing flush" (fnptr-of io)))

@@ -4,6 +4,7 @@
 (import "clj.input" :as input)
 (import "clj.calendar" :as cal)
 
+(import "clj.bridge" :as bridge)
 (import "clj.value" :as v)
 (import "clj.uuid" :as uuid)
 (import "clj.heap" :as gc)
@@ -294,7 +295,8 @@
                    :else (return-from :done (v/illegal! (if (.edn r) "Metadata must be Symbol,Keyword,String or Map" "Metadata must be Symbol,Keyword,String,Vector or Map"))))
           x (required! r)]
       (cond (= x v/FAIL) v/FAIL
-            (or (v/is? x v/SYM) (col/sequential? x) (col/dict? x))
+            (or (v/is? x v/SYM) (col/sequential? x) (col/dict? x)
+                (v/is? x v/RECORD) (v/is? x v/RECORD-FORM))
             (v/with-meta x (form/merge (v/meta x) md))
             :else (fail! r "Metadata can only be applied to IMetas")))))
 (defn anon! [(r (ptr Reader))] (-> u64)
@@ -385,6 +387,31 @@
             (= (peek r) -1) (fail! r "EOF while reading")
             (or (= space "") (!= (take! r) 123)) (fail! r "Invalid namespaced map")
             :else (collection! r v/MAP space)))))
+; EvalReader passes its operands as already-read values. In particular
+; symbols inside a map or a find-ns form must not become variable reads.
+; This path also serves a sealed image with runtime compilation disabled.
+(defn read-eval! [(r (ptr Reader)) (x u64)] (-> u64)
+  (block :out
+    (let [here (reg/active)]
+      (when (v/is? x v/SYM)
+        (let [cl (ty/resolve here (v/string x))]
+          (return-from :out (if (!= cl 0) cl (v/error! "java.lang.ClassNotFoundException" (v/string x))))))
+      (unless (and (col/seq? x) (v/is? (col/first x) v/SYM))
+        (return-from :out (fail! r "Unsupported #= form")))
+      (let [head (col/first x) name (v/string (v/c head)) ns (v/string (v/b head))
+            args (col/collect (col/next x))]
+        (when (= v/FAIL args) (return-from :out args))
+        (let [xs (v/view args) vr (reg/resolve here head)]
+          (cond
+            (and (= name "var") (or (= ns "") (= ns "clojure.core")))
+            (let [var (if (= 1 (len xs)) (reg/resolve here (get xs 0)) 0)]
+              (if (v/is? var v/VAR) var (fail! r "Unable to resolve var in #=")))
+            (and (> (len name) 1) (= (get name (- (len name) 1)) 46))
+            (bridge/run "host-new" (v/intern (sub name 0 (- (len name) 1))) "entry" "" xs)
+            (v/is? vr v/VAR) (inv/apply (reg/value vr) xs)
+            (and (!= ns "") (!= 0 (ty/resolve here ns)))
+            (bridge/static (ty/resolve here ns) name xs)
+            :else (fail! r (v/string (v/join "Can't resolve " (v/string head))))))))))
 (defn dispatch! [(r (ptr Reader))] (-> u64)
   (let [i (.i r) c (take! r)]
     (cond (< c 0) (fail! r "EOF while reading character")
@@ -408,7 +435,7 @@
           (= c 61)
           (if (or (.edn r) (not (v/truth? (reg/core "*read-eval*")))) (fail! r "EvalReader not allowed when *read-eval* is false")
               (let [val (required! r)]
-                (if (or (.suppress r) (= val v/FAIL)) val (inv/one (reg/core "eval") val))))
+                (if (or (.suppress r) (= val v/FAIL)) val (read-eval! r val))))
           (or (= c 60) (delimiter? c)) (fail! r "Unreadable form")
           :else (let [tag (v/named v/SYM (token! r i)) val (required! r)] (tagged! r tag val)))))
 (defn read-one! [(r (ptr Reader))] (-> u64)

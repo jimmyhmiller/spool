@@ -1,41 +1,110 @@
 (module clj.multi)
+(import "coil.string" :use [format!])
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
 (import "clj.invoke" :as inv)
+(import "clj.utf" :as utf)
 (import "coil.cc" :as cc)
 (import "coil.slice" :use [subslice])
 
 ;;; A MultiFn retains its own dispatch, methods and preferences even when
 ;;; the Var that once held it gets rebound. The hierarchy is a reference.
-(defn isa [(mf u64) (child u64) (parent u64)] (-> u64)
-  (let [h (v/b (v/d mf)) f (reg/core "isa?")]
-    (if (= h 0) (inv/two f child parent)
-        (inv/three f (inv/one (reg/core "deref") h) child parent))))
-(defn prefers? [(mf u64) (x u64) (y u64)] (-> bool)
-  (!= v/ABSENT (col/get-key (col/lookup (v/c mf) x 0) y v/ABSENT)))
-(defn dominates [(mf u64) (x u64) (y u64)] (-> u64)
-  (if (prefers? mf x y) v/TRUE (isa mf x y)))
+(defn hierarchy [(mf u64)] (-> u64)
+  (let [ref (v/b (v/d mf))]
+    (cond (= ref v/UNBOUND) 0 (v/is? ref v/MAP) ref
+          :else (inv/one (reg/core "deref") ref))))
+(defn prefers [(prefs u64) (h u64) (x u64) (y u64)] (-> u64)
+  ; A preference extends down both sides of the hierarchy.
+  (block :found
+    (when (= (v/length prefs) 0) (return-from :found v/FALSE))
+    (when (!= v/ABSENT (col/get-key (col/lookup prefs x 0) y v/ABSENT)) (return-from :found v/TRUE))
+    (let [f (reg/core "ancestors") left (inv/two f h x) right (inv/two f h y) ks (col/pairs prefs)]
+      (when (or (= left v/FAIL) (= right v/FAIL)) (return-from :found v/FAIL))
+      (for [i (range 0 (v/length prefs))]
+        (let [lhs (v/at ks (* 2 i))]
+          (when (or (col/equal? lhs x) (!= v/ABSENT (col/get-key left lhs v/ABSENT)))
+            (let [group (v/at ks (+ 1 (* 2 i))) vals (col/pairs group)]
+              (for [j (range 0 (v/length group))]
+                (let [rhs (v/at vals (* 2 j))]
+                  (when (or (col/equal? rhs y) (!= v/ABSENT (col/get-key right rhs v/ABSENT)))
+                    (return-from :found v/TRUE)))))))))
+    v/FALSE))
+(defn dominates [(prefs u64) (h u64) (x u64) (y u64)] (-> u64)
+  (let [r (inv/three (reg/core "isa?") h x y)]
+    (if (or (= r v/FAIL) (v/truth? r)) r (prefers prefs h x y))))
+(defn display [(x u64)] (-> String)
+  (if (= x 0) "null" (v/string (inv/one (reg/core "str") x))))
+(defn resolve [(desc u64) (key u64) (table u64) (prefs u64) (h u64)] (-> u64)
+  (block :found
+    (let [kvs (col/pairs table) matches (v/buffer 8) (mut best) v/ABSENT isa (reg/core "isa?")]
+      (for [i (range 0 (v/length table))]
+        (let [k (v/at kvs (* 2 i))]
+          (unless (col/equal? k (v/a desc))
+            (let [fits (inv/three isa h key k)]
+              (when (= fits v/FAIL) (return-from :found v/FAIL))
+              (when (v/truth? fits)
+                (v/append! matches k)
+                (let [d (if (= best v/ABSENT) v/TRUE (dominates prefs h k best))]
+                  (when (= d v/FAIL) (return-from :found v/FAIL))
+                  (when (v/truth? d) (set! best k))))))))
+      ; Two incomparable keys can both be superseded by a later match.
+      (for [k (v/view matches)]
+        (unless (= k best)
+          (let [d (dominates prefs h best k)]
+            (when (= d v/FAIL) (return-from :found d))
+            (unless (v/truth? d)
+              (let [(mut b) (utf/builder)]
+                (format! (mut b) "Multiple methods in multimethod '{}' match dispatch value: {} -> {} and {}, and neither is preferred"
+                         (v/string (v/c desc)) (display key) (display best) (display k))
+                (return-from :found (v/illegal! (v/string (v/finish! (mut b))))))))))
+      (col/lookup table (if (= best v/ABSENT) (v/a desc) best) 0))))
 (defn method [(mf u64) (key u64)] (-> u64)
   (block :found
-    (let [table (v/b mf) hit (col/lookup table key 0) kvs (col/pairs table) (mut best) v/ABSENT]
+    (let [table (v/b mf) hit (col/lookup table key 0)]
       (when (!= hit 0) (return-from :found hit))
-      (for [i (range 0 (v/length table))]
-        (let [k (v/at kvs (* 2 i)) fits (isa mf key k)]
-          (when (= fits v/FAIL) (return-from :found v/FAIL))
-          (when (v/truth? fits)
-            (if (= best v/ABSENT) (set! best k)
-              (let [d (dominates mf k best)]
-                (when (= d v/FAIL) (return-from :found v/FAIL))
-                (if (v/truth? d) (set! best k)
-                    (unless (v/truth? (dominates mf best k))
-                      (return-from :found (v/illegal! "Multiple methods match and neither is preferred")))))))))
-      (col/lookup table (if (= best v/ABSENT) (v/a (v/d mf)) best) 0))))
+      (let [desc (v/d mf) prefs (v/c mf) h (hierarchy mf) cache (v/d desc)
+            valid (and (!= cache 0) (= (v/a cache) h) (= (v/b cache) table) (= (v/c cache) prefs))
+            methods (if valid (v/d cache) (col/map-new)) known (col/lookup methods key 0)]
+        (when (= h v/FAIL) (return-from :found h))
+        (when (!= known 0) (return-from :found known))
+        (let [fn (resolve desc key table prefs h)]
+          (when (and (!= fn v/FAIL) (!= fn 0))
+            ; Tables and hierarchy are persistent. Identity stamps also
+            ; invalidate cached resolutions after concurrent redefinition.
+            (v/put-d! desc (v/make v/BOX 0 h table prefs (col/assoc methods key fn))))
+          fn)))))
 (defn invoke [(mf u64) (args (slice u64))] (-> u64)
   (let [key (inv/apply (v/a mf) args) f (if (= key v/FAIL) key (method mf key))]
-    (if (= f 0) (v/illegal! (v/string (v/join "No method in multimethod " (v/string (v/c (v/d mf))))))
-        (inv/apply f args))))
+    (cond (= f v/FAIL) v/FAIL
+          (!= f 0) (inv/apply f args)
+          :else (let [(mut b) (utf/builder) disp (inv/one (reg/core "str") key)]
+                  (format! (mut b) "No method in multimethod '{}' for dispatch value: {}"
+                           (v/string (v/c (v/d mf))) (if (= key 0) "null" (v/string disp)))
+                  (if (= disp v/FAIL) v/FAIL (v/illegal! (v/string (v/finish! (mut b)))))))))
+(defn prefer! [(x u64) (y u64) (z u64)] (-> u64)
+  (let [h (hierarchy x) conflict (if (= h v/FAIL) h (prefers (v/c x) h z y))]
+    (cond (= conflict v/FAIL) v/FAIL (v/truth? conflict) (v/illegal! "Preference conflict")
+          :else
+    (let [prefs (v/c x) group (col/lookup prefs y (col/set-new))]
+      (v/put-c! x (col/assoc prefs y (col/assoc group z z))) x))))
+(defn reset! [(x u64)] (-> u64)
+  (v/put-b! x (col/map-new)) (v/put-c! x (col/map-new)) x)
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [n (len args) k (arg args 0)]
+    (cond
+      (and (= n 0) (= name "dispatchFn")) (v/a x)
+      (and (= n 0) (= name "defaultDispatchVal")) (v/a (v/d x))
+      (and (= n 0) (= name "hierarchy")) (v/b (v/d x))
+      (and (= n 0) (= name "getMethodTable")) (v/b x)
+      (and (= n 0) (= name "getPreferTable")) (v/c x)
+      (and (= n 0) (= name "reset")) (reset! x)
+      (and (= n 1) (= name "getMethod")) (method x k)
+      (and (= n 1) (= name "removeMethod")) (do (v/put-b! x (col/dissoc (v/b x) k)) x)
+      (and (= n 2) (= name "preferMethod")) (prefer! x k (get args 1))
+      (and (= n 2) (= name "addMethod")) (do (v/put-b! x (col/assoc (v/b x) k (get args 1))) x)
+      :else v/ABSENT)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) here (arg xs 3)]
     (cond
@@ -44,7 +113,7 @@
             opts (col/from-pairs (subslice xs 2 n) false)]
         (cond (= opts v/FAIL) v/FAIL (v/is? (v/a var) v/MULTI) (v/a var)
               :else (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
-                          desc (v/make v/BOX 0 def (col/field-of opts "hierarchy") (v/c x) 0)
+                          desc (v/make v/BOX 0 def (col/lookup opts (v/kw "hierarchy") (reg/core "global-hierarchy")) (v/c x) 0)
                           mf (v/make v/MULTI 0 y (col/map-new) (col/map-new) desc)]
                       (v/put-a! var mf) mf)))
       (= name "defmethod-setup")
@@ -56,11 +125,8 @@
       (= name "methods-setup") (v/b x)
       (= name "prefers-setup") (v/c x)
       (= name "remove-method-setup") (do (v/put-b! x (col/dissoc (v/b x) y)) x)
-      (= name "remove-all-methods-setup") (do (v/put-b! x (col/map-new)) (v/put-c! x (col/map-new)) x)
-      (= name "prefer-method-setup")
-      (if (prefers? x z y) (v/illegal! "Preference conflict")
-        (let [prefs (v/c x) group (col/lookup prefs y (col/set-new))]
-          (v/put-c! x (col/assoc prefs y (col/assoc group z z))) x))
+      (= name "remove-all-methods-setup") (reset! x)
+      (= name "prefer-method-setup") (prefer! x y z)
       :else (panic "unknown multimethod operation {}" name))))
 (defn init! [] (-> void)
   (bind/core! "defmulti-setup defmethod-setup get-method-setup methods-setup prefers-setup remove-method-setup remove-all-methods-setup prefer-method-setup" (fnptr-of op)))

@@ -135,8 +135,28 @@
             existing (v/lookup (load (classes)) (v/string name))
             cl (if (= existing 0) (new-class! name 0) existing)]
         (when (= existing 0) (bases! cl (vec/from [(v/intern "clojure.lang.AFunction")])))
+        (when (and (or native (= 0 (v/c x))) (= 0 (v/meta cl)))
+          (v/set-meta! cl (col/field! (col/map-new) "constructor" x)))
         (when native (v/put-d! x cl))
         cl))))
+; A compiled, capture-free function class has a zero-argument constructor.
+; Resolve a binary name from a namespace even if no previous reflection
+; has materialized that class in this process.
+(defn function-constructor [(name String)] (-> u64)
+  (block :end
+    (let [cl (v/lookup (load (classes)) name)]
+      (when (!= cl 0)
+        (let [f (col/field-of (v/meta cl) "constructor")]
+          (when (!= f 0) (return-from :end f))))
+      (for [ch name]
+        (when (= ch 36)
+          (let [s (v/named v/SYM (v/string (strings/demunge name)))
+                var (reg/resolve (reg/active) s)
+                f (if (v/is? var v/VAR) (v/a var) 0)]
+            (when (and (or (v/is? f v/BUILTIN) (and (v/is? f v/FN) (= 0 (v/c f))))
+                       (= name (cls-name (function-class f)))) (return-from :end f))
+            (return-from :end 0))))
+      0)))
 (defn of [(x u64)] (-> u64)
   (cond (= x 0) 0 (instance? x) (v/a x)
         (or (v/is? x v/FN) (v/is? x v/BUILTIN)) (function-class x)
@@ -154,6 +174,10 @@
       (= 0 cl) (= parent "nil")
       (or (= name parent) (= nm parent) (= pn "Object")) true
       (!= 0 (v/lookup (v/c cl) parent)) true
+      ; Use the class graph whenever both types have been declared.
+      ; A suffix like Map does not imply an IPersistentMap implementation.
+      (and (!= 0 (v/lookup (load (direct)) name))
+           (!= 0 (v/lookup (load (direct)) parent))) false
       (= pn "Number") (or (= nm "Long") (= nm "Double") (= nm "Float") (= nm "BigInt")
                         (= nm "BigDecimal") (= nm "Ratio") (= nm "Integer") (= nm "BigInteger"))
       (= pn "CharSequence") (or (= nm "String") (= nm "StringBuilder") (= nm "StringBuffer"))
