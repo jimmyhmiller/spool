@@ -3,6 +3,8 @@
 ;;; branch is either [key value] or [ABSENT child]. A collision node contains
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
 (import "clj.value" :as v)
 (import "clj.hash" :as h)
 (import "clj.vector" :as vec)
@@ -167,10 +169,10 @@
     (for [i (range 0 (len xs))] (set! ret (cons (get xs (- (- (len xs) i) 1)) ret))) ret))
 (defn seq? [(x u64)] (-> bool)
   (let [t (v/tag x)]
-    (or (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE))))
+    (or (= t v/CHUNK) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE))))
 (defn sequential? [(x u64)] (-> bool) (or (vec/vector? x) (seq? x)))
 (defn seqable? [(x u64)] (-> bool)
-  (or (= x 0) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
+  (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
 (defn delay! [(x u64)] (-> u64)
   (cond
     (= (v/length x) 2) (v/b x)
@@ -203,6 +205,7 @@
         (= t v/LIST) (if (= 0 (v/length val)) 0 val)
         (or (seq? val) (= t v/CHUNK)) val
         (or (vec/vector? val) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
+        (= t v/RECORD) (dict-seq (v/b val) 0)
         (= t v/MAP) (dict-seq val 0)
         (= t v/SET) (dict-seq val 1)
         :else (v/illegal! "Don't know how to create ISeq from value")))))
@@ -221,10 +224,16 @@
           (= t v/SEQ)
           (let [x (v/a s) i (p/cast i64 (v/b s))]
             (indexed x (if (v/is? x v/STR) (next-boundary (v/string x) i) (+ 1 i))))
+          (= t v/CHUNK)
+          (let [buf (v/c s) i (+ 1 (p/cast i64 (v/d s)))]
+            (if (>= i (v/length buf)) (v/b s)
+              (v/make v/CHUNK (- (v/length buf) i) (v/item buf i) (v/b s) buf (p/cast u64 i))))
           (= t v/RANGE)
           (if (= (v/length s) 1) 0
               (let [val (v/integer (p/iadd (v/number (v/a s)) (v/number (v/b s))))]
                 (v/make v/RANGE (max -1 (- (v/length s) 1)) val (v/b s) 0 0)))
+          (and (= t v/ITER) (> (v/length s) 0))
+          (if (= (v/length s) 1) 0 (v/make v/ITER (- (v/length s) 1) (v/a s) 0 0 0))
           (= t v/ITERATE)
           (if (= (v/c s) 0)
               (let [v (inv/one (v/b s) (v/a s))]
@@ -237,8 +246,9 @@
   (let [v (tail-of (seq x))] (if (= v 0) (empty-list) v)))
 (defn count [(x u64)] (-> i64)
   (cond (= x 0) 0
-    (v/is? x v/STR) (let [(mut n) 0] (for [r (runes (v/string x))] (set! n (+ n 1))) n)
-    (or (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/ITER)
+    (v/is? x v/STR) (utf/units (v/string x))
+    (or (v/is? x v/RECORD) (v/is? x v/TRANSIENT)) (count (if (v/is? x v/RECORD) (v/b x) (v/a x)))
+    (or (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/ITER)
         (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR)))
     (let [(mut n) 0 (mut s) (seq x)]
       (while (and (!= s 0) (!= s v/FAIL)) (set! n (+ n 1)) (set! s (next-of s))) n)
@@ -258,17 +268,29 @@
         (= x 0) d
         (vec/vector? x) (vec/get-or x i d)
         (or (v/is? x v/ARRAY) (v/is? x v/BUFFER)) (if (< i (v/length x)) (v/item x i) d)
-        (v/is? x v/STR)
-        (let [s (v/string x) (mut pos) 0 (mut j) 0]
-          (while (and (< j i) (< pos (len s)))
-            (set! pos (next-boundary s pos)) (set! j (+ 1 j)))
-          (if (>= pos (len s)) d (v/character (p/cast i64 (.value (rune-at s pos))))))
+        (v/is? x v/STR) (utf/nth (v/string x) i d)
         :else (let [(mut s) (seq x) (mut j) 0]
                 (while (and (!= s v/FAIL) (!= s 0) (< j i)) (set! s (next-of s)) (set! j (+ j 1)))
                 (if (= s 0) d (first-of s)))))
+(defn ref-kind [(x u64)] (-> u64)
+  (let [t (v/tag x)]
+    (cond (= t v/CHAR) (v/keyword "jolt" "char") (= t v/ATOM) (v/keyword "jolt" "atom")
+          (= t v/ERROR) (v/keyword "jolt" (if (!= (v/c x) 0) "ex-info" "exception"))
+          (= t v/VOLATILE) (v/keyword "jolt" "volatile") (= t v/LAZY) (v/keyword "jolt" "lazy-seq")
+          (= t v/UUID) (v/keyword "jolt" "uuid") (= t v/INSTANT) (v/keyword "jolt" "inst")
+          (= t v/TAGGED) (v/keyword "jolt" "tagged-literal") (= t v/CONDITIONAL) (v/keyword "jolt" "reader-conditional")
+          :else v/ABSENT)))
 (defn get-key [(x u64) (key u64) (d u64)] (-> u64)
   (cond
     (dict? x) (lookup x key d)
+    (v/is? x v/TRANSIENT) (if (= 0 (v/b x)) (get-key (v/a x) key d) (v/error! "java.lang.IllegalAccessError" "Transient used after persistent!"))
+    (and (v/is? key v/KEY) (= (v/string key) "jolt/type") (!= v/ABSENT (ref-kind x))) (ref-kind x)
+    (and (v/is? x v/RECORD) (= (v/string key) "jolt/deftype")) (v/a (v/a x))
+    (and (or (v/is? x v/LAZY) (v/is? x v/DELAY)) (= key (v/kw "realized"))) (v/boolean (>= (v/length x) 2))
+    (v/is? x v/ERROR) (cond (= key (v/kw "value")) x (= key (v/kw "message")) (v/b x) (= key (v/kw "data")) (v/c x) (= key (v/kw "cause")) (v/d x) :else d)
+    (or (v/is? x v/ATOM) (v/is? x v/VOLATILE))
+    (cond (= key (v/kw "val")) (v/a x) (= key (v/kw "validator")) (v/b x)
+          (= key (v/kw "watches")) (v/c x) :else d)
     (v/is? x v/RECORD) (lookup (v/b x) key d)
     (and (v/is? key v/LONG) (or (vec/vector? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
     (nth x (v/number key) d)
@@ -290,6 +312,7 @@
         (if (!= 0 (v/d x)) (p/cast u32 (v/d x))
             (let [h (if (dict? x) (dict-hash x) (ordered-hash x))]
               (v/put-d! x (p/cast u64 h)) h))
+        (v/is? x v/RECORD) (^ (hasheq (v/b x)) (h/scalar (v/a x)))
         (seq? x) (ordered-hash x)
         :else (h/scalar x)))
 (defn seq-equal? [(x u64) (y u64)] (-> bool)
@@ -319,11 +342,13 @@
   (if (= x y) true
       (let [tx (v/tag x) ty (v/tag y)]
         (cond (and (sequential? x) (sequential? y)) (seq-equal? x y)
+              (num/number? x) (num/equal? x y)
               (!= tx ty) false
               (= tx v/LONG) (= (v/number x) (v/number y))
               (= tx v/DOUBLE) (= (v/as-float x) (v/as-float y))
               (= tx v/STR) (= (v/string x) (v/string y))
               (or (= tx v/KEY) (= tx v/SYM))
               (and (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
+              (= tx v/RECORD) (and (= (v/a x) (v/a y)) (dict-equal? (v/b x) (v/b y)))
               (dict? x) (dict-equal? x y)
               :else false))))

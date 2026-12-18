@@ -1,0 +1,241 @@
+;;; Class identity is separate from its name. Redefining a type installs a
+;;; fresh descriptor. Existing instances keep their fields and method table.
+(module clj.types)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.registry" :as reg)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.vector" :as vec)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+
+(defn classes [] (-> (ptr u64)) (p/alloc-static u64))
+(defn protocols [] (-> (ptr u64)) (p/alloc-static u64))
+(defn method-vars [] (-> (ptr u64)) (p/alloc-static u64))
+(defn bare [(name String)] (-> String)
+  (let [(mut i) (len name)]
+    (while (and (> i 0) (!= 46 (get name (- i 1)))) (set! i (- i 1)))
+    (sub name i (len name))))
+(defn local-name [(ns String) (name String)] (-> u64)
+  (v/join (v/string (v/join ns ".")) name))
+(defn new-class! [(name u64) (fields u64)] (-> u64)
+  (v/add! (load (classes)) name (v/make v/CLASS 0 name (v/table) (v/table) fields)))
+(defn named [(s String)] (-> u64)
+  (let [old (v/lookup (load (classes)) s)]
+    (if (!= old 0) old (new-class! (v/intern s) 0))))
+(defn cls-name [(cl u64)] (-> String) (if (= cl 0) "nil" (v/string (v/a cl))))
+(defn local [(name String)] (-> u64)
+  (v/lookup (load (classes)) (v/string (local-name (reg/active) name))))
+(defn resolve [(ns String) (name String)] (-> u64)
+  (let [local (v/lookup (load (classes)) (v/string (local-name ns name)))
+        space (v/lookup (load (reg/namespaces)) ns)
+        imp (if (= space 0) 0 (v/lookup (v/d space) name))]
+    (cond (!= 0 local) local (v/is? imp v/CLASS) imp
+          :else (v/lookup (load (classes)) name))))
+(defn builtin-name [(x u64)] (-> String)
+  (let [t (v/tag x)]
+    (cond
+      (= t v/LONG) "java.lang.Long" (= t v/BOOL) "java.lang.Boolean"
+      (= t v/CHAR) "java.lang.Character" (= t v/DOUBLE) "java.lang.Double"
+      (= t v/FLOAT) "java.lang.Float" (= t v/BIGINT) "clojure.lang.BigInt"
+      (= t v/RATIO) "clojure.lang.Ratio" (= t v/DECIMAL) "java.math.BigDecimal"
+      (= t v/STR) "java.lang.String" (= t v/KEY) "clojure.lang.Keyword"
+      (= t v/SYM) "clojure.lang.Symbol" (= t v/CLASS) "java.lang.Class"
+      (= t v/REGEX) "java.util.regex.Pattern"
+      (= t v/VAR) "clojure.lang.Var" (= t v/NS) "clojure.lang.Namespace"
+      (= t v/ATOM) "clojure.lang.Atom" (= t v/VOLATILE) "clojure.lang.Volatile"
+      (= t v/ERROR) (v/string (v/a x)) (= t v/REDUCED) "clojure.lang.Reduced"
+      (= t v/DELAY) "clojure.lang.Delay" (= t v/LAZY) "clojure.lang.LazySeq"
+      (= t v/RANGE) "clojure.lang.LongRange" (= t v/ITERATE) "clojure.lang.Iterate"
+      (= t v/ENTRY) "clojure.lang.MapEntry" (= t v/VECTOR) "clojure.lang.PersistentVector"
+      (= t v/MAP) (cond (!= 0 (v/c x)) "clojure.lang.PersistentTreeMap"
+                        (!= 0 (v/b x)) "clojure.lang.PersistentHashMap"
+                        :else "clojure.lang.PersistentArrayMap")
+      (= t v/SET) (if (= 0 (v/c x)) "clojure.lang.PersistentHashSet" "clojure.lang.PersistentTreeSet")
+      (= t v/LIST) (if (= 0 (v/length x)) "clojure.lang.PersistentList$EmptyList" "clojure.lang.PersistentList")
+      (= t v/CONS) "clojure.lang.Cons" (= t v/SEQ) "clojure.lang.ArraySeq"
+      (= t v/MULTI) "clojure.lang.MultiFn"
+      (or (= t v/FN) (= t v/BUILTIN)) "clojure.lang.AFunction"
+      (= t v/ARRAY) (v/string (v/b x))
+      :else "java.lang.Object")))
+(defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/is? x v/OBJECT)))
+(defn of [(x u64)] (-> u64)
+  (cond (= x 0) 0 (instance? x) (v/a x) :else (named (builtin-name x))))
+(defn method [(x u64) (nm String)] (-> u64)
+  (if (instance? x)
+    (let [own (v/lookup (v/c x) nm)]
+      (if (!= own 0) own (v/lookup (v/b (v/a x)) nm))) 0))
+(defn call [(x u64) (f u64) (args (slice u64))] (-> u64)
+  (let [b (v/buffer (+ 1 (len args)))]
+    (v/append! b x) (for [a args] (v/append! b a)) (inv/apply f (v/view b))))
+(defn suffix? [(name String) (tail String)] (-> bool)
+  (and (>= (len name) (len tail)) (= tail (sub name (- (len name) (len tail)) (len name)))))
+(defn isa? [(cl u64) (parent String)] (-> bool)
+  (let [name (cls-name cl) nm (bare name) pn (bare parent)]
+    (cond
+      (= 0 cl) (= parent "nil")
+      (or (= name parent) (= nm parent) (= pn "Object")) true
+      (!= 0 (v/lookup (v/c cl) parent)) true
+      (= pn "Number") (or (= nm "Long") (= nm "Double") (= nm "Float") (= nm "BigInt")
+                        (= nm "BigDecimal") (= nm "Ratio") (= nm "Integer") (= nm "BigInteger"))
+      (= pn "CharSequence") (or (= nm "String") (= nm "StringBuilder") (= nm "StringBuffer"))
+      (= pn "Named") (or (= nm "Keyword") (= nm "Symbol"))
+      (= pn "Throwable") (or (suffix? nm "Exception") (suffix? nm "Error") (= nm "ExceptionInfo"))
+      (or (= pn "Exception") (= pn "RuntimeException"))
+      (or (suffix? nm "Exception") (= nm "ExceptionInfo"))
+      (= pn "Error") (suffix? nm "Error")
+      (= pn "IllegalArgumentException") (or (= nm "NumberFormatException") (= nm "ArityException"))
+      (= pn "IndexOutOfBoundsException") (suffix? nm pn)
+      (or (= pn "Map") (= pn "IPersistentMap")) (or (suffix? nm "Map") (= 1 (v/length cl)))
+      (or (= pn "List") (= pn "IPersistentVector")) (or (= nm "PersistentVector") (= nm "MapEntry")
+           (and (= pn "List") (or (= nm "PersistentList") (= nm "Cons") (= nm "LazySeq"))))
+      (or (= pn "Set") (= pn "IPersistentSet")) (suffix? nm "Set")
+      (= pn "ISeq") (or (suffix? nm "Seq") (= nm "Cons") (= nm "PersistentList") (= nm "LongRange"))
+      (= pn "IFn") (or (= nm "AFunction") (= nm "Keyword") (= nm "Symbol") (= nm "Var") (= nm "MultiFn")
+                       (suffix? nm "Set") (suffix? nm "Map") (= nm "PersistentVector"))
+      (= pn "IDeref") (or (= nm "Delay") (= nm "Atom") (= nm "Volatile") (= nm "Var") (= nm "Reduced"))
+      :else false)))
+(defn create [(cl u64) (xs (slice u64))] (-> u64)
+  (let [ks (v/d cl) n (col/count ks)]
+    (if (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
+        (let [(mut fields) (col/map-new)]
+          (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (get xs i))))
+          (v/two (if (= 1 (v/length cl)) v/RECORD v/OBJECT) cl fields)))))
+(defn ctor :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (create (v/c self) (slice::new argv n)))
+(defn as-class [(x u64)] (-> u64)
+  (cond (v/is? x v/CLASS) x
+        (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS)) (v/c x)
+        (or (v/is? x v/STR) (v/is? x v/SYM)) (resolve (reg/active) (v/string x))
+        :else 0))
+(defn protocol [(nm String)] (-> u64)
+  (let [t (load (protocols)) old (v/lookup t nm)]
+    (if (!= 0 old) old (v/add! t (v/intern nm) (v/make v/BOX 0 (v/table) 0 0 0)))))
+(defn lookup-extension [(proto u64) (cl u64)] (-> u64)
+  (let [ext (v/a proto) name (cls-name cl) direct (v/lookup ext name) short (v/lookup ext (bare name))]
+    (block :found
+      (when (!= direct 0) (return-from :found direct))
+      (when (!= short 0) (return-from :found short))
+      (for [i (range 0 (p/cast i64 (v/b ext)))]
+        (let [s (v/item ext (* i 2))]
+          (when (and (!= 0 s) (!= "Object" (bare (v/string s))) (isa? cl (v/string s)))
+            (return-from :found (v/item ext (+ 1 (* i 2)))))))
+      (if (= cl 0) 0 (let [ob (v/lookup ext "Object")] (if (= ob 0) (v/lookup ext "java.lang.Object") ob))))))
+(defn dispatch [(pn String) (nm String) (obj u64) (metakey u64)] (-> u64)
+  (let [cl (of obj) impl (if (and (!= cl 0) (!= 0 (v/lookup (v/c cl) pn))) (method obj nm) 0)
+        meta (if (= metakey 0) 0 (col/get-key (v/meta obj) metakey 0))]
+    (cond (!= 0 impl) impl (!= 0 meta) meta
+          :else (let [f (v/lookup (lookup-extension (protocol pn) cl) nm)]
+                  (if (!= 0 f) f
+                      (v/illegal! (v/string (v/join "No implementation of method: " nm))))))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
+        s (v/string x) t (v/string y)]
+    (cond
+      (= name "__import")
+      (let [aliases (v/d (load (reg/current))) (mut result) (: 0 u64)]
+        (for [spec xs]
+          (if (v/is? spec v/SYM)
+            (do (set! result (named (v/string spec))) (v/add! aliases (v/intern (bare (v/string spec))) result) (do))
+            (let [ns (v/string (col/first spec)) (mut names) (col/next spec)]
+              (while (and (!= 0 names) (!= v/FAIL names))
+                (let [short (v/string (col/first-of names))]
+                  (set! result (named (v/string (local-name ns short)))) (v/add! aliases (v/intern short) result))
+                (set! names (col/next-of names))))))
+        result)
+      (= name "class") (of x)
+      (= name "jolt-class-for") (let [cl (resolve (reg/active) s)] (if (= cl 0) (named s) cl))
+      (= name "class-arg")
+      (cond (or (v/is? x v/CLASS) (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS))) x
+            (= x 0) (v/error! "java.lang.NullPointerException" "Cannot call isInstance on nil")
+            :else (bind/wrong-type! "Expected java.lang.Class" x))
+      (= name "jrec-method?") (v/boolean (!= (method x t) 0))
+      (= name "callable-host?") (v/boolean (or (v/is? x v/BUILTIN) (v/is? x v/MULTI) (v/is? x v/FN)))
+      (= name "deftype-ctor-class") (if (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS)) (v/c x) 0)
+      (= name "deftype-value-tag") (if (instance? x) (v/a (v/a x)) 0)
+      (= name "record-value-tag") (if (v/is? x v/RECORD) (v/a (v/a x)) 0)
+      (= name "instance-check")
+      (let [cl (as-class x) c (of y)]
+        (v/boolean (and (!= y 0) (if (= 0 cl) (isa? c s) (or (= c cl) (and (= 0 (v/d cl)) (isa? c (cls-name cl))))))))
+      (or (= name "class-object?") (= name "class-value?")) (v/boolean (v/is? x v/CLASS))
+      (= name "retired-class?") (v/boolean (and (v/is? x v/CLASS) (!= x (v/lookup (load (classes)) (cls-name x)))))
+      (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
+      (= name "make-deftype-ctor")
+      (let [cl (new-class! (local-name (reg/active) s) y)]
+        (v/set-meta! cl (col/field! (col/field! (col/map-new) "field-tags" z) "mutable" w))
+        (bind/builtin (bind/address (fnptr-of ctor)) s cl))
+      (= name "register-record-type!")
+      (let [cl (local s)] (if (= cl 0) (v/illegal! "Unknown record type") (do (v/set-length! cl 1) 0)))
+      (= name "make-protocol")
+      (let [m (col/assoc (col/map-new) (v/keyword "jolt" "type") (v/keyword "jolt" "protocol"))
+            m1 (col/field! (col/field! m "name" (v/symbol "" s)) "methods" y)
+            m2 (col/field! (col/field! m1 "sigs" z) "method-map" (arg xs 4))]
+        (if (= w 0) m2 (col/field! m2 "doc" w)))
+      (= name "protocol-fresh-def!")
+      (do (when (= (reg/value (reg/find-var (reg/active) t)) v/UNBOUND)
+            (v/put-a! (protocol s) (v/table))) 0)
+      (= name "register-protocol-methods!")
+      (let [pr (protocol s)]
+        (v/put-b! pr y)
+        (for [i (range 0 (col/count y))]
+          (let [mn (col/nth y i 0) key (v/qualified (reg/active) (v/string mn))]
+            (v/add! (load (method-vars)) key (v/two v/BOX x mn))))
+        0)
+      (= name "register-protocol-fn!")
+      (let [m (v/lookup (load (method-vars)) (v/string (v/qualified s t)))]
+        (when (!= m 0) (v/put-c! m z)) 0)
+      (or (= name "register-inline-method") (= name "register-inline-protocol!"))
+      (let [cl (local s)]
+        (if (= cl 0) (v/illegal! (v/string (v/join "Unknown type " s)))
+          (do (v/add! (v/c cl) y v/TRUE)
+              (when (= name "register-inline-method") (v/add! (v/b cl) z w)) 0)))
+      (= name "register-method")
+      (let [ext (v/a (protocol t)) impl (v/lookup ext s)
+            table (if (= impl 0) (v/add! ext x (v/table)) impl)]
+        (v/add! table z w) 0)
+      (= name "protocol-resolve-meta") (dispatch s t w z)
+      (or (= name "protocol-dispatch1") (= name "protocol-dispatch2") (= name "protocol-dispatch3"))
+      (inv/apply (dispatch s t z 0) (subslice xs 2 n))
+      (= name "protocol-dispatch")
+      (let [buf (v/buffer 4)] (v/append! buf z)
+        (if (= v/FAIL (col/append-all! buf w)) v/FAIL (inv/apply (dispatch s t z 0) (v/view buf))))
+      (= name "reify-site-shape")
+      (let [ps (col/nth x 1 0) key (col/nth x 2 0) cl (new-class! key (vec/empty))]
+        (for [i (range 0 (col/count ps))] (v/add! (v/c cl) (col/nth ps i 0) v/TRUE))
+        (v/two v/BOX cl (col/nth x 0 0)))
+      (= name "make-reified-at")
+      (let [methods (v/table)]
+        (for [i (range 1 n)] (v/add! methods (col/nth (v/b x) (- i 1) 0) (get xs i)))
+        (v/make v/OBJECT 0 (v/a x) (col/map-new) methods 0))
+      (= name "satisfies?")
+      (let [pn (v/string (col/field-of x "name")) cl (of y)]
+        (v/boolean (or (and (!= 0 cl) (!= 0 (v/lookup (v/c cl) pn))) (!= 0 (lookup-extension (protocol pn) cl)))))
+      (= name "type-satisfies?")
+      (let [cl (as-class x)] (v/boolean (and (!= 0 cl) (!= 0 (v/lookup (v/c cl) t)))))
+      (= name "extenders")
+      (let [ext (v/a (protocol (v/string (col/field-of x "name")))) buf (v/buffer 4)]
+        (for [i (range 0 (p/cast i64 (v/b ext)))]
+          (let [k (v/item ext (* 2 i))] (when (!= 0 k) (v/append! buf (v/symbol "" (v/string k))))))
+        (col/seq (vec/from-buffer buf)))
+      :else (panic "unknown type operation {}" name))))
+(defn install-classes! [(ns String) (names String) (implicit bool)] (-> void)
+  (for [s (split names " ")]
+    (let [full (local-name ns s) cl (named (v/string full))]
+      (when implicit (v/add! (load (classes)) (v/intern s) cl))
+      (reg/root! "clojure.core" (v/string full) cl)
+      (when implicit (reg/root! "clojure.core" s cl)))))
+(defn init! [] (-> void)
+  (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
+  (store! (classes) (v/table)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
+  (install-classes! "java.lang" "Object Class Long Short Double Byte Integer Boolean Float Character Void String StringBuilder StringBuffer CharSequence Number Comparable Iterable Runnable Thread Math System Runtime Throwable Error AssertionError Exception RuntimeException NullPointerException IndexOutOfBoundsException ArrayIndexOutOfBoundsException StringIndexOutOfBoundsException UnsupportedOperationException IllegalArgumentException ClassCastException IllegalStateException ArithmeticException NumberFormatException ClassNotFoundException StackOverflowError" true)
+  (install-classes! "java.math" "BigDecimal BigInteger" true)
+  (install-classes! "java.util" "Map List Set UUID Date Calendar Collection Iterator ArrayList HashMap HashSet" false)
+  (install-classes! "java.io" "File IOException Writer Reader StringReader StringWriter PrintWriter BufferedReader" false)
+  (install-classes! "java.util.regex" "Pattern Matcher" false)
+  (install-classes! "java.sql" "Timestamp" false)
+  (install-classes! "clojure.lang" "IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
+  (bind/core! "class __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
+  (bind/host! "class-arg jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class jolt-class-for reify-site-shape type-satisfies? class-isa? class-object? class-value? retired-class?" (fnptr-of op)))

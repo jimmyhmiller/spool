@@ -1,0 +1,82 @@
+;;; ICU ships with macOS. The matcher owns its original text and the UTF-16
+;;; offsets of every submatch. ICU borrows the encoded text for one search.
+(module clj.regex)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(extern uregex_open :cc (cc/NativeCc::C) [(ptr u16) i32 u32 (ptr i8) (ptr i32)] (-> (ptr i8)))
+(extern uregex_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern uregex_setText :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> void))
+(extern uregex_matches :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i8))
+(extern uregex_find :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i8))
+(extern uregex_groupCount :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> i32))
+(extern uregex_start :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i32))
+(extern uregex_end :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i32))
+(extern u_errorName :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
+(import "coil.string" :as str)
+(defn compile [(regex u64) (status (ptr i32))] (-> (ptr i8))
+  (let [raw (v/string (v/a regex)) s (if (= 0 (len raw)) "(?:)" raw)]
+    (uregex_open (utf/encode s) (p/cast i32 (utf/units s)) (p/cast u32 (v/b regex)) (p/cast (ptr i8) 0) status)))
+(defn error! [(status i32)] (-> u64)
+  (v/error! "java.util.regex.PatternSyntaxException" (str/from-cstr (u_errorName status))))
+(defn pattern [(x u64)] (-> u64)
+  (cond (v/is? x v/REGEX) x
+        (v/is? x v/STR)
+        (let [re (v/one v/REGEX x) (mut status) (: 0 i32) p (compile re (mut status))]
+          (if (> status 0) (error! status) (do (uregex_close p) re)))
+        :else (v/type-error! "Expected string or Pattern")))
+(defn matcher [(re u64) (text u64)] (-> u64)
+  (if (and (v/is? re v/REGEX) (v/is? text v/STR)) (v/two v/MATCHER re text) (v/type-error! "Expected Pattern and string")))
+(defn group [(m u64) (i i64) (op String)] (-> u64)
+  (cond (= 0 (v/c m)) (v/error! "java.lang.IllegalStateException" "No match found")
+        (or (< i 0) (>= (* 2 i) (v/length (v/c m)))) (v/error! "java.lang.IndexOutOfBoundsException" "No such group")
+        :else (let [a (v/item (v/c m) (* i 2)) b (v/item (v/c m) (+ 1 (* i 2)))]
+                (cond (= op "start") a (= op "end") b (< (v/number a) 0) 0
+                      :else (utf/subs (v/string (v/b m)) (v/number a) (v/number b))))))
+(defn groups [(m u64)] (-> u64)
+  (cond (not (v/is? m v/MATCHER)) (v/type-error! "Expected Matcher")
+        (= 0 (v/c m)) (v/error! "java.lang.IllegalStateException" "No match found")
+        (= 2 (v/length (v/c m))) (group m 0 "group")
+        :else (let [n (/ (v/length (v/c m)) 2) b (v/buffer n)]
+                (for [i (range 0 n)] (v/append! b (group m i "group"))) (vec/from-buffer b))))
+(defn search! [(m u64) (full bool)] (-> u64)
+  (block :done
+    (unless (v/is? m v/MATCHER) (return-from :done (v/type-error! "Expected Matcher")))
+    (v/put-c! m 0)
+    (let [s (v/string (v/b m)) size (utf/units s) start (if full 0 (v/length m))]
+      (when (> start size) (return-from :done 0))
+      (let [(mut status) (: 0 i32) re (compile (v/a m) (mut status))]
+        (when (> status 0) (return-from :done (error! status)))
+        (gc/defer!)
+        (uregex_setText re (utf/encode s) (p/cast i32 size) (mut status))
+        (let [ok (if full (uregex_matches re 0 (mut status)) (uregex_find re (p/cast i32 start) (mut status)))]
+          (when (and (!= ok 0) (<= status 0))
+            (let [cnt (+ 1 (p/cast i64 (uregex_groupCount re (mut status)))) slots (v/buffer (* cnt 2))]
+              (for [i (range 0 cnt)]
+                (let [a (p/cast i64 (uregex_start re (p/cast i32 i) (mut status)))
+                      b (p/cast i64 (uregex_end re (p/cast i32 i) (mut status)))]
+                  (v/append! slots (v/small a)) (v/append! slots (v/small b))
+                  (when (= 0 i) (v/set-length! m (if (= a b) (+ 1 b) b)))))
+              (v/put-c! m slots)))
+          (uregex_close re) (gc/resume!)
+          (cond (> status 0) (error! status) (= ok 0) 0 :else (groups m)))))))
+(defn more [(m u64)] (-> u64)
+  (let [result (search! m false)]
+    (if (or (= 0 result) (= v/FAIL result)) result
+      (col/cons result (v/one v/LAZY (bind/builtin (bind/address (fnptr-of next-match)) "re-seq" m))))))
+(defn next-match :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (more (v/c self)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond (= name "re-pattern") (pattern x)
+          (= name "re-matcher") (matcher x y)
+          (= name "re-groups") (groups x)
+          (= name "re-seq") (more (matcher x y))
+          :else (search! (if (= n 1) x (matcher x y)) (= name "re-matches")))))
+(defn init! [] (-> void)
+  (bind/core! "re-pattern re-matcher re-groups re-seq re-matches re-find" (fnptr-of op)))

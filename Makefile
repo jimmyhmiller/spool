@@ -4,7 +4,7 @@ all: build/clj
 sources := $(shell find src -name '*.coil') Coil.toml
 build/clj: $(sources)
 	@mkdir -p build
-	coil build src/main.coil --release $(OPT) -o $@
+	coil build src/main.coil --release $(OPT) -licucore -o $@
 seed:
 	@mkdir -p build
 	tools/export-seed

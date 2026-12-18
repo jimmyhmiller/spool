@@ -6,7 +6,8 @@
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 (import "coil.math" :use [max min])
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :use [malloc-allocator Allocator AllocRequest])
+(import "coil.result" :use *)
 (import "coil.arraylist" :use [ArrayList])
 
 (extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
@@ -150,3 +151,21 @@
       (set! (.total s) (+ (.total s) size))
       (p/cast u64 x))))
 (defn words [(n i64)] (-> (ptr u64)) (p/cast (ptr u64) (allocate (* n 8) false)))
+
+;;; Limb buffers and packed bytes contain no references. This allocator
+;;; lets Coil's array lists participate in GC, including intermediate values
+;;; created in division and rounding. Reclamation is by reachability.
+(defstruct AtomicStorage [(unused i8)])
+(defn bytes! [(size i64)] (-> (ptr i8)) (p/cast (ptr i8) (allocate size true)))
+(impl Allocator AtomicStorage
+  (allocate [(self (ptr AtomicStorage)) (req (ref AllocRequest))] (-> (Option (ptr i8)))
+    (if (> (.align req) 8) (None) (Some (bytes! (.bytes req)))))
+  (resize [(self (ptr AtomicStorage)) (mem (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    (and (<= (.align new) 8) (<= (.bytes new) (.bytes old))))
+  (remap [(self (ptr AtomicStorage)) (mem (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (if (> (.align new) 8) (None)
+        (let [out (bytes! (.bytes new))]
+          (c/memcpy out mem (p/cast isize (min (.bytes old) (.bytes new)))) (Some out))))
+  (deallocate [(self (ptr AtomicStorage)) (mem (ptr i8)) (req (ref AllocRequest))] (-> i64) 0))
+(defn byte-allocator [] (-> (dyn Allocator))
+  (p/make-dyn Allocator (p/alloc-static AtomicStorage)))

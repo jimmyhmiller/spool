@@ -1,0 +1,94 @@
+;;; UTF-8 storage, JVM UTF-16 offsets at the Clojure boundary.
+(module clj.utf)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder])
+(import "coil.math" :use [min max])
+(defn builder [] (-> StringBuilder) (StringBuilder::new (gc/byte-allocator)))
+(defn write! [(out (mut StringBuilder)) (c i64)] (-> void)
+  (cond (< c 128) (push! (mut out) (p/cast u8 c))
+        (< c 2048) (do (push! (mut out) (p/cast u8 (| 192 (>> c 6))))
+                       (push! (mut out) (p/cast u8 (| 128 (& 63 c)))))
+        (< c 65536) (do (push! (mut out) (p/cast u8 (| 224 (>> c 12))))
+                        (push! (mut out) (p/cast u8 (| 128 (& 63 (>> c 6)))))
+                        (push! (mut out) (p/cast u8 (| 128 (& 63 c)))))
+        :else (do (push! (mut out) (p/cast u8 (| 240 (>> c 18))))
+                  (push! (mut out) (p/cast u8 (| 128 (& 63 (>> c 12)))))
+                  (push! (mut out) (p/cast u8 (| 128 (& 63 (>> c 6)))))
+                  (push! (mut out) (p/cast u8 (| 128 (& 63 c)))))))
+(defn single [(c i64)] (-> u64)
+  (let [(mut b) (builder)] (write! (mut b) c) (v/finish! (mut b))))
+(defn units [(s String)] (-> i64)
+  (let [(mut n) 0] (for [r (runes s)] (set! n (+ n (if (> (.value r) 65535) 2 1)))) n))
+(defn nth [(s String) (k i64) (d u64)] (-> u64)
+  (block :done
+    (let [(mut i) 0]
+      (for [r (runes s)]
+        (let [c (p/cast i64 (.value r))]
+          (when (= i k) (return-from :done (v/character (if (> c 65535) (+ 55296 (>> (- c 65536) 10)) c))))
+          (when (> c 65535)
+            (set! i (+ 1 i))
+            (when (= i k) (return-from :done (v/character (+ 56320 (& 1023 c))))))
+          (set! i (+ i 1)))))
+    d))
+(defn byte-pos [(s String) (k i64)] (-> i64)
+  (let [(mut n) 0 (mut i) 0]
+    (while (and (< i (len s)) (< n k))
+      (set! n (+ n (if (>= (get s i) 240) 2 1)))
+      (set! i (next-boundary s i)))
+    (if (= n k) i -1)))
+(defn subs [(s String) (start i64) (end i64)] (-> u64)
+  (let [a (byte-pos s start) b (byte-pos s end)]
+    (if (or (< a 0) (< b a)) (v/error! "java.lang.StringIndexOutOfBoundsException" "String index out of bounds")
+      (v/text (sub s a b)))))
+(defn search [(s String) (needle String) (start i64) (last bool)] (-> i64)
+  (block :found
+    (let [(mut i) 0 (mut n) 0 (mut result) -1]
+      (while (<= (+ i (len needle)) (len s))
+        (when (and (if last (<= n start) (>= n start)) (= needle (sub s i (+ i (len needle)))))
+          (unless last (return-from :found n)) (set! result n))
+        (when (= i (len s)) (return-from :found result))
+        (set! n (+ n (if (>= (get s i) 240) 2 1))) (set! i (next-boundary s i)))
+      result)))
+(defn find-index [(s String) (item u64) (start u64) (last bool)] (-> i64)
+  (let [txt (cond (v/is? item v/CHAR) (single (v/code item))
+                  (v/is? item v/LONG) (single (v/number item)) :else item)
+        begin (if (v/is? start v/LONG) (v/number start) (if last (len s) 0))]
+    (search s (v/string txt) begin last)))
+(defn starts? [(s String) (p String)] (-> bool)
+  (and (>= (len s) (len p)) (= (sub s 0 (len p)) p)))
+(defn ends? [(s String) (p String)] (-> bool)
+  (and (>= (len s) (len p)) (= (sub s (- (len s) (len p)) (len s)) p)))
+(defn cmp [(x String) (y String)] (-> i64)
+  (block :done
+    (for [i (range 0 (min (len x) (len y)))]
+      (when (!= (get x i) (get y i))
+        (return-from :done (- (p/cast i64 (get x i)) (p/cast i64 (get y i))))))
+    (- (len x) (len y))))
+
+(import "coil.cc" :as cc)
+(extern u_strToUpper :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+(extern u_strToLower :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+(defn encode [(s String)] (-> (ptr u16))
+  (let [out (p/cast (ptr u16) (gc/bytes! (* 2 (+ (len s) 1)))) (mut i) 0]
+    (for [r (runes s)]
+      (let [c (p/cast i64 (.value r))]
+        (when (> c 65535)
+          (store! (index out i) (p/cast u16 (+ 55296 (>> (- c 65536) 10)))) (set! i (+ i 1)))
+        (store! (index out i) (p/cast u16 (if (> c 65535) (+ 56320 (& 1023 c)) c))) (set! i (+ i 1))))
+    out))
+(defn decode [(p (ptr u16)) (n i64)] (-> u64)
+  (let [(mut i) 0 (mut b) (builder)]
+    (while (< i n)
+      (let [x (p/cast i64 (load (index p i))) y (if (< (+ 1 i) n) (p/cast i64 (load (index p (+ 1 i)))) 0)]
+        (if (and (>= x 55296) (< x 56320) (>= y 56320) (< y 57344))
+            (do (write! (mut b) (+ 65536 (+ (<< (- x 55296) 10) (- y 56320)))) (set! i (+ 2 i)))
+            (do (write! (mut b) x) (set! i (+ 1 i))))))
+    (v/finish! (mut b))))
+(defn change-case [(s String) (upper bool)] (-> u64)
+  (let [size (units s) cap (+ 2 (* 3 size)) dest (p/cast (ptr u16) (gc/bytes! (* 2 cap)))
+        src (encode s) (mut status) (: 0 i32)
+        n (if upper (u_strToUpper dest (p/cast i32 cap) src (p/cast i32 size) c"" (mut status))
+                    (u_strToLower dest (p/cast i32 cap) src (p/cast i32 size) c"" (mut status)))]
+    (if (> status 0) (v/illegal! "Invalid case conversion") (decode dest (p/cast i64 n)))))

@@ -1,0 +1,212 @@
+;;; Numeric representation and exact arithmetic. This layer is independent of
+;;; core Vars so collection equality, hashing and the reader can all use it.
+(module clj.numeric)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.big" :as b :use [Big])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :as math)
+(import "coil.string" :as str :use [StringBuilder format!])
+
+(extern fmod :cc (cc/NativeCc::C) [f64 f64] (-> f64))
+(extern strtod :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(defn arithmetic! [(msg String)] (-> u64) (v/error! "java.lang.ArithmeticException" msg))
+(defn overflow! [] (-> u64) (arithmetic! "long overflow"))
+(defn zero-div! [] (-> u64) (arithmetic! "Divide by zero"))
+(defn exact? [(x u64)] (-> bool) (or (v/is? x v/LONG) (v/is? x v/BIGINT) (v/is? x v/RATIO)))
+(defn int? [(x u64)] (-> bool) (or (v/is? x v/LONG) (v/is? x v/BIGINT)))
+(defn float? [(x u64)] (-> bool) (or (v/is? x v/DOUBLE) (v/is? x v/FLOAT)))
+(defn number? [(x u64)] (-> bool) (or (exact? x) (float? x) (v/is? x v/DECIMAL)))
+(defn integer [(a Big) (force bool)] (-> u64)
+  (if (and (not force) (b/fits-i64? a)) (v/integer (b/to-i64 a))
+      (let [ptr (gc/allocate (sizeof Big) false)]
+        (store! (p/cast (ptr Big) ptr) a)
+        (v/one v/BIGINT ptr))))
+(defn big [(x u64)] (-> Big)
+  (if (v/is? x v/BIGINT) (load (p/cast (ptr Big) (v/a x))) (b/from-i64 (v/number x))))
+(defn digits [(s String) (base i64) (negative bool) (force bool)] (-> u64)
+  (integer (b/from-digits (slice::new (data s) (len s)) base negative) force))
+(defn digit [(c u8)] (-> i64)
+  (cond (and (>= c 48) (<= c 57)) (- (p/cast i64 c) 48)
+        (and (>= c 65) (<= c 90)) (- (p/cast i64 c) 55)
+        (and (>= c 97) (<= c 122)) (- (p/cast i64 c) 87) :else 100))
+(defn parse-int [(s String) (base i64) (force bool)] (-> u64)
+  (block :end
+    (when (or (= 0 (len s)) (< base 2) (> base 36)) (return-from :end 0))
+    (let [neg (= (get s 0) 45) i (if (or neg (= (get s 0) 43)) 1 0) (mut n) (: 0 i64)
+          (mut overflow) false]
+      (when (>= i (len s)) (return-from :end 0))
+      (for [j (range i (len s))]
+        (let [d (digit (get s j))]
+          (when (>= d base) (return-from :end 0))
+          (if (> n (/ (- 9223372036854775807 d) base)) (set! overflow true)
+              (set! n (+ (* n base) d)))))
+      (if (or overflow force) (digits (sub s i (len s)) base neg force)
+          (v/integer (if neg (- 0 n) n))))))
+(defn parse-real [(s String)] (-> u64)
+  (let [txt (v/text s) start (p/cast (ptr i8) (data (v/string txt)))
+        (mut end) start x (strtod start (mut end))]
+    (if (or (= 0 (len s)) (!= (p/cast u64 end) (+ (p/cast u64 start) (p/cast u64 (len s))))) 0 (v/floating x))))
+(defn radix-text [(x u64) (radix i64)] (-> u64)
+  (if (and (= radix 10) (v/is? x v/LONG))
+      (let [(mut s) (StringBuilder::new (gc/byte-allocator))]
+        (format! (mut s) "{}" (v/number x)) (v/finish! (mut s)))
+      (v/text (cast String (b/to-text (big x) radix)))))
+(defn quotient [(a Big) (d Big)] (-> Big)
+  (let [(mut r) (b/from-i64 0)] (b/quotient a d (mut r))))
+(defn ratio [(a Big) (d Big) (force bool)] (-> u64)
+  (cond (b/zero? d) (zero-div!)
+        (b/zero? a) (integer a force)
+        :else (let [g (b/gcd a d) num (quotient a g) den (quotient d g)
+                    p (if (.neg den) (b/negate num) num) q (if (.neg den) (b/negate den) den)]
+          (if (and (b/fits-i64? q) (= 1 (b/to-i64 q))) (integer p force)
+              (v/two v/RATIO (integer p false) (integer q false))))))
+(defn power [(k i64) (n i64)] (-> Big)
+  (let [(mut a) (b/from-i64 k) (mut out) (b/from-i64 1) (mut i) n]
+    (while (> i 0)
+      (when (!= 0 (& i 1)) (set! out (b/mul out a)))
+      (set! i (>> i 1))
+      (when (> i 0) (set! a (b/mul a a)))) out))
+(defn decimal [(n Big) (scale i64)] (-> u64) (v/make v/DECIMAL scale (integer n false) 0 0 0))
+(defn parse-decimal [(s String)] (-> u64)
+  (block :end
+    (let [(mut buf) (StringBuilder::new (gc/byte-allocator))
+          (mut dot) false (mut scale) 0 (mut i) 0 (mut exponent) 0]
+      (while (and (< i (len s)) (!= (get s i) 69) (!= (get s i) 101))
+        (let [c (get s i)]
+          (if (= c 46) (do (when dot (return-from :end 0)) (set! dot true))
+              (do (when dot (set! scale (+ 1 scale))) (push! (mut buf) c))))
+        (set! i (+ 1 i)))
+      (when (< i (len s))
+        (let [exp (parse-int (sub s (+ i 1) (len s)) 10 false)]
+          (unless (and (v/is? exp v/LONG) (>= (v/number exp) -2147483647) (<= (v/number exp) 2147483647))
+            (return-from :end 0))
+          (set! exponent (v/number exp))))
+      (let [n (parse-int (as-str buf) 10 false)]
+        (if (= n 0) 0 (v/make v/DECIMAL (- scale exponent) n 0 0 0))))))
+(defn numerator [(x u64)] (-> Big)
+  (cond (v/is? x v/RATIO) (big (v/a x))
+        (v/is? x v/DECIMAL) (if (< (v/length x) 0) (b/mul (big (v/a x)) (power 10 (- 0 (v/length x)))) (big (v/a x)))
+        :else (big x)))
+(defn denominator [(x u64)] (-> Big)
+  (cond (v/is? x v/RATIO) (big (v/b x))
+        (v/is? x v/DECIMAL) (power 10 (v/length x))
+        :else (b/from-i64 1)))
+(defn real [(x u64)] (-> f64)
+  (cond (float? x) (v/as-float x) (v/is? x v/LONG) (cast f64 (v/number x))
+        (v/is? x v/BIGINT) (b/to-f64 (big x))
+        :else (b/ratio-to-f64 (numerator x) (denominator x))))
+(defn truncated [(x u64)] (-> Big)
+  (cond (int? x) (big x) (float? x) (b/from-f64 (v/as-float x))
+        :else (quotient (numerator x) (denominator x))))
+(defn cmp [(x u64) (y u64)] (-> i64)
+  (cond (and (v/is? x v/LONG) (v/is? y v/LONG))
+        (cond (< (v/number x) (v/number y)) -1 (> (v/number x) (v/number y)) 1 :else 0)
+        (or (float? x) (float? y)) (let [a (real x) b (real y)] (cond (< a b) -1 (> a b) 1 :else 0))
+        (and (int? x) (int? y)) (b/cmp (big x) (big y))
+        :else (b/cmp (b/mul (numerator x) (denominator y)) (b/mul (denominator x) (numerator y)))))
+(defn equal? [(x u64) (y u64)] (-> bool)
+  (cond (and (float? x) (float? y)) (= (v/as-float x) (v/as-float y))
+        (and (int? x) (int? y)) (= 0 (cmp x y))
+        (and (= (v/tag x) (v/tag y)) (or (v/is? x v/RATIO) (v/is? x v/DECIMAL))) (= 0 (cmp x y))
+        :else false))
+
+(const PLUS 0)
+(const MINUS 1)
+(const TIMES 2)
+(const DIVIDE 3)
+(const QUOT 4)
+(const REM 5)
+(const MOD 6)
+(const CHECKED 0)
+(const PROMOTE 1)
+(const WRAP 2)
+
+(defn decimal-quot [(n Big) (d Big) (scale i64)] (-> u64)
+  (block :done
+    (when (b/zero? d) (return-from :done (zero-div!)))
+    (let [g (b/gcd n d) (mut a) (quotient n g) (mut b) (quotient d g) (mut places) scale
+          one (b/from-i64 1) two (b/from-i64 2) five (b/from-i64 5)]
+      (when (.neg b) (set! a (b/negate a)) (set! b (b/negate b)))
+      (while (!= 0 (b/cmp b one))
+        (let [(mut r) (b/from-i64 0) q (b/quotient b (b/from-i64 10) (mut r))]
+          (cond (b/zero? r) (set! b q)
+                (b/even? b) (do (set! b (quotient b two)) (set! a (b/mul a five)))
+                (= 5 (b/to-i64 r)) (do (set! b (quotient b five)) (set! a (b/mul a two)))
+                :else (return-from :done (arithmetic! "Non-terminating decimal expansion; no exact representable decimal result."))))
+        (set! places (+ places 1)))
+      (decimal a places))))
+(defn to-decimal [(x u64)] (-> u64)
+  (cond (v/is? x v/DECIMAL) x (int? x) (decimal (big x) 0)
+        (v/is? x v/RATIO) (decimal-quot (numerator x) (denominator x) 0)
+        (float? x) (let [(mut s) (StringBuilder::new (gc/byte-allocator))]
+                     (format! (mut s) "{}" (v/as-float x)) (parse-decimal (as-str s)))
+        (v/is? x v/STR) (let [d (parse-decimal (v/string x))]
+                         (if (= d 0) (v/error! "java.lang.NumberFormatException" "Invalid decimal") d))
+        :else (v/type-error! "Expected number")))
+(defn decimal-op [(op i64) (x u64) (y u64)] (-> u64)
+  (let [a (to-decimal x) d (to-decimal y)]
+    (if (or (= a v/FAIL) (= d v/FAIL)) v/FAIL
+        (let [ax (big (v/a a)) bx (big (v/a d)) sx (v/length a) sy (v/length d)]
+          (cond (= op TIMES) (decimal (b/mul ax bx) (+ sx sy))
+                (= op DIVIDE) (decimal-quot ax bx (- sx sy))
+                :else
+                (let [scale (math/max sx sy)
+                      l (if (= scale sx) ax (b/mul ax (power 10 (- scale sx))))
+                      r (if (= scale sy) bx (b/mul bx (power 10 (- scale sy))))]
+                  (cond (= op PLUS) (decimal (b/add l r) scale)
+                        (= op MINUS) (decimal (b/sub l r) scale)
+                        (b/zero? r) (zero-div!)
+                        :else (let [(mut rem) (b/from-i64 0) q (b/quotient l r (mut rem))]
+                                (cond (= op QUOT) (decimal q 0)
+                                      (and (= op MOD) (not (b/zero? rem)) (!= (.neg rem) (.neg r))) (decimal (b/add rem r) scale)
+                                      :else (decimal rem scale))))))))))
+(defn exact-op [(op i64) (x u64) (y u64)] (-> u64)
+  (let [a (numerator x) b (denominator x) c (numerator y) d (denominator y)
+        ints (and (int? x) (int? y)) force (and ints (or (v/is? x v/BIGINT) (v/is? y v/BIGINT)))]
+    (cond
+      (and ints (= op PLUS)) (integer (b/add a c) force)
+      (and ints (= op MINUS)) (integer (b/sub a c) force)
+      (and ints (= op TIMES)) (integer (b/mul a c) force)
+      (= op PLUS) (ratio (b/add (b/mul a d) (b/mul c b)) (b/mul b d) false)
+      (= op MINUS) (ratio (b/sub (b/mul a d) (b/mul c b)) (b/mul b d) false)
+      (= op TIMES) (ratio (b/mul a c) (b/mul b d) false)
+      (b/zero? c) (zero-div!)
+      (= op DIVIDE) (ratio (b/mul a d) (b/mul b c) force)
+      :else (let [(mut rem) (b/from-i64 0) r (b/mul b c) q (b/quotient (b/mul a d) r (mut rem))]
+              (if (= op QUOT) (integer q force)
+                  (ratio (if (and (= op MOD) (not (b/zero? rem)) (!= (.neg rem) (.neg r))) (b/add rem r) rem)
+                         (b/mul b d) force))))))
+(defn float-op [(op i64) (x u64) (y u64)] (-> u64)
+  (let [a (real x) b (real y)]
+    (cond (= op PLUS) (v/floating (+ a b)) (= op MINUS) (v/floating (- a b))
+          (= op TIMES) (v/floating (* a b)) (= op DIVIDE) (v/floating (/ a b))
+          (= b 0.0) (zero-div!) (= op QUOT) (v/floating (math/trunc (/ a b)))
+          :else (let [r (fmod a b)]
+                  (v/floating (if (and (= op MOD) (!= r 0.0) (!= (< r 0.0) (< b 0.0))) (+ r b) r))))))
+(defn binary [(op i64) (mode i64) (x u64) (y u64)] (-> u64)
+  (cond
+    (and (v/is? x v/LONG) (v/is? y v/LONG))
+    (let [a (v/number x) d (v/number y)]
+      (cond
+        (< op DIVIDE)
+        (let [l (p/cast i128 a) r (p/cast i128 d)
+              z (cond (= op PLUS) (+ l r) (= op MINUS) (- l r) :else (* l r))
+              narrow (p/cast i64 z)]
+          (cond (or (= mode WRAP) (= z (p/cast i128 narrow))) (v/integer narrow)
+                (= mode PROMOTE) (exact-op op x y) :else (overflow!)))
+        (= d 0) (zero-div!)
+        (and (= a -9223372036854775808) (= d -1))
+        (cond (= op DIVIDE) (exact-op op x y) (= op QUOT) x :else (v/small 0))
+        (= op QUOT) (v/integer (/ a d))
+        :else (let [rem (% a d)]
+                (cond (= op DIVIDE) (if (= 0 rem) (v/integer (/ a d)) (exact-op op x y))
+                      (and (= op MOD) (!= 0 rem) (!= (< rem 0) (< d 0))) (v/integer (+ rem d))
+                      :else (v/integer rem)))))
+    (or (= x v/FAIL) (= y v/FAIL)) v/FAIL
+    (or (= x 0) (= y 0)) (v/error! "java.lang.NullPointerException" "Cannot operate on nil")
+    (not (and (number? x) (number? y))) (v/type-error! "Expected number")
+    (or (float? x) (float? y)) (float-op op x y)
+    (or (v/is? x v/DECIMAL) (v/is? y v/DECIMAL)) (decimal-op op x y)
+    :else (exact-op op x y)))

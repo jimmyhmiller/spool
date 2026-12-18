@@ -1,0 +1,66 @@
+(module clj.multi)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+
+;;; A MultiFn retains its own dispatch, methods and preferences even when
+;;; the Var that once held it gets rebound. The hierarchy is a reference.
+(defn isa [(mf u64) (child u64) (parent u64)] (-> u64)
+  (let [h (v/b (v/d mf)) f (reg/core "isa?")]
+    (if (= h 0) (inv/two f child parent)
+        (inv/three f (inv/one (reg/core "deref") h) child parent))))
+(defn prefers? [(mf u64) (x u64) (y u64)] (-> bool)
+  (!= v/ABSENT (col/get-key (col/lookup (v/c mf) x 0) y v/ABSENT)))
+(defn dominates [(mf u64) (x u64) (y u64)] (-> u64)
+  (if (prefers? mf x y) v/TRUE (isa mf x y)))
+(defn method [(mf u64) (key u64)] (-> u64)
+  (block :found
+    (let [table (v/b mf) hit (col/lookup table key 0) kvs (col/pairs table) (mut best) v/ABSENT]
+      (when (!= hit 0) (return-from :found hit))
+      (for [i (range 0 (v/length table))]
+        (let [k (v/at kvs (* 2 i)) fits (isa mf key k)]
+          (when (= fits v/FAIL) (return-from :found v/FAIL))
+          (when (v/truth? fits)
+            (if (= best v/ABSENT) (set! best k)
+              (let [d (dominates mf k best)]
+                (when (= d v/FAIL) (return-from :found v/FAIL))
+                (if (v/truth? d) (set! best k)
+                    (unless (v/truth? (dominates mf best k))
+                      (return-from :found (v/illegal! "Multiple methods match and neither is preferred")))))))))
+      (col/lookup table (if (= best v/ABSENT) (v/a (v/d mf)) best) 0))))
+(defn invoke [(mf u64) (args (slice u64))] (-> u64)
+  (let [key (inv/apply (v/a mf) args) f (if (= key v/FAIL) key (method mf key))]
+    (if (= f 0) (v/illegal! (v/string (v/join "No method in multimethod " (v/string (v/c (v/d mf))))))
+        (inv/apply f args))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) here (arg xs 3)]
+    (cond
+      (= name "defmulti-setup")
+      (let [ns (if (= 0 (v/b x)) (reg/active) (v/string (v/b x))) var (reg/declare! ns (v/string (v/c x)))
+            opts (col/from-pairs (subslice xs 2 n) false)]
+        (cond (= opts v/FAIL) v/FAIL (v/is? (v/a var) v/MULTI) (v/a var)
+              :else (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
+                          desc (v/make v/BOX 0 def (col/field-of opts "hierarchy") (v/c x) 0)
+                          mf (v/make v/MULTI 0 y (col/map-new) (col/map-new) desc)]
+                      (v/put-a! var mf) mf)))
+      (= name "defmethod-setup")
+      (let [mf (reg/value (reg/resolve (if (= here 0) (reg/active) (v/string here)) x))]
+        (if (v/is? mf v/MULTI) (do (v/put-b! mf (col/assoc (v/b mf) y z)) mf)
+            (v/illegal! (v/string (v/join "No such multimethod " (v/string x))))))
+      (not (v/is? x v/MULTI)) (v/type-error! "Expected MultiFn")
+      (= name "get-method-setup") (method x y)
+      (= name "methods-setup") (v/b x)
+      (= name "prefers-setup") (v/c x)
+      (= name "remove-method-setup") (do (v/put-b! x (col/dissoc (v/b x) y)) x)
+      (= name "remove-all-methods-setup") (do (v/put-b! x (col/map-new)) (v/put-c! x (col/map-new)) x)
+      (= name "prefer-method-setup")
+      (if (prefers? x z y) (v/illegal! "Preference conflict")
+        (let [prefs (v/c x) group (col/lookup prefs y (col/set-new))]
+          (v/put-c! x (col/assoc prefs y (col/assoc group z z))) x))
+      :else (panic "unknown multimethod operation {}" name))))
+(defn init! [] (-> void)
+  (bind/core! "defmulti-setup defmethod-setup get-method-setup methods-setup prefers-setup remove-method-setup remove-all-methods-setup prefer-method-setup" (fnptr-of op)))

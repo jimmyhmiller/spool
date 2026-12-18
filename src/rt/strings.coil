@@ -1,0 +1,46 @@
+(module clj.strings)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn string-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
+    (cond
+      (or (= op "str-upper") (= op "str-lower")) (utf/change-case s (= op "str-upper"))
+      (= op "str-reverse-b")
+      (let [b (v/buffer (len s)) (mut out) (utf/builder)]
+        (for [r (runes s)] (v/append! b (p/cast u64 (.value r))))
+        (for [i (range 0 (v/length b))] (utf/write! (mut out) (p/cast i64 (v/item b (- (- (v/length b) i) 1)))))
+        (v/finish! (mut out)))
+      (= op "subs")
+      (cond (or (< n 2) (> n 3)) (v/arity! n op)
+            (not (v/is? x v/STR)) (v/type-error! "Expected string")
+            (or (not (v/is? y v/LONG)) (and (= n 3) (not (v/is? z v/LONG)))) (v/type-error! "Expected integer index")
+            :else (utf/subs s (v/number y) (if (= n 3) (v/number z) (utf/units s))))
+      (or (= op "str-find") (= op "str-last-find"))
+      (let [i (utf/find-index s y z (= op "str-last-find"))] (if (< i 0) 0 (v/small i)))
+      (or (= op "str-trim") (= op "str-triml") (= op "str-trimr") (= op "__jtrim"))
+      (let [(mut i) 0 (mut j) (len s)]
+        (unless (= op "str-trimr") (while (and (< i j) (<= (get s i) 32)) (set! i (+ i 1))))
+        (unless (= op "str-triml") (while (and (< i j) (<= (get s (- j 1)) 32)) (set! j (- j 1))))
+        (v/text (sub s i j)))
+      (= op "str-join")
+      (block :done
+        (let [sep (if (= n 1) "" s) (mut cur) (col/seq (if (= n 1) x y))
+              (mut sb) (utf/builder) (mut started) false]
+          (while (!= cur 0)
+            (when (= cur v/FAIL) (return-from :done v/FAIL))
+            (when started (push-str! (mut sb) sep)) (set! started true)
+            (let [text (inv/one (reg/core "str") (col/first-of cur))]
+              (when (= text v/FAIL) (return-from :done v/FAIL))
+              (push-str! (mut sb) (v/string text)))
+            (set! cur (col/next-of cur)))
+          (v/finish! (mut sb))))
+      :else (panic "unknown string operation {}" op))))
+(defn init! [] (-> void)
+  (bind/core! "str-upper str-lower str-reverse-b subs str-find str-last-find str-join str-trim str-triml str-trimr __jtrim" (fnptr-of string-fn)))

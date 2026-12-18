@@ -1,0 +1,83 @@
+(module clj.arrays)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.types" :as ty)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(defn array-type [(s String)] (-> u64)
+  (v/intern (cond (= s "int-array") "[I" (= s "float-array") "[F" (= s "double-array") "[D"
+                  (= s "long-array") "[J" (= s "short-array") "[S" (= s "boolean-array") "[Z"
+                  (= s "byte-array") "[B" (= s "char-array") "[C" :else "[Ljava.lang.Object;")))
+(defn descriptor [(cl u64)] (-> u64)
+  (if (v/is? cl v/CLASS)
+      (let [s (ty/cls-name cl)]
+        (cond (or (= s "int") (= s "long") (= s "float") (= s "double") (= s "char") (= s "byte")
+                  (= s "boolean") (= s "short")) (array-type (v/string (v/join s "-array")))
+              (and (> (len s) 0) (= 91 (get s 0))) (v/join "[" s)
+              :else (v/join (v/string (v/join "[L" s)) ";")))
+      (array-type "")))
+(defn fill [(kind u64)] (-> u64)
+  (let [s (v/string kind)]
+    (cond (or (= s "[I") (= s "[S") (= s "[B") (= s "[J")) (v/small 0)
+          (or (= s "[F") (= s "[D")) (v/floating 0.0)
+          (= s "[C") (v/character 0) (= s "[Z") v/FALSE :else 0)))
+(defn allocate [(kind u64) (size i64) (init u64)] (-> u64)
+  (if (or (< size 0) (> size 2147483647)) (v/error! "java.lang.NegativeArraySizeException" "Invalid array length")
+    (let [slots (v/slots size)]
+      (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
+      (v/make v/ARRAY size slots kind 0 0))))
+(defn create [(kind u64) (xs (slice u64))] (-> u64)
+  (let [size (arg xs 0)]
+    (cond (not (v/is? size v/LONG)) (v/type-error! "Array size must be an integer")
+          (= (len xs) 1) (allocate kind (v/number size) (fill kind))
+          :else
+          (block :done
+            (let [type (v/join "[" (v/string kind)) arr (allocate type (v/number size) 0)]
+              (when (= arr v/FAIL) (return-from :done v/FAIL))
+              (for [i (range 0 (v/length arr))]
+                (let [r (create kind (subslice xs 1 (len xs)))]
+                  (when (= r v/FAIL) (return-from :done r))
+                  (v/put! (v/a arr) i r) (v/put-b! arr (v/join "[" (v/string (v/b r))))))
+              arr)))))
+(defn read-write [(x u64) (idx u64) (val u64)] (-> u64)
+  (cond (not (v/is? x v/ARRAY)) (v/type-error! "Expected array")
+        (not (v/is? idx v/LONG)) (v/type-error! "Expected integer index")
+        (or (< (v/number idx) 0) (>= (v/number idx) (v/length x)))
+        (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Array index out of bounds")
+        (= val v/ABSENT) (v/item x (v/number idx))
+        :else (do (v/put! (v/a x) (v/number idx) val) val)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond
+      (= name "array-value?") (v/boolean (v/is? x v/ARRAY))
+      (= name "make-array") (if (< n 2) (v/arity! n name) (create (descriptor x) (subslice xs 1 n)))
+      (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (v/type-error! "Expected array"))
+      (= name "aclone") (if (v/is? x v/ARRAY)
+                        (v/make v/ARRAY (v/length x) (v/duplicate (v/a x) (v/length x) (v/length x)) (v/b x) 0 0)
+                        (v/type-error! "Expected array"))
+      (or (= name "aget") (and (>= (len name) 4) (= (sub name 0 4) "aset")))
+      (let [get? (= name "aget") end (if get? n (- n 1)) (mut arr) x]
+        (for [i (range 1 (- end 1))]
+          (unless (= arr v/FAIL) (set! arr (read-write arr (get xs i) v/ABSENT))))
+        (cond (= arr v/FAIL) v/FAIL (< end 2) (v/arity! n name)
+              :else (read-write arr (get xs (- end 1)) (if get? v/ABSENT (get xs end)))))
+      :else
+      (let [into? (= name "into-array") kind (if (and into? (= n 2)) (descriptor x) (array-type name))
+            size? (and (not into?) (!= name "to-array") (v/is? x v/LONG))
+            source (if (or size? (and into? (= n 2))) y x)
+            val? (and size? (= n 2) (not (col/seqable? y)))
+            seq (if val? 0 (col/seq source)) size (if size? (v/number x) (col/count seq))
+            arr (allocate kind size (if val? y (fill kind)))]
+        (block :done
+          (when (or (= seq v/FAIL) (= arr v/FAIL)) (return-from :done v/FAIL))
+          (let [(mut s) seq (mut i) 0]
+            (while (and (!= 0 s) (< i size))
+              (when (= s v/FAIL) (return-from :done s))
+              (v/put! (v/a arr) i (col/first-of s))
+              (set! i (+ i 1)) (set! s (col/next-of s))))
+          arr)))))
+(defn init! [] (-> void)
+  (bind/core! "make-array to-array object-array into-array boolean-array byte-array int-array char-array long-array short-array float-array double-array aget aset aset-int aset-double aset-long aset-byte aset-boolean aset-char aset-float aset-short aclone alength" (fnptr-of op))
+  (bind/host! "array-value?" (fnptr-of op)))
