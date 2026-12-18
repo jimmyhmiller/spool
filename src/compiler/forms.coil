@@ -99,15 +99,38 @@
   (let [tail (ty/bare nm)]
     (or (!= 0 (ty/resolve (reg/active) nm))
         (and (!= (len nm) (len tail)) (> (len tail) 0) (>= (get tail 0) 65) (<= (get tail 0) 90)))))
+; A primitive return annotation on every arity is significant even if
+; the Var itself has no tag. Preserve the distinction between a value
+; known to be numeric and a call which the JVM gives a long signature.
+(defn numeric-tag [(m u64)] (-> u64)
+  (let [tag (col/field-of m "tag") name (if (v/is? tag v/SYM) (v/string (v/c tag)) (v/string tag))]
+    (cond (= name "double") (v/kw "double") (= name "long") (v/kw "long") :else 0)))
+(defn return-hint [(vr u64) (info u64)] (-> u64)
+  (block :done
+    (let [m (v/meta vr)]
+      (when (= 0 m) (return-from :done info))
+      (let [hint (col/lookup m (v/keyword "jolt" "num-ret") 0) tag (numeric-tag m) al (col/field-of m "arglists")]
+        (cond (or (= hint (v/kw "double")) (= hint (v/kw "float"))) (col/field! info "num-ret" hint)
+              (!= tag 0) (col/field! info "num-ret" tag)
+              (col/sequential? al)
+              (let [(mut s) (col/seq al) (mut k) (: 0 u64)]
+                (while (and (!= s 0) (!= s v/FAIL))
+                  (let [value (numeric-tag (v/meta (col/first-of s)))]
+                    (when (or (= value 0) (and (!= k 0) (!= k value))) (return-from :done info))
+                    (set! k value) (set! s (col/next-of s))))
+                (cond (= s v/FAIL) s (= k 0) info (= k (v/kw "long")) (col/field! info "jvm-long-ret" v/TRUE)
+                      :else (col/field! info "num-ret" k)))
+              :else info)))))
 (defn resolve-global [(here String) (sym u64)] (-> u64)
   (let [vr (reg/resolve here sym) nm (v/c sym) name (v/string nm)]
     (cond
       (v/is? vr v/VAR)
       (let [ns (v/a (v/b vr)) s (v/string ns)
             m (col/from-pairs [(v/kw "kind") (v/kw "var") (v/kw "ns") (v/a ns) (v/kw "name") (v/c (v/c vr))] false)]
-        (if (and (!= s here) (!= 0 (& (v/length vr) reg/PRIVATE))) (col/field! m "private" v/TRUE) m))
+        (return-hint vr (if (and (!= s here) (!= 0 (& (v/length vr) reg/PRIVATE))) (col/field! m "private" v/TRUE) m)))
       (or (v/is? vr v/CLASS) (class-name? name))
-      (col/from-pairs [(v/kw "kind") (v/kw "class") (v/kw "name") (if (v/is? vr v/CLASS) (v/a vr) nm)] false)
+      (let [cls (if (v/is? vr v/CLASS) vr (ty/resolve here name))]
+        (col/from-pairs [(v/kw "kind") (v/kw "class") (v/kw "name") (if (= cls 0) nm (v/a cls))] false))
       :else (col/from-pairs [(v/kw "kind") (v/kw "unresolved") (v/kw "name") nm] false))))
 (defn names [(here String)] (-> u64)
   (let [buf (v/buffer 1024)]

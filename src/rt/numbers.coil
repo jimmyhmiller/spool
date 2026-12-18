@@ -1,4 +1,8 @@
 (module clj.numbers)
+(import "clj.print" :as pr)
+(import "clj.throwable" :as err)
+(import "coil.string" :use [format!])
+(import "clj.links" :as link)
 (import "clj.arithmetic" :as ar)
 (import "clj.decimal" :as dc)
 (import "clj.decimal-text" :as dt)
@@ -29,11 +33,16 @@
           (if (= c v/FAIL) c (dc/convert x (mc/precision c) (mc/mode c))))
         :else (num/to-decimal x)))
 (defn calculate [(op i64) (mode i64) (a u64) (d u64)] (-> u64)
-  (if (and (or (v/is? a v/DECIMAL) (v/is? d v/DECIMAL))
+  (cond
+    ; Object division checks the divisor before unboxing the dividend.
+    (and (= op num/DIVIDE) (not (nan? a))
+         (or (and (num/float? d) (= (v/as-float d) 0.0))
+             (and (v/is? d v/LONG) (= (v/number d) 0)))) (num/zero-div!)
+    (and (or (v/is? a v/DECIMAL) (v/is? d v/DECIMAL))
            (and (num/number? a) (num/number? d)) (not (or (num/float? a) (num/float? d))))
     (let [c (mc/current)]
       (if (= c v/FAIL) c (ar/decimals op a d (mc/precision c) (mc/mode c))))
-    (ar/binary op mode a d)))
+    :else (ar/binary op mode a d)))
 (defn numeric-compare [(x u64) (y u64)] (-> u64)
   (cond (and (v/is? x v/RATIO) (v/is? y v/DECIMAL))
         (let [a (as-decimal x)] (if (= a v/FAIL) a (v/small (num/cmp a y))))
@@ -91,6 +100,26 @@
                       (return-from :done v/FALSE))
                     (set! left right))))))
         (if extremum left v/TRUE)))))
+; Guard the resolved overload against a dynamic redefinition. The last
+; argument to the floating entry is the vector of primitive steps. A
+; chain starts with boxed division until its first primitive FP operand.
+(defn original? [(target u64) (name String)] (-> bool)
+  (and (v/is? target v/BUILTIN) (= (v/a target) (bind/address (fnptr-of arith)))
+       (= (opname target) name)))
+(defn int-division :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) d (arg args 1)]
+    (if (and (v/is? d v/LONG) (= (v/number d) 0) (or (original? f "quot") (original? f "rem")))
+        (num/arithmetic! "/ by zero") (inv/apply f args))))
+(defn fp-division :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [args (slice::new argv (- n 1)) steps (load (index argv (- n 1))) (mut a) (get args 0)]
+      (unless (original? f "/") (return-from :done (inv/apply f args)))
+      (for [i (range 1 (len args))]
+        (let [d (get args i)]
+          (set! a (if (or (= steps v/TRUE) (v/truth? (vec/nth steps (- i 1))))
+                    (ar/binary num/DIVIDE num/CHECKED a d)
+                    (calculate num/DIVIDE num/CHECKED a d)))
+          (when (= a v/FAIL) (return-from :done a)))) a)))
 (defn arith :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0)
         prim (utf/starts? name "unchecked-") narrow (utf/ends? name "-int")
@@ -107,6 +136,8 @@
     (block :done
       (when (or (and unary (!= n 1)) (and (>= id num/QUOT) (!= n 2))
                 (and prim (not unary) (!= n 2))) (return-from :done (v/arity! n name)))
+      (when (and narrow (>= id num/QUOT) (= n 2) (v/is? (get xs 1) v/LONG) (= 0 (p/cast i32 (v/number (get xs 1)))))
+        (return-from :done (num/arithmetic! "/ by zero")))
       (when (= n 0)
         (return-from :done (cond (= id num/PLUS) (v/small 0) (= id num/TIMES) (v/small 1) :else (v/arity! n name))))
       (let [(mut r) x]
@@ -122,7 +153,60 @@
           (set! r (calculate id mode r (get xs i)))
           (when (= r v/FAIL) (return-from :done r)))
         (if (and narrow (v/is? r v/LONG)) (v/small (p/cast i64 (p/cast i32 (v/number r)))) r)))))
-(defn casts [(name String) (x u64)] (-> u64)
+(defn range! [(kind String) (x u64)] (-> u64)
+  (let [(mut s) (utf/builder) value (if (v/is? x v/CHAR) (v/small (v/code x)) x)]
+    (format! (mut s) "Value out of range for {}: {}" kind (v/string (pr/string value)))
+    (v/illegal! (v/string (v/finish! (mut s))))))
+(defn low [(kind String)] (-> i64)
+  (cond (= kind "char") 0 (= kind "byte") -128 (= kind "short") -32768
+        (= kind "int") -2147483648 :else -9223372036854775808))
+(defn high [(kind String)] (-> i64)
+  (cond (= kind "char") 1114111 (= kind "byte") 127 (= kind "short") 32767
+        (= kind "int") 2147483647 :else 9223372036854775807))
+(defn from-float [(kind String) (x u64) (unchecked bool) (prim bool)] (-> u64)
+  (let [d (v/as-float x) int (= kind "int") long (= kind "long") char (= kind "char")
+        lo (cast f64 (low kind)) hi (cast f64 (high kind)) narrow (and unchecked (not long))]
+    (cond
+      ; Primitive byte, short, char and int casts test the raw value.
+      ; Object conversion first truncates to a long (except for char).
+      (and prim (not unchecked) (not long)
+           (or (and (not int) (!= d d)) (< d lo) (> d hi))) (range! kind x)
+      (and char (not unchecked) (or (<= d -1.0) (>= d 1114112.0))) (range! "char" x)
+      (and (not unchecked) (or (< d -9223372036854775808.0) (> d 9223372036854775808.0)
+                               (and prim long (v/is? x v/FLOAT) (>= d 9223372036854775808.0))))
+      (range! "long" (if prim x (v/floating d)))
+      (!= d d) (v/small 0)
+      (and narrow (>= d 2147483647.0)) (v/small 2147483647)
+      (and narrow (<= d -2147483648.0)) (v/small -2147483648)
+      (>= d 9223372036854775808.0) (v/integer 9223372036854775807)
+      (<= d -9223372036854775808.0) (v/integer -9223372036854775808)
+      :else (v/integer (cast i64 d)))))
+(defn narrow [(kind String) (x u64) (unchecked bool) (prim bool)] (-> u64)
+  (block :done
+    (let [a (cond (v/is? x v/LONG) (v/number x)
+                  (num/float? x)
+                  (let [r (from-float kind x unchecked prim)]
+                    (when (= r v/FAIL) (return-from :done r)) (v/number r))
+                  :else (let [m (num/truncated x)]
+                          (unless (or unchecked (b/fits-i64? m))
+                            (return-from :done (if (or (= kind "long") (= kind "int"))
+                              (range! "long" (num/integer m false)) (range! kind x))))
+                          (b/to-i64 m)))]
+      (cond (and (not unchecked) (or (< a (low kind)) (> a (high kind))))
+            (if (= kind "int") (num/arithmetic! "integer overflow") (range! kind x))
+            (= kind "char") (v/character (if unchecked (& a 65535) a))
+            (= kind "long") (v/integer a)
+            (= kind "int") (v/small (p/cast i64 (p/cast i32 a)))
+            (= kind "byte") (v/small (p/cast i64 (p/cast i8 a)))
+            (= kind "short") (v/small (p/cast i64 (p/cast i16 a)))
+            :else (bind/unimplemented! "Unknown cast " kind)))))
+(defn index-cast [(x u64)] (-> u64)
+  (if (v/is? x v/LONG)
+      (let [i (v/number x)]
+        (if (= i (p/cast i64 (p/cast i32 i))) x (num/arithmetic! "integer overflow")))
+      (casts "int" x)))
+(defn casts [(name String) (x u64)] (-> u64) (cast-value name x false))
+(defn cast-value [(name String) (x u64) (prim bool)] (-> u64)
   (let [op (if (utf/starts? name "jolt-") (sub name 5 (if (utf/ends? name "-cast") (- (len name) 5) (len name))) name)
         unchecked (utf/starts? op "unchecked-") kind (if unchecked (sub op 10 (len op)) op)]
     (cond
@@ -130,30 +214,20 @@
       (= kind "bigdec") (as-decimal x)
       (and (or (= kind "bigint") (= kind "biginteger")) (v/is? x v/STR))
       (let [r (num/parse-int (v/string x) 10 true)] (if (= r 0) (v/error! "java.lang.NumberFormatException" "Invalid integer") r))
+      (and (v/is? x v/CHAR) (or (= kind "double") (= kind "float"))) (err/cast-error! x "java.lang.Number")
       (v/is? x v/CHAR) (casts op (v/small (v/code x)))
       (= 0 x) (v/error! "java.lang.NullPointerException" "Cannot cast nil to number")
-      (not (num/number? x)) (v/type-error! "Expected number")
+      (not (num/number? x)) (err/cast-error! x "java.lang.Number")
       (= kind "double") (if (v/is? x v/DOUBLE) x (v/floating (num/real x)))
-      (= kind "float") (if (v/is? x v/FLOAT) x (jm/floating (num/real x) true))
+      (= kind "float") (if (v/is? x v/FLOAT) x
+        (let [d (num/real x)]
+          (if (and (not unchecked) (or (< d -3.4028234663852886e38) (> d 3.4028234663852886e38)))
+            (range! kind x) (jm/floating d true))))
       (or (= kind "bigint") (= kind "biginteger"))
       (let [n (if (num/float? x) (as-decimal x) x)]
         (cond (= 0 n) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
               (= n v/FAIL) n :else (num/integer (num/truncated n) true)))
-      :else
-      (block :done
-        (let [a (cond (v/is? x v/LONG) (v/number x)
-                      (num/float? x) (let [f (v/as-float x)]
-                                       (cond (!= f f) 0 (>= f 9223372036854775808.0) 9223372036854775807
-                                             (<= f -9223372036854775808.0) -9223372036854775808 :else (cast i64 f)))
-                      :else (let [m (num/truncated x)]
-                              (unless (or unchecked (b/fits-i64? m))
-                                (return-from :done (v/illegal! (v/string (v/join "Value out of range for long: " (cast String (b/to-text m 10)))))))
-                              (b/to-i64 m)))
-              k (cond (= kind "long") a (= kind "int") (p/cast i64 (p/cast i32 a))
-                      (= kind "byte") (p/cast i64 (p/cast i8 a)) (= kind "short") (p/cast i64 (p/cast i16 a))
-                      (= kind "char") (& a 65535) :else (return-from :done (bind/unimplemented! "Unknown cast " kind)))]
-          (cond (and (!= a k) (not unchecked)) (v/illegal! (v/string (v/join "Value out of range for " kind)))
-                (= kind "char") (v/character k) :else (v/integer k)))))))
+      :else (narrow kind x unchecked prim))))
 (defn scalar :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
     (cond
@@ -195,6 +269,8 @@
                     (= op "bit-shift-left") (<< a k) (= op "bit-shift-right") (>> a k)
                     :else (p/cast i64 (>> (p/cast u64 a) (p/cast u64 k))))))))))
 (defn init! [] (-> void)
+  (link/install! link/INT-DIVISION (fnptr-of int-division))
+  (link/install! link/FP-DIVISION (fnptr-of fp-division))
   (bind/core! "+ - * / inc dec +' -' *' inc' dec' quot rem mod unchecked-inc unchecked-dec unchecked-add unchecked-subtract unchecked-multiply unchecked-negate unchecked-inc-int unchecked-dec-int unchecked-add-int unchecked-subtract-int unchecked-multiply-int unchecked-negate-int unchecked-divide-int unchecked-remainder-int" (fnptr-of arith))
   (bind/core! "== < > <= >= max min compare" (fnptr-of comparison))
   (bind/core! "even? odd? zero? rationalize rand parse-long parse-double long int byte char short double float bigint biginteger bigdec unchecked-int unchecked-long unchecked-float numerator denominator" (fnptr-of scalar))

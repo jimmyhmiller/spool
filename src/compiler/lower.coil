@@ -246,9 +246,18 @@
                     (and (= (fld f "op") (v/kw "const")) (v/is? (fld f "val") v/KEY)
                          (or (= 1 (len items)) (= 2 (len items))))
                     (apply! g link/LOOKUP target (slice items))
-                    (and (not (.specialized g)) (= (fld f "op") (v/kw "var"))
-                         (= "clojure.core" (v/string (fld f "ns"))))
-                    (fast/dispatch! g (fast/index-of (v/string (nm f))) target (slice items))
+                    (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
+                    (let [name (v/string (nm f)) kind (fld node "num-kind")
+                          ints (and (= 2 (len items)) (or (= name "quot") (= name "rem"))
+                                    (or (= kind (v/kw "long")) (!= 0 (fld node "lng-op"))))
+                          slot (if ints link/INT-DIVISION link/CALL)]
+                      (cond
+                        (and (= name "/") (>= (len items) 2)
+                             (or (= kind (v/kw "double")) (!= 0 (fld node "div-prim"))))
+                        (do (push! (mut items) (e/lit g (if (= kind (v/kw "double")) v/TRUE (fld node "div-prim"))))
+                            (apply! g link/FP-DIVISION target (slice items)))
+                        (.specialized g) (apply! g slot target (slice items))
+                        :else (fast/dispatch! g (fast/index-of name) target (slice items) slot)))
                     :else (apply! g link/CALL target (slice items)))]
       (free! (mut items)) val)))
 (defn interop! [(g (ptr Gen)) (node u64) (op u64)] (-> u32)
@@ -404,8 +413,13 @@
         (if callback (apply! g link/CALL target [desc (expression! g (fld node "fn"))])
             (apply! g link/CALL target [desc])))
       (= op (v/kw "coerce"))
-      (let [cast (fld node "cast-fn") desc (e/lit g (if (= cast 0) (fld node "kind") cast))
-            x (expression! g (fld node "expr"))]
+      (let [cast (fld node "cast-fn") kind (fld node "kind") expr (fld node "expr")
+            desc (e/lit g (cond
+                            (and (= cast 0) (!= 0 (fld expr "dcast"))) (v/keyword "param" (v/string kind))
+                            (= cast 0) kind
+                            (v/truth? (fld node "fl-prim")) (v/keyword "primitive" (v/string cast))
+                            :else cast))
+            x (expression! g expr)]
         (apply! g link/COERCE desc [x]))
       (= op (v/kw "load-time-value"))
       (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) thunk (closure! g (fld node "expr") true)]
