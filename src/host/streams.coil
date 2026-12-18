@@ -1,6 +1,7 @@
 ;;; Java byte streams. Bulk operations preserve the read boundaries of the
 ;;; upstream provider and drain only as far as the caller requested.
 (module clj.streams)
+(import "clj.objects" :as obj)
 (import "clj.paths" :as paths)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
@@ -86,7 +87,8 @@
         :else (let [x (instance v/BYTE-OUT MEMORY "java.io.ByteArrayOutputStream" 0)]
                 (set! (.buf (state x)) (bs/buffer size)) x)))
 (defn wrap [(in bool) (kind i64) (nm String) (parent u64) (size i64)] (-> u64)
-  (cond (= parent v/FAIL) v/FAIL (= parent 0) (null!)
+  (cond (= parent v/FAIL) v/FAIL (and (= parent 0) (= kind FILTER)) (instance (if in v/BYTE-IN v/BYTE-OUT) kind nm 0)
+        (= parent 0) (null!)
         (not (if in (in? parent) (out? parent))) (v/type-error! "Expected stream")
         (<= size 0) (v/illegal! (if (= kind PUSHBACK) "size <= 0" "Buffer size <= 0"))
         (> size 2147483647) (v/error! "java.lang.OutOfMemoryError" "Buffer size too large")
@@ -112,6 +114,7 @@
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (let [x (arg xs 0) y (arg xs 1) z (arg xs 2)]
     (cond
+      (= cl "SequenceInputStream") (sequence-input xs)
       (= cl "ByteArrayInputStream") (memory-in x (num y 0) (num z (if (bs/array? x) (v/length x) 0)))
       (= cl "ByteArrayOutputStream") (memory-out (num x 32))
       (= cl "BufferedInputStream") (wrap true BUFFERED "java.io.BufferedInputStream" x (num y 8192))
@@ -136,6 +139,7 @@
     (let [s (state x) k (v/length x)]
       (cond
         (.closed s) (read-fail! "Stream closed")
+        (= k SEQUENCE) (if (= (v/c x) 0) 0 (available (v/c x)))
         (= k MEMORY) (- (.limit s) (.pos s))
         (= k FILE)
         (let [pos (c/lseek (.fd s) 0 1)]
@@ -210,6 +214,7 @@
         (= n 0) 0
         (and (= k PIPE) (= (v/c x) 0)) (read-fail! "Pipe not connected")
         (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (read-fd! (.fd s) dest off n)
+        (= k SEQUENCE) (sequence-read! x dest off n false)
         (= k BUFFERED) (buffered-read! x dest off n)
         (= k PUSHBACK)
         (let [got (copy-buffer! s dest off n)]
@@ -219,9 +224,10 @@
         (let [got (request x "read" dest off n)] (if (= got v/FAIL) ERR (num got -1)))
         :else (read! (v/c x) dest off n)))))
 (defn read-one! [(x u64)] (-> i64)
-  (if (not (v/is? x v/BYTE-IN))
-      (input/read-foreign! x)
-      (let [s (state x)]
+  (cond (not (v/is? x v/BYTE-IN)) (input/read-foreign! x)
+        (= (v/length x) SEQUENCE) (sequence-read! x 0 0 0 true)
+        (= (v/length x) FILTER) (read-one! (v/c x))
+        :else (let [s (state x)]
         (if (and (= (v/length x) PUSHBACK) (= (.pos s) (.limit s)) (not (.closed s)))
             (read-one! (v/c x))
             (let [b (bs/buffer 1) n (read! x b 0 1)]
@@ -286,6 +292,7 @@
 (defn close! [(x u64)] (-> u64)
   (cond
     (not (stream? x)) (let [f (ty/method x "close")] (if (= 0 f) 0 (inv/one f x)))
+    (= SEQUENCE (v/length x)) (sequence-close! x)
     (or (= MEMORY (v/length x)) (.closed (state x))) 0
     :else (let [k (v/length x) s (state x)
                 status (cond (= k TRANSFORM) (request x "close" 0 0 0)
@@ -293,7 +300,7 @@
                 err (if (= status v/FAIL) (v/take-error!) 0)]
             (set! (.closed s) true)
             (release x)
-            (let [r (if (or (= k BUFFERED) (= k PUSHBACK) (= k FILTER) (= k SEQUENCE))
+            (let [r (if (or (= k BUFFERED) (= k PUSHBACK) (= k FILTER))
                          (close! (v/c x)) 0)]
               (if (!= err 0) (v/raise! err) r)))))
 (defn skip! [(x u64) (n i64)] (-> u64)
@@ -361,6 +368,10 @@
       (= nm "close") (close! x)
       (and (= k PIPE) (= nm "connect")) (connect! x a)
       (and in (= nm "read") (= (len xs) 0)) (let [n (read-one! x)] (if (= n ERR) v/FAIL (v/small n)))
+      (and in (= nm "read") (= 0 a))
+      (if (and (> (len xs) 1) (or (= k FILE) (= k PUSHBACK)))
+          (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
+          (v/error! "java.lang.NullPointerException" "Cannot read the array length because \"b\" is null"))
       (and in (= nm "read")) (array-read! x a off n false)
       (and in (= nm "readNBytes"))
       (if (= (len xs) 1) (if (< (num a -1) 0) (v/illegal! "len < 0") (bs/to-array (drain! x (v/number a))))
@@ -400,3 +411,33 @@
       (and (= k MEMORY) (= nm "writeTo")) (put! a b)
       (and (= k MEMORY) (= nm "toString")) (cs/decode b a false)
       :else v/ABSENT)))
+
+;;; SequenceInputStream consumes the Enumeration on demand. Closing it
+;;; closes both the current input and each remaining element.
+(defn advance-sequence! [(x u64)] (-> u64)
+  (let [in (v/c x) en (v/d x) closed (if (= 0 in) 0 (close! in))]
+    (v/put-c! x 0)
+    (if (= closed v/FAIL) closed
+        (let [more (obj/invoke en "hasMoreElements" [])]
+          (cond (= more v/FAIL) more (= more v/FALSE) 0
+                :else (let [next (obj/invoke en "nextElement" [])]
+                        (cond (= next v/FAIL) v/FAIL (= next 0) (null!)
+                              (not (in? next)) (v/type-error! "Expected InputStream")
+                              :else (do (v/put-c! x next) next))))))))
+(defn sequence-input [(xs (slice u64))] (-> u64)
+  (let [source (if (= 1 (len xs)) (arg xs 0)
+                  (obj/enumeration "java.util.Enumeration" (obj/source (col/list-of xs))))
+        x (instance v/BYTE-IN SEQUENCE "java.io.SequenceInputStream" 0)]
+    (v/put-d! x source)
+    (cond (= 0 source) (null!) (= v/FAIL (advance-sequence! x)) v/FAIL :else x)))
+(defn sequence-read! [(x u64) (b u64) (off i64) (n i64) (one bool)] (-> i64)
+  (block :done
+    (while (!= 0 (v/c x))
+      (let [r (if one (read-one! (v/c x)) (read! (v/c x) b off n))]
+        (when (or (= r ERR) (> r 0) (and one (= 0 r))) (return-from :done r))
+        (when (= v/FAIL (advance-sequence! x)) (return-from :done ERR))))
+    -1))
+(defn sequence-close! [(x u64)] (-> u64)
+  (block :done
+    (while (!= 0 (v/c x))
+      (when (= v/FAIL (advance-sequence! x)) (return-from :done v/FAIL))) 0))

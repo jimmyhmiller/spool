@@ -1,6 +1,8 @@
 ;;; Byte <-> Unicode bridge. The Java UTF-8 decoder consumes a malformed
 ;;; prefix as one replacement, except for overlong or out-of-range leads.
 (module clj.charset)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
 (import "coil.string" :use [format!])
 (import "clj.bytes" :as bs)
 (import "clj.value" :as v)
@@ -31,7 +33,17 @@
 (const EXT 10)
 
 (defn cache [] (-> (ptr u64)) (p/alloc-static u64))
-(defn init! [] (-> void) (gc/root! (cache)) (store! (cache) (v/table)))
+(defn actions [] (-> (ptr u64)) (p/alloc-static u64))
+(defn action-name :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (v/d (load argv)))
+(defn action [(name String)] (-> u64) (v/lookup (load (actions)) name))
+(defn init! [] (-> void)
+  (gc/root! (cache)) (store! (cache) (v/table))
+  (gc/root! (actions)) (store! (actions) (v/table))
+  (for [name (split "REPORT REPLACE IGNORE" " ")]
+    (let [key (v/intern name)]
+      (v/add! (load (actions)) key (obj/make "java.nio.charset.CodingErrorAction" key "toString"
+                                     (bind/address (fnptr-of action-name)))))))
 (defn canonical [(s String)] (-> String)
   (cond
     (or (= s "US-ASCII") (= s "ASCII") (= s "ANSI_X3.4-1968") (= s "ISO646-US") (= s "646") (= s "US") (= s "ISO-IR-6")) "US-ASCII"
@@ -238,6 +250,12 @@
   (let [y (arg xs 0)]
     (cond (v/is? x v/CODER)
           (cond (= nm "charset") (v/a x)
+                (= nm "malformedInputAction") (action (v/string (v/b x)))
+                (= nm "unmappableCharacterAction") (action (v/string (v/c x)))
+                (or (= nm "onMalformedInput") (= nm "onUnmappableCharacter"))
+                (cond (= y 0) (v/illegal! "Null action")
+                      (!= "java.nio.charset.CodingErrorAction" (ty/cls-name (ty/of y))) (v/type-error! "Expected CodingErrorAction")
+                      :else (do (if (= nm "onMalformedInput") (v/put-b! x (v/d y)) (v/put-c! x (v/d y))) x))
                 (= nm "replacement") (v/d x)
                 (= nm "replaceWith") (do (v/put-d! x y) x)
                 :else v/ABSENT)

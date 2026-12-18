@@ -215,3 +215,38 @@
           (= name "toUpperCase") (utf/change-case s true)
           (= name "toLowerCase") (utf/change-case s false)
           :else v/ABSENT)))))
+
+;;; StringTokenizer uses a set of delimiter characters, not a regex.
+(defn delim? [(s String) (pos i64) (delims String)] (-> bool)
+  (block :found
+    (let [ch (.value (rune-at s pos))]
+      (for [r (runes delims)] (when (= (.value r) ch) (return-from :found true))) false)))
+(defn token [(x u64) (consume bool) (count bool)] (-> u64)
+  (block :done
+    (let [s (v/string (v/a x)) d (v/string (v/b x)) keep (= v/TRUE (v/c x))
+          (mut i) (v/length x) (mut n) 0]
+      (when (= (v/b x) 0) (return-from :done (ub/npe! "null delimiters")))
+      (while (< i (len s))
+        (if (and (not keep) (delim? s i d)) (set! i (next-boundary s i))
+            (let [start i]
+              (if (delim? s i d) (set! i (next-boundary s i))
+                  (while (and (< i (len s)) (not (delim? s i d))) (set! i (next-boundary s i))))
+              (set! n (+ n 1))
+              (unless count
+                (unless consume (return-from :done v/TRUE))
+                (v/set-length! x i)
+                (return-from :done (v/text (sub s start i)))))))
+      (cond count (v/small n) consume (obj/exhausted!) :else v/FALSE))))
+(defn pull-token :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (v/c self) has (token x false false)]
+    (cond (= has v/FAIL) has (= has v/FALSE) v/END :else (token x true false))))
+(defn token-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) x (v/d (load argv))]
+    (when (= n 2) (v/put-b! x (load (index argv 1))))
+    (if (= name "asIterator") (obj/cursor (bind/builtin (bind/address (fnptr-of pull-token)) "nextElement" x))
+      (token x (utf/starts? name "next") (= name "countTokens")))))
+(defn tokenizer [(args (slice u64))] (-> u64)
+  (let [s (arg args 0) d (if (= 1 (len args)) (v/intern " \t\n\r\xc;") (arg args 1))]
+    (if (= s 0) (ub/npe! "null string")
+      (obj/make "java.util.StringTokenizer" (v/make v/BOX 0 s d (arg args 2) 0)
+         "nextToken nextElement hasMoreTokens hasMoreElements countTokens asIterator" (bind/address (fnptr-of token-op))))))

@@ -1,0 +1,281 @@
+;;; Java DataInput and DataOutput use a single, big-endian encoding on
+;;; filter streams and seekable files. Single-byte and bulk operations
+;;; stay distinct when calling a user supplied stream.
+(module clj.data-io)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.streams" :as io)
+(import "clj.bytes" :as bs)
+(import "clj.input" :as input :use [num])
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.numeric" :as number)
+(import "clj.host-math" :as jm)
+(import "clj.unbox" :as ub)
+(import "clj.invoke" :as inv)
+(import "clj.paths" :as paths)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.math" :use [max min])
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.libc" :as c)
+(import "coil.slice" :use [subslice])
+(extern ftruncate :cc (cc/NativeCc::C) [i32 i64] (-> i32))
+
+(defn eof! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.io.EOFException") 0)))
+(defn utf-error! [(msg String)] (-> u64) (v/error! "java.io.UTFDataFormatException" msg))
+(defn malformed! [(i i64)] (-> u64)
+  (let [(mut b) (utf/builder)] (format! (mut b) "malformed input around byte {}" i)
+    (utf-error! (v/string (v/finish! (mut b))))))
+(defn modified-utf [(x u64)] (-> u64)
+  (let [s (v/string x) units (utf/units s) chars (utf/encode s)
+        out (bs/buffer (min 65537 (+ units 2))) (mut size) 0]
+    (bs/push-uint! out 2 false 0)
+    (for [i (range 0 units)]
+      (let [code (p/cast i64 (load (index chars i)))
+            length (cond (and (> code 0) (< code 128)) 1 (< code 2048) 2 :else 3)]
+        (set! size (+ length size))
+        (when (<= size 65535)
+          (cond (= length 1) (bs/push! out (p/cast u8 code))
+                :else (do (if (= length 2) (bs/push! out (p/cast u8 (| 192 (>> code 6))))
+                            (do (bs/push! out (p/cast u8 (| 224 (>> code 12))))
+                                (bs/push! out (p/cast u8 (| 128 (& 63 (>> code 6)))))))
+                          (bs/push! out (p/cast u8 (| 128 (& 63 code)))))))))
+    (if (> size 65535)
+      (let [(mut b) (utf/builder)]
+        (format! (mut b) "encoded string ({}...{}) too long: {} bytes"
+                 (v/string (utf/subs s 0 8)) (v/string (utf/subs s (- units 8) units)) size)
+        (utf-error! (v/string (v/finish! (mut b)))))
+      (do (bs/set-uint! out 0 2 false (p/cast u64 size)) out))))
+(defn decode-utf [(b u64)] (-> u64)
+  (block :done
+    (let [n (v/length b) out (input/alloc n) (mut i) 0 (mut j) 0]
+      (while (< i n)
+        (let [first (p/cast i64 (bs/at b i))
+              width (cond (< first 128) 1 (< first 192) 0 (< first 224) 2 (< first 240) 3 :else 0)
+              (mut code) (& first (cond (= width 1) 127 (= width 2) 31 :else 15))]
+          (when (= width 0) (return-from :done (malformed! i)))
+          (when (> (+ width i) n) (return-from :done (utf-error! "malformed input: partial character at end")))
+          (for [d (range 1 width)]
+            (let [c (p/cast i64 (bs/at b (+ i d)))]
+              (unless (= 128 (& c 192)) (return-from :done (malformed! (+ 2 i))))
+              (set! code (| (<< code 6) (& c 63)))))
+          (store! (index out j) (p/cast u16 code))
+          (set! i (+ i width)) (set! j (+ j 1))))
+      (utf/decode out j))))
+(defn length-npe! [] (-> u64) (ub/npe! "Cannot read the array length because \"b\" is null"))
+(defn range! [(off i64) (n i64) (size i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Range [{}, {} + {}) out of bounds for length {}" off off n size)
+    (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+(defn fully! [(in u64) (arr u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (when (= 0 arr) (return-from :done (length-npe!)))
+    (unless (bs/array? arr) (return-from :done (v/type-error! "Expected a byte array")))
+    (unless (bs/valid? (v/length arr) off n) (return-from :done (range! off n (v/length arr))))
+    (let [(mut i) 0]
+      (while (< i n)
+        (let [r (if (io/stream? in) (io/array-read! in arr (+ off i) (- n i) false)
+                    (obj/invoke in "read" [arr (v/small (+ off i)) (v/small (- n i))]))]
+          (cond (= r v/FAIL) (return-from :done v/FAIL)
+                (< (num r -1) 0) (return-from :done (eof!))
+                (> (v/number r) (- n i)) (return-from :done (input/err! "Invalid read count"))
+                :else (set! i (+ i (v/number r))))))) 0))
+(defn take! [(in u64) (n i64)] (-> u64)
+  (let [arr (ar/allocate (v/intern "[B") n (v/small 0))]
+    (if (= v/FAIL (fully! in arr 0 n)) v/FAIL (bs/unpack arr))))
+(defn read-utf! [(in u64)] (-> u64)
+  (let [len (take! in 2)]
+    (if (= len v/FAIL) len (let [b (take! in (p/cast i64 (bs/uint len 0 2 false)))]
+                             (if (= b v/FAIL) b (decode-utf b))))))
+(defn line! [(holder u64) (in u64) (file bool)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder) (mut empty) true]
+      (while true
+        (let [c (io/read-one! in)]
+          (cond (= c io/ERR) (return-from :done v/FAIL)
+                (and (= c -1) empty) (return-from :done 0)
+                (or (= c -1) (= c 10)) (return-from :done (v/finish! (mut b)))
+                (= c 13)
+                (let [next (io/read-one! in)]
+                  (when (= next io/ERR) (return-from :done v/FAIL))
+                  (when (and (!= next 10) (>= next 0))
+                    (if file
+                        (do (c/lseek (.fd (io/state in)) -1 1) (do))
+                        (let [pb (if (and (v/is? in v/BYTE-IN) (= (v/length in) io/PUSHBACK)) in
+                                   (io/wrap true io/PUSHBACK "java.io.PushbackInputStream" in 1))
+                              single (bs/buffer 1)]
+                          (when (= pb v/FAIL) (return-from :done v/FAIL))
+                          (bs/push! single (p/cast u8 next))
+                          (when (= v/FAIL (io/unread! pb single)) (return-from :done v/FAIL))
+                          (v/put-c! holder pb) (do))))
+                  (return-from :done (v/finish! (mut b))))
+                :else (do (set! empty false) (utf/write! (mut b) c))))) 0)))
+(defn width [(name String)] (-> i64)
+  (cond (or (= name "Boolean") (= name "Byte") (= name "UnsignedByte")) 1
+        (or (= name "Char") (= name "Short") (= name "UnsignedShort")) 2
+        (or (= name "Int") (= name "Float")) 4
+        (or (= name "Long") (= name "Double")) 8
+        :else 0))
+(defn read-single! [(in u64) (what String)] (-> u64)
+  (let [c (io/read-one! in)]
+    (cond (= c io/ERR) v/FAIL (= c -1) (eof!) (= what "Boolean") (v/boolean (!= c 0))
+          (= what "Byte") (bs/signed (p/cast u8 c)) :else (v/small c))))
+(defn read-primitive! [(in u64) (what String)] (-> u64)
+  (let [size (width what)]
+    (cond (= size 0) v/ABSENT (= size 1) (read-single! in what)
+          :else (let [b (take! in size)]
+            (if (= b v/FAIL) b
+              (let [bits (bs/uint b 0 size false)]
+                (cond (= what "UnsignedShort") (v/small (p/cast i64 bits))
+                      (= what "Short") (v/small (p/cast i64 (p/cast i16 bits)))
+                      (= what "Char") (v/character (p/cast i64 bits))
+                      (= what "Int") (v/small (p/cast i64 (p/cast i32 bits)))
+                      (= what "Long") (v/integer (p/cast i64 bits))
+                      (= what "Float") (jm/from-bits (p/cast u32 bits))
+                      :else (v/one v/DOUBLE bits))))))))
+(defn skip-bytes! [(in u64) (n i64)] (-> u64)
+  (block :done
+    (let [(mut total) 0]
+      (while (< total n)
+        (let [k (if (io/stream? in) (io/skip! in (- n total)) (obj/invoke in "skip" [(v/small (- n total))]))]
+          (when (= k v/FAIL) (return-from :done k))
+          (when (<= (num k 0) 0) (return-from :done (v/small total)))
+          (set! total (+ total (v/number k)))))
+      (v/small total))))
+(defn read! [(holder u64) (in u64) (file bool) (nm String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) off (num (arg args 1) 0) n (num (arg args 2) (if (bs/array? a) (v/length a) 0))]
+    (cond (= nm "readLine") (line! holder in file)
+          (= nm "readFully") (fully! in a off n)
+          (= nm "readUTF") (read-utf! in)
+          (= nm "skipBytes") (skip-bytes! in (num a 0))
+          (and (= nm "read") (= (len args) 0))
+          (let [c (io/read-one! in)] (if (= c io/ERR) v/FAIL (v/small c)))
+          (= nm "read")
+          (cond (and (= 0 a) (= 1 (len args))) (length-npe!)
+                (io/stream? in) (io/member in nm args)
+                :else (obj/invoke in "read" [a (v/small off) (v/small n)]))
+          (utf/starts? nm "read") (read-primitive! in (sub nm 4 (len nm)))
+          :else v/ABSENT)))
+
+(defn string-bytes [(what String) (x u64)] (-> u64)
+  (cond (= x 0) (ub/npe! (if (= what "UTF") "Cannot invoke \"String.length()\" because \"str\" is null"
+                            "Cannot invoke \"String.length()\" because \"s\" is null"))
+        (not (v/is? x v/STR)) (v/type-error! "Expected String")
+        (= what "UTF") (modified-utf x)
+        :else (let [s (v/string x) n (utf/units s) chars (utf/encode s) w (if (= what "Chars") 2 1) b (bs/buffer (* w n))]
+                (for [i (range 0 n)] (bs/push-uint! b w false (p/cast u64 (load (index chars i))))) b)))
+(defn primitive-bytes [(what String) (x u64)] (-> u64)
+  (block :done
+    (let [w (width what)]
+      (when (= w 0) (return-from :done v/ABSENT))
+      (when (= x 0) (return-from :done (ub/npe! "Cannot unbox null")))
+      (let [b (bs/buffer w)
+            bits (cond (= what "Boolean") (cond (= x v/TRUE) (: 1 u64) (= x v/FALSE) 0
+                                                :else (return-from :done (v/type-error! "Expected boolean")))
+                       (and (= what "Char") (v/is? x v/CHAR)) (p/cast u64 (v/code x))
+                       (not (number/number? x)) (return-from :done (v/type-error! "Expected number"))
+                       (or (= what "Double") (= what "Float"))
+                       (let [f (number/real x) n (if (!= f f) (jm/nan) f)]
+                         (if (= what "Double") (v/bits n) (p/cast u64 (jm/float-bits n))))
+                       :else (let [val (ub/integer x (!= w 8))]
+                               (when (= val v/FAIL) (return-from :done val))
+                               (p/cast u64 (v/number val))))]
+        (bs/push-uint! b w false bits) b))))
+(defn written! [(holder u64) (n i64) (r u64)] (-> u64)
+  (if (= r v/FAIL) v/FAIL
+    (do (when (v/is? holder v/BYTE-OUT)
+          (let [s (io/state holder)] (set! (.written s) (min 2147483647 (+ (.written s) n))))) 0)))
+(defn write! [(holder u64) (out u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (unless (utf/starts? name "write") (return-from :done v/ABSENT))
+    (let [what (sub name 5 (len name)) a (arg args 0)
+          single (or (= what "Byte") (= what "Boolean") (and (= what "") (v/is? a v/LONG)))]
+      (when (and (= what "") (not single))
+        (unless (bs/array? a) (return-from :done (if (= 0 a) (length-npe!) (v/type-error! "Expected byte array"))))
+        (let [off (num (arg args 1) 0) n (num (arg args 2) (v/length a))]
+          (unless (bs/valid? (v/length a) off n) (return-from :done (range! off n (v/length a))))
+          (return-from :done (written! holder n (if (io/stream? out) (io/put! out (bs/from-array a off n))
+                                                 (obj/invoke out "write" [a (v/small off) (v/small n)]))))))
+      (let [b (if (or (= what "Bytes") (= what "Chars") (= what "UTF")) (string-bytes what a)
+                  (primitive-bytes (if (= what "") "Byte" what) a))]
+        (cond (or (= b v/FAIL) (= b v/ABSENT)) b (= (v/length b) 0) 0
+              :else (written! holder (v/length b)
+                      (if (and single (not (io/stream? out)))
+                          (obj/invoke out "write" [(if (= what "Boolean") (v/small (if (= a v/TRUE) 1 0)) a)])
+                          (io/put! out b))))))))
+(defn missing! [(in bool) (name String) (args (slice u64))] (-> u64)
+  (let [(mut b) (utf/builder) write-single (or (= name "writeByte") (= name "writeBoolean")
+             (and (= name "write") (v/is? (arg args 0) v/LONG)))
+        read-single (or (= name "readByte") (= name "readUnsignedByte") (= name "readBoolean")
+                        (and (= name "read") (= 0 (len args))) (= name "readLine"))]
+    (if in
+        (format! (mut b) "Cannot invoke \"java.io.InputStream.{}\" because \"this.in\" is null"
+          (cond (= name "close") "close()" (or (= name "skip") (= name "skipBytes")) "skip(long)"
+                (= name "available") "available()" (= name "markSupported") "markSupported()"
+                (= name "mark") "mark(int)" (= name "reset") "reset()"
+                read-single "read()" :else "read(byte[], int, int)"))
+        (format! (mut b) "Cannot invoke \"java.io.OutputStream.{}\" because \"this.out\" is null"
+          (cond (= name "close") "close()" (= name "flush") "flush()"
+                write-single "write(int)" :else "write(byte[], int, int)")))
+    (ub/npe! (v/string (v/finish! (mut b))))))
+(defn stream-member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [in (v/is? x v/BYTE-IN) parent (v/c x)]
+    (cond (= name "size") (io/member x name args)
+          (and (= 0 parent) (or (utf/starts? name "write") (utf/starts? name "read") (= name "close")
+              (= name "skip") (= name "skipBytes") (= name "flush") (= name "available")
+              (= name "markSupported") (= name "mark") (= name "reset"))) (missing! in name args)
+          (and (= name "close") in) (io/close! parent)
+          :else (let [r (if in (read! x parent false name args) (write! x parent name args))]
+                  (if (= r v/ABSENT) (io/member x name args) r)))))
+
+;;; The input and output sides of a RandomAccessFile share one descriptor
+;;; and its offset. Only the input side owns and finalizes the descriptor.
+(defn file-size [(fd i32)] (-> i64)
+  (let [pos (c/lseek fd 0 1) end (c/lseek fd 0 2)] (c/lseek fd pos 0) end))
+(defn file-method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) args (subslice (slice::new argv n) 1 n) x (load argv)
+        data (v/d x) input (v/a data) output (v/b data) s (io/state input)
+        fd (.fd s) amount (num (arg args 0) 0)]
+    (cond (= name "close") (do (io/close! output) (io/close! input))
+          (.closed s) (input/err! "Stream Closed")
+          (and (= 3 (len args)) (bs/array? (arg args 0))
+               (not (bs/valid? (v/length (arg args 0)) (num (arg args 1) 0) (num (arg args 2) 0))))
+          (v/raise! (v/two v/ERROR (v/intern "java.lang.IndexOutOfBoundsException") 0))
+          (= name "getFilePointer") (v/integer (c/lseek fd 0 1))
+          (= name "length") (v/integer (file-size fd))
+          (= name "seek") (cond (< amount 0) (input/err! "Negative seek offset")
+                                (< (c/lseek fd amount 0) 0) (io/io-err!) :else 0)
+          (= name "setLength")
+          (cond (or (< amount 0) (= (v/c data) v/FALSE)) (input/err! "Invalid argument")
+                (< (ftruncate fd amount) 0) (io/io-err!)
+                (> (c/lseek fd 0 1) amount) (do (c/lseek fd amount 0) 0)
+                :else 0)
+          (= name "skipBytes")
+          (if (<= amount 0) (v/small 0)
+              (let [pos (c/lseek fd 0 1) size (file-size fd) step (min (- size pos) amount)]
+                (if (< (c/lseek fd step 1) 0) (io/io-err!) (v/integer step))))
+          (utf/starts? name "write") (write! x output name args)
+          :else (read! x input true name args))))
+(defn open! [(file u64) (mode u64)] (-> u64)
+  (let [path (io/path file) m (v/string mode) writable (!= m "r")
+        flags (cond (= m "r") 0 (= m "rw") 0x202 (= m "rws") 0x282 (= m "rwd") 0x400202 :else -1)]
+    (cond (or (= mode 0) (= path 0)) (io/null!)
+          (= flags -1)
+          (let [(mut msg) (utf/builder)]
+            (format! (mut msg) "Illegal mode \"{}\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"" m)
+            (v/illegal! (v/string (v/finish! (mut msg)))))
+          (paths/has-nul? (v/string path)) (v/error! "java.io.FileNotFoundException" "Invalid file path")
+          (paths/dir? path) (io/open-failed! path 21)
+          :else
+          (let [fd (c/open (p/cast (ptr i8) (data (v/string path))) (p/cast i32 (| flags 0x1000000)) (: 438 i32))]
+            (if (< fd 0) (io/open-failed! path (os/errno))
+                (let [in (io/assign-fd! (io/instance v/BYTE-IN io/FILE "java.io.FileInputStream" path) fd true)
+                      out (io/assign-fd! (io/instance v/BYTE-OUT io/FILE "java.io.FileOutputStream" path) fd false)
+                      payload (v/make v/BOX 0 in out (v/boolean writable) 0)]
+                  (obj/make "java.io.RandomAccessFile" payload
+                    "close getFilePointer length seek setLength skipBytes read readFully readLine readUTF readByte readBoolean readChar readInt readShort readLong readUnsignedByte readUnsignedShort readFloat readDouble write writeBoolean writeByte writeChar writeShort writeInt writeLong writeFloat writeDouble writeBytes writeChars writeUTF"
+                    (bind/address (fnptr-of file-method)))))))))
