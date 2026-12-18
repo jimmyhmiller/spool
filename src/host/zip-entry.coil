@@ -1,0 +1,203 @@
+;;; Metadata common to the local header, central directory and JarEntry.
+;;; ZIP stores local wall-clock time at two-second resolution. The extended
+;;; timestamp field is UTC, in whole seconds, and takes precedence.
+(module clj.zip-entry)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.digits" :as digits)
+(import "clj.calendar" :as cal)
+(import "clj.nio-os" :as os)
+(import "clj.hash" :as hash)
+(import "clj.compression" :as filter :use [zip!])
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+
+(const LOCAL 0x04034b50)
+(const EXT 0x08074b50)
+(const CENTRAL 0x02014b50)
+(const END 0x06054b50)
+(const ZIP64-END 0x06064b50)
+(const ZIP64-LOC 0x07064b50)
+(const LIMIT 0xffffffff)
+(defstruct Entry
+  [(name u64) (extra u64) (comment u64) (size i64) (packed i64) (crc i64)
+   (method i64) (flags i64) (time i64) (access u64) (created u64)
+   (offset i64) (attrs u64) (extended bool) (packed-set bool) (jar bool)])
+(defn state [(x u64)] (-> (ptr Entry)) (p/cast (ptr Entry) (v/d x)))
+(defn create [(name u64) (jar bool)] (-> u64)
+  (let [s (p/cast (ptr Entry) (gc/allocate (sizeof Entry) false))]
+    (set! (.name s) name) (set! (.size s) -1) (set! (.packed s) -1)
+    (set! (.crc s) -1) (set! (.method s) -1) (set! (.time s) -1) (set! (.jar s) jar)
+    (let [x (obj/make (if jar "java.util.jar.JarEntry" "java.util.zip.ZipEntry") (p/cast u64 s)
+                  "getName isDirectory getSize getCompressedSize getCrc getMethod getExtra getComment getTime getLastModifiedTime getLastAccessTime getCreationTime setSize setCompressedSize setCrc setMethod setExtra setComment setTime setLastModifiedTime setLastAccessTime setCreationTime toString hashCode clone"
+                  (bind/address (fnptr-of op)))]
+      (when (and jar (= 0 (ty/method x "getAttributes")))
+        (obj/methods! (v/a x) "getAttributes getRealName" (bind/address (fnptr-of op))))
+      x)))
+(defn entry? [(x u64)] (-> bool)
+  (and (v/is? x v/OBJECT) (or (= (ty/cls-name (v/a x)) "java.util.zip.ZipEntry")
+                              (= (ty/cls-name (v/a x)) "java.util.jar.JarEntry"))))
+(defn copy [(x u64) (jar bool) (deep bool)] (-> u64)
+  (let [s (state x) y (create (.name s) jar) t (state y)]
+    (store! t (load s)) (set! (.jar t) jar)
+    (when (and deep (!= 0 (.extra s))) (set! (.extra t) (bs/to-array (bs/unpack (.extra s))))) y))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) jar (= cl "JarEntry")]
+    (cond (not (or jar (= cl "ZipEntry"))) v/ABSENT
+          (or (!= (len xs) 1) (not (or (= x 0) (v/is? x v/STR) (entry? x))))
+          (filter/bad-ctor! (if jar "java.util.jar.JarEntry" "java.util.zip.ZipEntry"))
+          (= x 0) (ub/npe! "name")
+          (entry? x) (copy x jar false)
+          (> (len (v/string x)) 65535) (v/illegal! "entry name too long")
+          :else (create x jar))))
+(defn u [(b u64) (off i64) (n i64)] (-> i64) (p/cast i64 (bs/uint b off n true)))
+(defn put! [(b u64) (width i64) (n i64)] (-> void) (bs/push-uint! b width true (p/cast u64 n)))
+(defn dos [(time i64)] (-> i64)
+  (let [c (cal/open 0 time) year (- (cal/field-at c 1) 1980) month (+ 1 (cal/field-at c 2))
+        day (cal/field-at c 5) hour (cal/field-at c 11) minute (cal/field-at c 12) second (cal/field-at c 13)]
+    (cal/ucal_close c)
+    (if (or (< year 0) (> year 127)) 0x210000
+        (+ (+ (<< year 25) (<< month 21)) (+ (+ (<< day 16) (<< hour 11)) (+ (<< minute 5) (/ second 2)))))))
+(defn from-dos [(stamp i64)] (-> i64)
+  (let [c (cal/open 0 0)]
+    (cal/ucal_clear c)
+    (cal/ucal_set c 1 (cast i32 (+ 1980 (>> stamp 25))))
+    (cal/ucal_set c 2 (cast i32 (- (& (>> stamp 21) 15) 1)))
+    (cal/ucal_set c 5 (cast i32 (& (>> stamp 16) 31)))
+    (cal/ucal_set c 11 (cast i32 (& (>> stamp 11) 31)))
+    (cal/ucal_set c 12 (cast i32 (& (>> stamp 5) 63)))
+    (cal/ucal_set c 13 (cast i32 (* 2 (& stamp 31))))
+    (cal/time-from c)))
+(defn ntfs [(b u64) (off i64)] (-> i64) (- (/ (u b off 8) 10000) 11644473600000))
+(defn parse-extra! [(s (ptr Entry)) (data u64) (wide bool)] (-> void)
+  (let [(mut at) 0]
+    (while (<= (+ at 4) (v/length data))
+      (let [tag (u data at 2) size (u data (+ at 2) 2) start (+ at 4) end (+ start size)]
+        (set! at end)
+        (when (<= end (v/length data))
+          (cond
+            (and wide (= tag 1))
+            (let [(mut i) start]
+              (when (and (= (.size s) LIMIT) (<= (+ i 8) end))
+                (set! (.size s) (u data i 8)) (set! i (+ i 8)))
+              (when (and (= (.packed s) LIMIT) (<= (+ i 8) end))
+                (set! (.packed s) (u data i 8)) (set! i (+ i 8)))
+              (when (and (= (.offset s) LIMIT) (<= (+ i 8) end)) (set! (.offset s) (u data i 8))))
+            (and (= tag 0x5455) (>= size 5))
+            (let [flags (u data start 1) (mut i) (+ start 1)]
+              (for [bit (range 0 3)]
+                (when (and (!= 0 (& flags (<< 1 bit))) (<= (+ i 4) end))
+                  (let [ms (* 1000 (cast i64 (p/cast i32 (u data i 4))))]
+                    (cond (= bit 0) (do (set! (.time s) ms) (set! (.extended s) true))
+                          (= bit 1) (set! (.access s) (os/file-time ms))
+                          :else (set! (.created s) (os/file-time ms))))
+                  (set! i (+ i 4)))))
+            (and (= tag 10) (>= size 32) (= 1 (u data (+ start 4) 2)) (= 24 (u data (+ start 6) 2)))
+            (do (set! (.time s) (ntfs data (+ start 8))) (set! (.extended s) true)
+                (set! (.access s) (os/file-time (ntfs data (+ start 16))))
+                (set! (.created s) (os/file-time (ntfs data (+ start 24)))))
+            :else (do)))))))
+(defn extra! [(s (ptr Entry)) (b u64)] (-> void)
+  (when (> (v/length b) 0) (set! (.extra s) (bs/to-array b)) (parse-extra! s b true)))
+(defn method! [(k i64)] (-> u64)
+  (if (or (= k 8) (= k 0)) 0 (v/illegal! "invalid compression method")))
+(defn assign! [(x u64) (name String) (a u64)] (-> u64)
+  (let [s (state x)]
+    (cond (= name "setExtra")
+          (cond (= a 0) (do (set! (.extra s) 0) 0)
+                (= v/FAIL (ub/param "[B" a)) v/FAIL
+                (> (v/length a) 65535) (v/illegal! "invalid extra field length")
+                :else (do (set! (.extra s) a) (parse-extra! s (bs/unpack a) false) 0))
+          (= name "setComment")
+          (if (= v/FAIL (ub/param "java.lang.String" a)) v/FAIL (do (set! (.comment s) a) 0))
+          (or (= name "setLastModifiedTime") (= name "setLastAccessTime") (= name "setCreationTime"))
+          (cond (= a 0) (ub/npe! (cond (= name "setLastModifiedTime") "lastModifiedTime"
+                                       (= name "setCreationTime") "creationTime" :else "lastAccessTime"))
+                (= v/FAIL (ub/param "java.nio.file.attribute.FileTime" a)) v/FAIL
+                :else (do (cond (= name "setLastModifiedTime") (do (set! (.time s) (v/length a)) (set! (.extended s) true))
+                                (= name "setCreationTime") (set! (.created s) a)
+                                :else (set! (.access s) a)) x))
+          :else
+          (let [k (ub/integer a (= name "setMethod"))]
+            (if (= k v/FAIL) v/FAIL
+              (let [i (v/number k)]
+                (cond (= name "setMethod") (if (= (method! i) v/FAIL) v/FAIL (do (set! (.method s) i) 0))
+                      (= name "setTime") (do (set! (.time s) i) (set! (.extended s) (or (< i 315532800000) (> i 4354819200000))) 0)
+                      (= name "setSize") (if (< i 0) (v/illegal! "invalid entry size") (do (set! (.size s) i) 0))
+                      (= name "setCompressedSize") (do (set! (.packed s) i) (set! (.packed-set s) true) 0)
+                      (or (< i 0) (> i LIMIT)) (v/illegal! "invalid entry crc-32")
+                      :else (do (set! (.crc s) i) 0))))))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) s (state x) set (utf/starts? name "set")]
+    (cond (!= n (if set 2 1)) (js/bad-call! x name (- n 1))
+          set (assign! x name (arg xs 1))
+          (= name "clone") (copy x (.jar s) true)
+          (= name "hashCode") (v/small (cast i64 (p/cast i32 (hash/java (v/string (.name s))))))
+          (= name "isDirectory") (v/boolean (ty/suffix? (v/string (.name s)) "/"))
+          (= name "getSize") (v/integer (.size s))
+          (= name "getCompressedSize") (v/integer (.packed s))
+          (= name "getCrc") (v/integer (.crc s))
+          (= name "getMethod") (v/small (.method s))
+          (= name "getExtra") (.extra s)
+          (= name "getComment") (.comment s)
+          (= name "getAttributes") (.attrs s)
+          (= name "getTime") (v/integer (.time s))
+          (= name "getLastModifiedTime") (if (and (= -1 (.time s)) (not (.extended s))) 0 (os/file-time (.time s)))
+          (= name "getLastAccessTime") (.access s)
+          (= name "getCreationTime") (.created s)
+          :else (.name s))))
+;;; String.newStringUTF8NoRepl reports the lead offset and length for full
+;;; three- and four-byte units, but the next byte for an incomplete pair.
+(defn malformed! [(i i64) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "malformed input off : {}, length : {}" i n) (v/illegal! (v/string (v/finish! (mut b))))))
+(defn decode [(b u64) (charset u64) (flag i64)] (-> u64)
+  (block :done
+    (when (and (= 0 (& flag 0x800)) (!= (v/length charset) cs/UTF8))
+      (let [r (cs/decode b charset true)]
+        (unless (= r v/FAIL) (return-from :done r))
+        (let [e (v/take-error!) (mut msg) (utf/builder)]
+          (format! (mut msg) "{}: {}" (v/string (v/a e)) (v/string (v/b e)))
+          (return-from :done (v/illegal! (v/string (v/finish! (mut msg))))))))
+    (let [(mut i) 0 n (v/length b) (mut point) 0]
+      (while (< i n)
+        (let [w (cs/next b i n cs/UTF8 true (mut point))]
+          (when (< w 0)
+            (let [c (bs/at b i) more (- n i)]
+              (return-from :done
+                (cond (or (< c 194) (> c 247)) (malformed! i 1)
+                      (< c 224) (malformed! (+ i 1) 1)
+                      (< c 240)
+                      (cond (>= more 3) (malformed! i 3)
+                            (and (= more 2) (= w -1)) (malformed! i 2)
+                            :else (malformed! (+ i 1) 1))
+                      :else (malformed! i (if (>= more 4) 4 1))))))
+          (set! i (+ i w))))
+      (v/text (bs/string b)))))
+(defn size-error! [(label String) (expected i64) (actual i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "invalid entry {} (expected {} but got {} bytes)" label expected actual)
+    (zip! (v/string (v/finish! (mut b))))))
+(defn crc-error! [(label String) (expected i64) (actual u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "invalid entry {} (expected 0x{} but got 0x{})" label
+             (v/string (digits/unsigned (p/cast u64 expected) 16 1)) (v/string (digits/unsigned actual 16 1)))
+    (zip! (v/string (v/finish! (mut b))))))
+(defn constant [(cl String) (name String)] (-> u64)
+  (cond (or (= cl "ZipEntry") (= cl "ZipOutputStream") (= cl "JarEntry") (= cl "JarOutputStream"))
+        (cond (= name "STORED") (v/small 0) (= name "DEFLATED") (v/small 8) :else v/ABSENT)
+        (or (= cl "ZipFile") (= cl "JarFile"))
+        (cond (= name "OPEN_READ") (v/small 1) (= name "OPEN_DELETE") (v/small 4)
+              (and (= cl "JarFile") (= name "MANIFEST_NAME")) (v/text "META-INF/MANIFEST.MF")
+              :else v/ABSENT)
+        :else v/ABSENT))

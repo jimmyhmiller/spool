@@ -1,0 +1,151 @@
+;;; Sequential local headers, independent of the central directory.
+;;; Give inflate its own pushback stream. After Z_STREAM_END the bytes
+;;; left there belong to the data descriptor or the next local header.
+(module clj.zip-input)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.streams" :as io)
+(import "clj.compression" :as filter :use [zip!])
+(import "clj.zlib" :as z)
+(import "clj.zip-entry" :as ze :use [u])
+(import "clj.bind" :as bind :use [arg])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+(defstruct State
+  [(charset u64) (entry u64) (filter u64) (remaining i64) (crc u64) (error u64)
+   (jar bool) (manifest u64) (first u64) (eof bool) (ended bool)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn exact! [(input u64) (n i64) (optional bool)] (-> u64)
+  (block :done
+    (let [buf (bs/buffer n) (mut i) 0]
+      (while (< i n)
+        (let [got (io/read! input buf i (- n i))]
+          (when (= got io/ERR) (return-from :done v/FAIL))
+          (when (<= got 0) (return-from :done (if optional 0 (filter/eof!))))
+          (set! i (+ i got))))
+      (v/set-length! buf n) buf)))
+(defn local! [(input u64) (charset u64) (jar bool)] (-> u64)
+  (block :done
+    (let [h (exact! input 30 true)]
+      (when (or (= h v/FAIL) (= h 0)) (return-from :done h))
+      (unless (= ze/LOCAL (u h 0 4)) (return-from :done 0))
+      (let [flags (u h 6 2) method (u h 8 2) bytes (exact! input (u h 26 2) false)]
+        (when (= bytes v/FAIL) (return-from :done v/FAIL))
+        (let [name (ze/decode bytes charset flags)]
+          (when (= name v/FAIL) (return-from :done v/FAIL))
+          (when (!= 0 (& 1 flags)) (return-from :done (zip! "encrypted ZIP entry not supported")))
+          (when (and (!= 8 method) (!= 0 (& 8 flags)))
+            (return-from :done (zip! "only DEFLATED entries can have EXT descriptor")))
+          (let [x (ze/create name jar) e (ze/state x) extra (exact! input (u h 28 2) false)]
+            (when (= extra v/FAIL) (return-from :done v/FAIL))
+            (set! (.flags e) flags) (set! (.method e) method)
+            (set! (.time e) (ze/from-dos (u h 10 4)))
+            (when (= 0 (& 8 flags))
+              (set! (.crc e) (u h 14 4)) (set! (.packed e) (u h 18 4)) (set! (.size e) (u h 22 4)))
+            (ze/extra! e extra)
+            (if (and (= 0 method) (< (.size e) 0)) (zip! "invalid entry size") x)))))))
+(defn descriptor! [(input u64) (e (ptr ze/Entry)) (wide bool)] (-> u64)
+  (block :done
+    (let [w (if wide 8 4) prefix (exact! input 4 false)]
+      (when (= prefix v/FAIL) (return-from :done v/FAIL))
+      (let [sig (= ze/EXT (u prefix 0 4)) i (if sig 4 0) body (exact! input (+ i (* 2 w)) false)]
+        (when (= body v/FAIL) (return-from :done v/FAIL))
+        (set! (.crc e) (if sig (u body 0 4) (u prefix 0 4)))
+        (set! (.packed e) (u body i w)) (set! (.size e) (u body (+ i w) w)) 0))))
+(defn check! [(input u64) (s (ptr State)) (e (ptr ze/Entry))] (-> u64)
+  (block :done
+    (let [f (filter/state (.filter s)) codec (.codec f) d (z/state codec)
+          remain (z/remaining codec) actual (.written d) packed (.consumed d)]
+      (when (> remain 0)
+        (let [tail (bs/from-memory (index (bs/ptr-of (.buf f)) (.pos f)) remain)]
+          (when (= v/FAIL (io/unread! input tail)) (return-from :done v/FAIL))
+          (z/feed! codec 0 0 0)))
+      (when (and (!= 0 (& 8 (.flags e))) (= v/FAIL (descriptor! input e (or (>= actual ze/LIMIT) (>= packed ze/LIMIT)))))
+        (return-from :done v/FAIL))
+      (cond (!= actual (.size e)) (ze/size-error! "size" (.size e) actual)
+            (!= packed (.packed e)) (ze/size-error! "compressed size" (.packed e) packed)
+            (!= (.crc s) (p/cast u64 (.crc e))) (ze/crc-error! "CRC" (.crc e) (.crc s))
+            :else 0))))
+(defn end-entry! [(s (ptr State))] (-> u64)
+  (set! (.entry s) 0) (set! (.eof s) true) (v/small -1))
+(defn read! [(x u64) (buf u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (let [s (state x) input (v/c x)]
+      (when (!= 0 (.error s)) (return-from :done (v/raise! (.error s))))
+      (when (= 0 (.entry s)) (return-from :done (end-entry! s)))
+      (let [e (ze/state (.entry s))]
+        (cond (= 0 (.method e))
+              (if (= 0 (.remaining s)) (end-entry! s)
+                (let [k (io/read! input buf off (min n (.remaining s)))]
+                  (when (= k io/ERR) (return-from :done v/FAIL))
+                  (when (< k 0) (return-from :done (zip! "unexpected EOF")))
+                  (set! (.remaining s) (- (.remaining s) k))
+                  (set! (.crc s) (z/crc (.crc s) buf off k))
+                  (if (and (= 0 (.remaining s)) (!= (.crc s) (p/cast u64 (.crc e))))
+                      (ze/crc-error! "CRC" (.crc e) (.crc s)) (v/small k))))
+              (= 8 (.method e))
+              (let [k (io/read! (.filter s) buf off n)]
+                (cond (= k io/ERR) v/FAIL
+                      (>= k 0) (do (set! (.crc s) (z/crc (.crc s) buf off k)) (v/small k))
+                      (= v/FAIL (check! input s e)) (do (set! (.error s) (load (v/pending))) v/FAIL)
+                      :else (end-entry! s)))
+              :else (zip! "invalid compression method"))))))
+(defn close-entry! [(x u64)] (-> u64)
+  (block :done
+    (let [b (bs/buffer 8192)]
+      (while true
+        (let [k (io/read! x b 0 8192)]
+          (when (< k 0) (return-from :done (if (= k io/ERR) v/FAIL 0))))) 0)))
+(defn next! [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x)]
+      (when (.closed (io/state x)) (return-from :done (io/closed!)))
+      (when (and (!= 0 (.entry s)) (= v/FAIL (close-entry! x))) (return-from :done v/FAIL))
+      (when (.ended s) (return-from :done 0))
+      (let [f (filter/state (.filter s))]
+        (when (= v/FAIL (z/reset! (.codec f))) (return-from :done v/FAIL))
+        (set! (.pos f) 0) (set! (.limit f) 0) (set! (.eof f) false))
+      (let [entry (if (= (.first s) 0) (local! (v/c x) (.charset s) (.jar s)) (.first s))]
+        (when (= entry v/FAIL) (return-from :done v/FAIL))
+        (set! (.first s) 0) (set! (.entry s) entry) (set! (.crc s) 0)
+        (set! (.ended s) (= entry 0)) (set! (.eof s) (= entry 0))
+        (when (!= entry 0) (set! (.remaining s) (.size (ze/state entry))))
+        entry))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) k (arg args 1) s (state x)]
+    (cond (= k (v/kw "read")) (read! x (arg args 2) (v/number (arg args 3)) (v/number (arg args 4)))
+          (= k (v/kw "available")) (v/small (if (.eof s) 0 1))
+          (= k (v/kw "close")) (let [status (io/close! (.filter s))]
+                                 (when (!= status v/FAIL) (set! (.closed (io/state x)) true)) status)
+          :else (bind/unimplemented! "Unknown ZIP input operation " (v/string k)))))
+(defn create [(parent u64) (charset u64) (jar bool)] (-> u64)
+  (let [input (io/wrap true io/PUSHBACK "java.io.PushbackInputStream" parent 512) codec (z/codec false -1 true)
+        s (p/cast (ptr State) (gc/allocate (sizeof State) false))]
+    (if (or (= input v/FAIL) (= codec v/FAIL)) v/FAIL
+      (let [f (filter/stream "java.util.zip.InflaterInputStream" input codec 512 false false false false)]
+        (set! (.own (filter/state f)) true)
+        (set! (.charset s) charset) (set! (.filter s) f) (set! (.jar s) jar)
+        (io/transform v/BYTE-IN (if jar "java.util.jar.JarInputStream" "java.util.zip.ZipInputStream") input
+                      (bind/builtin (bind/address (fnptr-of op)) "zip-read" 0) (p/cast u64 s))))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) b (arg xs 1) n (len xs)]
+    (cond (!= cl "ZipInputStream") v/ABSENT
+          (or (= n 0) (> n 2)) (filter/bad-ctor! "java.util.zip.ZipInputStream")
+          (and (!= a 0) (not (io/in? a))) (err/cast-error! a "java.io.InputStream")
+          (and (!= b 0) (not (v/is? b v/CHARSET))) (err/cast-error! b "java.nio.charset.Charset")
+          (= a 0) (ub/npe! "in is null")
+          (and (= n 2) (= b 0)) (ub/npe! "charset is null")
+          :else (create a (cs/resolve b) false))))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [next (= name "getNextEntry") close (= name "closeEntry") n (len args)]
+    (cond (and (or next close) (> n 0)) (js/bad-call! x name n)
+          next (next! x)
+          close (close-entry! x)
+          :else (filter/standard x name args false false false))))
