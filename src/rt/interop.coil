@@ -73,7 +73,10 @@
 (import "coil.slice" :use [subslice])
 
 (defn construct [(name String) (xs (slice u64))] (-> u64)
-  (let [cl (ty/resolve (reg/active) name) x (arg xs 0) y (arg xs 1) date (dates/make name xs) reader (input/construct name xs) stream (io/construct (ty/bare name) xs)
+  (let [cl (ty/resolve (reg/active) name)]
+    (if (and (!= cl 0) (!= 0 (v/d cl))) (ty/construct cl xs) (construct-host cl name xs))))
+(defn construct-host [(cl u64) (name String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) date (dates/make name xs) reader (input/construct name xs) stream (io/construct (ty/bare name) xs)
         sync-ctor (sync/construct (ty/bare name) xs)
         locks-ctor (locks/construct (ty/bare name) xs)
         atomic-ctor (atomic/construct (ty/bare name) xs)
@@ -100,7 +103,6 @@
       (!= v/ABSENT stream) stream
       (!= v/ABSENT reader) reader
       (!= v/ABSENT date) date
-      (and (!= cl 0) (!= 0 (v/d cl))) (ty/create cl xs)
       (= (ty/bare name) "ExceptionInfo") (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo") x y (arg xs 2))
       (= (ty/bare name) "Delay") (v/one v/DELAY x)
       (= (ty/bare name) "StackTraceElement") (err/element x y (arg xs 2) (arg xs 3))
@@ -282,6 +284,15 @@
                                       (= cl "Double") "double" (= cl "Float") "float"
                                       (= cl "Character") "char" (= cl "Boolean") "boolean"
                                       (= cl "Byte") "byte" (= cl "Short") "short" :else "void"))
+      (and (= cl "Reflector") (= member "invokeConstructor"))
+      (cond (not (v/is? x v/CLASS)) (v/type-error! "Expected Class")
+            (= y 0) (construct (ty/cls-name x) [])
+            (and (v/is? y v/ARRAY) (not (v/packed? y))) (construct (ty/cls-name x) (v/view y))
+            :else (v/type-error! "Expected Object[]"))
+      (and (= member "create") (= 1 (len xs)))
+      (let [target (ty/resolve (reg/active) name)]
+        (if (and (!= 0 target) (= 1 (v/length target))) (ty/from-map target x)
+            (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member)))))
       :else (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member))))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
@@ -325,8 +336,20 @@
     (cond
       (= 0 x) (v/error! "java.lang.NullPointerException" "Cannot invoke method on nil")
       (!= 0 m) (ty/call x m args)
+      (and (= nm "invoke") (core/ifn? x)) (inv/apply x args)
+      (and (= nm "applyTo") (= (len args) 1) (core/ifn? x))
+      (let [xs (col/collect y)] (if (= xs v/FAIL) v/FAIL (inv/apply x (v/view xs))))
       (!= v/ABSENT date) date
       (!= v/ABSENT ref-result) ref-result
+      (and (= nm "equals") (or (= t v/RECORD) (v/is? y v/RECORD)))
+      (v/boolean (col/equal? (if (= t v/RECORD) (col/record-map x) x)
+                             (if (v/is? y v/RECORD) (col/record-map y) y)))
+      (and (or (= t v/MAP) (= t v/RECORD)) (or (= nm "valAt") (= nm "get")))
+      (col/get-key x y (arg args 1))
+      (and (or (= t v/MAP) (= t v/RECORD)) (= nm "containsKey"))
+      (v/boolean (!= (col/get-key x y v/ABSENT) v/ABSENT))
+      (and (or (= t v/MAP) (= t v/RECORD)) (= nm "assoc") (= 2 (len args))) (core/assoc-one x y (arg args 1))
+      (and (or (= t v/MAP) (= t v/RECORD)) (= nm "without")) (core/without x y)
       (= nm "reduce")
       (if (and (or (= 1 (len args)) (= 2 (len args))) (core/builtin-reducible? x (= 2 (len args))))
         (core/reduce-values y (if (= 1 (len args)) v/ABSENT (arg args 1)) x)
@@ -342,8 +365,8 @@
       (or (= nm "addWatch") (= nm "getWatches") (= nm "setValidator") (= nm "getValidator")
           (= nm "notifyWatches") (= nm "removeWatch")) (v/illegal! "Expected IRef")
       (or (= nm "deref") (= nm "swap") (= nm "resetVals") (= nm "getQueueCount")) (v/illegal! "No matching reference method")
-      (and (or (col/dict? x) (col/sequential? x)) (= 0 (len args)) (or (= nm "count") (= nm "size"))) (v/small (col/count x))
-      (and (or (col/dict? x) (col/sequential? x)) (= 0 (len args)) (= nm "seq")) (col/seq x)
+      (and (or (col/dict? x) (= t v/RECORD) (col/sequential? x)) (= 0 (len args)) (or (= nm "count") (= nm "size"))) (v/small (col/count x))
+      (and (or (col/dict? x) (= t v/RECORD) (col/sequential? x)) (= 0 (len args)) (= nm "seq")) (col/seq x)
       (and (col/sequential? x) (or (= nm "nth") (= nm "get")))
       (if (= (len args) 2) (inv/three (reg/core "nth") x y (arg args 1)) (inv/two (reg/core "nth") x y))
       (and (col/sequential? x) (= nm "first")) (col/first-of (col/seq x))
@@ -377,15 +400,18 @@
       (and (= t v/VAR) (= nm "getRawRoot")) (v/a x)
       (and (v/proxy? x) (!= 0 (v/base x))) (member (v/base x) nm args)
       (and (ty/instance? x) (= 0 (len args)))
-      (let [k (v/kw (if (and (> (len nm) 0) (= 45 (get nm 0))) (sub nm 1 (len nm)) nm))
-            field (col/get-key (v/b x) k v/ABSENT)]
-        (if (= field v/ABSENT) (v/illegal! (v/string (v/join "No such field: " nm))) field))
+      (ty/field! x (v/kw (if (utf/starts? nm "-") (sub nm 1 (len nm)) nm)) -1 v/ABSENT)
+      (and (utf/starts? nm "-") (= (len args) 0) (!= t v/MAP))
+      (js/bad-call! x (v/string (strings/munge (sub nm 1 (len nm)))) 0)
+      (and (or (v/flavor? x v/JMAP) (and (ty/instance? x) (!= 0 (v/d (v/a x)))))
+           (!= (len args) 0) (or (utf/starts? nm "-") (= 0 (v/lookup (v/b (v/a x)) nm))))
+      (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (= t v/MAP)
       (let [field (utf/starts? nm "-") name (if field (sub nm 1 (len nm)) nm)
             value (col/get-key x (v/kw name) v/ABSENT)]
         (cond (= value v/ABSENT) (js/bad-call! x name (len args))
               field value :else (ty/call x value args)))
-      (or (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x nm (len args))
+      (or (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (and (io/stream? x) (= io/TRANSFORM (v/length x))) (js/bad-call! x nm (len args))
       :else (bind/unimplemented! "Unknown instance member " (v/string (ty/local-name (ty/cls-name (ty/of x)) nm))))))
 ; The compiler already knows the method name. Carry just that

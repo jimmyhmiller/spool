@@ -374,7 +374,7 @@
         (= t v/LIST) (if (= 0 (v/length val)) 0 val)
         (or (seq? val) (= t v/CHUNK)) val
         (or (vec/vector? val) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
-        (= t v/RECORD) (dict-seq (v/b val) 0)
+        (= t v/RECORD) (dict-seq (record-map val) 0)
         (and (= t v/OBJECT) (!= 0 (v/object-method val "seq")))
         (let [s (inv/one (v/object-method val "seq") val)]
           (if (= s val) (v/type-error! "Seqable.seq returned a non-ISeq receiver") (seq s)))
@@ -452,7 +452,7 @@
     (character-seq? x) (char-length x)
     (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))
     (let [r (inv/one (v/object-method x "size") x)] (if (v/is? r v/LONG) (v/number r) -1))
-    (v/is? x v/RECORD) (count (v/b x))
+    (v/is? x v/RECORD) (+ (v/length x) (if (= 0 (v/b x)) 0 (v/length (v/b x))))
     (v/is? x v/TRANSIENT) (transient-size x)
     (and (v/is? x v/ITER) (> (v/length x) 0)) (v/length x)
     (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/REAL-RANGE)
@@ -492,14 +492,57 @@
           (= t v/UUID) (v/keyword "jolt" "uuid") (= t v/INSTANT) (v/keyword "jolt" "inst")
           (= t v/TAGGED) (v/keyword "jolt" "tagged-literal") (= t v/CONDITIONAL) (v/keyword "jolt" "reader-conditional")
           :else v/ABSENT)))
+; Record instances have a class, optional extension map and declared
+; values in declaration order. The first two values fit in the object
+; header for small types. Wider types share an immutable slot array.
+; Every class owns its field keys (a plain vector) and an optional
+; index for larger layouts. Keyword identity is canonical.
+(defn field-index [(cl u64) (key u64) (hint i64)] (-> i64)
+  (block :found
+    (let [ks (v/d cl)]
+      (when (or (= ks 0) (not (v/is? key v/KEY))) (return-from :found -1))
+      (let [n (v/length ks)]
+        (when (and (>= hint 0) (< hint n) (= key (vec/nth ks hint))) (return-from :found hint))
+        (when (> n 8) (return-from :found (v/number (lookup (v/a (v/meta ks)) key (v/small -1)))))
+        (for [i (range 0 n)] (when (= key (v/at (v/a ks) i)) (return-from :found i)))
+        -1))))
+(defn record-at :inline (Always) [(x u64) (i i64)] (-> u64)
+  (cond (> (v/length x) 2) (v/at (v/c x) i) (= i 0) (v/c x) :else (v/d x)))
+(defn record-get [(x u64) (key u64) (d u64)] (-> u64)
+  (let [i (field-index (v/a x) key -1)]
+    (cond (>= i 0) (record-at x i)
+          (and (v/is? key v/KEY) (!= 0 (v/b key)) (= (v/string key) "jolt/deftype")) (v/a (v/a x))
+          (= 0 (v/b x)) d
+          :else (lookup (v/b x) key d))))
+(defn record-assoc [(x u64) (k u64) (val u64)] (-> u64)
+  (let [r (v/clone x) i (field-index (v/a x) k -1) n (v/length x)]
+    (cond (< i 0) (v/put-b! r (assoc (if (= 0 (v/b x)) (map-new) (v/b x)) k val))
+          (> n 2) (let [slots (v/duplicate (v/c x) n n)] (v/put! slots i val) (v/put-c! r slots))
+          (= i 0) (v/put-c! r val)
+          :else (v/put-d! r val))
+    r))
+(defn record-map [(x u64)] (-> u64)
+  (let [n (v/length x) keys (v/d (v/a x)) ext (v/b x) extra (if (= ext 0) 0 (v/length ext))
+        total (+ n extra) data (v/slots (* 2 total))]
+    (for [i (range 0 n)]
+      (v/put! data (* 2 i) (vec/nth keys i))
+      (v/put! data (+ 1 (* 2 i)) (record-at x i)))
+    (when (> extra 0) (v/block-copy! data (* 2 n) (pairs ext) 0 (* 2 extra)))
+    (v/make v/MAP total data 0 0 0)))
+(defn record-equal? [(x u64) (y u64)] (-> bool)
+  (block :done
+    (unless (= (v/a x) (v/a y)) (return-from :done false))
+    (for [i (range 0 (v/length x))]
+      (unless (equal? (record-at x i) (record-at y i)) (return-from :done false)))
+    (equal? (v/b x) (v/b y))))
 (defn get-key [(x u64) (key u64) (d u64)] (-> u64)
   (cond
     (dict? x) (lookup x key d)
+    (v/is? x v/RECORD) (record-get x key d)
     (v/is? x v/TRANSIENT) (cond (!= 0 (v/b x)) (expired!)
                              (and (vec/vector? (v/a x)) (v/is? key v/LONG)) (transient-get x (v/number key) d)
                              :else (get-key (v/a x) key d))
     (and (v/is? key v/KEY) (= (v/string key) "jolt/type") (!= v/ABSENT (ref-kind x))) (ref-kind x)
-    (and (v/is? x v/RECORD) (= (v/string key) "jolt/deftype")) (v/a (v/a x))
     (and (or (v/is? x v/LAZY) (v/is? x v/DELAY)) (= key (v/kw "realized"))) (v/boolean (>= (v/length x) 2))
     (v/is? x v/TAGGED) (cond (= key (v/kw "tag")) (v/a x) (= key (v/kw "form")) (v/b x) :else d)
     (v/is? x v/CONDITIONAL) (cond (= key (v/kw "form")) (v/a x) (= key (v/kw "splicing?")) (v/b x) :else d)
@@ -514,7 +557,6 @@
     (or (v/is? x v/ATOM) (v/is? x v/REF) (v/is? x v/AGENT) (v/is? x v/VOLATILE))
     (cond (= key (v/kw "val")) (v/a x) (= key (v/kw "validator")) (v/b x)
           (= key (v/kw "watches")) (v/c x) :else d)
-    (v/is? x v/RECORD) (lookup (v/b x) key d)
     (!= 0 (v/object-method x "valAt")) (inv/three (v/object-method x "valAt") x key d)
     (and (v/is? key v/LONG) (or (vec/vector? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
     (nth x (v/number key) d)
@@ -531,13 +573,24 @@
       (let [k (hasheq (v/at kvs (* i 2)))]
         (set! sum (p/iadd sum (if (v/is? x v/SET) k (h/entry k (hasheq (v/at kvs (+ 1 (* i 2))))))))))
     (h/coll sum (v/length x))))
+; defrecord hashes the class symbol and its map entries. Pointer
+; identity would change between processes and after class redefinition.
+(defn record-hash [(x u64)] (-> u32)
+  (let [ks (v/d (v/a x)) ext (v/b x) (mut sum) (: 0 u32)]
+    (for [i (range 0 (v/length x))]
+      (set! sum (p/iadd sum (h/entry (h/named (vec/nth ks i)) (hasheq (record-at x i))))))
+    (when (!= 0 ext)
+      (let [ps (pairs ext)]
+        (for [i (range 0 (v/length ext))]
+          (set! sum (p/iadd sum (h/entry (hasheq (v/at ps (* i 2))) (hasheq (v/at ps (+ 1 (* 2 i))))))))))
+    (^ (h/named (v/c (v/meta ks))) (h/coll sum (count x)))))
 (defn hasheq [(x u64)] (-> u32)
   (cond (or (dict? x) (vec/vector? x))
         (if (!= 0 (v/d x)) (p/cast u32 (v/d x))
             (let [h (if (dict? x) (dict-hash x) (ordered-hash x))]
               (v/put-d! x (p/cast u64 h)) h))
         (or (v/is? x v/TAGGED) (v/is? x v/CONDITIONAL)) (h/step (hasheq (v/a x)) (hasheq (v/b x)))
-        (v/is? x v/RECORD) (^ (hasheq (v/b x)) (h/scalar (v/a x)))
+        (v/is? x v/RECORD) (record-hash x)
         (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "hashCode")))
         (let [r (inv/one (v/object-method x "hashCode") x)] (if (v/is? r v/LONG) (p/cast u32 (v/number r)) 0))
         (sequential? x) (ordered-hash x)
@@ -597,6 +650,6 @@
               (= tx v/STR) (= (v/string x) (v/string y))
               (or (= tx v/KEY) (= tx v/SYM))
               (and (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
-              (= tx v/RECORD) (and (= (v/a x) (v/a y)) (dict-equal? (v/b x) (v/b y)))
+              (= tx v/RECORD) (record-equal? x y)
               (dict? x) (dict-equal? x y)
               :else false))))

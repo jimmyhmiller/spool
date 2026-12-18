@@ -1,6 +1,7 @@
 ;;; Class identity is separate from its name. Redefining a type installs a
 ;;; fresh descriptor. Existing instances keep their fields and method table.
 (module clj.types)
+(import "clj.strings" :as strings)
 (import "clj.numeric" :as num)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
@@ -145,28 +146,78 @@
                        (suffix? nm "Set") (suffix? nm "Map") (= nm "PersistentVector"))
       (= pn "IDeref") (or (= nm "Delay") (= nm "Atom") (= nm "Volatile") (= nm "Var") (= nm "Reduced"))
       :else false)))
-(defn field-index [(cl u64) (key u64) (hint i64)] (-> i64)
+; A class privately owns a normalised vector of keys. For wide records
+; index them once here, instead of hashing keys in every constructor.
+(defn layout [(fields u64) (tags u64)] (-> u64)
+  (let [ks (vec/from-buffer (col/collect fields)) n (v/length ks)
+        (mut index) (col/map-new) (mut conversions) v/NIL]
+    (for [i (range 0 n)]
+      (when (> n 8) (set! index (col/assoc index (vec/nth ks i) (v/small i))))
+      (when (= (v/string (col/nth tags i 0)) "double") (set! conversions tags)))
+    ; This is an internal vector. Keep the layout on a private copy,
+    ; including for the shared, empty vector.
+    (v/with-meta ks (v/two v/BOX index conversions))))
+(defn typed-value [(tags u64) (i i64) (x u64)] (-> u64)
+  (if (and (!= x 0) (not (v/is? x v/DOUBLE)) (= "double" (v/string (col/nth tags i 0))) (num/number? x))
+      (v/floating (num/real x)) x))
+(defn member-index [(cl u64) (key u64) (hint i64)] (-> i64)
   (block :found
-    (let [ks (v/d cl) n (col/count ks)]
-      (when (and (>= hint 0) (< hint n) (= key (vec/nth ks hint))) (return-from :found hint))
-      (for [i (range 0 n)] (when (= key (vec/nth ks i)) (return-from :found i))) -1)))
-(defn typed-value [(cl u64) (i i64) (x u64)] (-> u64)
-  (let [tags (col/field-of (v/meta cl) "field-tags")]
-    (if (and (num/number? x) (= "double" (v/string (col/nth tags i 0)))) (v/floating (num/real x)) x)))
+    (let [i (col/field-index cl key hint) ks (v/d cl) name (v/string key)]
+      (when (or (>= i 0) (= ks 0)) (return-from :found i))
+      (let [target (v/string (strings/munge name))]
+        (for [j (range 0 (v/length ks))]
+          (when (= target (v/string (strings/munge (v/string (vec/nth ks j))))) (return-from :found j))))
+      -1)))
 (defn field! [(x u64) (key u64) (hint i64) (val u64)] (-> u64)
   (cond (not (instance? x)) (v/type-error! "Expected deftype receiver")
-        :else (let [cl (v/a x) i (field-index cl key hint)]
-                (cond (< i 0) (v/illegal! (v/string (v/join "No such field: " (v/string key))))
-                      (= val v/ABSENT) (col/lookup (v/b x) key 0)
-                      (not (v/truth? (col/nth (col/field-of (v/meta cl) "mutable") i 0)))
-                      (v/illegal! (v/string (v/join "Cannot set immutable field: " (v/string key))))
-                      :else (let [z (typed-value cl i val)] (v/put-b! x (col/assoc (v/b x) key z)) z)))))
+        :else (let [cl (v/a x) i (member-index cl key hint) name (v/string key)]
+                (cond (and (= val v/ABSENT) (v/is? x v/RECORD) (= name "__extmap")) (v/b x)
+                      (and (= val v/ABSENT) (v/is? x v/RECORD) (= name "__meta")) (v/meta x)
+                      (< i 0)
+                      (v/illegal! (v/string (v/join (v/string (v/join "No matching field found: " (v/string (strings/munge name))))
+                                                    (v/string (v/join " for class " (cls-name cl))))))
+                      (= val v/ABSENT) (if (v/is? x v/RECORD) (col/record-at x i)
+                                          (col/lookup (v/b x) (vec/nth (v/d cl) i) 0))
+                      (or (v/is? x v/RECORD) (not (v/truth? (col/nth (col/field-of (v/meta cl) "mutable") i 0))))
+                      (v/illegal! (v/string (v/join "Cannot set immutable field: " name)))
+                      :else (let [z (typed-value (col/field-of (v/meta cl) "field-tags") i val)]
+                              (v/put-b! x (col/assoc (v/b x) (vec/nth (v/d cl) i) z)) z)))))
 (defn create [(cl u64) (xs (slice u64))] (-> u64)
-  (let [ks (v/d cl) n (col/count ks)]
-    (if (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
-        (let [(mut fields) (col/map-new)]
-          (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (typed-value cl i (get xs i)))))
-          (v/two (if (= 1 (v/length cl)) v/RECORD v/OBJECT) cl fields)))))
+  (let [ks (v/d cl) n (v/length ks)]
+    (cond
+      (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
+      (= 1 (v/length cl))
+      (let [tags (v/b (v/meta ks))]
+        (if (<= n 2)
+            (if (= 0 tags)
+              (v/make v/RECORD n cl 0 (arg xs 0) (arg xs 1))
+              (v/make v/RECORD n cl 0 (typed-value tags 0 (arg xs 0)) (typed-value tags 1 (arg xs 1))))
+            (let [fields (v/duplicate (p/cast u64 (data xs)) n n)]
+              (when (!= tags 0)
+                (for [i (range 0 n)] (v/put! fields i (typed-value tags i (get xs i)))))
+              (v/make v/RECORD n cl 0 fields 0))))
+      :else
+      (let [(mut fields) (col/map-new) tags (col/field-of (v/meta cl) "field-tags")]
+        (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (typed-value tags i (get xs i)))))
+        (v/two v/OBJECT cl fields)))))
+(defn construct [(cl u64) (xs (slice u64))] (-> u64)
+  (let [n (v/length (v/d cl))]
+    (if (and (= (v/length cl) 1) (= (+ 2 n) (len xs)))
+      (let [r (create cl (subslice xs 0 n)) ext (get xs (+ n 1))]
+        (cond (and (!= 0 ext) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
+              :else (do (when (and (!= 0 ext) (> (v/length ext) 0)) (v/put-b! r ext))
+                        (v/set-meta! r (get xs n)))))
+      (create cl xs))))
+(defn from-map [(cl u64) (m u64)] (-> u64)
+  (let [ks (v/d cl) n (v/length ks) args (v/buffer (+ 2 n))
+        (mut ext) (if (v/is? m v/RECORD) (col/record-map m) m)]
+    (cond (and (!= ext 0) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
+          :else (do (for [i (range 0 n)]
+                      (let [key (vec/nth ks i)]
+                        (v/append! args (col/get-key ext key 0))
+                        (when (!= ext 0) (set! ext (col/dissoc ext key)))))
+                    (v/append! args 0) (v/append! args ext)
+                    (construct cl (v/view args))))))
 (defn as-class [(x u64)] (-> u64)
   (cond (v/is? x v/CLASS) x
         (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS)) (v/c x)
@@ -272,7 +323,8 @@
       (= name "retired-class?") (v/boolean (and (v/is? x v/CLASS) (!= x (v/lookup (load (classes)) (cls-name x)))))
       (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
       (= name "make-deftype-ctor")
-      (let [cl (new-class! (local-name (reg/active) s) y)]
+      (let [cl (new-class! (local-name (reg/active) s) (layout y z))]
+        (v/put-c! (v/meta (v/d cl)) (v/symbol "" (v/string (strings/munge (cls-name cl)))))
         (bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "clojure.lang.IType")]))
         (v/set-meta! cl (col/field! (col/field! (col/map-new) "field-tags" z) "mutable" w))
         cl)

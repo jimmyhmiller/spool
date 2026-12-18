@@ -23,6 +23,11 @@
 (defn numeric? [(x u64)] (-> bool)
   (let [t (v/tag x)]
     (or (= t v/LONG) (= t v/DOUBLE) (v/flavor? x v/JNUMBER) (and (>= t v/BIGINT) (<= t v/FLOAT)))))
+(defn ifn? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= t v/FN) (= t v/BUILTIN) (= t v/KEY) (= t v/SYM) (= t v/VAR)
+        (col/dict? x) (vec/vector? x) (= t v/MULTI)
+        (and (ty/instance? x) (ty/isa? (ty/of x) "clojure.lang.IFn")))))
 (defn pred :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self)]
     (if (!= 1 n) (v/arity! n op)
@@ -46,10 +51,8 @@
             (= op "decimal?") (= t v/DECIMAL)
             (= op "ratio?") (= t v/RATIO)
             (= op "rational?") (or (= t v/RATIO) (= t v/LONG) (= t v/BIGINT) (= t v/DECIMAL))
-            (= op "fn?") (or (= t v/FN) (= t v/BUILTIN))
-            (= op "ifn?") (or (= t v/FN) (= t v/BUILTIN) (= t v/KEY) (= t v/SYM) (= t v/VAR)
-                              (col/dict? x) (vec/vector? x) (= t v/MULTI)
-                              (and (ty/instance? x) (ty/isa? (ty/of x) "clojure.lang.IFn")))
+            (= op "fn?") (or (= t v/FN) (= t v/BUILTIN) (v/implements? x "clojure.lang.Fn"))
+            (= op "ifn?") (ifn? x)
             (= op "var?") (= t v/VAR)
             (= op "class?") (= t v/CLASS)
             (= op "record?") (= t v/RECORD)
@@ -84,7 +87,7 @@
         (vec/vector? m)
         (if (v/is? k v/LONG) (vec/assoc m (v/number k) val) (v/illegal! "Key must be integer"))
         (v/is? m v/RECORD)
-        (let [r (v/clone m)] (v/put-b! r (col/assoc (v/b r) k val)) r)
+        (col/record-assoc m k val)
         (!= 0 (ty/method m "assoc")) (inv/three (ty/method m "assoc") m k val)
         :else (bind/wrong-type! "assoc requires an associative value" m)))
 (defn conj-one [(m u64) (x u64)] (-> u64)
@@ -97,7 +100,7 @@
     (cond
       (v/flavor? x v/JENTRY) (assoc-one m (col/nth x 0 0) (col/nth x 1 0))
       (vec/vector? x)
-      (if (= (v/length x) 2) (assoc-one m (vec/nth x 0) (vec/nth x 1))
+      (if (or (= (v/length x) 2) (and (v/is? m v/RECORD) (> (v/length x) 2))) (assoc-one m (vec/nth x 0) (vec/nth x 1))
           (v/illegal! "Vector arg to map conj must be a pair"))
       :else
       (let [(mut s) (col/seq x) (mut ret) m]
@@ -142,10 +145,11 @@
 (defn without [(x u64) (k u64)] (-> u64)
   (cond (col/dict? x) (col/dissoc x k)
         (v/is? x v/RECORD)
-        (let [fields (col/dissoc (v/b x) k)]
-          (cond (= (v/b x) fields) x
-                (>= (ty/field-index (v/a x) k -1) 0) (if (= 0 (v/meta x)) fields (v/with-meta fields (v/meta x)))
-                :else (let [r (v/clone x)] (v/put-b! r fields) r)))
+        (if (>= (col/field-index (v/a x) k -1) 0)
+          (let [m (col/dissoc (col/record-map x) k)]
+            (if (= 0 (v/meta x)) m (v/with-meta m (v/meta x))))
+          (let [r (v/clone x) ext (if (= 0 (v/b x)) 0 (col/dissoc (v/b x) k))]
+            (v/put-b! r (if (or (= 0 ext) (= (v/length ext) 0)) 0 ext)) r))
         (!= 0 (ty/method x "without")) (inv/two (ty/method x "without") x k)
         :else (v/type-error! "Expected map or set")))
 (defn modify :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -275,7 +279,7 @@
       acc)))
 (defn reduce-kv [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
-    (let [m (if (v/is? coll v/RECORD) (v/b coll) coll) method (ty/method coll "kvreduce")
+    (let [m (if (v/is? coll v/RECORD) (col/record-map coll) coll) method (ty/method coll "kvreduce")
           (mut acc) init]
       (when (!= method 0) (return-from :done (inv/three method coll f init)))
       (cond
