@@ -2,6 +2,9 @@
 ;;; structural edit advances its generation. Keys, entries and values
 ;;; observe the same generation as their owner.
 (module clj.maps)
+(import "clj.monitors" :as mon)
+(import "clj.bridge" :as bridge)
+(import "clj.numeric" :as num)
 (import "clj.tree" :as tree)
 (import "clj.navigable" :as nav)
 (import "clj.objects" :as obj)
@@ -16,6 +19,7 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.invoke" :as inv)
 (import "clj.registry" :as reg)
+(import "coil.slice" :use [subslice])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
@@ -69,6 +73,8 @@
           (do (v/put-c! (v/d e) 0) (v/put-c! cell (col/dissoc nodes key)))
           (v/put-b! (v/d e) value)))))
 (defn change! [(x u64) (key u64) (val u64)] (-> u64)
+  (write! x key val true))
+(defn write! [(x u64) (key u64) (val u64) (access bool)] (-> u64)
   (block :done
     (when (has? x READONLY) (return-from :done (obj/unsupported!)))
     (when (and (has? x NONNULL) (or (= key 0) (= val 0))) (return-from :done (jl/npe!)))
@@ -95,7 +101,7 @@
                       (for [j (range (+ i 1) n)] (v/put! (v/a order) (- j 1) (v/item order j)))
                       (v/put! (v/a order) (- n 1) 0) (v/set-length! order (- n 1))))))))
         (unless remove
-          (if (!= prev v/ABSENT) (accessed! x key)
+          (if (!= prev v/ABSENT) (when access (accessed! x key))
               (when (and (has? x LINKED) (!= 0 (ty/method x "removeEldestEntry")))
                 (let [eldest (v/item (v/b cell) 0)
                       r (obj/invoke x "removeEldestEntry" [(vec/entry eldest (col/lookup m eldest 0))])]
@@ -141,7 +147,7 @@
             :else (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds"))
       (= op "setValue")
       (cond immutable (obj/unsupported!)
-            (and (!= found v/ABSENT) (= v/FAIL (change! owner k a))) v/FAIL
+            (and (!= found v/ABSENT) (= v/FAIL (write! owner k a false))) v/FAIL
             :else (do (v/put-b! st a) value))
       (= op "hashCode") (v/small (cast i64 (p/cast i32 (^ (hc/hash k) (hc/hash value)))))
       (or (= op "equiv") (= op "equals"))
@@ -175,6 +181,17 @@
 (defn descriptor [(x u64)] (-> u64)
   (let [f (v/b (v/c (v/a (root x))))]
     (if (ascending? x) f (nav/reversed f))))
+(defn mutex [(x u64)] (-> u64) (if (= (v/c (v/d x)) 0) x (v/c (v/d x))))
+(defn wrapper-name [(kind String) (sync bool)] (-> String)
+  (v/string (v/join (if sync "java.util.Collections$Synchronized" "java.util.Collections$Unmodifiable") kind)))
+(defn sub-name [(x u64) (descending bool) (explicit bool)] (-> String)
+  (let [cl (ty/cls-name (v/a x)) set (has? x SET) sync (has? x LOCKED)
+        navigable (or (utf/ends? cl "NavigableSet") (utf/ends? cl "NavigableMap"))]
+    (cond
+      (and descending (not navigable))
+      (if set "java.util.ReverseOrderSortedSetView" "java.util.ReverseOrderSortedMapView")
+      (and navigable (or explicit descending sync)) cl
+      :else (wrapper-name (if set "SortedSet" "SortedMap") sync))))
 (defn narrower [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [sub (utf/starts? nm "sub") head (utf/starts? nm "head") tail (utf/starts? nm "tail")
         descending (or (= nm "descendingSet") (= nm "descendingMap") (= nm "descendingKeySet") (= nm "descendingIterator"))
@@ -185,13 +202,15 @@
         ih (and explicit (v/truth? (arg xs (if sub 4 2))))
         limit (if (and (has? x NONNULL) (or (= lo 0) (= hi 0))) (jl/npe!)
                   (nav/interval (v/a (root x)) (window x) lo il hi ih descending))
-        name (cond (has? x SKIP) (if (has? x SET) "java.util.concurrent.ConcurrentSkipListSet"
+        name (cond (has? x WRAPPED) (sub-name x descending explicit)
+                   (has? x SKIP) (if (has? x SET) "java.util.concurrent.ConcurrentSkipListSet"
                                                 "java.util.concurrent.ConcurrentSkipListMap$SubMap")
                    (has? x SET) "java.util.TreeSet" (or (= v/FAIL limit) (nav/direction limit)) "java.util.TreeMap$AscendingSubMap"
                    :else "java.util.TreeMap$DescendingSubMap")]
     (if (= v/FAIL limit) limit
         (let [result (wrap name (root x) (flags x))]
-          (v/put-b! (v/d result) limit) result))))
+          (v/put-b! (v/d result) limit)
+          (when (has? x LOCKED) (v/put-c! (v/d result) (mutex x))) result))))
 (defn end-key? [(op String)] (-> bool)
   (or (= op "firstKey") (= op "lastKey") (= op "first") (= op "last")))
 (defn navigate! [(x u64) (op String) (xs (slice u64)) (keys bool)] (-> u64)
@@ -225,7 +244,10 @@
               (and poll (has? x READONLY)) (obj/unsupported!)
               (= t 0) (if (end-key? op) (obj/exhausted!) 0)
               (and poll (= v/FAIL (change! x (tree/key t) v/ABSENT))) v/FAIL
-              (utf/ends? op "Entry") (entry "java.util.AbstractMap$SimpleImmutableEntry" 0 (tree/key t) (tree/value t) true)
+              (utf/ends? op "Entry")
+              (entry (if (and (has? x READONLY) (has? x WRAPPED))
+                         "java.util.Collections$UnmodifiableMap$UnmodifiableEntrySet$UnmodifiableEntry"
+                         "java.util.AbstractMap$SimpleImmutableEntry") 0 (tree/key t) (tree/value t) true)
               :else (tree/key t))))))
 (defn map-nav [] (-> String) "comparator reversed sequencedKeySet sequencedValues sequencedEntrySet putFirst putLast firstKey lastKey firstEntry lastEntry pollFirstEntry pollLastEntry floorKey lowerKey ceilingKey higherKey floorEntry lowerEntry ceilingEntry higherEntry subMap headMap tailMap descendingMap descendingKeySet navigableKeySet")
 (defn set-nav [] (-> String) "comparator reversed getFirst getLast removeFirst removeLast addFirst addLast first last pollFirst pollLast floor lower ceiling higher subSet headSet tailSet descendingSet descendingIterator")
@@ -267,7 +289,15 @@
                   (v/put-d! st k) (v/put-b! st (col/next-of p))
                   (cond (= mode 1) k (= mode 2) val :else (exported-entry x k val))))))
 (defn iterator-class [(x u64) (mode i64)] (-> String)
-  (cond (has? x COPY) "java.util.concurrent.CopyOnWriteArrayList$COWIterator"
+  (cond (has? x IMMUTABLE) (cond (has? x SET) (if (= "java.util.ImmutableCollections$SetN" (ty/cls-name (v/a x)))
+                                                          "java.util.ImmutableCollections$SetN$SetNIterator"
+                                                          "java.util.ImmutableCollections$Set12$1")
+                                    (= mode 1) "java.util.AbstractMap$1$1"
+                                    (= mode 2) "java.util.AbstractMap$2$1"
+                                    :else "java.util.ImmutableCollections$MapN$MapNIterator")
+        (and (has? x WRAPPED) (has? x READONLY))
+        (if (= mode 0) "java.util.Collections$UnmodifiableMap$UnmodifiableEntrySet$1" "java.util.Collections$UnmodifiableCollection$1")
+        (has? x COPY) "java.util.concurrent.CopyOnWriteArrayList$COWIterator"
         (has? x SKIP)
         (let [sub (!= 0 (window x))]
           (v/string (v/join (if sub "java.util.concurrent.ConcurrentSkipListMap$SubMap$SubMap"
@@ -290,9 +320,20 @@
   (let [st (v/make v/BOX (v/length (root x)) x (seq-items x 1) (v/small mode) v/ABSENT)
         cls (iterator-class x mode)]
     (obj/parents! cls "java.util.Iterator")
-    (obj/make cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op))))))
+    (if (has? x WRAPPED)
+        (obj/adapter cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))
+        (obj/make cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))))))
 (defn view-class [(x u64) (mode i64)] (-> String)
   (cond
+    (has? x IMMUTABLE)
+    (cond (= mode 1) "java.util.AbstractMap$1"
+          (= mode 2) "java.util.AbstractMap$2" :else "java.util.ImmutableCollections$MapN$1")
+    (and (has? x WRAPPED) (has? x LOCKED))
+    (if (= mode 2) "java.util.Collections$SynchronizedCollection" "java.util.Collections$SynchronizedSet")
+    (has? x WRAPPED)
+    (cond (= mode 1) "java.util.Collections$UnmodifiableSet"
+          (= mode 2) "java.util.Collections$UnmodifiableCollection"
+          :else "java.util.Collections$UnmodifiableMap$UnmodifiableEntrySet")
     (has? x SKIP)
     (cond (= mode 1) "java.util.concurrent.ConcurrentSkipListMap$KeySet"
           (= mode 2) "java.util.concurrent.ConcurrentSkipListMap$Values"
@@ -351,6 +392,11 @@
           (when (!= found v/TRUE) (return-from :done found)))
         (set! s (col/next-of s))) v/TRUE)))
 (defn view-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (v/a (v/d (load argv))) lock (mutex x)]
+    (cond (not (has? x LOCKED)) (view-method self n argv)
+          (= v/FAIL (mon/enter! lock)) v/FAIL
+          :else (let [r (view-method self n argv) e (mon/exit! lock)] (if (= e v/FAIL) e r)))))
+(defn view-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) view (arg xs 0) st (v/d view) x (v/a st) nm (opname self) mode (v/length st) a (arg xs 1)]
     (cond (= nm "seq") (exposed-seq x mode)
           (= nm "snapshot") (let [b (col/collect (exposed-seq x mode))]
@@ -387,23 +433,71 @@
           :else (obj/unsupported!))))
 (defn navigation-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (load argv) keys (v/flavor? x v/JVIEW)]
-    (navigate! (if keys (v/a (v/d x)) x) (opname self) (slice::new argv n) keys)))
+    (let [base (if keys (v/a (v/d x)) x) lock (mutex base) op (opname self) xs (slice::new argv n)]
+      (cond (not (has? base LOCKED)) (navigate! base op xs keys)
+            (= v/FAIL (mon/enter! lock)) v/FAIL
+            :else (let [r (navigate! base op xs keys) e (mon/exit! lock)] (if (= e v/FAIL) e r))))))
 (defn install-nav! [(cl u64) (keys bool)] (-> void)
   (when (= 0 (v/lookup (v/b cl) "comparator"))
     (obj/methods! cl (if keys (set-nav) (map-nav)) (bind/address (fnptr-of navigation-op)))))
+;;; Sequenced views share the original order and modification count.
+; Insertion through a reversed map follows the backing map's ordinary
+; policy. Only explicit putFirst / putLast reposition an existing key.
+(defn reposition! [(x u64) (k u64) (first bool)] (-> void)
+  (let [cell (root x) order (v/b cell) pos (jl/find order k false)
+        target (if (!= first (has? x REVERSED)) 0 (- (v/length order) 1))]
+    (when (and (>= pos 0) (!= target pos))
+      (let [value (v/item order pos) step (if (< pos target) 1 -1) (mut i) pos]
+        (while (!= i target)
+          (v/put-item! order i (v/item order (+ i step))) (set! i (+ i step)))
+        (v/put-item! order target value) (bump! cell)))))
+(defn reverse-linked [(x u64)] (-> u64)
+  (if (has? x REVERSED) (v/d (v/d x))
+    (let [cls (if (has? x SET) "java.util.LinkedHashSet$1ReverseLinkedHashSetView"
+                  "java.util.LinkedHashMap$ReversedLinkedHashMapView")
+          y (wrap cls (root x) (| (flags x) REVERSED))]
+      (v/put-d! (v/d y) x) y)))
+(defn sequence-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) owner (load argv)
+        view? (v/flavor? owner v/JVIEW) x (if view? (v/a (v/d owner)) owner)
+        mode (if view? (v/length (v/d owner)) (if (has? x SET) 1 0))
+        order (v/b (root x)) len (v/length order) k (arg xs 1)
+        first (or (utf/ends? nm "First") (utf/starts? nm "first") (= nm "pollFirstEntry"))]
+    (cond
+      (= nm "reversed") (let [r (reverse-linked x)] (if view? (view r mode) r))
+      (utf/starts? nm "sequenced")
+      (view x (cond (= nm "sequencedKeySet") 1 (= nm "sequencedValues") 2 :else 0))
+      (or (utf/starts? nm "put") (utf/starts? nm "add"))
+      (if view? (obj/unsupported!)
+        (let [set (has? x SET) prev (write! x k (if set k (arg xs 2)) false)]
+          (if (= prev v/FAIL) prev (do (reposition! x k first) (if set 0 (present prev))))))
+      (= len 0) (if (or view? (has? x SET)) (obj/exhausted!) 0)
+      :else (let [key (v/item order (if (!= first (has? x REVERSED)) 0 (- len 1)))
+                  val (lookup x key 0)
+                  item (cond (= mode 1) key (= mode 2) val view? (exported-entry x key val)
+                             :else (entry "java.util.AbstractMap$SimpleImmutableEntry" 0 key val true))]
+              (if (and (or (utf/starts? nm "remove") (utf/starts? nm "poll"))
+                       (= v/FAIL (change! x key v/ABSENT))) v/FAIL item)))))
+
 (defn view [(x u64) (mode i64)] (-> u64) (make-view x mode false))
 (defn make-view [(x u64) (mode i64) (sequenced bool)] (-> u64)
   (let [cls (cond (not sequenced) (view-class x mode)
                   (= mode 1) "java.util.SequencedMap$1SeqKeySet"
                   (= mode 2) "java.util.SequencedMap$1SeqValues"
                   :else "java.util.SequencedMap$1SeqEntrySet")
-        result (obj/make cls (v/make v/BOX mode x 0 0 0) "seq snapshot count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString hashCode"
-                         (bind/address (fnptr-of view-op)))]
+        state (v/make v/BOX mode x 0 0 0)
+        methods "seq snapshot count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString hashCode"
+        fn (bind/address (fnptr-of view-op))
+        result (if (has? x WRAPPED) (obj/adapter cls state methods fn) (obj/make cls state methods fn))]
     (v/set-length! result v/JVIEW)
     (obj/parents! cls (if (= mode 2) "java.util.Collection java.lang.Iterable" "java.util.Set java.util.Collection java.lang.Iterable"))
+    (when (and (has? x LINKED) (not (has? x (| COPY WRAPPED))) (= 0 (v/lookup (v/b (v/a result)) "reversed")))
+      (obj/methods! (v/a result) "reversed getFirst getLast removeFirst removeLast addFirst addLast"
+                    (bind/address (fnptr-of sequence-op)))
+      (obj/parents! cls (if (= mode 2) "java.util.SequencedCollection" "java.util.SequencedCollection java.util.SequencedSet")))
     (when sequenced (obj/parents! cls (if (= mode 2) "java.util.SequencedCollection"
                                                   "java.util.SequencedSet java.util.SequencedCollection")))
-    (when (and (not sequenced) (= mode 1) (has? x SORTED))
+    (when (and (not sequenced) (= mode 1) (has? x SORTED) (not (has? x WRAPPED)))
       (obj/parents! cls "java.util.NavigableSet java.util.SortedSet")
       (install-nav! (v/a result) true))
     result))
@@ -423,15 +517,31 @@
         (v/put-a! cell (cond (has? x SORTED) (tree/with-tree (v/a cell) 0)
                              (has? x SET) (col/set-new) :else (col/map-new)))
         (v/put-b! cell (v/buffer 4)) (bump! cell) 0))))
+(defn each-linked! [(x u64) (fn u64) (replace bool)] (-> u64)
+  ; Walk the live successor chain, checking the version once at the end,
+  ; like LinkedHashMap.forEach. A callback may append or move a node.
+  (block :done
+    (let [cell (root x) prev (v/length cell) (mut i) 0]
+      (while (< i (v/length (v/b cell)))
+        (let [order (v/b cell) k (v/item order i)
+              r (obj/invoke fn (if replace "apply" "accept") [k (lookup x k 0)])]
+          (when (= r v/FAIL) (return-from :done r))
+          (when (or (!= order (v/b cell)) (>= i (v/length order)) (!= k (v/item order i)))
+            (return-from :done (jl/cme!)))
+          (when (and replace (= v/FAIL (write! x k r false))) (return-from :done v/FAIL))
+          (set! i (+ i 1))))
+      (if (= prev (v/length cell)) 0 (jl/cme!)))))
 (defn each! [(x u64) (fn u64) (replace bool)] (-> u64)
   (block :done
+    (when (and (has? x LINKED) (not (has? x (| SET REVERSED))))
+      (return-from :done (each-linked! x fn replace)))
     (let [cell (root x) prev (v/length cell) set (has? x SET) (mut s) (seq-items x (if set 1 0))]
       (while (and (!= s 0) (!= s v/FAIL))
         (let [e (col/first-of s) k (if set e (vec/nth e 0))
               r (if set (obj/invoke fn "accept" [k]) (obj/invoke fn (if replace "apply" "accept") [k (vec/nth e 1)]))]
           (when (= r v/FAIL) (return-from :done r))
           (when (!= prev (v/length cell)) (return-from :done (jl/cme!)))
-          (when (and replace (= v/FAIL (change! x k r))) (return-from :done v/FAIL)))
+          (when (and replace (= v/FAIL (write! x k r false))) (return-from :done v/FAIL)))
         (set! s (col/next-of s))) s)))
 (defn put-all! [(x u64) (items u64)] (-> u64)
   (block :done
@@ -478,7 +588,7 @@
           (cond (or empty (and (not set) (not (col/equal? old b)))) v/FALSE
                 (= v/FAIL (change! x a v/ABSENT)) v/FAIL :else v/TRUE)
           (present (change! x a v/ABSENT)))
-      (and (= nm "computeIfAbsent") (!= value 0)) value
+      (and (= nm "computeIfAbsent") (!= value 0)) (do (accessed! x a) value)
       (and (= nm "computeIfPresent") (= value 0)) 0
       (and (= nm "merge") (= b 0)) (jl/npe!)
       (or (= nm "merge") (utf/starts? nm "compute"))
@@ -502,6 +612,12 @@
               (return-from :done v/FAIL)))
           (set! s (col/next-of s))) s))))
 (defn map-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (not (has? x LOCKED)) (map-method self n argv)
+      (let [lock (mutex x)]
+        (if (= v/FAIL (mon/enter! lock)) v/FAIL
+          (let [r (map-method self n argv) e (mon/exit! lock)] (if (= e v/FAIL) e r)))))))
+(defn map-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)
         b (backing x) set (has? x SET) mode (if set 1 0)]
     (cond
@@ -516,7 +632,11 @@
       (= nm "toArray") (jl/array (col/collect (seq-items x mode)) k)
       (= nm "keySet") (view x 1)
       (= nm "values") (view x 2)
-      (= nm "entrySet") (view x 0)
+      (= nm "entrySet")
+      (if (and (has? x IMMUTABLE) (= 1 (v/length b)))
+        (let [item (col/first-of (exposed-seq x 0))]
+          (new "java.util.ImmutableCollections$Set12" (| SET (| IMMUTABLE (| READONLY NONNULL))) (vec/from [item])))
+        (view x 0))
       (= nm "forEach") (each! x k false)
       (= nm "containsAll") (contains-all x k)
       (or (= nm "containsKey") (and set (= nm "contains"))) (contains-key x k)
@@ -537,7 +657,16 @@
             (if set "seq snapshot size count isEmpty hashCode toString iterator toArray forEach contains containsAll valAt add addAll remove removeAll retainAll removeIf clear clone"
                     "seq snapshot size count isEmpty hashCode toString keySet values entrySet forEach contains containsValue containsKey get valAt getOrDefault put putAll putIfAbsent replace replaceAll compute computeIfAbsent computeIfPresent merge clear remove clone getProperty setProperty")
             (bind/address (fnptr-of map-op)))]
-    (when (!= 0 (& flags SORTED)) (install-nav! (v/a x) set))
+    (when (and (!= 0 (& flags SORTED))
+               (or (= 0 (& flags WRAPPED)) (utf/ends? name "SortedMap") (utf/ends? name "SortedSet")
+                   (utf/ends? name "NavigableMap") (utf/ends? name "NavigableSet") (utf/starts? name "java.util.ReverseOrder")))
+      (install-nav! (v/a x) set))
+    (when (and (!= 0 (& flags LINKED)) (= 0 (& flags (| COPY WRAPPED))) (= 0 (v/lookup (v/b (v/a x)) "reversed")))
+      (obj/methods! (v/a x) (if set "reversed addFirst addLast getFirst getLast removeFirst removeLast"
+          "reversed firstEntry lastEntry pollFirstEntry pollLastEntry putFirst putLast sequencedKeySet sequencedValues sequencedEntrySet")
+          (bind/address (fnptr-of sequence-op)))
+      (obj/parents! name (if set "java.util.Set java.util.SequencedSet java.util.SequencedCollection java.lang.Iterable"
+                                 "java.util.Map java.util.SequencedMap")))
     (v/set-length! x (if set v/JSET v/JMAP)) x))
 (defn new [(name String) (flags i64) (items u64)] (-> u64)
   (let [set (!= 0 (& flags SET)) cell (v/two v/BOX (if set (col/set-new) (col/map-new)) (v/buffer 4))
@@ -554,12 +683,100 @@
           (= cl "HashSet") (set-of items)
           (= cl "LinkedHashMap") (new "java.util.LinkedHashMap" (if (v/truth? (arg xs 2)) (| LINKED ACCESS) LINKED) items)
           (= cl "LinkedHashSet") (new "java.util.LinkedHashSet" (| LINKED SET) items)
-          (= cl "Hashtable") (new "java.util.Hashtable" NONNULL items)
+          (and (= cl "Hashtable") (num/number? (arg xs 1))
+               (not (> (num/real (arg xs 1)) 0.0)))
+          (v/illegal! (v/string (v/join "Illegal Load: " (v/string (pr/string (v/floating (num/real (arg xs 1))))))))
+          (= cl "Hashtable") (new "java.util.Hashtable" (| NONNULL (| ORDERED LOCKED)) items)
           (= cl "Properties")
           (let [p (new "java.util.Properties" NONNULL 0)] (v/put-b! (v/d p) items) p)
           :else v/ABSENT)))
+(defn immutable [(set bool) (nm String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [a (arg xs 0) copy (= nm "copyOf") entries (= nm "ofEntries")
+          varargs (and (or set entries) (= (len xs) 1) (v/is? a v/ARRAY)
+                       (not (v/packed? a)))
+          args (if varargs (v/view a) xs)]
+      (when (= nm "entry")
+        (return-from :done (if (or (= a 0) (= (arg xs 1) 0)) (jl/npe!)
+            (entry "java.util.KeyValueHolder" 0 a (arg xs 1) true))))
+      (when (and copy (= a 0)) (return-from :done (jl/npe!)))
+      (when (and copy (v/flavor? a (if set v/JSET v/JMAP)) (has? a IMMUTABLE)) (return-from :done a))
+      (when (and (not set) (not copy) (not entries) (!= 0 (& (len args) 1)))
+        (return-from :done (v/illegal! "Map.of requires key/value pairs")))
+      (let [input (if copy (col/collect a) 0) items (if (and copy (!= input v/FAIL)) (v/view input) args)
+            n (if (or set copy entries) (len items) (/ (len items) 2))
+            (mut data) (if set (col/set-new) (col/map-new))]
+        (when (= v/FAIL input) (return-from :done input))
+        (for [i (range 0 n)]
+          (let [el (get items i)
+                key (cond set el (or copy entries) (col/nth el 0 0) :else (get items (* 2 i)))
+                val (cond set el (or copy entries) (col/nth el 1 0) :else (get items (+ 1 (* 2 i))))]
+            (when (or (= key 0) (= val 0)) (return-from :done (jl/npe!)))
+            (when (and (not copy) (!= (col/lookup data key v/ABSENT) v/ABSENT))
+              (return-from :done (v/illegal! (v/string (v/join (if set "duplicate element: " "duplicate key: ") (v/string (pr/string key)))))))
+            (set! data (col/assoc data key val))))
+        (let [size (v/length data) flags (| IMMUTABLE (| NONNULL READONLY))
+              cls (cond set (if (or (= size 1) (= size 2)) "java.util.ImmutableCollections$Set12" "java.util.ImmutableCollections$SetN")
+                        (= size 1) "java.util.ImmutableCollections$Map1" :else "java.util.ImmutableCollections$MapN")]
+          (wrap cls (v/two v/BOX data (v/buffer 0)) (if set (| flags SET) flags)))))))
+(defn collection-method [(w u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [x (v/a (v/d w)) arg (arg xs 0)]
+    (cond (= nm "size") (v/small (col/count x)) (= nm "count") (v/small (col/count x))
+          (= nm "seq") (col/seq x) (= nm "isEmpty") (v/boolean (= 0 (col/count x)))
+          (= nm "toString") (pr/string x)
+          (= nm "iterator") (if (has? w READONLY) (obj/iterator x) (bridge/member x nm xs))
+          (= nm "toArray") (let [b (col/collect x)] (if (= b v/FAIL) b (jl/array b arg)))
+          (= nm "containsAll") (contains-all w arg)
+          (= nm "contains") (let [b (col/collect x)] (if (= b v/FAIL) b (v/boolean (>= (jl/find b arg false) 0))))
+          (= nm "forEach") (bridge/member x nm xs)
+          (has? w READONLY) (obj/unsupported!)
+          :else (bridge/member x nm xs))))
+(defn collection-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [w (load argv) xs (subslice (slice::new argv n) 1 n) nm (opname self)]
+    (cond (not (has? w LOCKED)) (collection-method w nm xs)
+          (= v/FAIL (mon/enter! w)) v/FAIL
+          :else (let [r (collection-method w nm xs) e (mon/exit! w)] (if (= e v/FAIL) e r)))))
+(defn wrapper [(nm String) (x u64)] (-> u64)
+  (let [sync (utf/starts? nm "synchronized") kind (sub nm 12 (len nm))
+        cls (wrapper-name kind sync) mode (if sync LOCKED READONLY) set (utf/ends? kind "Set")]
+    (cond (= 0 x) (jl/npe!)
+          (and (not sync) (= cls (ty/cls-name (ty/of x)))) x
+          (= kind "Collection")
+          (let [obj (obj/adapter cls (v/make v/BOX mode x 0 0 0)
+                         "seq count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString"
+                         (bind/address (fnptr-of collection-op)))]
+            (v/set-length! obj v/JCOLLECTION) obj)
+          :else
+          (let [native (and (v/flavor? x (if set v/JSET v/JMAP)) (not (v/proxy? x)))
+                base (cond native x set (set-of x) :else (map-of x))]
+            (if (= v/FAIL base) v/FAIL
+              (let [mask (| (| WRAPPED mode) (if native (flags base) (| READONLY (flags base))))
+                    y (wrap cls (root base) mask)]
+                (v/put-b! (v/d y) (window base)) (v/put-d! (v/d y) base) y))))))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (cond (or (and (= cl "LinkedHashMap") (= nm "newLinkedHashMap"))
+            (and (= cl "LinkedHashSet") (= nm "newLinkedHashSet"))
+            (and (= cl "HashMap") (= nm "newHashMap")) (and (= cl "HashSet") (= nm "newHashSet")))
+        (if (and (v/is? (arg xs 0) v/LONG) (< (v/number (arg xs 0)) 0))
+            (v/illegal! "Negative number of elements") (construct cl []))
+        (and (= cl "Collections") (> (len nm) 12) (not (utf/ends? nm "List"))
+             (or (utf/starts? nm "unmodifiable") (utf/starts? nm "synchronized")))
+        (wrapper nm (arg xs 0))
+        (and (or (= cl "Set") (= cl "Map"))
+             (or (= nm "of") (= nm "copyOf") (and (= cl "Map") (or (= nm "ofEntries") (= nm "entry")))))
+        (immutable (= cl "Set") nm xs)
+        :else v/ABSENT))
 (defn init! [] (-> void)
   (nav/init!)
+  (for [sync [false true]]
+    (for [kind ["Map" "SortedMap" "NavigableMap" "Set" "SortedSet" "NavigableSet" "Collection"]]
+      (obj/parents! (wrapper-name kind sync) (v/string (v/join "java.util." kind)))))
+  (obj/parents! "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
+  (obj/parents! "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
+  (for [c ["java.util.ImmutableCollections$Map1" "java.util.ImmutableCollections$MapN"]]
+    (obj/parents! c "java.util.Map java.lang.Iterable java.io.Serializable"))
+  (for [c ["java.util.ImmutableCollections$Set12" "java.util.ImmutableCollections$SetN"]]
+    (obj/parents! c "java.util.Set java.util.Collection java.lang.Iterable java.io.Serializable"))
   (for [cls ["java.util.concurrent.ConcurrentSkipListMap" "java.util.concurrent.ConcurrentSkipListMap$SubMap"]]
     (obj/parents! cls "java.util.concurrent.ConcurrentNavigableMap java.util.concurrent.ConcurrentMap java.util.NavigableMap java.util.SortedMap java.util.Map"))
   (obj/parents! "java.util.concurrent.ConcurrentSkipListSet" "java.util.NavigableSet java.util.SortedSet java.util.Set java.util.Collection java.lang.Iterable")

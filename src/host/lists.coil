@@ -112,7 +112,9 @@
           (let [sub (sublist (v/b (v/d x)) (- (v/length b) hi) (- (v/length b) lo))]
             (if (= sub v/FAIL) sub (reverse-view sub)))
           :else
-          (let [cls (cond (has? x SNAPSHOT) "java.util.concurrent.CopyOnWriteArrayList$COWSubList"
+          (let [cls (cond (utf/starts? name "java.util.ImmutableCollections$") "java.util.ImmutableCollections$SubList"
+                          (utf/starts? name "java.util.Collections$Synchronized") name
+                          (has? x SNAPSHOT) "java.util.concurrent.CopyOnWriteArrayList$COWSubList"
                           (utf/starts? name "java.util.Collections$Unmodifiable") name
                           (or (= name "java.util.ArrayList") (= name "java.util.ArrayList$SubList")) "java.util.ArrayList$SubList"
                           (ty/isa? (v/a x) "java.util.RandomAccess") "java.util.AbstractList$RandomAccessSubList"
@@ -179,7 +181,11 @@
       (bind/address (fnptr-of iter-op)))))
 (defn iterator [(x u64) (nm String) (idx i64)] (-> u64)
   (let [b (buffer x) rev (= nm "descendingIterator") list (= nm "listIterator") size (v/length b)
-        i (if rev size idx) name (cond (utf/starts? (ty/cls-name (v/a x)) "java.util.Collections$Unmodifiable")
+        i (if rev size idx) cls (ty/cls-name (v/a x))
+        name (cond (utf/starts? cls "java.util.ImmutableCollections$") "java.util.ImmutableCollections$ListItr"
+                   (utf/starts? cls "java.util.Collections$Synchronized")
+                   (if list "java.util.ArrayList$ListItr" "java.util.ArrayList$Itr")
+                   (utf/starts? (ty/cls-name (v/a x)) "java.util.Collections$Unmodifiable")
                    (if list "java.util.Collections$UnmodifiableList$1" "java.util.Collections$UnmodifiableCollection$1")
                    (has? x VECTOR) (if list "java.util.Vector$ListItr" "java.util.Vector$Itr")
                    (= "java.util.LinkedList" (ty/cls-name (v/a x))) "java.util.LinkedList$ListItr"
@@ -189,7 +195,7 @@
       (format! (mut b) "Index: {}, Size: {}" i size)
       (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
         (obj/make name (v/make v/BOX i x (v/c b) (v/small -1) (v/boolean rev))
-          (if (or list (= name "java.util.LinkedList$ListItr")) "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
+          (if (or list (= name "java.util.LinkedList$ListItr") (= name "java.util.ImmutableCollections$ListItr")) "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
                    "hasNext next remove forEachRemaining") (bind/address (fnptr-of iter-op))))))
 (defn range-copy [(b u64) (lo i64) (hi i64)] (-> u64)
   (let [out (v/buffer (- hi lo))] (v/block-copy! (v/a out) 0 (v/a b) lo (- hi lo))
@@ -295,6 +301,8 @@
       (= nm "toArray") (array (contents x) a)
       (= nm "toString") (text x)
       (= nm "hashCode") (if (v/flavor? x v/JLIST) (hc/value x) (v/small (p/cast i64 (h/identity x))))
+      (and (= 0 a) (has? x NO-NULL) (not (has? x DEQUE))
+           (or (= nm "contains") (= nm "indexOf") (= nm "lastIndexOf"))) (npe!)
       (= nm "contains") (v/boolean (>= (find (contents x) a false) 0))
       (or (= nm "indexOf") (= nm "lastIndexOf")) (let [rev (= nm "lastIndexOf")]
         (index-from x a rev (if (= n 3) (num z -1) (if rev (- size 1) 0))))
@@ -429,21 +437,37 @@
         (wrap "java.util.Arrays$ArrayList" b FIXED))
       (and (= cl "List") (or (= nm "of") (= nm "copyOf")))
       (block :done
+        (when (and (= nm "copyOf") (= x 0)) (return-from :done (npe!)))
+        (when (and (= nm "copyOf") (v/flavor? x v/JLIST) (has? x NO-NULL)
+                   (or (= "java.util.ImmutableCollections$List12" (ty/cls-name (v/a x)))
+                       (= "java.util.ImmutableCollections$ListN" (ty/cls-name (v/a x)))))
+          (return-from :done x))
         (let [b (if (= nm "of") (let [b (v/buffer (len args))] (for [a args] (v/append! b a)) b) (col/collect x))]
           (when (= b v/FAIL) (return-from :done b))
           (for [k (v/view b)] (when (= k 0) (return-from :done (npe!))))
           (wrap (if (or (= 1 (v/length b)) (= 2 (v/length b))) "java.util.ImmutableCollections$List12"
                     "java.util.ImmutableCollections$ListN") b (| READONLY NO-NULL))))
+      (and (= cl "Collections") (= x 0) (or (= nm "unmodifiableList") (= nm "synchronizedList"))) (npe!)
+      (and (= cl "Collections") (= nm "synchronizedList"))
+      (let [delegate (and (v/flavor? x v/JLIST) (not (v/proxy? x)))
+            b (if delegate (buffer x) (col/collect x)) random (or (vec/vector? x) (ty/isa? (ty/of x) "java.util.RandomAccess"))]
+        (if (= v/FAIL b) b
+          (wrap (if random "java.util.Collections$SynchronizedRandomAccessList" "java.util.Collections$SynchronizedList")
+                b (| LOCKED (if delegate (flags x) READONLY)))))
       (and (= cl "Collections") (= nm "unmodifiableList"))
       (let [cls (ty/cls-name (ty/of x)) random (or (vec/vector? x) (ty/isa? (ty/of x) "java.util.RandomAccess"))]
         (if (utf/starts? cls "java.util.Collections$Unmodifiable") x
-            (let [b (if (v/flavor? x v/JLIST) (buffer x) (col/collect x))]
+            (let [b (if (and (v/flavor? x v/JLIST) (not (v/proxy? x))) (buffer x) (col/collect x))]
               (if (= b v/FAIL) b
                 (let [view (wrap (if random "java.util.Collections$UnmodifiableRandomAccessList"
                                        "java.util.Collections$UnmodifiableList") b READONLY)]
                   (v/put-d! (v/d view) (v/intern cls)) view)))))
       :else v/ABSENT)))
 (defn init! [] (-> void)
+  (obj/parents! "java.util.ImmutableCollections$SubList" "java.util.List java.util.Collection java.util.RandomAccess")
+  (obj/parents! "java.util.ImmutableCollections$ListItr" "java.util.ListIterator java.util.Iterator")
+  (obj/parents! "java.util.Collections$SynchronizedList" "java.util.List java.util.Collection java.lang.Iterable")
+  (obj/parents! "java.util.Collections$SynchronizedRandomAccessList" "java.util.Collections$SynchronizedList java.util.RandomAccess")
   (obj/parents! "java.util.ReverseOrderDequeView" "java.util.Deque java.util.Queue java.util.Collection java.lang.Iterable")
   (obj/parents! "java.util.LinkedList$ReverseOrderLinkedListView" "java.util.LinkedList java.util.List java.util.Deque")
   (obj/parents! "java.util.ReverseOrderListView" "java.util.List java.util.Collection java.lang.Iterable")
