@@ -54,7 +54,7 @@
             (= op "record?") (= t v/RECORD)
             (= op "coll?") (or (col/dict? x) (col/sequential? x) (col/seq? x) (= t v/RECORD)
                               (v/implements? x "clojure.lang.IPersistentCollection"))
-            (= op "map-entry?") (= t v/ENTRY)
+            (= op "map-entry?") (col/map-entry? x)
             (= op "reduced?") (= t v/REDUCED)
             (= op "sequential?") (col/sequential? x)
             (= op "associative?") (associative? x)
@@ -94,6 +94,7 @@
     (v/is? m v/SET) (col/assoc m x x)
     (or (v/is? m v/MAP) (v/is? m v/RECORD))
     (cond
+      (v/flavor? x v/JENTRY) (assoc-one m (col/nth x 0 0) (col/nth x 1 0))
       (vec/vector? x)
       (if (= (v/length x) 2) (assoc-one m (vec/nth x 0) (vec/nth x 1))
           (v/illegal! "Vector arg to map conj must be a pair"))
@@ -101,7 +102,7 @@
       (let [(mut s) (col/seq x) (mut ret) m]
         (while (and (!= 0 s) (!= v/FAIL s) (!= ret v/FAIL))
           (let [e (col/first-of s)]
-            (set! ret (if (vec/vector? e) (conj-one ret e) (v/type-error! "Expected map entry"))))
+            (set! ret (if (or (vec/vector? e) (col/map-entry? e)) (conj-one ret e) (v/type-error! "Expected map entry"))))
           (set! s (col/next-of s)))
         (if (= s v/FAIL) v/FAIL ret)))
     (!= 0 (ty/method m "cons")) (inv/two (ty/method m "cons") m x)
@@ -125,6 +126,7 @@
         (and (>= (v/number k) 0) (col/dict? x)) (v/error! "java.lang.UnsupportedOperationException" "nth not supported on maps or sets")
         :else (let [r (col/nth x (v/number k) (if (= n 3) d v/ABSENT))]
                 (if (= r v/ABSENT) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds") r))))
+      (and (= op "contains?") (v/flavor? x v/JSET)) (inv/two (ty/method x "contains") x k)
       (= op "contains?") (let [r (col/get-key x k v/ABSENT)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT))))
       (= op "find")
       (if (v/is? x v/MAP)
@@ -133,8 +135,8 @@
       (and (= op "hash") (col/endless? x))
       (v/error! "java.lang.UnsupportedOperationException" "Cannot hash an infinite sequence")
       (= op "hash") (v/small (p/cast i64 (p/cast i32 (col/hasheq x))))
-      (= op "key") (if (v/is? x v/ENTRY) (vec/nth x 0) (v/type-error! "Expected map entry"))
-      (= op "val") (if (v/is? x v/ENTRY) (vec/nth x 1) (v/type-error! "Expected map entry"))
+      (= op "key") (if (col/map-entry? x) (col/nth x 0 0) (v/type-error! "Expected map entry"))
+      (= op "val") (if (col/map-entry? x) (col/nth x 1 0) (v/type-error! "Expected map entry"))
       :else (panic "unknown lookup {}" op))))
 (defn without [(x u64) (k u64)] (-> u64)
   (cond (col/dict? x) (col/dissoc x k)
@@ -206,6 +208,7 @@
       (= op "count")
       (let [cnt (col/count x)] (cond (= cnt -2) v/FAIL (< cnt 0) (v/illegal! "count not supported") :else (v/small cnt)))
       (= op "vector") (vec/from xs)
+      (and (= op "vec") (!= 0 (reducible-method x true))) (reduce-values (reg/core "conj") (vec/empty) x)
       (= op "vec") (if (v/is? x v/VECTOR) x
                        (let [buf (col/collect x)] (cond (= buf v/FAIL) buf (= 0 (v/length buf)) (v/clone (vec/empty)) :else (vec/from-buffer buf))))
       (= op "hash-map") (let [m (col/from-pairs xs false)] (if (or (= m v/FAIL) (!= 0 (v/b m))) m (col/as-trie m)))
@@ -220,8 +223,39 @@
       (= op "make-delay") (v/one v/DELAY x)
       (= op "apply") (if (< n 2) (v/arity! n op) (spread x (subslice xs 1 n)))
       :else (panic "unknown collection operation {}" op))))
+(defn reducible-method [(coll u64) (init bool)] (-> u64)
+  (let [f (ty/method coll "reduce")]
+    (if (and (!= 0 f) (or (v/implements? coll "clojure.lang.IReduce")
+                          (and init (v/implements? coll "clojure.lang.IReduceInit")))) f 0)))
+(defn builtin-reducible? [(x u64) (init bool)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= t v/RANGE) (= t v/REAL-RANGE) (= t v/ITERATE) (= t v/ITER) (= t v/CYCLE)
+        (and (= t v/VECTOR) (= 0 (v/c x)))
+        (and (= t v/LIST) (> (v/length x) 0))
+        (and (= t v/NODE-SEQ) (= 0 (v/c x)) (= 0 (v/d x)))
+        (and (= t v/SEQ) (= 0 (v/c x))
+             (or (v/is? (v/a x) v/ARRAY) (and init (v/is? (v/a x) v/STR))
+                 (and (v/is? (v/a x) v/VECTOR) (= (v/c (v/a x)) 0)))))))
 (defn reduce-values [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
+    (let [method (reducible-method coll (!= init v/ABSENT)) t (v/tag coll)]
+      (when (!= 0 method)
+        (return-from :done (if (= init v/ABSENT) (inv/two method coll f) (inv/three method coll f init))))
+      ; Keep the index in a register. Pure indexed sources do not need to
+      ; allocate a fresh sequence node for each element.
+      (when (or (= t v/RANGE) (= t v/VECTOR) (= t v/ENTRY) (= t v/ARRAY) (= t v/BUFFER))
+        (let [(mut acc) init n (v/length coll) (mut a) (if (= t v/RANGE) (v/number (v/a coll)) 0)
+              step (if (= t v/RANGE) (v/number (v/b coll)) 0)]
+          (for [i (range 0 n)]
+            (let [val (cond (= t v/RANGE) (v/integer a)
+                            (or (= t v/ARRAY) (= t v/BUFFER)) (v/item coll i)
+                            :else (vec/nth coll i))]
+              (set! a (p/iadd a step))
+              (if (= acc v/ABSENT) (set! acc val)
+                (do (set! acc (inv/two f acc val))
+                    (when (= acc v/FAIL) (return-from :done v/FAIL))
+                    (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))))))
+          (return-from :done (if (= acc v/ABSENT) (inv/zero f) acc)))))
     (let [(mut acc) init (mut s) (col/seq coll)]
       (when (= s v/FAIL) (return-from :done v/FAIL))
       (when (= init v/ABSENT)
@@ -234,21 +268,36 @@
         (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
         (set! s (col/next-of s)))
       acc)))
+(defn reduce-kv [(f u64) (init u64) (coll u64)] (-> u64)
+  (block :done
+    (let [m (if (v/is? coll v/RECORD) (v/b coll) coll) method (ty/method coll "kvreduce")
+          (mut acc) init]
+      (when (!= method 0) (return-from :done (inv/three method coll f init)))
+      (cond
+        (or (vec/vector? m) (v/is? m v/MAP))
+        (let [map (v/is? m v/MAP) ps (if map (col/pairs m) 0)]
+          (when (and map (!= 0 (v/b m)) (v/is? acc v/REDUCED))
+            (return-from :done (v/a acc)))
+          (for [i (range 0 (v/length m))]
+            (set! acc (if map (inv/three f acc (v/at ps (* i 2)) (v/at ps (+ 1 (* i 2))))
+                              (inv/three f acc (v/small i) (vec/nth m i))))
+            (when (= acc v/FAIL) (return-from :done v/FAIL))
+            (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))) acc)
+        :else
+        (let [(mut s) (col/seq m)]
+          (while (!= s 0)
+            (when (= s v/FAIL) (return-from :done v/FAIL))
+            (let [entry (col/first-of s)]
+              (unless (col/map-entry? entry) (return-from :done (v/type-error! "Expected map entry")))
+              (set! acc (inv/three f acc (col/nth entry 0 0) (col/nth entry 1 0)))
+              (when (= acc v/FAIL) (return-from :done v/FAIL))
+              (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
+              (set! s (col/next-of s)))) acc)))))
 (defn reduction :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) f (arg xs 0) init (arg xs 1) coll (arg xs 2)]
     (cond (= op "reduce")
           (cond (= n 2) (reduce-values f v/ABSENT init) (= n 3) (reduce-values f init coll) :else (v/arity! n op))
-          (= op "reduce-kv")
-          (block :done
-            (when (!= n 3) (return-from :done (v/arity! n op)))
-            (let [(mut acc) init kvs (if (col/dict? coll) (col/pairs coll) 0)]
-              (for [i (range 0 (col/count coll))]
-                (set! acc (if (= 0 kvs)
-                              (inv/three f acc (v/small i) (col/nth coll i 0))
-                              (inv/three f acc (v/at kvs (* i 2)) (v/at kvs (+ 1 (* i 2))))))
-                (when (= acc v/FAIL) (return-from :done v/FAIL))
-                (when (v/is? acc v/REDUCED) (return-from :done (v/a acc))))
-              acc))
+          (= op "reduce-kv") (if (= n 3) (reduce-kv f init coll) (v/arity! n op))
           :else (panic "unknown reduction {}" op))))
 (defn references :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)]

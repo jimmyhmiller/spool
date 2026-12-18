@@ -1,0 +1,26 @@
+(defrecord Point [x y])
+(defmulti project :axis)
+(defmethod project :x [p] (:x p))
+(def p (map->Point {:axis :x :x 42 :y 19}))
+(def x (project p))
+(defn check []
+  (assert (= 42 x))
+  (assert (= 42 (reduce + 0 (reify clojure.lang.IReduceInit
+                              (reduce [_ f init] (f (f init 35) 7))))))
+  (let [m (java.util.TreeMap. {3 6 1 2 4 8 2 4})
+        view (.subMap m 2 4)
+        backwards (.descendingMap view)
+        e (.firstEntry backwards)]
+    (.put m 3 9)
+    (assert (= 6 (val e)))
+    (assert (= [3 2] (vec (keys backwards))))
+    (.setValue (first view) 10)
+    (assert (= 19 (reduce-kv (fn [x _ v] (+ x v)) 0 view)))
+    (.clear view)
+    (assert (= {1 2 4 8} m)))
+  (let [xs (vec (range 2000)) s (subvec (subvec xs 700 750) 9 42)]
+    (assert (= (range 709 743) (conj s 742)))
+    (assert (= 711 (nth s 2)))
+    (assert (= 742 (nth xs 742))))
+  (println "Collections OK"))
+(check)

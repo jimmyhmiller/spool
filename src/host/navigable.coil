@@ -1,0 +1,139 @@
+;;; Navigation and range restriction over an AVL tree. A Java submap keeps
+;;; shared bounds in the owner's order. Reversal changes only traversal and
+;;; the meaning of the next request for a head, tail, or neighboring key.
+(module clj.navigable)
+(import "clj.tree" :as tree)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.vector" :as vec)
+(import "clj.numbers" :as nums)
+(import "clj.numeric" :as num)
+(import "clj.order" :as ord)
+(import "clj.objects" :as obj)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn natural [] (-> (ptr u64)) (p/alloc-static u64))
+(defn reverse [] (-> (ptr u64)) (p/alloc-static u64))
+(defn comparable! [(a u64)] (-> u64)
+  (let [t (v/tag a)]
+    (cond (= a 0) (v/error! "java.lang.NullPointerException" "")
+          (or (= t v/STR) (= t v/SYM) (= t v/KEY) (= t v/CHAR) (= t v/BOOL)
+              (= t v/ENUM) (= t v/UUID) (= t v/INSTANT) (= t v/URI) (= t v/FILE) (= t v/PATH)
+              (= t v/FILE-TIME) (= t v/CHARSET) (num/number? a) (vec/vector? a)
+              (!= 0 (ty/method a "compareTo"))) v/TRUE
+          :else (v/type-error! "Key does not implement Comparable"))))
+(defn natural-compare [(a u64) (b u64)] (-> u64)
+  (cond (and (v/small? a) (v/small? b)) (v/small (cond (< (v/number a) (v/number b)) -1 (> (v/number a) (v/number b)) 1 :else 0))
+        (or (= a 0) (= b 0)) (v/error! "java.lang.NullPointerException" "")
+        (and (num/number? a) (num/number? b) (!= (ty/of a) (ty/of b))) (v/type-error! "Incompatible Comparable types")
+        (= v/FAIL (comparable! a)) v/FAIL
+        :else (nums/compare a b)))
+(defn comparator-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) b (arg xs 2)]
+    (cond (= (opname self) "reversed")
+          (cond (= x (load (natural))) (load (reverse)) (= x (load (reverse))) (load (natural)) :else (v/d x))
+          (= x (load (natural))) (natural-compare a b)
+          (= x (load (reverse))) (natural-compare b a)
+          :else (ord/cmp (v/d x) b a))))
+(defn comparator [(name String) (f u64)] (-> u64)
+  (obj/parents! name "java.util.Comparator java.io.Serializable")
+  (obj/make name f "compare reversed" (bind/address (fnptr-of comparator-op))))
+(defn reversed [(f u64)] (-> u64)
+  (cond (or (= f 0) (= f (load (natural)))) (load (reverse))
+        (= f (load (reverse))) (load (natural))
+        (= (ty/cls-name (ty/of f)) "java.util.Collections$ReverseComparator2") (v/d f)
+        :else (comparator "java.util.Collections$ReverseComparator2" f)))
+(defn init! [] (-> void)
+  (gc/root! (natural)) (gc/root! (reverse))
+  (store! (natural) (comparator "java.util.Comparators$NaturalOrderComparator" 0))
+  (store! (reverse) (comparator "java.util.Collections$ReverseComparator" 0)))
+(defn static [(cl String) (member String) (xs (slice u64))] (-> u64)
+  (cond (and (= cl "Comparator") (= member "naturalOrder")) (load (natural))
+        (and (or (= cl "Comparator") (= cl "Collections")) (= member "reverseOrder")) (reversed (arg xs 0))
+        :else v/ABSENT))
+(defn ordering :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [f (v/c self) a (load argv) b (load (index argv 1))]
+    (if (= f 0) (natural-compare a b) (ord/cmp f a b))))
+(defn empty [(set bool) (f u64)] (-> u64)
+  (let [compare (bind/builtin (bind/address (fnptr-of ordering)) "compare" f)]
+    (v/make (if set v/SET v/MAP) 0 0 1 (v/two v/BOX compare f) 0)))
+(defn check! [(m u64) (key u64) (insert bool)] (-> u64)
+  (cond (= (v/b (v/c m)) 0) (comparable! key)
+        (and insert (= 0 (v/a m))) (tree/cmp (v/a (v/c m)) key key)
+        :else 0))
+(const INCLUDE-LOW 1)
+(const INCLUDE-HIGH 2)
+(const DESC 4)
+(defn direction [(win u64)] (-> bool) (or (= win 0) (= 0 (& DESC (v/length win)))))
+(defn low [(win u64)] (-> u64) (if (= win 0) v/ABSENT (v/a win)))
+(defn high [(win u64)] (-> u64) (if (= win 0) v/ABSENT (v/b win)))
+(defn inclusive? [(win u64) (left bool)] (-> bool)
+  (and (!= win 0) (!= 0 (& (if left INCLUDE-LOW INCLUDE-HIGH) (v/length win)))))
+(defn in-range [(m u64) (win u64) (key u64) (strict bool)] (-> u64)
+  (block :out
+    (for [left [true false]]
+      (let [edge (if left (low win) (high win))]
+        (unless (= edge v/ABSENT)
+          (let [c (tree/cmp (v/a (v/c m)) key edge)]
+            (when (= c v/FAIL) (return-from :out c))
+            (when (or (if left (< (v/number c) 0) (> (v/number c) 0))
+                      (and strict (= c (v/small 0)) (not (inclusive? win left)))) (return-from :out v/FALSE))))))
+    v/TRUE))
+(defn interval [(m u64) (win u64) (first u64) (include-first bool) (last u64) (include-last bool) (reverse bool)] (-> u64)
+  (block :out
+    (let [asc (direction win) a (if asc first last) b (if asc last first)
+          fl (if asc include-first include-last) fh (if asc include-last include-first)
+          l (if (= a v/ABSENT) (low win) a) h (if (= b v/ABSENT) (high win) b)
+          il (if (= a v/ABSENT) (inclusive? win true) fl) ih (if (= b v/ABSENT) (inclusive? win false) fh)
+          flags (+ (if (= asc reverse) DESC 0) (+ (if il INCLUDE-LOW 0) (if ih INCLUDE-HIGH 0)))]
+      (for [left [true false]]
+        (let [k (if left a b)]
+          (when (!= v/ABSENT k)
+            (when (= (check! m k false) v/FAIL) (return-from :out v/FAIL))
+            (let [ok (in-range m win k (if left fl fh))]
+              (when (= v/FAIL ok) (return-from :out v/FAIL))
+              (when (= v/FALSE ok) (return-from :out (v/illegal! "key out of range")))))))
+      (when (and (!= v/ABSENT l) (!= v/ABSENT h))
+        (let [r (tree/cmp (v/a (v/c m)) l h)]
+          (when (= v/FAIL r) (return-from :out r))
+          (when (> (v/number r) 0) (return-from :out (v/illegal! "fromKey > toKey")))))
+      (v/make v/BOX flags l h 0 0))))
+;;; Cutting at one boundary can leave subtrees differing by more than
+;;; two levels. Join at the matching height before rotating on the way up.
+(defn join [(kv u64) (l u64) (r u64)] (-> u64)
+  (let [d (- (tree/height l) (tree/height r))]
+    (cond (> d 1) (tree/balance (v/a l) (v/b l) (join kv (v/c l) r))
+          (< d -1) (tree/balance (v/a r) (join kv l (v/b r)) (v/c r))
+          :else (tree/node kv l r))))
+(defn restrict [(t u64) (compare u64) (bound u64) (include bool) (less bool)] (-> u64)
+  (if (or (= t 0) (= t v/FAIL) (= bound v/ABSENT)) t
+    (let [c (tree/cmp compare (tree/key t) bound) l (v/b t) r (v/c t)]
+      (cond (= c v/FAIL) c
+            (= c (v/small 0)) (cond (not include) (if less l r) less (join (v/a t) l 0) :else (join (v/a t) 0 r))
+            (not (= less (< (v/number c) 0))) (restrict (if less l r) compare bound include less)
+            :else (let [near (if less r l) a (restrict near compare bound include less)]
+                    (cond (= near a) t (= a v/FAIL) a
+                          less (join (v/a t) l a) :else (join (v/a t) a r)))))))
+(defn clip [(m u64) (win u64)] (-> u64)
+  (cond (= win 0) m (= (v/c win) m) (v/d win)
+        :else
+        (let [compare (v/a (v/c m))
+              a (restrict (v/a m) compare (low win) (inclusive? win true) false)
+              b (restrict a compare (high win) (inclusive? win false) true) view (tree/with-tree m b)]
+          (when (!= view v/FAIL) (v/put-c! win m) (v/put-d! win view)) view)))
+(defn edge [(m u64) (first bool)] (-> u64)
+  (let [(mut t) (v/a m)]
+    (while (and (!= t 0) (!= 0 (if first (v/b t) (v/c t)))) (set! t (if first (v/b t) (v/c t)))) t))
+(defn neighbor [(m u64) (k u64) (higher bool) (include bool)] (-> u64)
+  (block :out
+    (let [(mut t) (v/a m) (mut found) (: 0 u64)]
+      (while (!= t 0)
+        (let [c (tree/cmp (v/a (v/c m)) k (tree/key t))]
+          (when (= c v/FAIL) (return-from :out v/FAIL))
+          (when (and include (= c (v/small 0))) (return-from :out t))
+          (if (if higher (< (v/number c) 0) (> (v/number c) 0))
+            (do (set! found t) (set! t (if higher (v/b t) (v/c t))))
+            (set! t (if higher (v/c t) (v/b t)))))) found)))
