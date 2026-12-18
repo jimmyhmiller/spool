@@ -1,0 +1,161 @@
+(module clj.characters)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.heap" :as gc)
+(import "clj.input" :as input)
+(import "clj.arrays" :as ar)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.print" :as pr)
+(import "clj.unicode" :as uc)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+(defn index-in [(name String) (options String)] (-> i64)
+  (block :done
+    (let [(mut i) 0]
+      (for [s (split options " ")]
+        (when (= name s) (return-from :done i))
+        (set! i (+ i 1))) -1)))
+(defn constant [(name String)] (-> u64)
+  (cond
+    (= name "TYPE")  v/ABSENT
+    (= name "MIN_CODE_POINT") (v/small 0)
+    (= name "MAX_CODE_POINT") (v/small 1114111)
+    (= name "MIN_SUPPLEMENTARY_CODE_POINT") (v/small 65536)
+    (= name "MIN_RADIX") (v/small 2) (= name "MAX_RADIX") (v/small 36)
+    (= name "SIZE") (v/small 16) (= name "BYTES") (v/small 2)
+    (= name "MIN_VALUE") (v/character 0) (= name "MAX_VALUE") (v/character 65535)
+    (or (= name "MIN_SURROGATE") (= name "MIN_HIGH_SURROGATE")) (v/character 55296)
+    (= name "MAX_HIGH_SURROGATE") (v/character 56319)
+    (= name "MIN_LOW_SURROGATE") (v/character 56320)
+    (or (= name "MAX_SURROGATE") (= name "MAX_LOW_SURROGATE")) (v/character 57343)
+    (utf/starts? name "DIRECTIONALITY_")
+    (let [k (index-in (sub name 15 (len name)) "UNDEFINED LEFT_TO_RIGHT RIGHT_TO_LEFT RIGHT_TO_LEFT_ARABIC EUROPEAN_NUMBER EUROPEAN_NUMBER_SEPARATOR EUROPEAN_NUMBER_TERMINATOR ARABIC_NUMBER COMMON_NUMBER_SEPARATOR NONSPACING_MARK BOUNDARY_NEUTRAL PARAGRAPH_SEPARATOR SEGMENT_SEPARATOR WHITESPACE OTHER_NEUTRALS LEFT_TO_RIGHT_EMBEDDING LEFT_TO_RIGHT_OVERRIDE RIGHT_TO_LEFT_EMBEDDING RIGHT_TO_LEFT_OVERRIDE POP_DIRECTIONAL_FORMAT LEFT_TO_RIGHT_ISOLATE RIGHT_TO_LEFT_ISOLATE FIRST_STRONG_ISOLATE POP_DIRECTIONAL_ISOLATE")]
+      (if (< k 0) v/ABSENT (v/small (- k 1))))
+    :else
+    (let [k (index-in name "UNASSIGNED UPPERCASE_LETTER LOWERCASE_LETTER TITLECASE_LETTER MODIFIER_LETTER OTHER_LETTER NON_SPACING_MARK ENCLOSING_MARK COMBINING_SPACING_MARK DECIMAL_DIGIT_NUMBER LETTER_NUMBER OTHER_NUMBER SPACE_SEPARATOR LINE_SEPARATOR PARAGRAPH_SEPARATOR CONTROL FORMAT - PRIVATE_USE SURROGATE DASH_PUNCTUATION START_PUNCTUATION END_PUNCTUATION CONNECTOR_PUNCTUATION OTHER_PUNCTUATION MATH_SYMBOL CURRENCY_SYMBOL MODIFIER_SYMBOL OTHER_SYMBOL INITIAL_QUOTE_PUNCTUATION FINAL_QUOTE_PUNCTUATION")]
+      (if (< k 0) v/ABSENT (v/small k)))))
+(defn bounds! [(i i64) (n i64) (string bool)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (format! (mut out) "Index {} out of bounds for length {}" i n)
+    (v/error! (if string "java.lang.StringIndexOutOfBoundsException" "java.lang.IndexOutOfBoundsException")
+              (v/string (v/finish! (mut out))))))
+(defn unit [(chars (ptr u16)) (i i64)] (-> i64) (p/cast i64 (load (index chars i))))
+(defn at [(chars (ptr u16)) (i i64) (end i64)] (-> i64)
+  (let [a (unit chars i)]
+    (if (and (uc/high? a) (< (+ i 1) end) (uc/low? (unit chars (+ i 1))))
+      (uc/pair a (unit chars (+ i 1))) a)))
+(defn before [(chars (ptr u16)) (i i64) (begin i64)] (-> i64)
+  (let [b (unit chars (- i 1))]
+    (if (and (uc/low? b) (> (- i 1) begin) (uc/high? (unit chars (- i 2))))
+      (uc/pair (unit chars (- i 2)) b) b)))
+(defn width [(cp i64)] (-> i64) (if (>= cp 65536) 2 1))
+(defn integer [(arg u64)] (-> i64) (if (v/is? arg v/LONG) (p/cast i64 (p/cast i32 (v/number arg))) 0))
+(defn array-chars [(arr u64)] (-> (ptr u16))
+  (let [n (v/length arr) p (p/cast (ptr u16) (gc/bytes! (* 2 (+ 1 n))))]
+    (for [i (range 0 n)] (store! (index p i) (p/cast u16 (v/code (v/item arr i))))) p))
+(defn walk [(nm String) (source u64) (args (slice u64)) (member bool)] (-> u64)
+  (block :done
+    (when (= source 0) (return-from :done (ub/npe! "Cannot read a null character sequence")))
+    (for [x args]
+      (unless (v/is? x v/LONG) (return-from :done (ub/no-match! nm (+ 1 (len args))))))
+    (let [array (input/is-chars? source)
+          text (if array 0 (pr/string source))
+          n (if array (v/length source) (utf/units (v/string text)))
+          chars (if array (array-chars source) (utf/encode (v/string text)))
+          i (integer (arg args 0)) j (integer (arg args 1)) end (+ j (if array i 0))]
+      (when (= text v/FAIL) (return-from :done text))
+      (cond
+        (= nm "codePointAt")
+        (let [limit (if (= (len args) 2) j n)]
+          (if (or (< i 0) (>= i limit) (> limit n)) (bounds! i n (not array)) (v/small (at chars i limit))))
+        (= nm "codePointBefore")
+        (let [begin (if (= (len args) 2) j 0)]
+          (if (or (< begin 0) (<= i begin) (> i n)) (bounds! (- i 1) n (and member (not array))) (v/small (before chars i begin))))
+        (= nm "codePointCount")
+        (let [(mut k) i (mut count) 0]
+          (when (or (< i 0) (< end i) (> end n)) (return-from :done (bounds! i n false)))
+          (while (< k end) (set! k (+ k (width (at chars k end)))) (set! count (+ count 1)))
+          (v/small count))
+        :else
+        (let [start (if array i 0) last (if array end n) (mut pos) (if array (integer (arg args 2)) i)
+              (mut steps) (if array (integer (arg args 3)) j)]
+          (when (or (< start 0) (< pos start) (> pos last) (> last n)) (return-from :done (bounds! pos n false)))
+          (while (and (> steps 0) (< pos last)) (set! pos (+ pos (width (at chars pos last)))) (set! steps (- steps 1)))
+          (while (and (< steps 0) (> pos start)) (set! pos (- pos (width (before chars pos start)))) (set! steps (+ steps 1)))
+          (if (= steps 0) (v/small pos) (bounds! pos n false)))))))
+(defn walk? [(name String)] (-> bool)
+  (or (= name "codePointAt") (= name "codePointBefore") (= name "codePointCount") (= name "offsetByCodePoints")))
+(defn to-chars [(cp i64) (dest u64) (idx i64) (create bool)] (-> u64)
+  (let [n (width cp) a (if create (ar/allocate (v/intern "[C") n 0) dest)]
+    (cond (not (uc/valid? cp)) (uc/invalid! cp)
+          (= a 0) (ub/npe! "Cannot store to a null array")
+          (not (input/is-chars? a)) (v/type-error! "Expected char[]")
+          (or (< idx 0) (> (+ idx n) (v/length a))) (bounds! idx (v/length a) false)
+          :else (do (v/put! (v/a a) idx (v/character (if (= 1 n) cp (uc/high cp))))
+                    (when (= 2 n) (v/put! (v/a a) (+ idx 1) (v/character (uc/low cp))))
+                    (if create a (v/small n))))))
+(defn predicate [(name String)] (-> i64)
+  (index-in name "isDefined isLetter isDigit isLetterOrDigit isLowerCase isUpperCase isTitleCase isWhitespace isSpaceChar isISOControl isAlphabetic isIdeographic isIdentifierIgnorable isJavaIdentifierStart isJavaIdentifierPart isUnicodeIdentifierStart isUnicodeIdentifierPart isMirrored isEmoji isEmojiPresentation isEmojiModifier isEmojiModifierBase isEmojiComponent isExtendedPictographic"))
+(defn char-only? [(name String)] (-> bool)
+  (or (= name "isHighSurrogate") (= name "isLowSurrogate") (= name "isSurrogate") (= name "isSurrogatePair")
+      (= name "toCodePoint") (= name "isSpace") (= name "valueOf") (= name "reverseBytes") (= name "compare")
+      (= name "hashCode") (= name "isJavaLetter") (= name "isJavaLetterOrDigit")))
+(defn static [(name String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [n (len xs) x (arg xs 0) y (arg xs 1) z (arg xs 2)
+          character (v/is? x v/CHAR) bit (predicate name) char-only (char-only? name)
+          int-only (or (= bit 10) (= bit 11) (>= bit 18) (= name "getName") (= name "toChars")
+                       (= name "forDigit") (= name "highSurrogate") (= name "lowSurrogate")
+                       (= name "isValidCodePoint") (= name "isBmpCodePoint") (= name "isSupplementaryCodePoint") (= name "charCount"))
+          cp (if character (v/code x) (integer x))]
+      (when (= n 0) (return-from :done (constant name)))
+      (when (walk? name) (return-from :done (walk name x (subslice xs 1 n) false)))
+      (when (= name "codePointOf")
+        (return-from :done (cond (= x 0) (ub/npe! "name") (not (v/is? x v/STR)) (err/cast-error! x "java.lang.String")
+                                 :else (uc/code-of (v/string x)))))
+      (cond
+        char-only (for [a xs] (when (= v/FAIL (ub/char a)) (return-from :done v/FAIL)))
+        int-only (cond (= 0 x) (return-from :done (ub/npe! "code point"))
+                       (not (v/is? x v/LONG)) (return-from :done (err/cast-error! x "java.lang.Number"))
+                       :else (do))
+        (or (not (or character (v/is? x v/LONG))) (and (= name "digit") (not (v/is? y v/LONG))))
+        (return-from :done (ub/no-match! name n))
+        :else (do))
+      (cond
+        (>= bit 0) (v/boolean (!= 0 (& (uc/property cp 1) (<< 1 bit))))
+        (= name "getType") (v/small (uc/property cp 2))
+        (= name "getDirectionality") (v/small (uc/property cp 3))
+        (= name "getNumericValue") (v/small (uc/property cp 7))
+        (= name "getName") (uc/name cp)
+        (= name "digit") (let [d (uc/property cp 8) radix (integer y)]
+                            (v/small (if (or (< radix 2) (> radix 36) (>= d radix)) -1 d)))
+        (= name "forDigit") (let [r (integer y)]
+                              (v/character (cond (or (< cp 0) (>= cp r) (< r 2) (> r 36)) 0
+                                                 (< cp 10) (+ 48 cp) :else (+ 87 cp))))
+        (or (= name "toLowerCase") (= name "toUpperCase") (= name "toTitleCase"))
+        (let [c (uc/case-of cp (cond (= name "toLowerCase") 4 (= name "toUpperCase") 5 :else 6))]
+          (if character (v/character (& c 65535)) (v/small c)))
+        (= name "toString") (if (uc/valid? cp) (utf/single cp) (uc/invalid! cp))
+        (= name "valueOf") x
+        (= name "hashCode") (v/small cp)
+        (= name "compare") (v/small (- cp (v/code y)))
+        (= name "isValidCodePoint") (v/boolean (uc/valid? cp))
+        (= name "isBmpCodePoint") (v/boolean (and (>= cp 0) (< cp 65536)))
+        (= name "isSupplementaryCodePoint") (v/boolean (and (>= cp 65536) (<= cp 1114111)))
+        (= name "charCount") (v/small (width cp))
+        (= name "isHighSurrogate") (v/boolean (uc/high? cp))
+        (= name "isLowSurrogate") (v/boolean (uc/low? cp))
+        (= name "isSurrogate") (v/boolean (or (uc/high? cp) (uc/low? cp)))
+        (= name "isSurrogatePair") (v/boolean (and (uc/high? cp) (uc/low? (v/code y))))
+        (= name "isSpace") (v/boolean (or (= cp 9) (= cp 10) (= cp 12) (= cp 13) (= cp 32)))
+        (or (= name "isJavaLetter") (= name "isJavaLetterOrDigit"))
+        (v/boolean (!= 0 (& (uc/property cp 1) (if (= name "isJavaLetter") 8192 16384))))
+        (= name "highSurrogate") (v/character (uc/high cp))
+        (= name "lowSurrogate") (v/character (uc/low cp))
+        (= name "reverseBytes") (v/character (| (>> cp 8) (<< (& cp 255) 8)))
+        (= name "toCodePoint") (v/small (uc/pair cp (v/code y)))
+        (= name "toChars") (to-chars cp y (integer z) (= n 1))
+        :else v/ABSENT))))

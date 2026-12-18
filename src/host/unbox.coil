@@ -1,0 +1,49 @@
+;;; Parameter conversions on statically resolved host calls.
+(module clj.unbox)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.throwable" :as err)
+(import "clj.numeric" :as num)
+(import "clj.numbers" :as nums)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(defn npe! [(msg String)] (-> u64) (v/error! "java.lang.NullPointerException" msg))
+(defn no-match! [(name String) (arity i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "No matching method {} found taking {} args" name arity)
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn char [(x u64)] (-> u64)
+  (cond (v/is? x v/CHAR) x
+        (= x 0) (npe! "Cannot invoke \"java.lang.Character.charValue()\" because \"null\" is null")
+        :else (err/cast-error! x "java.lang.Character")))
+(defn integer [(x u64) (narrow bool)] (-> u64)
+  (block :done
+    (when (= 0 x) (return-from :done (npe! (if narrow "Cannot invoke \"java.lang.Character.charValue()\" because \"x\" is null"
+            "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))))
+    (unless (num/number? x) (return-from :done (err/cast-error! x "java.lang.Number")))
+    (when (num/float? x)
+      (let [f (v/as-float x)]
+        (when (or (>= f 9223372036854775808.0) (< f -9223372036854775808.0))
+          (let [msg (if (= (* f 0.5) f) (if (> f 0.0) "Infinity" "-Infinity") (v/string (pr/string x)))]
+            (return-from :done (v/illegal! (v/string (v/join "Value out of range for long: " msg))))))))
+    (let [k (if (v/is? x v/LONG) x (nums/casts "long" x))]
+      (cond (= k v/FAIL) k
+            (and narrow (or (> (v/number k) 2147483647) (< (v/number k) -2147483648)))
+            (v/error! "java.lang.ArithmeticException" "integer overflow")
+            :else k))))
+(defn param [(target String) (x u64)] (-> u64)
+  (cond (= target "char") (char x)
+        (or (= target "int") (= target "long")) (integer x (= target "int"))
+        (= target "double")
+        (cond (= x 0) (npe! "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null")
+              (num/number? x) (nums/casts "double" x)
+              :else (err/cast-error! x "java.lang.Number"))
+        (or (= 0 x) (= target "java.lang.Object") (ty/primitive? target)) x
+        (utf/starts? target "[") (ar/check target x)
+        (ty/isa? (ty/of x) target) x
+        (and (ty/isa? (ty/of x) "clojure.lang.IFn") (or (utf/starts? target "java.util.function.")
+             (= target "java.util.Comparator") (= target "java.lang.Runnable") (= target "java.util.concurrent.Callable"))) x
+        :else (err/cast-error! x target)))

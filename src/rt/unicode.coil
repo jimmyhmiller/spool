@@ -1,0 +1,121 @@
+;;; Immutable JDK 21 properties are run encoded. Character names are
+;;; compressed independently and indexed only when a name is requested.
+(module clj.unicode)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
+(extern uncompress :cc (cc/NativeCc::C) [(ptr u8) (ptr u64) (ptr u8) u64] (-> i32))
+(defn data-ptr [] (-> (ptr u64)) (p/alloc-static u64))
+(defn size [] (-> (ptr i64)) (p/alloc-static i64))
+(defn rows [] (-> (ptr u64)) (p/alloc-static u64))
+(defn reverse-index [] (-> (ptr u64)) (p/alloc-static u64))
+(defn word [(ptr u64) (i i64)] (-> i64)
+  (p/cast i64 (load (index (p/cast (ptr i32) ptr) i))))
+(defn init! [(bytes (slice u8))] (-> void)
+  (let [ptr (p/cast u64 (data bytes))]
+    (when (or (< (len bytes) 12) (!= 0x31484343 (word ptr 0)) (<= (word ptr 1) 0)
+              (>= (+ 12 (* 36 (word ptr 1))) (len bytes))) (panic "Invalid character table"))
+    (store! (data-ptr) ptr) (store! (size) (len bytes))
+    (gc/root! (categories)) (store! (categories) (v/table))
+    (gc/root! (rows)) (gc/root! (reverse-index))))
+(defn find-run [(code i64)] (-> u64)
+  (if (or (< code 0) (> code 1114111)) 0
+      (let [ptr (load (data-ptr)) (mut lo) 0 (mut hi) (word ptr 1)]
+        (while (> (- hi lo) 1)
+          (let [mid (/ (+ lo hi) 2)]
+            (if (> (word ptr (+ 3 (* mid 9))) code) (set! hi mid) (set! lo mid))))
+        (+ ptr (p/cast u64 (+ 12 (* 36 lo)))))))
+(defn property [(cp i64) (i i64)] (-> i64)
+  (let [row (find-run cp)]
+    (if (= 0 row) (if (or (= i 3) (> i 6)) -1 0) (word row i))))
+(defn case-of [(cp i64) (column i64)] (-> i64) (+ cp (property cp column)))
+(defn fold [(cp i64)] (-> i64)
+  (if (< cp 128) (if (and (>= cp 65) (<= cp 90)) (+ cp 32) cp) (case-of (case-of cp 5) 4)))
+(defn high? [(cp i64)] (-> bool) (and (>= cp 55296) (<= cp 56319)))
+(defn low? [(cp i64)] (-> bool) (and (>= cp 56320) (<= cp 57343)))
+(defn high [(cp i64)] (-> i64) (& 65535 (+ 55232 (>> cp 10))))
+(defn low [(cp i64)] (-> i64) (+ 56320 (& cp 1023)))
+(defn pair [(a i64) (b i64)] (-> i64) (+ 65536 (+ (<< (- a 55296) 10) (- b 56320))))
+(defn valid? [(cp i64)] (-> bool) (and (>= cp 0) (<= cp 1114111)))
+(defn hexadecimal [(n i64)] (-> u64)
+  (let [(mut s) (utf/builder)] (format! (mut s) "{:x}" (p/cast u32 n)) (utf/change-case (as-str s) true)))
+(defn invalid! [(cp i64)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (format! (mut out) "Not a valid Unicode code point: 0x{}" (v/string (hexadecimal cp)))
+    (v/illegal! (v/string (v/finish! (mut out))))))
+(defn names [] (-> u64)
+  (when (= 0 (load (rows)))
+    (let [ptr (load (data-ptr)) off (+ 12 (* 36 (word ptr 1))) n (word ptr 2)
+          raw (p/cast u64 (gc/bytes! n)) (mut length) (p/cast u64 n)
+          code (uncompress (p/cast (ptr u8) raw) (mut length) (index (p/cast (ptr u8) ptr) off)
+                           (p/cast u64 (- (load (size)) off))) buf (v/buffer 36000) (mut i) 0]
+      (unless (and (= code 0) (= length (p/cast u64 n))) (panic "Corrupt Unicode name table"))
+      (while (< i n)
+        (let [row (+ raw (p/cast u64 i)) len (word row 1)]
+          (v/append! buf row)
+          (set! i (+ i (+ 8 (if (< len 0) (- 0 len) len))))))
+      (v/put-d! buf raw)
+      (store! (rows) buf)))
+  (load (rows)))
+(defn text [(row u64)] (-> String)
+  (let [n (word row 1)] (cast String (slice::new (p/cast (ptr u8) (+ row 8)) (if (< n 0) (- 0 n) n)))))
+(defn name [(cp i64)] (-> u64)
+  (if (not (valid? cp)) (invalid! cp)
+    (let [buf (names) (mut lo) 0 (mut hi) (v/length buf)]
+      (while (> (- hi lo) 1)
+        (let [mid (/ (+ lo hi) 2)]
+          (if (> (word (v/item buf mid) 0) cp) (set! hi mid) (set! lo mid))))
+      (let [row (v/item buf lo) len (word row 1)]
+        (cond (= len 0) 0 (> len 0) (v/text (text row))
+              :else (let [(mut out) (utf/builder)]
+                      (format! (mut out) "{} {}" (text row) (v/string (hexadecimal cp)))
+                      (v/finish! (mut out))))))))
+(defn code-of [(s String)] (-> u64)
+  (block :done
+    (let [(mut a) 0 (mut b) (len s)]
+      (while (and (< a b) (<= (get s a) 32)) (set! a (+ a 1)))
+      (while (and (> b a) (<= (get s (- b 1)) 32)) (set! b (- b 1)))
+      (let [key (v/string (utf/change-case (sub s a b) true)) (mut i) (len key)]
+        (while (and (> i 0) (!= 32 (get key (- i 1)))) (set! i (- i 1)))
+        (when (and (> i 0) (> (len key) i) (<= (- (len key) i) 6))
+          (let [(mut cp) 0]
+            (for [j (range i (len key))]
+              (let [ch (p/cast i64 (get key j))]
+                (cond (and (>= ch 48) (<= ch 57)) (set! cp (+ (* cp 16) (- ch 48)))
+                      (and (>= ch 65) (<= ch 70)) (set! cp (+ (* cp 16) (- ch 55)))
+                      :else (do (set! cp -1) (break)))))
+            (when (and (valid? cp) (= key (v/string (name cp)))) (return-from :done (v/small cp)))))
+        (when (= 0 (load (reverse-index)))
+          (let [t (v/table)]
+            (for [row (v/view (names))]
+              (when (> (word row 1) 0) (v/add! t (v/text (text row)) (v/small (word row 0)))))
+            (store! (reverse-index) t)))
+        (let [result (v/lookup (load (reverse-index)) key)]
+          (if (= 0 result) (v/illegal! (v/string (v/join "Unrecognized character name :" key))) result))))))
+;;; Regex general categories have to follow the same Unicode revision
+;;; as Character.getType, even when the machine's ICU is newer.
+(defn categories [] (-> (ptr u64)) (p/alloc-static u64))
+(defn category [(key String)] (-> i64)
+  (block :done
+    (let [(mut i) 0 (mut bits) 0]
+      (when (or (< (len key) 1) (> (len key) 2)) (return-from :done 0))
+      (for [s (split "Cn Lu Ll Lt Lm Lo Mn Me Mc Nd Nl No Zs Zl Zp Cc Cf -- Co Cs Pd Ps Pe Pc Po Sm Sc Sk So Pi Pf" " ")]
+        (when (and (!= i 17) (or (= key s) (and (= 1 (len key)) (= (get key 0) (get s 0)))))
+          (set! bits (| bits (<< 1 i))))
+        (set! i (+ 1 i))) bits)))
+(defn category-class [(key String) (bits i64)] (-> u64)
+  (let [table (load (categories)) old (v/lookup table key)]
+    (if (!= old 0) old
+      (let [(mut out) (utf/builder) ptr (load (data-ptr)) n (word ptr 1) (mut start) -1]
+        (for [i (range 0 (+ 1 n))]
+          (let [row (+ ptr (p/cast u64 (+ 12 (* i 36)))) cp (if (= n i) 1114112 (word row 0))
+                in (and (< i n) (!= 0 (& bits (<< 1 (word row 2)))))]
+            (when (and in (< start 0)) (set! start cp))
+            (when (and (not in) (>= start 0))
+              (format! (mut out) "\\x{{{:x}}}" start)
+              (when (> (- cp start) 1) (format! (mut out) "-\\x{{{:x}}}" (- cp 1)))
+              (set! start -1))))
+        (v/add! table (v/intern key) (v/finish! (mut out)))))))

@@ -5,7 +5,7 @@ sources := $(shell find src -name '*.coil') Coil.toml
 build/libclj.a: $(sources)
 	@mkdir -p build
 	coil build src/launcher.coil --release --lib $(OPT) -o $@
-build/stage0: build/libclj.a bootstrap/host.ir tools/link-image
+build/stage0: build/libclj.a bootstrap/host.ir bootstrap/character.bin tools/link-image
 	tools/link-image $@ stage0
 build/kernel.data: build/stage0 bootstrap/jolt.ir
 	./build/stage0 --emit-kernel build/kernel
@@ -21,7 +21,7 @@ clean:
 
 build/corpus: $(sources) tests/corpus.coil
 	@mkdir -p build
-	coil build tests/corpus.coil --release $(OPT) -licucore -o $@
+	coil build tests/corpus.coil --release $(OPT) -licucore -lz -o $@
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
 corpus: build/corpus
