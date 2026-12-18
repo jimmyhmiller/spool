@@ -91,3 +91,17 @@
     (assert (= :changed
                (try (.tryAdvance tail (reify java.util.function.Consumer (accept [_ x])))
                     (catch java.util.ConcurrentModificationException _ :changed))))))
+(let [v (String. "value") a (String. "key") b (String. "key")
+      id (doto (java.util.IdentityHashMap.) (.put a v) (.put b 5))]
+  (assert (= 2 (.size id)))
+  (assert (false? (.remove id a (String. "value"))))
+  (assert (.remove id a v))
+  (assert (= 5 (.get id b))))
+(defn populate! [m keep]
+  (.put m keep 100)
+  (dotimes [i 200] (.put m (Object.) i)))
+(let [m (java.util.WeakHashMap.) key (Object.)]
+  (populate! m key)
+  (System/gc)
+  (assert (= 100 (.get m key)))
+  (assert (< (.size m) 200)))

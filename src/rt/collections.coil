@@ -3,6 +3,7 @@
 ;;; branch is either [key value] or [ABSENT child]. A collision node contains
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
+(import "clj.heap" :as gc)
 (import "clj.scheduler" :as sched)
 (import "coil.libc" :as c)
 (import "coil.cc" :as cc)
@@ -588,12 +589,18 @@
         (for [i (range 0 (v/length ext))]
           (set! sum (p/iadd sum (h/entry (hasheq (v/at ps (* i 2))) (hasheq (v/at ps (+ 1 (* 2 i))))))))))
     (^ (h/named (v/c (v/meta ks))) (h/coll sum (count x)))))
+(defn key-object [(x u64)] (-> u64)
+  (cond (v/is? x v/IDENTITY-KEY) (v/a x)
+        (v/is? x v/WEAK-KEY) (if (= 0 (v/a x)) (v/c x) (gc/weak-value (v/a x)))
+        :else x))
 (defn hasheq [(x u64)] (-> u32)
   (cond (or (dict? x) (vec/vector? x))
         (if (!= 0 (v/d x)) (p/cast u32 (v/d x))
             (let [h (if (dict? x) (dict-hash x) (ordered-hash x))]
               (v/put-d! x (p/cast u64 h)) h))
         (or (v/is? x v/TAGGED) (v/is? x v/CONDITIONAL)) (h/step (hasheq (v/a x)) (hasheq (v/b x)))
+        (v/is? x v/IDENTITY-KEY) (h/identity (v/a x))
+        (v/is? x v/WEAK-KEY) (p/cast u32 (v/b x))
         (v/is? x v/RECORD) (record-hash x)
         (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "hashCode")))
         (let [r (inv/one (v/object-method x "hashCode") x)] (if (v/is? r v/LONG) (p/cast u32 (v/number r)) 0))
@@ -635,7 +642,11 @@
 (defn equal? [(x u64) (y u64)] (-> bool)
   (if (= x y) true
       (let [tx (v/tag x) ty (v/tag y)]
-        (cond (or (java-dict? x) (java-dict? y)) (equal? (snapshot x) (snapshot y))
+        (cond (and (= tx v/IDENTITY-KEY) (= ty v/IDENTITY-KEY)) (= (v/a x) (v/a y))
+              (and (= tx v/WEAK-KEY) (= ty v/WEAK-KEY)) (and (!= 0 (key-object x)) (equal? (key-object x) (key-object y)))
+              (and (v/flavor? x v/JMAP) (!= 0 (v/object-method x "equiv"))) (= v/TRUE (inv/two (v/object-method x "equiv") x y))
+              (and (v/flavor? y v/JMAP) (!= 0 (v/object-method y "equiv"))) (= v/TRUE (inv/two (v/object-method y "equiv") y x))
+              (or (java-dict? x) (java-dict? y)) (equal? (snapshot x) (snapshot y))
               (and (or (sequential? x) (v/flavor? x v/JLIST)) (or (sequential? y) (v/flavor? y v/JLIST))) (seq-equal? x y)
               (and (= tx v/OBJECT) (!= 0 (v/object-method x "equiv")))
               (= v/TRUE (inv/two (v/object-method x "equiv") x y))

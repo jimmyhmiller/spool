@@ -41,7 +41,7 @@
   [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (bins (ptr u64)) (fresh (ptr u64))
    (image-pages i64) (image-bytes i64) (remembered (ArrayList u64))
    (limit i64) (bytes i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
-   (guards (ArrayList u64)) (reclaimed (ArrayList u64))
+   (weak (ArrayList u64)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
 (defn boundary [] (-> (ptr u64)) (p/alloc-static u64))
@@ -59,6 +59,7 @@
     (set! (.fresh s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.remembered s) (ArrayList::new [u64] (malloc-allocator)))
+    (set! (.weak s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.guards s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.reclaimed s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
@@ -203,6 +204,28 @@
     (while (> (len (.guards s)) kept) (pop! (mut (.guards s))))
     (for [x (.reclaimed s)] (mark! s x))
     (trace! s)))
+; A weak reference is an atomic (untraced) word. The weak list itself
+; lives outside the managed heap. After finalization roots are traced
+; and before sweeping, discard dead slots and clear unmarked targets.
+(defn weak! [(key u64)] (-> u64)
+  (let [ref (allocate 8 true)]
+    (store! (p/cast (ptr u64) ref) key)
+    (push! (mut (.weak (state))) ref) ref))
+(defn weak-value [(slot u64)] (-> u64) (load (p/cast (ptr u64) slot)))
+(defn recorded? [(addr u64)] (-> bool)
+  (!= 0 (& MARK (load (p/cast (ptr u64) (- addr 8))))))
+(defn clear-weak! [(s (ptr Heap))] (-> void)
+  (let [(mut kept) 0]
+    (for [i (range 0 (len (.weak s)))]
+      (let [slot (get (.weak s) i)]
+        (when (recorded? slot)
+          (let [key (weak-value slot)]
+            (when (!= key 0)
+              (if (and (= 0 (& key 7)) (>= key (.base s)) (< key (base s (.pages s))) (not (recorded? key)))
+                (store! (p/cast (ptr u64) slot) 0)
+                (do (set! (mut (.weak s)) kept slot) (set! kept (+ 1 kept)))))))))
+    (while (> (len (.weak s)) kept) (pop! (mut (.weak s))))))
+(defn cycles [] (-> i64) (.cycles (state)))
 (defn collect! [] (-> void)
   (let [s (state)]
     (when (and (> (.foreign s) 0) (= 0 (.delayed s))) (set! (.delayed s) (sched/now)))
@@ -213,6 +236,7 @@
       (shade-roots! s)
       (trace! s)
       (rescue! s)
+      (clear-weak! s)
       (release-unmarked! s)
       (sweep! s))))
 ; Seal the installed standard library once, before any application code

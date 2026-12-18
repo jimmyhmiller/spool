@@ -4,6 +4,8 @@
 (module clj.maps)
 (import "clj.monitors" :as mon)
 (import "clj.bridge" :as bridge)
+(import "clj.heap" :as gc)
+(import "clj.hash" :as h)
 (import "clj.scheduler" :as sched)
 (import "clj.numeric" :as num)
 (import "clj.tree" :as tree)
@@ -40,19 +42,38 @@
 (const WRAPPED 4096)
 (const REVERSED 8192)
 (const ORDERED 16384)
+(const WEAK 32768)
 (defn flags [(x u64)] (-> i64) (v/length (v/d x)))
 (defn has? [(x u64) (flag i64)] (-> bool) (!= 0 (& flag (flags x))))
 (defn root [(x u64)] (-> u64) (v/a (v/d x)))
 (defn window [(x u64)] (-> u64) (if (has? x SORTED) (v/b (v/d x)) 0))
 (defn ascending? [(x u64)] (-> bool) (nav/direction (window x)))
+(defn stored-key [(x u64) (key u64) (insert bool)] (-> u64)
+  (cond (has? x IDENTITY) (v/one v/IDENTITY-KEY key)
+        (and (has? x WEAK) (!= key 0))
+        (let [hash (p/cast u64 (col/hasheq key))]
+          (if insert (v/two v/WEAK-KEY (gc/weak! key) hash)
+                     (v/make v/WEAK-KEY 0 0 hash key 0)))
+        :else key))
+(defn expire! [(cell u64)] (-> void)
+  ; Remove cleared keys on the first access after a collection. They
+  ; are unlinked using the saved hash, without rehashing a dead object.
+  (when (!= (v/d cell) (v/small (gc/cycles)))
+    (let [m (v/a cell) ps (col/pairs m)]
+      (v/put-d! cell (v/small (gc/cycles)))
+      (for [i (range 0 (v/length m))]
+        (let [holder (v/at ps (* 2 i))]
+          (when (and (!= holder 0) (= 0 (col/key-object holder)))
+            (v/put-a! cell (col/dissoc (v/a cell) holder))))))))
 (defn backing [(x u64)] (-> u64)
+  (when (has? x WEAK) (expire! (root x)))
   (let [full (v/a (root x)) win (window x)] (if (= win 0) full (nav/clip full win))))
 (defn lookup [(x u64) (key u64) (default u64)] (-> u64)
   (let [m (backing x)]
     (cond (= v/FAIL m) v/FAIL
           (and (= key 0) (has? x NONNULL)) (jl/npe!)
           (and (has? x SORTED) (= v/FAIL (nav/check! m key false))) v/FAIL
-          :else (col/lookup m key default))))
+          :else (col/lookup m (stored-key x key false) default))))
 (defn contains-key [(x u64) (k u64)] (-> u64)
   (let [r (lookup x k v/ABSENT)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT)))))
 (defn bump! [(cell u64)] (-> void) (v/set-length! cell (+ 1 (v/length cell))))
@@ -113,10 +134,12 @@
           (let [ok (nav/in-range m win key true)]
             (when (= ok v/FAIL) (return-from :done v/FAIL))
             (when (= ok v/FALSE) (return-from :done (if (= val v/ABSENT) v/ABSENT (v/illegal! "key out of range"))))))))
-    (let [cell (root x) b (v/a cell) prev (col/lookup b key v/ABSENT) remove (= val v/ABSENT)]
+    (when (has? x WEAK) (expire! (root x)))
+    (let [cell (root x) b (v/a cell) remove (= val v/ABSENT)
+          id (stored-key x key (not remove)) prev (col/lookup b id v/ABSENT)]
       (when (= prev v/FAIL) (return-from :done v/FAIL))
       (when (and remove (= prev v/ABSENT)) (return-from :done v/ABSENT))
-      (let [m (if remove (col/dissoc b key) (col/assoc b key val))]
+      (let [m (if remove (col/dissoc b id) (col/assoc b id val))]
         (when (= v/FAIL m) (return-from :done v/FAIL))
         (v/put-a! cell m) (notify-entry! cell key val)
         (when (or remove (= prev v/ABSENT))
@@ -141,6 +164,13 @@
   (let [b (backing x)]
     (cond (= b v/FAIL) v/FAIL
           (has? x SORTED) (tree/walk (v/a b) mode (ascending? x))
+          (has? x (| IDENTITY WEAK))
+          (let [ps (col/pairs b) out (v/buffer (v/length b))]
+            (for [i (range 0 (v/length b))]
+              (let [holder (v/at ps (* 2 i)) k (col/key-object holder) v (v/at ps (+ 1 (* 2 i)))]
+                (unless (and (has? x WEAK) (!= 0 holder) (= 0 k))
+                  (v/append! out (cond (= mode 1) k (= mode 2) v :else (vec/entry k v))))))
+            (col/seq out))
           (not (has? x (| LINKED ORDERED))) (col/dict-seq b mode)
           :else (let [buf (v/b (root x)) out (v/buffer (v/length buf))]
           (for [i (range 0 (v/length buf))]
@@ -166,7 +196,7 @@
   (let [op (opname self) xs (slice::new argv n) e (arg xs 0) a (arg xs 1)
         st (v/d e) k (v/a st) owner (v/c st) immutable (= 1 (v/length st))
         concurrent (and (!= 0 owner) (has? owner CONCURRENT))
-        found (if (or concurrent (= owner 0)) v/ABSENT (col/lookup (v/a (root owner)) k v/ABSENT))
+        found (if (or concurrent (= owner 0)) v/ABSENT (lookup owner k v/ABSENT))
         value (if (= found v/ABSENT) (v/b st) found)]
     (cond
       (= op "getKey") k (= op "getValue") value
@@ -196,6 +226,8 @@
     (cond (has? x IMMUTABLE) (entry "java.util.KeyValueHolder" 0 k val true)
           (has? x READONLY) (entry "java.util.Collections$UnmodifiableMap$UnmodifiableEntrySet$UnmodifiableEntry" x k val true)
           (has? x SKIP) (entry "java.util.AbstractMap$SimpleImmutableEntry" 0 k val true)
+          (has? x IDENTITY) (entry "java.util.IdentityHashMap$EntryIterator$Entry" x k val false)
+          (has? x WEAK) (entry "java.util.WeakHashMap$Entry" x k val false)
           (or (has? x CONCURRENT) (= cls "java.util.Properties"))
           (entry "java.util.concurrent.ConcurrentHashMap$MapEntry" x k val false)
           :else
@@ -316,11 +348,14 @@
           (= 0 p) (obj/exhausted!)
           :else (let [item (col/first-of p) pair (and (has? x CONCURRENT) (not (has? x SET)))
                      k (if pair (vec/nth item 0) item)
-                     val (if pair (vec/nth item 1) (col/lookup (v/a cell) k 0))]
+                     val (if pair (vec/nth item 1) (lookup x k 0))]
                   (v/put-d! st k) (v/put-b! st (col/next-of p))
                   (cond (= mode 1) k (= mode 2) val :else (exported-entry x k val))))))
 (defn iterator-class [(x u64) (mode i64)] (-> String)
-  (cond (has? x IMMUTABLE) (cond (has? x SET) (if (= "java.util.ImmutableCollections$SetN" (ty/cls-name (v/a x)))
+  (cond (has? x (| IDENTITY WEAK))
+        (v/string (v/join (ty/cls-name (v/a x))
+                          (cond (= mode 1) "$KeyIterator" (= mode 2) "$ValueIterator" :else "$EntryIterator")))
+        (has? x IMMUTABLE) (cond (has? x SET) (if (= "java.util.ImmutableCollections$SetN" (ty/cls-name (v/a x)))
                                                           "java.util.ImmutableCollections$SetN$SetNIterator"
                                                           "java.util.ImmutableCollections$Set12$1")
                                     (= mode 1) "java.util.AbstractMap$1$1"
@@ -370,6 +405,9 @@
     (cond (= mode 1) "java.util.Collections$UnmodifiableSet"
           (= mode 2) "java.util.Collections$UnmodifiableCollection"
           :else "java.util.Collections$UnmodifiableMap$UnmodifiableEntrySet")
+    (has? x (| IDENTITY WEAK))
+    (v/string (v/join (ty/cls-name (v/a x))
+                      (cond (= mode 1) "$KeySet" (= mode 2) "$Values" :else "$EntrySet")))
     (has? x SKIP)
     (cond (= mode 1) "java.util.concurrent.ConcurrentSkipListMap$KeySet"
           (= mode 2) "java.util.concurrent.ConcurrentSkipListMap$Values"
@@ -403,7 +441,7 @@
     (push! (mut b) 93) (v/finish! (mut b))))
 (defn entry-matches [(x u64) (a u64)] (-> u64)
   (if (not (col/map-entry? a)) v/FALSE
-      (let [k (col/nth a 0 0) val (col/lookup (backing x) k v/ABSENT)]
+      (let [k (col/nth a 0 0) val (lookup x k v/ABSENT)]
         (if (= val v/FAIL) v/FAIL (v/boolean (and (!= val v/ABSENT) (col/equal? val (col/nth a 1 0))))))))
 (defn view-bulk! [(x u64) (mode i64) (name String) (a u64)] (-> u64)
   (block :done
@@ -638,11 +676,11 @@
       (= nm "putIfAbsent") (if (= 0 value) (present (change! x a b)) (do (accessed! x a) value))
       (= nm "replace")
       (cond (= n 3) (if empty 0 (change! x a b))
-            (or empty (not (col/equal? old b))) v/FALSE
+            (or empty (not (same? x old b))) v/FALSE
             :else (if (= v/FAIL (change! x a c)) v/FAIL v/TRUE))
       (= nm "remove")
       (if (or set (= n 3))
-          (cond (or empty (and (not set) (not (col/equal? old b)))) v/FALSE
+          (cond (or empty (and (not set) (not (same? x old b)))) v/FALSE
                 (= v/FAIL (change! x a v/ABSENT)) v/FAIL :else v/TRUE)
           (present (change! x a v/ABSENT)))
       (and (= nm "computeIfAbsent") (!= value 0)) (do (accessed! x a) value)
@@ -656,7 +694,7 @@
                       :else (obj/invoke b "apply" [a value]))]
         (release! cell a reserved)
         (cond (= v/FAIL val) val
-              (and (not concurrent) (!= generation (v/length cell))) (jl/cme!)
+              (and (not concurrent) (not (has? x (| IDENTITY WEAK))) (!= generation (v/length cell))) (jl/cme!)
               (and (= nm "computeIfAbsent") (= val 0)) 0
               (= v/FAIL (change! x a (if (= 0 val) v/ABSENT val))) v/FAIL :else val))
       :else (bind/unimplemented! "Unknown Java collection method " nm))))
@@ -689,15 +727,46 @@
         (set! more (v/b (v/d more))))
       (if only-strings (wrapper "unmodifiableSet" out)
           (obj/enumeration "java.util.Collections$3" (obj/source out))))))
+(defn same? [(x u64) (a u64) (b u64)] (-> bool)
+  (if (has? x IDENTITY) (= a b) (col/equal? a b)))
+(defn contains-value [(x u64) (k u64)] (-> u64)
+  (block :done
+    (when (and (= 0 k) (has? x NONNULL)) (return-from :done (jl/npe!)))
+    (let [m (backing x) ps (col/pairs m)]
+      (for [i (range 0 (v/length m))]
+        (when (same? x k (v/at ps (+ 1 (* i 2)))) (return-from :done v/TRUE))))
+    v/FALSE))
+(defn identity-equal [(x u64) (y u64)] (-> u64)
+  (block :done
+    (let [m (col/snapshot y)]
+      (unless (and (v/is? m v/MAP) (= (v/length m) (v/length (backing x)))) (return-from :done v/FALSE))
+      (let [ps (col/pairs m)]
+        (for [i (range 0 (v/length m))]
+          (let [key (col/key-object (v/at ps (* i 2))) val (v/at ps (+ 1 (* i 2)))]
+            (unless (= val (lookup x key v/ABSENT)) (return-from :done v/FALSE))))))
+    v/TRUE))
+(defn special-hash [(x u64) (m u64)] (-> u64)
+  (let [(mut result) (: 0 u32) ps (col/pairs m)]
+    (for [i (range 0 (v/length m))]
+      (let [k (col/key-object (v/at ps (* 2 i))) v (v/at ps (+ 1 (* 2 i)))]
+        (set! result (p/iadd result (if (has? x IDENTITY) (^ (h/identity k) (h/identity v)) (^ (hc/hash k) (hc/hash v)))))))
+    (v/small (p/cast i64 (p/cast i32 result)))))
 (defn map-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)
         b (backing x) set (has? x SET) mode (if set 1 0)]
     (cond
       (= b v/FAIL) v/FAIL
       (= nm "seq") (exposed-seq x mode)
+      (and (= nm "snapshot") (has? x WEAK))
+      (let [(mut s) (seq-items x 0) (mut out) (col/map-new)]
+        (while (!= 0 s)
+          (let [e (col/first-of s)] (set! out (col/assoc out (vec/nth e 0) (vec/nth e 1))))
+          (set! s (col/next-of s))) out)
       (= nm "snapshot") b
+      (or (= nm "equiv") (= nm "equals")) (identity-equal x k)
       (or (= nm "size") (= nm "count")) (v/small (v/length b))
       (= nm "isEmpty") (v/boolean (= (v/length b) 0))
+      (and (= nm "hashCode") (has? x (| IDENTITY WEAK))) (special-hash x b)
       (= nm "hashCode") (hc/value b)
       (= nm "toString") (as-text x)
       (= nm "iterator") (iterator x mode)
@@ -716,7 +785,7 @@
       (= nm "containsAll") (contains-all x k)
       (or (= nm "containsKey") (and set (= nm "contains"))) (contains-key x k)
       (or (= nm "containsValue") (= nm "contains"))
-      (v/boolean (>= (jl/find (col/collect (seq-items x 2)) k false) 0))
+      (contains-value x k)
       (and set (= nm "valAt")) d
       (or (= nm "get") (= nm "valAt") (= nm "getOrDefault"))
       (do (accessed! x k) (lookup x k d))
@@ -736,6 +805,8 @@
             (if set "seq snapshot size count isEmpty hashCode toString iterator toArray forEach contains containsAll valAt add addAll remove removeAll retainAll removeIf clear clone"
                     "seq snapshot size count isEmpty hashCode toString keySet values entrySet forEach contains containsValue containsKey get valAt getOrDefault put putAll putIfAbsent replace replaceAll compute computeIfAbsent computeIfPresent merge clear remove clone getProperty setProperty")
             (bind/address (fnptr-of map-op)))]
+    (when (and (= name "java.util.IdentityHashMap") (= 0 (v/lookup (v/b (v/a x)) "equiv")))
+      (obj/methods! (v/a x) "equiv equals" (bind/address (fnptr-of map-op))))
     (when (and (= name "java.util.Properties") (= 0 (v/lookup (v/b (v/a x)) "stringPropertyNames")))
       (obj/methods! (v/a x) "stringPropertyNames propertyNames" (bind/address (fnptr-of map-op))))
     (when (and (= name "java.util.concurrent.ConcurrentHashMap") (= 0 (v/lookup (v/b (v/a x)) "mappingCount")))
@@ -765,6 +836,8 @@
           (= cl "ConcurrentHashMap")
           (if (and (> (len xs) 0) (= a 0)) (jl/npe!)
             (new "java.util.concurrent.ConcurrentHashMap" (| NONNULL CONCURRENT) items))
+          (= cl "IdentityHashMap") (new "java.util.IdentityHashMap" IDENTITY items)
+          (= cl "WeakHashMap") (new "java.util.WeakHashMap" WEAK items)
           (= cl "HashMap") (map-of items)
           (= cl "HashSet") (set-of items)
           (= cl "LinkedHashMap") (new "java.util.LinkedHashMap" (if (v/truth? (arg xs 2)) (| LINKED ACCESS) LINKED) items)
@@ -854,6 +927,10 @@
         :else v/ABSENT))
 (defn init! [] (-> void)
   (nav/init!)
+  (for [name ["java.util.IdentityHashMap" "java.util.WeakHashMap"]]
+    (obj/parents! name "java.util.Map java.util.AbstractMap"))
+  (for [name ["java.util.IdentityHashMap$EntryIterator$Entry" "java.util.WeakHashMap$Entry"]]
+    (obj/parents! name "java.util.Map$Entry"))
   (obj/parents! "java.util.concurrent.ConcurrentHashMap" "java.util.concurrent.ConcurrentMap java.util.Map java.util.AbstractMap java.io.Serializable")
   (for [sync [false true]]
     (for [kind ["Map" "SortedMap" "NavigableMap" "Set" "SortedSet" "NavigableSet" "Collection"]]
