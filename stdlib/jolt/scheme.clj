@@ -15,7 +15,7 @@
 ;; And names resolve at RUN time, so a tree-shaken binary only finds what the
 ;; kept runtime still carries: a shaken-out binding is a catchable
 ;; "no top-level Scheme binding" error, never a silent nil.
-(ns jolt.scheme)
+(ns jolt.scheme (:require [jolt.interaction]))
 
 (defn proc
   "The top-level Scheme procedure named by scheme-name (a string), as a

@@ -1,0 +1,112 @@
+;;; Input and host primitives for the explicit jolt.scheme escape hatch.
+;;; Its syntax is distinct from Clojure (especially #, quote and comma).
+;;; The optional library lowers these datums to our ordinary native compiler.
+(module clj.interaction)
+(import "clj.reader" :as rdr :use [Reader take! peek fail!])
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.registry" :as reg)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.numeric" :as num)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.ffi-library" :as lib)
+(import "clj.namespace" :as ns)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(extern setenv :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32] (-> i32))
+
+(defn delimiter? [(c i64)] (-> bool)
+  (or (<= c 32) (= c 40) (= c 41) (= c 91) (= c 93) (= c 34)
+      (= c 59) (= c 39) (= c 44) (= c 96)))
+(defn token! [(r (ptr Reader)) (start i64)] (-> String)
+  (while (not (delimiter? (peek r))) (take! r))
+  (sub (.s r) start (.i r)))
+(defn character! [(r (ptr Reader))] (-> u64)
+  (let [start (.i r) c (take! r) s (token! r start)]
+    (cond (< c 0) (fail! r "Expected a character after #\\")
+          (= (next-boundary s 0) (len s)) (v/character (cast i64 (.value (rune-at s 0))))
+          (= s "space") (v/character 32) (= s "newline") (v/character 10)
+          (= s "tab") (v/character 9) (= s "backspace") (v/character 8)
+          (= s "return") (v/character 13) (= s "page") (v/character 12)
+          (= s "nul") (v/character 0) (= s "alarm") (v/character 7) (= s "escape") (v/character 27)
+          (= s "delete") (v/character 127)
+          (= c 120) (let [n (num/parse-int (sub s 1 (len s)) 16 false)]
+                      (if (and (v/is? n v/LONG) (>= (v/number n) 0) (<= (v/number n) 1114111))
+                        (v/character (v/number n)) (fail! r "Invalid character code")))
+          :else (fail! r "Unknown character name"))))
+(defn atom! [(r (ptr Reader)) (s String)] (-> u64)
+  (let [c (get s 0) i (if (or (= c 43) (= c 45)) 1 0)
+        pos (if (and (< i (len s)) (= (get s i) 46)) (+ 1 i) i)]
+    (cond (or (= s "#t") (= s "#true")) v/TRUE
+          (or (= s "#f") (= s "#false")) v/FALSE
+          (= c 35)
+          (let [base (cond (<= (len s) 2) 0 (= (get s 1) 98) 2 (= (get s 1) 111) 8
+                           (= (get s 1) 100) 10 (= (get s 1) 120) 16 :else 0)
+                n (if (= base 0) 0 (num/parse-int (sub s 2 (len s)) base false))]
+            (if (= n 0) (fail! r (v/string (v/join "Invalid Scheme token: " s))) n))
+          (and (< pos (len s)) (>= (get s pos) 48) (<= (get s pos) 57))
+          (let [n (num/parse-int s 10 false)] (if (= 0 n) (rdr/numeric! r s) n))
+          :else (v/symbol "" s))))
+(defn group! [(r (ptr Reader)) (end i64) (vector bool)] (-> u64)
+  (block :out
+    (let [b (v/buffer 8)]
+      (when (> (.depth r) 1024) (return-from :out (fail! r "Scheme nesting limit exceeded")))
+      (set! (.depth r) (+ 1 (.depth r)))
+      (while true
+        (let [x (datum! r end)]
+          (cond (= x v/END) (break) (= x v/FAIL) (return-from :out v/FAIL)
+                :else (v/append! b x))))
+      (set! (.depth r) (- (.depth r) 1))
+      (if vector (vec/from-buffer b) (col/list-of (v/view b))))))
+(defn datum! [(r (ptr Reader)) (end i64)] (-> u64)
+  (block :out
+    (while true
+      (let [i (.i r) c (take! r) next (peek r)]
+        (cond (= c end) (return-from :out v/END)
+              (< c 0) (return-from :out (fail! r "Unexpected end of Scheme input"))
+              (<= c 32) (do)
+              (= c 59) (rdr/comment! r)
+              (and (= c 35) (= next 59))
+              (do (take! r) (when (= v/FAIL (datum! r -2)) (return-from :out v/FAIL)))
+              (and (= c 35) (= next 124))
+              (let [(mut n) 1]
+                (take! r)
+                (while (> n 0)
+                  (let [k (take! r)]
+                    (cond (< k 0) (return-from :out (fail! r "EOF in block comment"))
+                          (and (= k 35) (= (peek r) 124)) (do (take! r) (set! n (+ n 1)))
+                          (and (= k 124) (= (peek r) 35)) (do (take! r) (set! n (- n 1)))
+                          :else (do)))))
+              :else
+              (return-from :out
+                (cond (or (= c 41) (= c 93)) (fail! r "Unexpected closing delimiter")
+                      (or (= c 40) (= c 91)) (group! r (if (= c 40) 41 93) false)
+                      (= c 34) (rdr/string! r false)
+                      (and (= c 35) (= next 40)) (do (take! r) (group! r 41 true))
+                      (and (= c 35) (= next 92)) (do (take! r) (character! r))
+                      (or (= c 39) (= c 96) (= c 44))
+                      (let [name (cond (= c 39) "quote" (= c 96) "quasiquote" (= next 64) (do (take! r) "unquote-splicing") :else "unquote")
+                            x (datum! r -2)]
+                        (if (= x v/FAIL) x (col/list-of [(v/symbol "" name) x])))
+                      :else (atom! r (token! r i))))))) v/END))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) s (gc/state)]
+    (cond
+      (= name "scheme-read-all") (let [(mut r) (rdr/begin (v/string x) 0 false)] (group! (mut r) -1 true))
+      (= name "bytes-allocated") (v/integer (- (.total s) (.freed s)))
+      (= name "bytes-deallocated") (v/integer (.freed s))
+      (= name "collect") (do (gc/collect!) 0)
+      (= name "load-shared-object") (if (= v/FALSE (lib/load! x)) (v/illegal! "Cannot load shared library") v/TRUE)
+      (= name "putenv")
+      (if (and (v/is? x v/STR) (v/is? y v/STR) (= 0 (setenv (lib/cstr x) (lib/cstr y) 1)))
+        v/TRUE (v/illegal! "Cannot set environment variable"))
+      :else
+      (let [f (reg/find-var "jolt.interaction" name)]
+        (if (= f 0)
+          (if (= v/FAIL (ns/ensure-lib! (v/symbol "" "jolt.interaction") false)) v/FAIL
+              (inv/one (reg/value (reg/find-var "jolt.interaction" name)) x))
+          (inv/one (reg/value f) x))))))
+(defn init! [] (-> void)
+  (bind/host! "scheme-proc scheme-eval-string scheme-read-all bytes-allocated bytes-deallocated collect putenv load-shared-object" (fnptr-of op)))
