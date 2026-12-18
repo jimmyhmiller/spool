@@ -1,0 +1,262 @@
+;;; Streaming decoding keeps incomplete prefixes across short input reads.
+;;; Stateful non-Unicode codecs use one ICU converter per open stream.
+(module clj.textio)
+(import "clj.value" :as v)
+(import "clj.input" :as input :use [num])
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.streams" :as io)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.format" :as fmt)
+(import "clj.types" :as ty)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.slice" :use [subslice])
+(import "coil.libc" :as c)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+
+(extern ucnv_toUnicode :cc (cc/NativeCc::C)
+  [(ptr i8) (ptr (ptr u16)) (ptr u16) (ptr (ptr u8)) (ptr u8) (ptr i32) i8 (ptr i32)] (-> void))
+(extern ucnv_fromUnicode :cc (cc/NativeCc::C)
+  [(ptr i8) (ptr (ptr u8)) (ptr u8) (ptr (ptr u16)) (ptr u16) (ptr i32) i8 (ptr i32)] (-> void))
+
+(defstruct Codec
+  [(cs u64) (coder u64) (kind i64) (icu (ptr i8)) (started bool) (end bool)
+   (bytes u64) (at i64) (chars (ptr u16)) (pos i64) (count i64) (deferred u64)])
+(defn codec [(x u64)] (-> (ptr Codec)) (p/cast (ptr Codec) (v/a x)))
+(defn release :cc (cc/NativeCc::C) [(obj u64)] (-> void)
+  (let [st (codec obj)]
+    (when (!= 0 (p/cast u64 (.icu st)))
+      (cs/ucnv_close (.icu st)) (set! (.icu st) (p/cast (ptr i8) 0)))))
+(defn make-codec [(source u64) (encoding u64) (decode bool)] (-> u64)
+  (block :done
+    (let [cs (cs/resolve encoding)]
+      (when (= cs v/FAIL) (return-from :done cs))
+      (let [v (v/two v/BOX (gc/allocate (sizeof Codec) false) source) st (codec v)]
+        (set! (.cs st) cs) (set! (.kind st) (v/length cs))
+        (when (v/is? encoding v/CODER) (set! (.coder st) encoding))
+        (when decode
+          (set! (.bytes st) (bs/buffer 8192))
+          (set! (.chars st) (input/alloc 16400)))
+        (when (= (.kind st) cs/EXT)
+          (let [name (v/string (v/a cs)) (mut err) (: 0 i32)
+                cd (cs/ucnv_open (p/cast (ptr i8) (data name)) (mut err))]
+            (when (> err 0) (return-from :done (v/error! "java.io.UnsupportedEncodingException" name)))
+            (set! (.icu st) cd)
+            (unless decode (cs/ucnv_setSubstChars cd c"?" 1 (mut err)))
+            (gc/on-free! v (fnptr-of release))))
+        v))))
+(defn name [(st (ptr Codec))] (-> u64)
+  (let [k (v/length (.cs st))]
+    (cond (= k cs/UTF8) (v/intern "UTF8") (= k cs/LATIN1) (v/intern "ISO8859_1")
+          (= k cs/ASCII) (v/intern "ASCII") (= k cs/UTF16LE) (v/intern "UnicodeLittleUnmarked")
+          (= k cs/UTF16BE) (v/intern "UnicodeBigUnmarked")
+          :else (v/a (.cs st)))))
+(defn decode-icu! [(st (ptr Codec))] (-> u64)
+  (let [buf (.bytes st) src (bs/ptr-of buf) (mut i) (index src (.at st))
+        out (.chars st) (mut o) out (mut err) (: 0 i32)]
+    (ucnv_toUnicode (.icu st) (mut o) (index out 16400) (mut i) (index src (v/length buf))
+                    (p/cast (ptr i32) 0) (if (.end st) 1 0) (mut err))
+    (set! (.at st) (p/cast i64 (- (p/cast u64 i) (p/cast u64 src))))
+    (set! (.count st) (/ (p/cast i64 (- (p/cast u64 o) (p/cast u64 out))) 2))
+    (if (> err 0) (cs/error! true 1) 0)))
+(defn add! [(st (ptr Codec)) (c i64)] (-> void)
+  (store! (index (.chars st) (.count st)) (p/cast u16 c))
+  (set! (.count st) (+ 1 (.count st))))
+(defn decode! [(st (ptr Codec))] (-> u64)
+  (block :done
+    (when (= (.kind st) cs/EXT) (return-from :done (decode-icu! st)))
+    (let [buf (.bytes st) n (v/length buf) (mut code) 0]
+      (unless (.started st)
+        (when (and (not (.end st)) (or (and (= (.kind st) cs/UTF16) (< n 2))
+                                      (and (>= (.kind st) cs/UTF32) (< n 4))))
+          (return-from :done 0))
+        (set! (.at st) (cs/bom! buf 0 n (field st kind)))
+        (set! (.started st) true))
+      (while (< (.at st) n)
+        (let [width (cs/next buf (.at st) n (.kind st) (.end st) (mut code))]
+          (cond (= width 0) (return-from :done 0)
+                (< width 0)
+                (let [action (if (= (.coder st) 0) "REPLACE" (v/string (v/b (.coder st))))]
+                  (cond
+                    (= action "REPORT")
+                    (do (cs/error! true (- 0 width))
+                        (when (= 0 (.count st)) (return-from :done v/FAIL))
+                        (set! (.deferred st) (v/take-error!)) (return-from :done 0))
+                    (= action "REPLACE")
+                    (add! st (if (= 0 (.coder st)) 65533 (v/code (utf/nth (v/string (v/d (.coder st))) 0 (v/character 65533)))))
+                    :else (do))
+                  (set! (.at st) (- (.at st) width)))
+                :else
+                (do (if (< code 65536) (add! st code)
+                        (do (add! st (+ 55296 (>> (- code 65536) 10))) (add! st (+ 56320 (& code 1023)))))
+                    (set! (.at st) (+ (.at st) width)))))) 0)))
+(defn get-char! [(ctx u64)] (-> u64)
+  (block :done
+    (let [st (codec ctx) b (.bytes st)]
+      (while (>= (.pos st) (.count st))
+        (when (!= 0 (.deferred st)) (return-from :done (v/raise! (.deferred st))))
+        (when (.end st) (return-from :done (v/small -1)))
+        (set! (.count st) 0) (set! (.pos st) 0)
+        (let [remaining (- (v/length b) (.at st))]
+          (when (> remaining 0)
+            (c/memmove (p/cast (ptr i8) (v/a b)) (p/cast (ptr i8) (index (bs/ptr-of b) (.at st))) (p/cast isize remaining)))
+          (set! (.at st) 0)
+          (let [n (io/read! (v/b ctx) b remaining (- 8192 remaining))]
+            (when (= n io/ERR) (return-from :done v/FAIL))
+            (when (= n 0) (return-from :done (input/err! "Underlying input stream returned zero bytes")))
+            (when (< n 0) (set! (.end st) true))
+            (v/set-length! b (+ remaining (max 0 n)))
+            (when (= v/FAIL (decode! st)) (return-from :done v/FAIL)))))
+      (let [i (.pos st)] (set! (.pos st) (+ i 1))
+        (v/small (p/cast i64 (load (index (.chars st) i))))))))
+(defn reader-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [ctx (v/c f) st (codec ctx) op (if (= 0 n) 0 (load argv))]
+    (cond (= op 0) (get-char! ctx)
+          (= op (v/kw "ready"))
+          (if (< (.pos st) (.count st)) v/TRUE
+              (let [k (io/available (v/b ctx))] (if (= k io/ERR) v/FAIL (v/boolean (> k 0)))))
+          (= op (v/kw "encoding")) (name st)
+          :else (do (release ctx) (io/close! (v/b ctx))))))
+(defn reader [(src u64) (encoding u64) (cl String)] (-> u64)
+  (cond (= src v/FAIL) src (= src 0) (io/null!) (not (io/in? src)) (v/type-error! "Expected InputStream")
+        :else (let [ctx (make-codec src encoding true)]
+                (if (= ctx v/FAIL) ctx
+                    (input/instance input/DELEGATE cl (bind/builtin (bind/address (fnptr-of reader-op)) cl ctx))))))
+(const ENCODER 3)
+(const BUFFERED 4)
+(const PRINTER 5)
+(const PRINT-STREAM 6)
+(defstruct Output
+  [(target u64) (ctx u64) (limit i64) (pending i64) (closed bool) (trouble bool) (auto bool)])
+(defn output [(w u64)] (-> (ptr Output)) (p/cast (ptr Output) (v/d w)))
+(defn encode! [(ctx u64) (text u64) (end bool)] (-> u64)
+  (let [st (codec ctx) cs (.cs st) k (.kind st) s (v/string text)]
+    (if (= k cs/EXT)
+        (let [src (utf/encode s) (mut i) src cap (+ 64 (* 12 (len s)))
+              out (bs/buffer cap) buf (bs/ptr-of out) (mut dest) buf (mut err) (: 0 i32)]
+          (ucnv_fromUnicode (.icu st) (mut dest) (index buf cap) (mut i) (index src (utf/units s))
+                            (p/cast (ptr i32) 0) (if end 1 0) (mut err))
+          (v/set-length! out (p/cast i64 (- (p/cast u64 dest) (p/cast u64 buf))))
+          (if (> err 0) (cs/error! false 1) out))
+        (let [enc (if (and (= k cs/UTF16) (.started st)) (cs/named "UTF-16BE" false) cs)]
+          (when (> (len s) 0) (set! (.started st) true))
+          (cs/encode text enc (and (!= 0 (.coder st)) (= (v/string (v/c (.coder st))) "REPORT")))))))
+(defn emit! [(w u64) (finish bool)] (-> u64)
+  (block :done
+    (let [o (output w) k (v/length w) buf (v/a w)]
+      (when (and (= 0 (v/length buf)) (not finish)) (return-from :done 0))
+      (let [s (pr/captured w)]
+        (v/set-length! buf 0) (set! (.pending o) 0)
+        (cond (= k ENCODER) (io/put! (.target o) (encode! (.ctx o) s finish))
+              (= 0 (len (v/string s))) 0
+              :else (pr/append! (.target o) s))))))
+(defn handle! [(w u64) (x u64)] (-> u64)
+  (if (and (= x v/FAIL) (>= (v/length w) PRINTER))
+      (let [err (load (v/pending))]
+        (if (and (v/is? err v/ERROR) (ty/isa? (ty/of err) "java.io.IOException"))
+            (do (v/take-error!) (set! (.trouble (output w)) true) 0) x)) x))
+(defn write! [(w u64) (s u64)] (-> u64)
+  (let [o (output w) k (v/length w)]
+    (cond (.closed o) (io/closed!)
+          (>= k PRINTER)
+          (let [r (pr/append! (.target o) s)]
+            (cond (= r v/FAIL) r (= k PRINT-STREAM) (pr/flush! (.target o)) :else 0))
+          :else (let [n (utf/units (v/string s))]
+                  (v/append! (v/a w) s) (set! (.pending o) (+ n (.pending o)))
+                  (if (>= (.pending o) (.limit o)) (emit! w false) 0)))))
+(defn flush! [(w u64)] (-> u64)
+  (let [o (output w) k (v/length w)]
+    (cond (.closed o) (io/closed!)
+          (and (< k PRINTER) (= v/FAIL (emit! w false))) v/FAIL
+          (= k ENCODER) (io/flush! (.target o))
+          :else (pr/flush! (.target o)))))
+(defn close! [(w u64)] (-> u64)
+  (let [o (output w) k (v/length w)]
+    (if (.closed o) 0
+        (let [err (if (and (< k PRINTER) (= v/FAIL (emit! w true))) (v/take-error!) 0)]
+          (set! (.closed o) true)
+          (when (= k ENCODER) (release (.ctx o)))
+          (let [r (if (= k ENCODER) (io/close! (.target o)) (pr/close! (.target o)))]
+            (if (= 0 err) r (v/raise! err)))))))
+(defn writer-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) w (arg args 0) op (arg args 1) val (arg args 2)]
+    (handle! w (cond (= op (v/kw "write")) (write! w val) (= op (v/kw "flush")) (flush! w)
+                     :else (close! w)))))
+(defn make-writer [(k i64) (cl String) (parent u64) (ctx u64) (auto bool) (limit i64)] (-> u64)
+  (cond (= v/FAIL parent) parent (= 0 parent) (io/null!)
+        (< limit 1) (v/illegal! "Buffer size <= 0")
+        :else
+        (let [f (bind/builtin (bind/address (fnptr-of writer-op)) cl 0)
+              w (v/make v/WRITER k (v/buffer 8) (ty/named cl) f (gc/allocate (sizeof Output) false)) s (output w)]
+          (set! (.target s) parent) (set! (.ctx s) ctx) (set! (.auto s) auto) (set! (.limit s) limit) w)))
+(defn writer [(out u64) (encoding u64) (cl String)] (-> u64)
+  (cond (= out v/FAIL) out (= out 0) (io/null!) (not (io/out? out)) (v/type-error! "Expected OutputStream")
+        :else (let [ctx (make-codec out encoding false)]
+                (if (= ctx v/FAIL) ctx (make-writer ENCODER cl out ctx false 8192)))))
+(defn buffered [(w u64) (size i64)] (-> u64) (make-writer BUFFERED "java.io.BufferedWriter" w 0 false size))
+(defn file-reader [(file u64) (encoding u64)] (-> u64)
+  (let [src (io/open! file false false) r (reader src encoding "java.io.FileReader")]
+    (when (and (= r v/FAIL) (!= src v/FAIL)) (io/close! src)) r))
+(defn file-writer [(file u64) (encoding u64) (append bool)] (-> u64)
+  (let [src (io/open! file true append) w (writer src encoding "java.io.FileWriter")]
+    (when (and (= w v/FAIL) (!= src v/FAIL)) (io/close! src)) w))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) z (arg xs 2)]
+    (cond
+      (= cl "InputStreamReader") (reader x y "java.io.InputStreamReader")
+      (= cl "OutputStreamWriter") (writer x y "java.io.OutputStreamWriter")
+      (= cl "FileReader") (file-reader x y)
+      (= cl "FileWriter") (if (v/is? y v/BOOL) (file-writer x 0 (v/truth? y)) (file-writer x y (v/truth? z)))
+      (= cl "BufferedWriter") (buffered x (num y 8192))
+      (= cl "StringWriter") (if (< (num x 0) 0) (v/illegal! "Negative buffer size") (pr/capture))
+      (or (= cl "PrintWriter") (= cl "PrintStream"))
+      (let [ps (= cl "PrintStream") file (!= (io/path x) 0)
+            parent (cond file (file-writer x y false)
+                         (io/out? x) (writer x z "java.io.OutputStreamWriter")
+                         :else x)]
+        (make-writer (if ps PRINT-STREAM PRINTER) (if ps "java.io.PrintStream" "java.io.PrintWriter")
+                     parent 0 (and (not file) (v/truth? y)) 1))
+      :else v/ABSENT)))
+(defn auto-flush! [(w u64) (result u64)] (-> u64)
+  (cond (= result v/FAIL) result
+        (and (>= (v/length w) PRINTER) (.auto (output w)) (= v/FAIL (pr/flush! w))) v/FAIL
+        :else result))
+(defn write-value [(xs (slice u64)) (append bool)] (-> u64)
+  (let [x (arg xs 0) off (num (arg xs 1) 0) end (num (arg xs 2) 0) range (= 3 (len xs))]
+    (cond (and (= x 0) (not append)) (io/null!)
+          (and (not append) (v/is? x v/LONG)) (utf/single (& (v/number x) 65535))
+          (input/is-chars? x) (cs/from-array x off (if range end (v/length x)) 0)
+          :else (let [text (if (= 0 x) (v/text "null") (pr/string x))]
+                  (if (and range (!= text v/FAIL)) (utf/subs (v/string text) off (if append end (+ off end))) text)))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [k (v/length x) y (arg args 0) z (arg args 1)]
+    (cond
+      (= nm "close") (pr/close! x)
+      (= nm "flush") (pr/flush! x)
+      (= nm "checkError")
+      (if (< k PRINTER) v/FALSE
+          (let [o (output x)]
+            (when (not (.closed o)) (pr/flush! x))
+            (v/boolean (.trouble o))))
+      (and (= nm "getEncoding") (= k ENCODER)) (let [s (output x)] (if (.closed s) 0 (name (codec (.ctx s)))))
+      (and (= nm "getBuffer") (= k 0)) (v/make v/STRING-BUILDER 1 (v/a x) 0 0 0)
+      (= nm "newLine") (pr/append! x (v/text "\n"))
+      (or (= nm "write") (= nm "append"))
+      (let [append (= nm "append") s (write-value args append) result (pr/append! x s)]
+        (if (= result v/FAIL) v/FAIL (if append x 0)))
+      (or (= nm "print") (= nm "println"))
+      (let [value (if (= 0 (len args)) 0 (pr/append! x (if (= 0 y) (v/text "null") (write-value args true))))]
+        (if (or (= nm "print") (= v/FAIL value)) value (auto-flush! x (pr/append! x (v/text "\n")))))
+      (or (= nm "printf") (= nm "format"))
+      (let [offset (if (v/is? y v/STR) 0 1) fmt (arg args offset) a (arg args (+ 1 offset))]
+        (cond (= fmt 0) (io/null!)
+              (v/is? a v/ARRAY)
+              (auto-flush! x (fmt/format-to! x fmt (slice::new (v/raw (v/a a)) (v/length a)) "," "."))
+              :else (auto-flush! x (fmt/format-to! x fmt (subslice args (+ 1 offset) (len args)) "," "."))))
+      :else v/ABSENT)))

@@ -4,6 +4,7 @@
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
 (import "clj.heap" :as gc)
+(import "clj.arrays" :as ar)
 (import "clj.types" :as ty)
 (import "clj.invoke" :as inv)
 (import "clj.bind" :as bind :use [arg])
@@ -76,11 +77,15 @@
   (let [m (ty/method x nm)]
     (if (= 0 m) (v/illegal! (v/string (v/join "Missing reader method " nm))) (inv/one m x))))
 (defn ready? [(x u64)] (-> u64)
-  (if (not (v/is? x v/READER)) (delegate! x "ready")
+  (if (not (v/is? x v/READER)) (if (= 0 (ty/method x "ready")) v/FALSE (delegate! x "ready"))
     (let [s (state x)]
+      (when (and (.skip-lf s) (< (.pos s) (.end s)) (or (= BUFFERED (v/length x)) (= LINE-NUMBER (v/length x))))
+        (when (= 10 (load (index (.data s) (.pos s)))) (set! (.pos s) (+ 1 (.pos s))))
+        (set! (.skip-lf s) false))
       (cond (.closed s) (err! "Stream closed")
             (or (= (v/length x) TEXT) (< (.pos s) (.end s)) (> (v/length (.pushed s)) 0)) v/TRUE
             (= (v/length x) CHARS) v/FALSE
+            (= (v/length x) DELEGATE) (inv/one (v/c x) (v/kw "ready"))
             :else (ready? (v/c x))))))
 (defn read-foreign! [(x u64)] (-> i64)
   (let [c (delegate! x "read")]
@@ -98,7 +103,18 @@
             (for [i (range 0 k)] (store! (index dest i) (load (index (.data s) (+ (.mark s) i)))))
             (set! (.data s) dest) (set! (.cap s) cap)
             (set! (.mark s) 0) (set! (.pos s) k) (set! (.end s) k)))
-      (let [bulk (v/is? src v/READER)]
+      (when (not (v/is? src v/READER))
+        (let [n (- (.cap s) (.end s)) chars (ar/allocate (v/intern "[C") n (v/character 0))
+              f (ty/method src "read") count (if (= 0 f) (v/type-error! "Expected a Reader")
+                                             (ty/call src f [chars (v/small 0) (v/small n)]))]
+          (when (= v/FAIL count) (return-from :done -2))
+          (when (or (not (v/is? count v/LONG)) (> (v/number count) n))
+            (err! "Invalid count from Reader") (return-from :done -2))
+          (when (<= (v/number count) 0) (return-from :done -1))
+          (for [i (range 0 (v/number count))]
+            (store! (index (.data s) (+ (.end s) i)) (p/cast u16 (v/code (v/item chars i)))))
+          (set! (.end s) (+ (.end s) (v/number count))) (return-from :done 0)))
+      (let [bulk (or (= TEXT (v/length src)) (= CHARS (v/length src)))]
         (while (< (.end s) (.cap s))
           (let [c (read! src)]
             (when (< c 0) (return-from :done (if (and (= -1 c) (> (.end s) (.pos s))) 0 c)))
@@ -157,7 +173,7 @@
         (cond (.closed s) 0
               :else (do (set! (.closed s) true)
                        (cond (or (= kind TEXT) (= kind CHARS)) 0
-                             (= kind DELEGATE) (if (= (v/d x) 0) 0 (inv/zero (v/d x)))
+                             (= kind DELEGATE) (inv/one (v/c x) (v/kw "close"))
                              :else (close! (v/c x))))))))
 (defn as-text [(items u64)] (-> u64)
   (let [count (v/length items) ptr (alloc count)]
@@ -175,6 +191,7 @@
                 :else (v/append! b (v/character c))))) 0)))
 (defn transfer! [(x u64) (items u64) (off i64) (n i64) (unread bool)] (-> u64)
   (block :done
+    (when (= 0 items) (return-from :done (v/error! "java.lang.NullPointerException" "Buffer is null")))
     (unless (is-chars? items) (return-from :done (v/type-error! "Expected a char array")))
     (unless (valid? (v/length items) off n) (return-from :done (bounds!)))
     (when unread
@@ -183,6 +200,10 @@
         (for [i (range 0 n)] (undo! x (v/code (v/item items (+ off (- (- n 1) i))))))
         (return-from :done 0)))
     (for [i (range 0 n)]
+      (when (and (> i 0) (!= TEXT (v/length x)) (!= CHARS (v/length x)))
+        (let [ready (ready? x)]
+          (when (= ready v/FAIL) (return-from :done v/FAIL))
+          (when (= ready v/FALSE) (return-from :done (v/small i)))))
       (let [c (read! x)]
         (cond (= c -2) (return-from :done v/FAIL)
               (= c -1) (return-from :done (v/small (if (= i 0) -1 i)))
@@ -203,6 +224,8 @@
   (let [s (state x) kind (v/length x) a (arg xs 0) b (arg xs 1) c (arg xs 2)
         mark (or (= kind TEXT) (= kind CHARS) (= kind BUFFERED) (= kind LINE-NUMBER))]
     (cond (= nm "close") (close! x)
+          (and (= nm "getEncoding") (= kind DELEGATE))
+          (if (.closed s) 0 (inv/one (v/c x) (v/kw "encoding")))
           (= nm "getLineNumber") (v/small (.line s))
           (= nm "setLineNumber") (do (set! (.line s) (num a 0)) 0)
           (= nm "getColumnNumber") (v/small (.col s))
