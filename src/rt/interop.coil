@@ -1,4 +1,6 @@
 (module clj.interop)
+(import "clj.host-math" :as jm)
+(import "coil.time" :as time)
 (import "clj.heap" :as gc)
 (import "clj.numbers" :as nums)
 (import "clj.utf" :as utf)
@@ -48,9 +50,34 @@
                       (= cl "PersistentTreeSet") (inv/zero (reg/core "sorted-set"))
                       :else (bind/unimplemented! "Unknown EMPTY field on " cl))]
           (if (= x v/FAIL) x (v/add! (load (empty-cache)) (v/intern cl) x))))))
+(defn static-value? [(name String) (member String)] (-> bool)
+  (or (and (> (len member) 0) (>= (get member 0) 65) (<= (get member 0) 90))
+      (and (= (ty/bare name) "System") (or (= member "in") (= member "out") (= member "err")))))
+(defn call-static :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (let [pair (v/c f)] (static (v/string (v/a pair)) (v/string (v/b pair)) (slice::new args n))))
+(defn static-ref [(cls u64) (nm u64)] (-> u64)
+  (if (static-value? (v/string cls) (v/string nm)) (static (v/string cls) (v/string nm) [])
+      (bind/builtin (bind/address (fnptr-of call-static)) (v/string nm) (v/two v/BOX cls nm))))
+(defn static-member :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "static-member")
+      (static (v/string (load args)) (v/string (load (index args 1))) [])))
 (defn static [(name String) (member String) (xs (slice u64))] (-> u64)
+  (static-entry name member "" xs))
+(defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1)]
     (cond
+      (and (= cl "System") (= member "nanoTime"))
+      (let [t (time/Instant::now)] (v/integer (+ (* (.sec t) 1000000000) (.nsec t))))
+      (and (= cl "System") (= member "currentTimeMillis"))
+      (let [t (time/SystemTime::now)] (v/integer (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
+      (and (= cl "System") (= member "gc")) (do (gc/collect!) 0)
+      (and (= cl "Boolean") (= member "TRUE")) v/TRUE
+      (and (= cl "Boolean") (= member "FALSE")) v/FALSE
+      (and (or (= cl "Long") (= cl "Integer")) (= member "toString"))
+      (if (v/is? x v/LONG) (num/radix-text x (if (v/is? y v/LONG) (v/number y) 10)) (v/type-error! "Expected integer"))
+      (or (= cl "Math") (= cl "StrictMath"))
+      (let [r (jm/call member entry xs)]
+        (if (= r v/ABSENT) (bind/unimplemented! "Unknown Math method " member) r))
       (or (and (= cl "Long") (= member "parseLong")) (and (= cl "Integer") (= member "parseInt")))
       (let [val (num/parse-int (v/string x) (if (v/is? y v/LONG) (v/number y) 10) false)]
         (if (and (v/is? val v/LONG) (or (= cl "Long") (and (<= -2147483648 (v/number val)) (<= (v/number val) 2147483647))))
@@ -67,9 +94,6 @@
       (and (= cl "Util") (= member "isInteger")) (v/boolean (num/int? x))
       (or (and (= cl "Util") (= member "hash")) (and (= cl "Murmur3") (= member "hashOrdered")))
       (v/small (p/cast i64 (p/cast i32 (col/hasheq x))))
-      (and (= cl "Math") (= member "abs") (num/number? x))
-      (if (< (num/cmp x (v/small 0)) 0) (num/binary num/MINUS num/WRAP (v/small 0) x) x)
-      (and (= cl "Math") (= member "floor") (num/number? x)) (v/floating (math/floor (num/real x)))
       (and (= cl "String") (= member "join")) (inv/two (reg/core "str-join") y x)
       (and (= cl "Long") (= member "MAX_VALUE")) (v/integer 9223372036854775807)
       (and (= cl "Long") (= member "MIN_VALUE")) (v/integer -9223372036854775808)
@@ -142,7 +166,8 @@
         xs (slice::new argv n) x (arg xs 0)]
     (cond
       (= op (v/kw "host-new")) (construct cls xs)
-      (= op (v/kw "host-static")) (static cls (v/string (col/field-of desc "member")) xs)
+      (= op (v/kw "static-ref")) (static-ref (col/field-of desc "class") (col/field-of desc "member"))
+      (= op (v/kw "host-static")) (static-entry cls (v/string (col/field-of desc "member")) (v/string (col/field-of desc "entry")) xs)
       (= op (v/kw "host-call")) (member x (v/string (col/field-of desc "method")) (subslice xs 1 n))
       (= op (v/kw "set-field"))
       (let [key (v/kw (v/string (col/field-of desc "field"))) val (arg xs 1)]
@@ -152,5 +177,6 @@
   (nums/casts (v/string what) (load argv)))
 (defn init! [] (-> void)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
+  (bind/host! "static-member" (fnptr-of static-member))
   (link/install! link/HOST (fnptr-of host))
   (link/install! link/COERCE (fnptr-of coerce)))
