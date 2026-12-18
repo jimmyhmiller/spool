@@ -1,0 +1,122 @@
+;;; One timer owns one scheduler thread and a binary min-heap. Deadlines
+;;; are wall-clock milliseconds, just like Date. Positive periods denote
+;;; fixed rate, negative ones fixed delay. The mutator lock guards the queue.
+(module clj.timers)
+(import "clj.calendar" :as cal)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(const VIRGIN 0)
+(const PENDING 1)
+(const EXECUTED 2)
+(const CANCELLED 3)
+(defn serial [] (-> (ptr i64)) (p/alloc-static i64))
+(defn task-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) pending (= (v/length s) PENDING)]
+    (if (= (opname self) "cancel")
+        (do (v/set-length! s CANCELLED) (v/boolean pending))
+        (v/c s))))
+(defn install-task! [(cl u64) (task u64)] (-> void)
+  (v/put-d! task (v/make v/BOX VIRGIN 0 0 (v/small 0) 0))
+  (obj/methods! cl "cancel scheduledExecutionTime" (bind/address (fnptr-of task-op))))
+(defn at [(q u64) (i i64)] (-> i64) (v/number (v/a (v/d (v/item q i)))))
+(defn queue! [(q u64) (x u64)] (-> void)
+  (let [(mut i) (v/length q) due (v/number (v/a (v/d x)))]
+    (v/append! q x)
+    (while (and (> i 0) (> (at q (/ (- i 1) 2)) due))
+      (let [parent (/ (- i 1) 2)] (v/put-item! q i (v/item q parent)) (set! i parent)))
+    (v/put-item! q i x)))
+(defn sink! [(q u64) (start i64)] (-> void)
+  (let [n (v/length q) (mut i) start x (v/item q i) due (at q i)]
+    (block :stop
+      (while (< (+ 1 (* 2 i)) n)
+        (let [left (+ 1 (* 2 i)) right (+ 1 left)
+              child (if (and (< right n) (< (at q right) (at q left))) right left)]
+          (when (>= (at q child) due) (return-from :stop (do)))
+          (v/put-item! q i (v/item q child)) (set! i child))))
+    (v/put-item! q i x)))
+(defn remove-head! [(q u64)] (-> void)
+  (let [last (- (v/length q) 1)]
+    (v/put-item! q 0 (v/item q last)) (v/put-item! q last 0)
+    (v/set-length! q last)
+    (when (> last 0) (sink! q 0))))
+(defn purge! [(q u64)] (-> u64)
+  (let [n (v/length q) (mut k) 0]
+    (for [i (range 0 n)]
+      (let [x (v/item q i)]
+        (unless (= CANCELLED (v/length (v/d x)))
+          (v/put-item! q k x) (set! k (+ k 1)))))
+    (for [i (range k n)] (v/put-item! q i 0))
+    (when (!= n k)
+      (v/set-length! q k)
+      (for [j (range 0 (/ k 2))] (sink! q (- (- (/ k 2) j) 1))))
+    (v/small (- n k))))
+(defn stop! [(s u64)] (-> void)
+  (v/set-length! s 1) (v/put-a! s 0) (sched/signal!))
+(defn abandon! :cc (cc/NativeCc::C) [(obj u64)] (-> void)
+  ; Previously scheduled tasks still run when the Timer is unreachable.
+  (v/set-length! (v/d obj) 1) (sched/signal!))
+(defn plus [(a i64) (b i64)] (-> i64) (if (> a (- sched/FOREVER b)) sched/FOREVER (+ a b)))
+(defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [s (v/c self)]
+      (while (!= 0 (v/a s))
+        (let [q (v/a s)]
+          (cond
+            (= 0 (v/length q)) (if (= 0 (v/length s)) (th/await! sched/FOREVER) (return-from :done 0))
+            (= (v/length (v/d (v/item q 0))) CANCELLED) (remove-head! q)
+            :else
+            (let [due (at q 0) now (cal/now)]
+              (if (> due now) (th/await! (sched/ms (- due now)))
+                (let [task (v/item q 0) state (v/d task) period (v/number (v/b state))]
+                  (v/put-c! state (v/a state))
+                  (if (= period 0)
+                    (do (remove-head! q) (v/set-length! state EXECUTED))
+                    (do (v/put-a! state (v/integer (if (> period 0) (plus due period) (plus now (- 0 period)))))
+                        (sink! q 0)))
+                  (when (= v/FAIL (obj/invoke task "run" []))
+                    (stop! s) (return-from :done v/FAIL)))))))) 0)))
+(defn illegal! [(msg String)] (-> u64) (v/error! "java.lang.IllegalStateException" msg))
+(defn timer-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) s (v/d (load argv)) nm (opname self)
+        x (arg xs 1) t (arg xs 2) p (arg xs 3)]
+    (cond
+      (= nm "cancel") (do (stop! s) 0)
+      (= nm "purge") (if (= 0 (v/a s)) (v/small 0) (purge! (v/a s)))
+      (or (= x 0) (= t 0)) (th/exception! "java.lang.NullPointerException")
+      (not (and (v/proxy? x) (ty/isa? (ty/of x) "java.util.TimerTask") (v/is? (v/d x) v/BOX)))
+      (v/type-error! "Expected a TimerTask")
+      (not (or (v/is? t v/LONG) (v/is? t v/INSTANT))) (v/type-error! "Expected a Date or a delay")
+      (and (v/is? t v/LONG) (< (v/number t) 0)) (v/illegal! "Negative delay.")
+      (and (or (> n 3) (= nm "scheduleAtFixedRate")) (or (not (v/is? p v/LONG)) (<= (v/number p) 0)))
+      (v/illegal! "Non-positive period.")
+      :else
+      (let [task (v/d x) now (cal/now) delay (cal/get-ms t) period (if (= p 0) 0 (v/number p))]
+        (cond (or (< delay 0) (and (v/is? t v/LONG) (> delay (- sched/FOREVER now))))
+              (v/illegal! "Illegal execution time.")
+              (!= (v/length s) 0) (illegal! "Timer already cancelled.")
+              (!= (v/length task) VIRGIN) (illegal! "Task already scheduled or cancelled")
+              :else
+              (do (v/set-length! task PENDING)
+                  (v/put-a! task (v/integer (if (v/is? t v/LONG) (+ now delay) delay)))
+                  (v/put-b! task (v/integer (if (= nm "scheduleAtFixedRate") period (- 0 period))))
+                  (queue! (v/a s) x) (sched/signal!) 0))))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (if (!= cl "Timer") v/ABSENT
+    (let [a (arg xs 0) daemon (= v/TRUE (arg xs (if (v/is? a v/STR) 1 0)))
+          name (if (v/is? a v/STR) a (th/label "Timer-" (th/next! (serial))))
+          s (v/one v/BOX (v/buffer 8)) target (bind/builtin (bind/address (fnptr-of worker)) "timer" s)
+          t (th/create target name 0 false true)]
+      (cond (and (> (len xs) 0) (= a 0)) (th/exception! "java.lang.NullPointerException")
+            (= t v/FAIL) t
+            :else (let [obj (obj/make "java.util.Timer" s "schedule scheduleAtFixedRate cancel purge" (bind/address (fnptr-of timer-op)))]
+                    (set! (.daemon (th/state t)) daemon)
+                    (gc/on-free! obj (fnptr-of abandon!))
+                    (if (= v/FAIL (th/start! t)) v/FAIL obj))))))
