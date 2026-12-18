@@ -1,0 +1,211 @@
+;;; Services the self-hosted analyzer calls while walking forms. The compiler
+;;; and the program see the very same Vars, namespace aliases and form objects.
+(module clj.forms)
+(import "clj.value" :as v)
+(import "clj.registry" :as reg)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.types" :as ty)
+(import "clj.print" :as pr)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(defn serial [] (-> (ptr i64)) (p/alloc-static i64))
+(defn unique [] (-> i64)
+  (let [i (+ 1 (load (serial)))] (store! (serial) i) i))
+(defn generated [(start String) (end String)] (-> u64)
+  (let [(mut sb) (utf/builder)]
+    (format! (mut sb) "{}{}{}" start (unique) end)
+    (v/symbol "" (v/string (v/finish! (mut sb))))))
+(defn core-symbol [(name String)] (-> u64) (v/symbol "clojure.core" name))
+(defn position [(x u64)] (-> u64)
+  (let [m (v/meta x) line (col/field-of m "line")]
+    (if (= 0 line) 0
+      (let [p (col/field! (col/field! (col/map-new) "line" line) "column" (col/field-of m "column"))
+            file (col/field-of m "file") path (if (= file 0) (reg/core "*file*") file)]
+        (if (= path 0) p (col/field! p "file" path))))))
+(defn merge [(a u64) (b u64)] (-> u64)
+  (if (not (v/is? b v/MAP)) a
+      (let [(mut m) (if (v/is? a v/MAP) a (col/map-new)) ps (col/pairs b)]
+        (for [i (range 0 (v/length b))]
+          (set! m (col/assoc m (v/at ps (* 2 i)) (v/at ps (+ 1 (* 2 i)))))) m)))
+(defn vec-of [(x u64)] (-> u64)
+  (if (v/is? x v/VECTOR) x (let [buf (col/collect x)] (if (= v/FAIL buf) v/FAIL (vec/from-buffer buf)))))
+(defn pairs [(m u64)] (-> u64)
+  (let [n (v/length m) kv (col/pairs m) buf (v/buffer n)]
+    (for [i (range 0 n)]
+      (v/append! buf (vec/from [(v/at kv (* 2 i)) (v/at kv (+ 1 (* 2 i)))])))
+    (vec/from-buffer buf)))
+(defn special? [(s String)] (-> bool)
+  (or (= s "quote") (= s "unquote") (= s "unquote-splicing") (= s "do") (= s "if") (= s "def")
+      (= s "defmacro") (= s "fn*") (= s "let*") (= s "loop*") (= s "recur") (= s "throw")
+      (= s "try") (= s "set!") (= s "new") (= s ".") (= s "gen-class") (= s "monitor-enter")
+      (= s "monitor-exit") (= s "letfn")
+      (and (> (len s) 1) (!= s "..") (or (utf/starts? s ".") (utf/ends? s ".")))))
+(defn macro? [(vr u64)] (-> bool)
+  (and (v/is? vr v/VAR) (or (!= 0 (& (v/length vr) reg/MACRO)) (v/truth? (col/field-of (v/meta vr) "macro")))))
+(defn expand-one [(here String) (form u64) (env u64)] (-> u64)
+  (block :done
+    (unless (col/seq? form) (return-from :done form))
+    (let [sym (col/first form) vr (reg/resolve here sym)]
+      (when (= sym v/FAIL) (return-from :done v/FAIL))
+      (unless (macro? vr) (return-from :done form))
+      (let [args (v/buffer 8) md (v/meta form)
+            arg (if (= 0 (col/field-of md "file")) form (v/with-meta form (col/dissoc md (v/kw "file"))))]
+        (v/append! args arg)
+        (v/append! args (if (= 0 env) (col/map-new) env))
+        (when (= v/FAIL (col/append-all! args (col/next form))) (return-from :done v/FAIL))
+        (let [result (inv/apply (reg/read-var vr) (v/view args)) pos (position form)]
+          (if (and (!= pos 0) (col/seq? result) (= 0 (position result)))
+              (v/with-meta result (merge pos (v/meta result))) result))))))
+(defn expand [(here String) (form u64)] (-> u64)
+  (block :done
+    (let [(mut current) form]
+      (for [i (range 0 1000)]
+        (let [result (expand-one here current 0)]
+          (when (or (= current result) (= v/FAIL result)) (return-from :done result))
+          (set! current result)))
+      (v/error! "java.lang.StackOverflowError" "Too many successive macro expansions"))))
+(defn class-name? [(nm String)] (-> bool)
+  (let [tail (ty/bare nm)]
+    (or (!= 0 (ty/resolve (reg/active) nm))
+        (and (!= (len nm) (len tail)) (> (len tail) 0) (>= (get tail 0) 65) (<= (get tail 0) 90)))))
+(defn resolve-global [(here String) (sym u64)] (-> u64)
+  (let [vr (reg/resolve here sym) nm (v/c sym) name (v/string nm)]
+    (cond
+      (v/is? vr v/VAR)
+      (let [ns (v/a (v/b vr)) s (v/string ns)
+            m (col/from-pairs [(v/kw "kind") (v/kw "var") (v/kw "ns") (v/a ns) (v/kw "name") (v/c (v/c vr))] false)]
+        (if (and (!= s here) (!= 0 (& (v/length vr) reg/PRIVATE))) (col/field! m "private" v/TRUE) m))
+      (or (v/is? vr v/CLASS) (class-name? name))
+      (col/from-pairs [(v/kw "kind") (v/kw "class") (v/kw "name") (if (v/is? vr v/CLASS) (v/a vr) nm)] false)
+      :else (col/from-pairs [(v/kw "kind") (v/kw "unresolved") (v/kw "name") nm] false))))
+(defn names [(here String)] (-> u64)
+  (let [buf (v/buffer 1024)]
+    (for [ns [(reg/ensure-ns here) (reg/ensure-ns "clojure.core")]]
+      (let [tab (v/b ns)]
+        (for [i (range 0 (p/cast i64 (v/b tab)))]
+          (let [k (v/item tab (* i 2))] (when (!= k 0) (v/append! buf k))))))
+    (col/list-of (v/view buf))))
+(defn syntax :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
+    (cond
+      (= op "gensym") (generated (if (= n 0) "G__" (v/string x)) "")
+      (= op "macroexpand") (expand (reg/active) x)
+      (= op "macroexpand-1") (expand-one (reg/active) x 0)
+      (= op "__sq1") (v/one v/NORMAL x)
+      (= op "__sqmap") (col/from-pairs xs false)
+      :else
+      (block :done
+        (let [buf (v/buffer n)]
+          (for [part xs]
+            (if (v/is? part v/NORMAL) (v/append! buf (v/a part))
+                (when (= v/FAIL (col/append-all! buf part)) (return-from :done v/FAIL))))
+          (cond (= op "__sqcat") (col/list-of (v/view buf))
+                (= op "__sqset") (col/from-set (v/view buf) true)
+                :else (vec/from-buffer buf)))))))
+(defn form-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) t (v/tag x)]
+    (cond
+      (= op "form-sym?") (v/boolean (= t v/SYM))
+      (= op "form-sym-name") (if (= t v/SYM) (v/c x) 0)
+      (= op "form-sym-ns") (if (= t v/SYM) (v/b x) 0)
+      (or (= op "form-sym-meta") (= op "form-coll-meta")) (v/meta x)
+      (= op "form-list?") (v/boolean (col/seq? x))
+      (= op "form-vec?") (v/boolean (vec/vector? x))
+      (= op "form-map?") (v/boolean (and (= t v/MAP) (= 0 (col/lookup x (v/keyword "jolt" "type") 0))))
+      (= op "form-set?") (v/boolean (= t v/SET))
+      (= op "form-char?") (v/boolean (= t v/CHAR))
+      (= op "form-char-code") (v/small (v/code x))
+      (= op "form-keyword?") (v/boolean (= t v/KEY))
+      (= op "form-literal?") (v/boolean (or (<= t v/KEY) (num/number? x)))
+      (= op "form-regex?") (v/boolean (= t v/REGEX))
+      (= op "form-regex-source") (v/a x)
+      (= op "form-tagged?") (v/boolean (= t v/TAGGED))
+      (= op "form-tag-name") (v/a (v/a x))
+      (or (= op "form-inst?") (= op "form-inst-value?")) (v/boolean (= t v/INSTANT))
+      (or (= op "form-uuid?") (= op "form-uuid-value?")) (v/boolean (= t v/UUID))
+      (or (= op "form-inst-source") (= op "form-inst-value-source") (= op "form-uuid-source") (= op "form-uuid-value-source")) (v/a x)
+      (= op "form-ns-value?") (v/boolean (= t v/NS))
+      (= op "form-ns-value-name") (v/a (v/a x))
+      (= op "form-class-value?") (v/boolean (= t v/CLASS))
+      (= op "form-class-value-name") (v/a x)
+      (= op "form-var-value?") (v/boolean (= t v/VAR))
+      (= op "form-var-value-ns") (v/a (v/a (v/b x)))
+      (= op "form-var-value-name") (v/c (v/c x))
+      (= op "form-float-value?") (v/boolean (= t v/FLOAT))
+      (= op "form-float-value-double") (v/floating (v/as-float x))
+      (or (= op "form-bigdec?") (= op "form-bigdec-value?")) (v/boolean (= t v/DECIMAL))
+      (or (= op "form-bigdec-source") (= op "form-bigdec-value-source")) (pr/string x)
+      (= op "form-vec-items") x
+      (or (= op "form-elements") (= op "form-set-items")) (vec-of x)
+      (= op "form-map-pairs") (pairs x)
+      (= op "form-position") (position x)
+      (= op "form-line") (col/field-of (v/meta x) "line")
+      (= op "form-special?") (v/boolean (special? (v/string x)))
+      (= op "form-macro?") (v/boolean (macro? (reg/resolve (v/string x) y)))
+      (= op "form-expand-1") (expand-one (v/string x) y z)
+      ; The reader produces expanded syntax quote forms at read time.
+      (= op "form-syntax-quote-expand") y
+      :else (panic "unknown form operation {}" op))))
+(defn line-base [] (-> (ptr i64)) (p/alloc-thread-local i64 0))
+(defn frame [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn embed [(x u64)] (-> u64)
+  (if (or (v/is? x v/FN) (v/is? x v/BUILTIN))
+      (let [vr (reg/owner x)]
+        (if (= vr 0) 0 (col/from-pairs [(v/kw "kind") (v/kw "var") (v/kw "ns") (v/a (v/a (v/b vr)))
+                                         (v/kw "name") (v/c (v/c vr))] false))) 0))
+(defn contract :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
+    (cond
+      (or (= op "ctx-for-ns") (= op "compile-ns")) x
+      (= op "emit-line-base") (if (= (load (line-base)) 0) 0 (v/small (load (line-base))))
+      (= op "name-frame-next!")
+      (let [fr (load (frame))]
+        (if (= fr 0) 0
+            (let [i (v/number x) gen (+ 1 (v/at fr i))] (v/put! fr i gen) (v/small (p/cast i64 gen)))))
+      (= op "resolve-class-hint")
+      (let [cl (ty/resolve (reg/active) s)] (if (= 0 cl) 0 (v/a cl)))
+      (= op "embed-plan") (embed x)
+      (= op "protocol-key-of")
+      (let [vr (reg/resolve (reg/active) x) val (if (v/is? vr v/VAR) (reg/value vr) 0)]
+        (if (and (v/is? val v/MAP) (= (col/lookup val (v/keyword "jolt" "type") 0) (v/keyword "jolt" "protocol")))
+          (v/a (col/field-of val "name")) 0))
+      (= op "record-ctor-key")
+      (let [cl (ty/resolve s (v/string y))]
+        (if (or (= cl 0) (= 0 (v/d cl))) 0
+          (let [nm (ty/cls-name cl) short (ty/bare nm)] (v/qualified (sub nm 0 (- (- (len nm) (len short)) 1)) short))))
+      (= op "resolve-global") (resolve-global s y)
+      (= op "resolvable-names") (names s)
+      (= op "namespace-for") (let [ns (reg/resolve-ns s (v/string y))] (if (= 0 ns) v/FALSE (v/a (v/a ns))))
+      (= op "ns-shaped-name?") (let [nm (ty/bare s)]
+                                (v/boolean (and (> (len nm) 0) (>= (get nm 0) 97) (<= (get nm 0) 122))))
+      (= op "host-class-name?") (v/boolean (class-name? s))
+      (= op "host-intern!") (do (reg/declare! (v/string y) (v/string z)) 0)
+      (= op "invoke-rewriter") (reg/value (reg/find-var "jolt.host" "*invoke-rewrite*"))
+      (= op "unchecked-math?") (v/boolean (v/truth? (reg/core "*unchecked-math*")))
+      (= op "allow-unresolved-vars?") (v/boolean (v/truth? (reg/core "*allow-unresolved-vars*")))
+      (= op "late-bind?") v/TRUE
+      (= op "late-bound-namespace?") (v/boolean (= (v/string y) "user"))
+      (= op "record-type?") (let [cl (ty/resolve s (v/string y))] (v/boolean (and (!= cl 0) (!= (v/d cl) 0))))
+      (= op "protocol-method-var?")
+      (v/boolean (!= 0 (v/lookup (load (ty/method-vars)) (v/string (v/qualified (v/string y) (v/string z))))))
+      (= op "var-dynamic?") (let [vr (reg/find-var (v/string y) (v/string z))]
+                              (v/boolean (and (!= 0 vr) (!= 0 (& (v/length vr) reg/DYNAMIC)))))
+      (= op "var-root-callable?") (let [f (reg/value (reg/find-var (v/string y) (v/string z)))]
+                                    (v/boolean (or (v/is? f v/FN) (v/is? f v/BUILTIN))))
+      (= op "identity-hash") (v/small (p/cast i64 (p/cast i32 (col/hasheq x))))
+      :else (panic "unknown analyzer operation {}" op))))
+(defn init! [] (-> void)
+  (reg/dynamic! "*allow-unresolved-vars*" v/FALSE)
+  (let [vr (reg/root! "jolt.host" "*invoke-rewrite*" 0)] (v/set-length! vr reg/DYNAMIC))
+  (bind/core! "gensym macroexpand macroexpand-1 __sq1 __sqcat __sqvec __sqset __sqmap" (fnptr-of syntax))
+  (bind/host! "form-sym? form-sym-name form-sym-ns form-sym-meta form-coll-meta form-list? form-vec? form-map? form-set? form-char? form-char-code form-literal? form-keyword? form-regex? form-regex-source form-tagged? form-tag-name form-inst? form-inst-value? form-inst-source form-inst-value-source form-uuid? form-uuid-value? form-uuid-source form-uuid-value-source form-ns-value? form-ns-value-name form-var-value? form-var-value-ns form-var-value-name form-class-value? form-class-value-name form-float-value? form-float-value-double form-bigdec? form-bigdec-value? form-bigdec-source form-bigdec-value-source form-elements form-vec-items form-set-items form-map-pairs form-position form-line form-special? form-macro? form-expand-1 form-syntax-quote-expand" (fnptr-of form-op))
+  (bind/host! "emit-line-base name-frame-next! resolve-class-hint embed-plan protocol-key-of record-ctor-key ctx-for-ns compile-ns resolve-global resolvable-names host-intern! namespace-for ns-shaped-name? host-class-name? invoke-rewriter unchecked-math? allow-unresolved-vars? late-bind? late-bound-namespace? record-type? protocol-method-var? var-dynamic? var-root-callable? identity-hash" (fnptr-of contract)))
+(defn analyze [(form u64)] (-> u64)
+  (inv/two (reg/value (reg/find-var "jolt.analyzer" "analyze")) (v/a (v/a (load (reg/current)))) form))

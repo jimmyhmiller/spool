@@ -1,0 +1,140 @@
+;;; Native host type information. The data is a snapshot of Jolt's public
+;;; class graph and method descriptors, with no host procedures or addresses.
+(module clj.signatures)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.registry" :as reg)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.types" :as ty)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.wire" :as wire)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defn methods [] (-> (ptr u64)) (p/alloc-static u64))
+(defn entries [] (-> (ptr u64)) (p/alloc-static u64))
+(defn hints [] (-> (ptr u64)) (p/alloc-static u64))
+(defn parents [] (-> (ptr u64)) (p/alloc-static u64))
+(defn primitive? [(s String)] (-> bool)
+  (or (= s "int") (= s "long") (= s "short") (= s "byte") (= s "boolean")
+      (= s "float") (= s "double") (= s "char") (= s "void")))
+(defn ancestry! [(cl u64) (name String)] (-> void)
+  (let [ps (v/lookup (load (parents)) name)]
+    (when (!= 0 ps)
+      (for [i (range 0 (v/length ps))]
+        (let [k (vec/nth ps i) s (v/string k)]
+          (when (= 0 (v/lookup (v/c cl) s))
+            (v/add! (v/c cl) k v/TRUE)
+            (ancestry! cl s)))))))
+(defn supers [(cl u64) (direct bool)] (-> u64)
+  (if (not (v/is? cl v/CLASS)) 0
+      (let [out (v/buffer 8)]
+        (if direct
+          (let [ps (v/lookup (load (parents)) (ty/cls-name cl))]
+            (when (!= 0 ps)
+              (for [i (range 0 (v/length ps))] (v/append! out (ty/named (v/string (vec/nth ps i)))))))
+          (let [tab (v/c cl)]
+            (for [i (range 0 (p/cast i64 (v/b tab)))]
+              (let [k (v/item tab (* 2 i))]
+                (when (!= k 0) (v/append! out (ty/named (v/string k))))))))
+        (col/seq (vec/from-buffer out)))))
+(defn fits? [(p String) (a String)] (-> bool)
+  (cond (= p a) true
+        (= p "int") (or (= a "java.lang.Integer") (= a "long") (= a "java.lang.Long") (= a "short") (= a "byte"))
+        (= p "long") (or (= a "java.lang.Long") (= a "int") (= a "short") (= a "byte"))
+        (= p "float") (or (= a "java.lang.Float") (= a "double"))
+        (= p "double") (or (= a "java.lang.Double") (= a "float"))
+        (= p "char") (= a "java.lang.Character") (= p "boolean") (= a "java.lang.Boolean")
+        (= p "short") (= a "java.lang.Short") (= p "byte") (= a "java.lang.Byte")
+        (= a "null") true (primitive? a) false
+        :else (let [cl (ty/named a)]
+                (or (ty/isa? cl p) (and (ty/isa? cl "clojure.lang.IFn")
+                      (or (utf/starts? p "java.util.function.") (= p "java.lang.Runnable")
+                          (= p "java.util.Comparator") (= p "java.util.concurrent.Callable")))))))
+(defn matches? [(params u64) (args u64)] (-> bool)
+  (block :done
+    (for [i (range 0 (v/length params))]
+      (let [t (vec/nth args i)]
+        (unless (fits? (v/string (vec/nth params i)) (if (= t 0) "java.lang.Object" (v/string t)))
+          (return-from :done false))))
+    true))
+(defn narrower? [(xs u64) (ys u64)] (-> bool)
+  (block :done
+    (let [(mut better) false]
+      (for [i (range 0 (v/length xs))]
+        (let [x (v/string (vec/nth xs i)) y (v/string (vec/nth ys i))]
+          (unless (= x y)
+            (unless (and (not (primitive? x)) (or (primitive? y) (ty/isa? (ty/named x) y)))
+              (return-from :done false))
+            (set! better true))))
+      better)))
+(defn candidates [(cls String) (method String) (static bool) (arity i64)] (-> u64)
+  (let [table (v/lookup (load (methods)) method) cl (ty/named cls) cs (v/buffer 2)]
+    (when (!= 0 table)
+      (for [sig (v/view table)]
+        (when (and (= (v/truth? (v/b sig)) static) (= (v/length (v/c sig)) arity)
+                   (if static (= (v/string (v/a sig)) cls) (ty/isa? cl (v/string (v/a sig)))))
+          (let [(mut dup) false]
+            (for [i (range 0 (v/length cs))]
+              (let [old (v/item cs i)]
+                (when (col/equal? (v/c sig) (v/c old))
+                  (set! dup true)
+                  (when (ty/isa? (ty/named (v/string (v/a sig))) (v/string (v/a old))) (v/put! (v/a cs) i sig)))))
+            (unless dup (v/append! cs sig))))))
+    cs))
+(defn pick [(cls String) (method String) (static bool) (args u64)] (-> u64)
+  (block :done
+    (let [cs (candidates cls method static (col/count args)) (mut best) (: 0 u64) (mut tie) false]
+      (when (= 1 (v/length cs)) (return-from :done (v/item cs 0)))
+      (for [sig (v/view cs)]
+        (let [ps (v/c sig)]
+          (when (col/equal? ps args) (return-from :done sig))
+          (when (matches? ps args)
+            (cond (or (= 0 best) (narrower? ps (v/c best))) (do (set! best sig) (set! tie false))
+                  (not (narrower? (v/c best) ps)) (set! tie true)
+                  :else (do)))))
+      (if tie v/TRUE best))))
+(defn overload [(sig u64) (method String)] (-> u64)
+  (let [(mut s) (utf/builder) args (v/c sig)]
+    (push-str! (mut s) (v/string (v/a sig))) (push! (mut s) 47) (push-str! (mut s) method)
+    (for [i (range 0 (v/length args))] (push! (mut s) 32) (push-str! (mut s) (v/string (vec/nth args i))))
+    (v/lookup (load (entries)) (as-str s))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
+        cls (v/string x) nm (v/string y)]
+    (cond
+      (= op "class-supers") (supers x false) (= op "class-bases") (supers x true)
+      (= op "resolve-class-hint")
+      (let [k (v/lookup (load (hints)) cls) c (ty/resolve (reg/active) cls)]
+        (cond (!= 0 k) k (!= 0 c) (v/a c) :else 0))
+      (= op "method-sig-registered?") (v/boolean (and (v/is? w v/LONG)
+                                        (> (v/length (candidates cls nm (v/truth? z) (v/number w))) 0)))
+      :else
+      (let [ret (= op "method-return-class") params (= op "method-param-classes")
+            static (cond ret (v/truth? z) params (v/truth? w) :else (= op "method-overload-entry"))
+            args (if ret w z) sig (pick cls nm static args)]
+        (cond (= 0 sig) 0 (= v/TRUE sig) (if params v/TRUE 0)
+              ret (v/d sig) params (v/c sig) :else (overload sig nm))))))
+(defn table! [(cell (ptr u64)) (items u64)] (-> void)
+  (gc/root! cell) (store! cell (v/table))
+  (for [i (range 0 (v/length items))]
+    (let [row (vec/nth items i)] (v/add! (load cell) (vec/nth row 0) (vec/nth row 1)))))
+(defn init! [(bytes (slice u8))] (-> void)
+  (let [(mut in) (wire/seed bytes) graph (wire/value! (mut in))]
+    (table! (parents) graph)
+    (table! (hints) (wire/value! (mut in)))
+    (table! (entries) (wire/value! (mut in)))
+    (for [i (range 0 (v/length graph))]
+      (let [row (vec/nth graph i) nm (v/string (vec/nth row 0)) cl (ty/named nm)]
+        (ancestry! cl nm)
+        (when (and (utf/starts? nm "java.lang.") (= (v/string (ty/local-name "java.lang" (ty/bare nm))) nm))
+          (v/add! (load (ty/classes)) (v/intern (ty/bare nm)) cl))))
+    (gc/root! (methods)) (store! (methods) (v/table))
+    (while (wire/more! (mut in))
+      (let [nm (wire/text! (mut in)) cls (wire/text! (mut in)) static (wire/value! (mut in))
+            params (wire/value! (mut in)) ret (wire/value! (mut in)) tab (load (methods))
+            old (v/lookup tab (v/string nm)) buf (if (= old 0) (v/add! tab nm (v/buffer 2)) old)]
+        (v/append! buf (v/make v/METHOD 0 cls static params ret)))))
+  (bind/host! "resolve-class-hint class-bases class-supers method-return-class method-param-classes method-sig-registered? method-overload-entry method-instance-overload-entry" (fnptr-of op)))

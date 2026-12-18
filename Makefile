@@ -10,3 +10,11 @@ seed:
 	tools/export-seed
 clean:
 	rm -rf build
+
+build/corpus: $(sources) tests/corpus.coil
+	@mkdir -p build
+	coil build tests/corpus.coil --release $(OPT) -licucore -o $@
+JOLT_ROOT ?= ../jolt
+.PHONY: corpus
+corpus: build/corpus
+	build/corpus $(JOLT_ROOT)/test/chez/corpus.edn $(ARGS)

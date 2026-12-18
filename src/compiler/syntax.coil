@@ -1,0 +1,74 @@
+(module clj.syntax)
+(import "clj.value" :as v)
+(import "clj.registry" :as reg)
+(import "clj.forms" :as form :use [core-symbol])
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.bind" :as bind)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn special? [(s String)] (-> bool)
+  (or (and (form/special? s) (!= s "letfn") (!= s "gen-class") (!= s "defmacro") (not (utf/ends? s ".")))
+      (= s ".") (= s "&") (= s "catch") (= s "finally") (= s "case*") (= s "letfn*") (= s "var")
+      (= s "reify*") (= s "deftype*")))
+(defn resolve [(sym u64) (gens u64)] (-> u64)
+  (let [ns (v/string (v/b sym)) here (reg/active) nm (v/string (v/c sym)) cl (ty/resolve here nm)]
+    (cond
+      (!= ns "") (let [alias (reg/resolve-ns here ns) klass (ty/resolve here ns)]
+                   (cond (!= 0 alias) (v/symbol (reg/ns-name alias) nm) (!= 0 klass) (v/symbol (ty/cls-name klass) nm) :else sym))
+      (or (special? nm) (utf/starts? nm ".")) sym
+      (utf/ends? nm "#")
+      (let [old (v/lookup gens nm)]
+        (if (!= 0 old) old
+          (let [prefix (v/join (sub nm 0 (- (len nm) 1)) "__")]
+            (v/add! gens (v/c sym) (form/generated (v/string prefix) "__auto__")))))
+      (utf/ends? nm ".")
+      (let [base (sub nm 0 (- (len nm) 1)) ctor (ty/resolve here base)]
+        (if (= 0 ctor) sym (v/symbol "" (v/string (v/join (ty/cls-name ctor) ".")))))
+      (!= 0 cl) (v/symbol "" (ty/cls-name cl))
+      :else
+      (let [vr (reg/resolve here sym)]
+        (cond (v/is? vr v/VAR) (v/symbol (reg/ns-name (v/b vr)) (v/string (v/c vr)))
+              (or (form/class-name? nm) (match (find nm ".") (Some [i] true) (None [] false))) sym
+              :else (v/symbol here nm))))))
+(defn headed? [(x u64) (s String)] (-> bool)
+  (if (col/seq? x)
+      (let [h (col/first x)]
+        (and (v/is? h v/SYM) (= (v/string (v/c h)) s) (or (= (v/b h) 0) (= (v/string (v/b h)) "clojure.core"))))
+      false))
+(defn quote-form [(x u64)] (-> u64) (col/list-of [(v/symbol "" "quote") x]))
+(defn lower-coll [(x u64) (gens u64)] (-> u64)
+  (block :done
+    (let [parts (v/buffer 8) map? (v/is? x v/MAP)
+          (mut s) (col/seq x)]
+      (when (and (= s 0) (col/seq? x)) (return-from :done (col/list-of [(core-symbol "list")])))
+      (v/append! parts (core-symbol "concat"))
+      (while (!= s 0)
+        (when (= s v/FAIL) (return-from :done v/FAIL))
+        (let [val (col/first-of s)]
+          (for [i (range 0 (if map? 2 1))]
+            (let [item (if map? (vec/nth val i) val)]
+              (if (and (not map?) (headed? item "unquote-splicing"))
+                  (v/append! parts (col/nth item 1 0))
+                  (let [p (lower item gens)]
+                    (when (= v/FAIL p) (return-from :done v/FAIL))
+                    (v/append! parts (col/list-of [(core-symbol "list") p])))))))
+        (set! s (col/next-of s)))
+      (let [sq (col/list-of [(core-symbol "seq") (col/list-of (v/view parts))])]
+        (if (col/seq? x) sq
+          (let [factory (cond map? "hash-map" (v/is? x v/SET) "hash-set" :else "vector")]
+            (col/list-of [(core-symbol "apply") (core-symbol factory) sq])))))))
+(defn lower [(x u64) (gens u64)] (-> u64)
+  (cond
+    (headed? x "unquote") (col/nth x 1 0)
+    (headed? x "unquote-splicing") (v/illegal! "~@ used outside of a list or vector in syntax-quote")
+    (v/is? x v/SYM) (quote-form (resolve x gens))
+    (or (col/sequential? x) (col/dict? x)) (lower-coll x gens)
+    :else x))
+(defn expand [(x u64)] (-> u64) (lower x (v/table)))
+(defn lower-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (< n 1) (v/arity! n "form-syntax-quote-lower") (expand (load (index argv (- n 1))))))
+(defn init! [] (-> void) (bind/host! "form-syntax-quote-lower" (fnptr-of lower-op)))

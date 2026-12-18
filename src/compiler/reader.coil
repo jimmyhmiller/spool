@@ -1,0 +1,368 @@
+;;; Incremental Clojure / EDN reader. One form is consumed at a time so
+;;; earlier top-level definitions can affect the meaning of later forms.
+(module clj.reader)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "clj.big" :as b)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
+(import "clj.types" :as ty)
+(import "clj.forms" :as form)
+(import "clj.syntax" :as sq)
+(import "clj.regex" :as rx)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.print" :as pr)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defstruct Reader [(s String) (i i64) (line i64) (col i64) (file u64)
+                   (numbered bool) (edn bool) (opts u64) (depth i64)
+                   (params u64) (maxarg i64) (suppress bool)])
+(defn begin [(s String) (file u64) (numbered bool)] (-> Reader)
+  (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :edn false :opts 0
+          :depth 0 :params 0 :maxarg 0 :suppress false))
+(defn peek [(r (ptr Reader))] (-> i64)
+  (if (< (.i r) (len (.s r))) (p/cast i64 (get (.s r) (.i r))) -1))
+(defn take! [(r (ptr Reader))] (-> i64)
+  (let [c (peek r)]
+    (when (>= c 0)
+      (set! (.i r) (+ 1 (.i r)))
+      (cond (or (= c 10) (= c 13))
+            (do (unless (and (= c 10) (>= (.i r) 2) (= 13 (get (.s r) (- (.i r) 2))))
+                  (set! (.line r) (+ 1 (.line r))))
+                (set! (.col r) 1))
+            (or (< c 128) (>= c 192)) (set! (.col r) (+ (.col r) (if (>= c 240) 2 1)))
+            :else (do))) c))
+(defn fail! [(r (ptr Reader)) (message String)] (-> u64)
+  (let [(mut sb) (utf/builder)]
+    (when (!= 0 (.file r)) (format! (mut sb) "{}:" (v/string (.file r))))
+    (format! (mut sb) "{}:{}: {}" (.line r) (.col r) message)
+    (v/error! "java.lang.RuntimeException" (as-str sb))))
+(defn blank? [(c i64)] (-> bool)
+  (or (= c 32) (= c 44) (and (>= c 9) (<= c 13)) (and (>= c 28) (< c 32))))
+(defn delimiter? [(c i64)] (-> bool)
+  (or (= c -1) (blank? c) (= c 40) (= c 41) (= c 91) (= c 93) (= c 123) (= c 125)
+      (= c 34) (= c 59) (= c 64) (= c 94) (= c 96) (= c 126) (= c 92)))
+(defn comment! [(r (ptr Reader))] (-> void)
+  (while (and (>= (peek r) 0) (!= 10 (peek r)) (!= 13 (peek r))) (take! r)))
+(defn skip! [(r (ptr Reader))] (-> void)
+  (while (or (blank? (peek r)) (= 59 (peek r)))
+    (if (= 59 (peek r)) (comment! r) (do (take! r) (do)))))
+(defn token! [(r (ptr Reader)) (i i64)] (-> String)
+  (while (not (delimiter? (peek r))) (take! r))
+  (sub (.s r) i (.i r)))
+(defn escaped! [(r (ptr Reader)) (buf (mut StringBuilder))] (-> u64)
+  (let [c (take! r)]
+    (cond (or (= c 34) (= c 92)) (push! (mut buf) (p/cast u8 c))
+          (= c 110) (push! (mut buf) 10) (= c 114) (push! (mut buf) 13)
+          (= c 116) (push! (mut buf) 9) (= c 98) (push! (mut buf) 8) (= c 102) (push! (mut buf) 12)
+          :else (do))
+    (cond (= c 117)
+          (let [i (.i r)]
+            (for [j (range 0 4)] (take! r))
+            (let [n (num/parse-int (sub (.s r) i (.i r)) 16 false)]
+              (if (and (!= 0 n) (= (+ 4 i) (.i r))) (do (utf/write! (mut buf) (v/number n)) 0)
+                  (fail! r "Invalid unicode escape"))))
+          (and (>= c 48) (< c 56))
+          (let [(mut n) (- c 48)]
+            (for [i (range 0 2)]
+              (when (and (>= (peek r) 48) (< (peek r) 56)) (set! n (+ (* n 8) (- (take! r) 48)))))
+            (if (> n 255) (fail! r "Octal escape out of range") (do (utf/write! (mut buf) n) 0)))
+          (or (= c 34) (= c 92) (= c 110) (= c 114) (= c 116) (= c 98) (= c 102)) 0
+          :else (fail! r "Unsupported escape character"))))
+(defn string! [(r (ptr Reader)) (regex bool)] (-> u64)
+  (block :end
+    (let [(mut buf) (utf/builder)]
+      (while (>= (peek r) 0)
+        (let [c (take! r)]
+          (cond (= c 34) (let [s (v/finish! (mut buf))] (return-from :end (if regex (rx/pattern s) s)))
+                (= c 92)
+                (if regex
+                    (do (push! (mut buf) 92) (when (>= (peek r) 0) (push! (mut buf) (p/cast u8 (take! r)))))
+                    (when (= (escaped! r (mut buf)) v/FAIL) (return-from :end v/FAIL)))
+                :else (push! (mut buf) (p/cast u8 c)))))
+      (fail! r "EOF while reading string"))))
+(defn character! [(r (ptr Reader))] (-> u64)
+  (let [i (.i r) c (take! r) s (token! r i)]
+    (cond (< c 0) (fail! r "EOF while reading character")
+          (= (next-boundary s 0) (len s)) (v/character (p/cast i64 (.value (rune-at s 0))))
+          (= s "space") (v/character 32) (= s "newline") (v/character 10)
+          (= s "tab") (v/character 9) (= s "backspace") (v/character 8)
+          (= s "return") (v/character 13) (= s "formfeed") (v/character 12)
+          (or (and (= c 117) (= (len s) 5)) (and (= c 111) (<= (len s) 4)))
+          (let [val (num/parse-int (sub s 1 (len s)) (if (= c 117) 16 8) false)]
+            (if (and (!= val 0) (<= (v/number val) (if (= c 111) 255 65535))) (v/character (v/number val))
+                (fail! r "Invalid character literal")))
+          :else (fail! r (v/string (v/join "Unsupported character " s))))))
+(defn find [(s String) (ch u8)] (-> i64)
+  (block :done
+    (for [i (range 0 (len s))] (when (= ch (get s i)) (return-from :done i))) -1))
+(defn numeric! [(r (ptr Reader)) (s String)] (-> u64)
+  (block :done
+    (let [neg (= 45 (get s 0)) p (if (or neg (= 43 (get s 0))) 1 0)
+          last (get s (- (len s) 1)) force (= last 78)
+          end (if force (- (len s) 1) (len s))
+          text (sub s 0 end) raw (sub s p end)
+          slash (find raw 47) radix (find raw 114) base (if (= radix -1) (find raw 82) radix)
+          n (cond
+              (> slash 0)
+              (let [a (num/parse-int (sub text 0 (+ slash p)) 10 false)
+                    b (num/parse-int (sub raw (+ slash 1) (len raw)) 10 false)]
+                (if (or (= a 0) (= b 0)) 0 (num/ratio (num/big a) (num/big b) false)))
+              (or (utf/starts? raw "0x") (utf/starts? raw "0X") (> base 0))
+              (let [start (if (> base 0) (+ base 1) 2)
+                    k (if (> base 0) (num/parse-int (sub raw 0 base) 10 false) (v/small 16))
+                    tail (sub raw start (len raw))]
+                (if (not (v/is? k v/LONG)) 0
+                    (num/parse-int (if neg (v/string (v/join "-" tail)) tail) (v/number k) force)))
+              (= last 77) (num/parse-decimal (sub s 0 (- (len s) 1)))
+              (or (>= (find text 46) 0) (>= (find text 101) 0) (>= (find text 69) 0))
+              (if force 0 (num/parse-real text))
+              :else (num/parse-int text (if (and (> (len raw) 1) (= 48 (get raw 0))) 8 10) force))]
+      (if (= n 0) (fail! r (v/string (v/join "Invalid number: " s))) n))))
+(defn argument! [(r (ptr Reader)) (s String)] (-> u64)
+  (let [name (if (= s "%") "%1" s) rest (= s "%&")
+        idx (if rest (v/small -1) (num/parse-int (sub name 1 (len name)) 10 false))]
+    (if (or (not (v/is? idx v/LONG)) (and (not rest) (or (< (v/number idx) 1) (> (v/number idx) 65535))))
+      (fail! r "Arg literal must be %, %& or %integer")
+      (let [args (.params r) val (v/lookup args name)]
+        (when (> (v/number idx) (.maxarg r)) (set! (.maxarg r) (v/number idx)))
+        (if (!= val 0) val (v/add! args (v/intern name)
+          (form/generated (if rest "rest__" (v/string (v/join (v/string (v/join "p" (sub name 1 (len name)))) "__"))) "#")))))))
+(defn keyword! [(r (ptr Reader)) (s String)] (-> u64)
+  (let [auto (utf/starts? s "::") name (sub s (if auto 2 1) (len s)) slash (find name 47)]
+    (cond (or (= (len name) 0) (utf/starts? name ":") (utf/ends? name ":")
+              (and (> slash 0) (= slash (- (len name) 1)))) (fail! r "Invalid keyword")
+          (not auto) (v/named v/KEY name)
+          (.edn r) (fail! r "Auto-resolved keyword is not EDN")
+          (<= slash 0) (v/keyword (reg/active) name)
+          :else (let [ns (reg/resolve-ns (reg/active) (sub name 0 slash))]
+                  (if (= ns 0) (fail! r (v/string (v/join "Unknown keyword namespace " name)))
+                      (v/keyword (reg/ns-name ns) (sub name (+ 1 slash) (len name))))))))
+(defn atom! [(r (ptr Reader)) (s String)] (-> u64)
+  (let [c (get s 0) idx (if (or (= c 43) (= c 45)) 1 0)]
+    (cond (= s "nil") 0 (= s "true") v/TRUE (= s "false") v/FALSE
+          (and (< idx (len s)) (<= 48 (get s idx)) (<= (get s idx) 57)) (numeric! r s)
+          (= c 58) (keyword! r s)
+          (and (= c 37) (!= 0 (.params r))) (argument! r s)
+          (or (utf/ends? s ":") (and (> (len s) 1) (= c 47)) (and (utf/ends? s "/") (> (find s 47) 0)
+                   (= (find s 47) (- (len s) 1)))) (fail! r (v/string (v/join "Invalid token: " s)))
+          :else (v/named v/SYM s))))
+(defn located [(r (ptr Reader)) (x u64) (line i64) (column i64)] (-> u64)
+  (if (not (.numbered r)) x
+    (let [md (col/from-pairs [(v/kw "line") (v/small line) (v/kw "column") (v/small column)] false)]
+      (v/set-meta! x (if (= (.file r) 0) md (col/field! md "file" (.file r)))))))
+(defn add-ns [(space String) (x u64)] (-> u64)
+  (if (or (= space "") (not (or (v/is? x v/KEY) (v/is? x v/SYM)))) x
+    (let [ns (v/string (v/b x)) nm (v/string (v/c x))]
+      (if (and (!= ns "") (!= ns "_")) x
+        (let [scope (if (= ns "_") "" space)]
+          (if (v/is? x v/KEY) (v/keyword scope nm) (v/symbol scope nm)))))))
+(defn collection! [(r (ptr Reader)) (kind i64) (space String)] (-> u64)
+  (block :done
+    (let [close (cond (= kind v/LIST) 41 (= kind v/VECTOR) 93 :else 125) items (v/buffer 8)]
+      (set! (.depth r) (+ 1 (.depth r)))
+      (skip! r)
+      (while (!= (peek r) close)
+        (when (< (peek r) 0) (return-from :done (fail! r "EOF while reading collection")))
+        (let [item (read-one! r)]
+          (cond (= item v/FAIL) (return-from :done item)
+                (= item v/ABSENT) (do)
+                (v/is? item v/INTERNAL) (when (= (col/append-all! items (v/a item)) v/FAIL) (return-from :done v/FAIL))
+                :else (v/append! items item)))
+        (skip! r))
+      (take! r) (set! (.depth r) (- (.depth r) 1))
+      (cond
+        (= kind v/VECTOR) (vec/from-buffer items)
+        (= kind v/MAP)
+        (do (when (!= "" space)
+              (for [i (range 0 (/ (v/length items) 2))]
+                (v/put! (v/a items) (* 2 i) (add-ns space (v/item items (* i 2))))))
+            (col/from-pairs (v/view items) true))
+        (= kind v/SET) (col/from-set (v/view items) true)
+        :else (col/list-of (v/view items))))))
+(defn required! [(r (ptr Reader))] (-> u64)
+  (let [val (one! r)] (if (= val v/END) (fail! r "EOF while reading") val)))
+(defn wrap! [(r (ptr Reader)) (s String)] (-> u64)
+  (let [x (required! r)] (if (= x v/FAIL) x (col/list-of [(v/named v/SYM s) x]))))
+(defn meta! [(r (ptr Reader))] (-> u64)
+  (block :done
+    (let [val (required! r) t (v/tag val)
+          md (cond (= t v/MAP) val (= t v/KEY) (col/assoc (col/map-new) val v/TRUE)
+                   (or (= t v/SYM) (= t v/STR)) (col/field! (col/map-new) "tag" val)
+                   (= val v/FAIL) (return-from :done v/FAIL)
+                   :else (return-from :done (fail! r "Metadata must be Symbol, Keyword, String or Map")))
+          x (required! r)]
+      (cond (= x v/FAIL) v/FAIL
+            (or (v/is? x v/SYM) (col/sequential? x) (col/dict? x))
+            (v/with-meta x (form/merge (v/meta x) md))
+            :else (fail! r "Metadata can only be applied to IMetas")))))
+(defn anon! [(r (ptr Reader))] (-> u64)
+  (block :done
+    (when (!= 0 (.params r)) (return-from :done (fail! r "Nested #()s are not allowed")))
+    (set! (.params r) (v/table)) (set! (.maxarg r) 0)
+    (let [body (collection! r v/LIST "") n (.maxarg r) args (v/buffer (+ n 2)) more (v/lookup (.params r) "%&")]
+      (when (= body v/FAIL) (return-from :done body))
+      (for [i (range 1 (+ 1 n))]
+        (let [nm (v/join "%" (v/string (num/radix-text (v/small i) 10)))]
+          (v/append! args (argument! r (v/string nm)))))
+      (when (!= 0 more) (v/append! args (v/symbol "" "&")) (v/append! args more))
+      (set! (.params r) 0) (set! (.maxarg r) 0)
+      (col/list-of [(v/symbol "" "fn*") (vec/from-buffer args) body]))))
+(defn conditional! [(r (ptr Reader))] (-> u64)
+  (block :done
+    (let [splice (= 64 (peek r)) mode (col/field-of (.opts r) "read-cond")
+          keep (= mode (v/kw "preserve")) features (col/field-of (.opts r) "features")
+          (mut result) v/ABSENT]
+      (when splice (take! r))
+      (skip! r)
+      (when (or (.edn r) (!= (take! r) 40)) (return-from :done (fail! r "Reader conditional body must be a list")))
+      (when keep
+        (let [orig (.suppress r)]
+          (set! (.suppress r) true)
+          (let [items (collection! r v/LIST "")]
+            (set! (.suppress r) orig)
+            (return-from :done (if (= items v/FAIL) v/FAIL (v/two v/CONDITIONAL items (v/boolean splice)))))))
+      (skip! r)
+      (while (!= (peek r) 41)
+        (let [k (required! r)]
+          (when (= k v/FAIL) (return-from :done k))
+          (unless (v/is? k v/KEY) (return-from :done (fail! r "Feature should be a keyword")))
+          (let [ok (and (= result v/ABSENT) (or (= k (v/kw "jolt")) (= k (v/kw "clj")) (= k (v/kw "default"))
+                         (!= 0 (col/get-key features k 0)))) old (.suppress r)]
+            (set! (.suppress r) (or old (not ok)))
+            (let [form (required! r)]
+              (set! (.suppress r) old)
+              (when (= form v/FAIL) (return-from :done form))
+              (when ok (set! result form)))))
+        (skip! r))
+      (take! r)
+      (cond (= result v/ABSENT) result (not splice) result
+            (= 0 (.depth r)) (fail! r "Reader conditional splicing not allowed at the top level")
+            (not (col/sequential? result)) (fail! r "Spliced form must be sequential")
+            :else (v/one v/INTERNAL result)))))
+(defn tagged! [(r (ptr Reader)) (tag u64) (form u64)] (-> u64)
+  (let [s (v/string tag) readers (if (.edn r) (col/field-of (.opts r) "readers") (reg/core "*data-readers*"))
+        f (col/get-key readers tag 0)
+        default (if (.edn r) (col/field-of (.opts r) "default") (reg/core "*default-data-reader-fn*"))]
+    (cond (= form v/FAIL) v/FAIL
+          (.suppress r) (v/two v/TAGGED tag form)
+          (!= f 0) (inv/one f form)
+          (= s "uuid") (if (and (v/is? form v/STR) (= (len (v/string form)) 36)) (v/one v/UUID (utf/change-case (v/string form) false))
+                         (fail! r "Invalid UUID"))
+          (= s "inst") (if (v/is? form v/STR) (v/one v/INSTANT form) (fail! r "Expected string after #inst"))
+          (!= default 0) (inv/two default tag form)
+          :else
+          (let [cl (ty/resolve (reg/active) s)]
+            (cond (and (!= cl 0) (!= 0 (v/d cl)) (vec/vector? form))
+                  (ty/create cl (v/view (col/collect form)))
+                  (and (!= cl 0) (= 1 (v/length cl)) (v/is? form v/MAP))
+                  (let [short (ty/bare s) ns (sub s 0 (- (- (len s) (len short)) 1))
+                        f (reg/find-var ns (v/string (v/join "map->" short)))]
+                    (if (= 0 f) (fail! r "Record has no map constructor") (inv/one f form)))
+                  :else (fail! r (v/string (v/join "No reader function for tag " s))))))))
+(defn ns-map! [(r (ptr Reader))] (-> u64)
+  (let [auto (= (peek r) 58)]
+    (when auto (take! r))
+    (let [name (token! r (.i r)) alias (if auto (reg/resolve-ns (reg/active) name) 0)
+          space (cond (not auto) name (= 0 (len name)) (reg/active) (= 0 alias) "" :else (reg/ns-name alias))]
+      (skip! r)
+      (if (or (= space "") (!= (take! r) 123)) (fail! r "Invalid namespaced map")
+          (collection! r v/MAP space)))))
+(defn dispatch! [(r (ptr Reader))] (-> u64)
+  (let [i (.i r) c (take! r)]
+    (cond (< c 0) (fail! r "EOF while reading dispatch")
+          (= c 123) (collection! r v/SET "")
+          (= c 95) (let [v (required! r)] (if (= v/FAIL v) v/FAIL v/ABSENT))
+          (= c 33) (do (comment! r) v/ABSENT)
+          (= c 58) (ns-map! r)
+          (= c 63) (conditional! r)
+          (= c 35)
+          (let [s (token! r (.i r))]
+            (cond (= s "Inf") (v/floating (/ 1.0 0.0)) (= s "-Inf") (v/floating (/ -1.0 0.0))
+                  (= s "NaN") (v/floating (/ 0.0 0.0)) :else (fail! r "Invalid symbolic value")))
+          (and (not (.edn r)) (= c 34)) (string! r true)
+          (and (not (.edn r)) (= c 40)) (anon! r)
+          (and (not (.edn r)) (= c 39)) (wrap! r "var")
+          (and (not (.edn r)) (= c 94)) (meta! r)
+          (= c 61)
+          (if (or (.edn r) (not (v/truth? (reg/core "*read-eval*")))) (fail! r "EvalReader not allowed when *read-eval* is false")
+              (let [val (required! r)]
+                (if (or (.suppress r) (= val v/FAIL)) val (inv/one (reg/core "eval") val))))
+          (or (= c 60) (delimiter? c)) (fail! r "Unreadable form")
+          :else (let [tag (v/named v/SYM (token! r i)) val (required! r)] (tagged! r tag val)))))
+(defn read-one! [(r (ptr Reader))] (-> u64)
+  (let [line (.line r) column (.col r) i (.i r) c (take! r)]
+    (cond (= c -1) v/END
+          (= c 40) (let [lst (collection! r v/LIST "")]
+                     (if (or (= lst v/FAIL) (= (v/length lst) 0)) lst (located r lst line column)))
+          (= c 91) (collection! r v/VECTOR "")
+          (= c 123) (collection! r v/MAP "")
+          (or (= c 41) (= c 93) (= c 125)) (fail! r "Unmatched delimiter")
+          (= c 34) (string! r false)
+          (= c 92) (character! r)
+          (= c 35) (dispatch! r)
+          (= c 94) (meta! r)
+          (and (not (.edn r)) (= c 39)) (wrap! r "quote")
+          (and (not (.edn r)) (= c 64)) (wrap! r "clojure.core/deref")
+          (and (not (.edn r)) (= c 96)) (let [val (required! r)] (if (= val v/FAIL) val (sq/expand val)))
+          (and (not (.edn r)) (= c 126))
+          (if (= 64 (peek r)) (do (take! r) (wrap! r "clojure.core/unquote-splicing"))
+              (wrap! r "clojure.core/unquote"))
+          :else (atom! r (token! r i)))))
+(defn one! [(r (ptr Reader))] (-> u64)
+  (let [(mut value) v/ABSENT]
+    (while (= value v/ABSENT)
+      (skip! r)
+      (set! value (read-one! r)))
+    value))
+(defn read-string [(src u64) (opts u64) (edn bool)] (-> u64)
+  (if (not (v/is? src v/STR)) (v/type-error! "Expected source string")
+      (let [(mut r) (begin (v/string src) 0 false)]
+        (set! (.opts r) opts) (set! (.edn r) edn)
+        (let [v (one! (mut r))]
+          (cond (!= v v/END) v (= 0 opts) 0
+                :else (let [eof (col/get-key opts (v/kw "eof") v/ABSENT)]
+                        (if (= eof v/ABSENT) (fail! (mut r) "EOF while reading") eof)))))))
+(defn current-opts [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn read-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)]
+    (cond
+      (or (= op "read-string") (= op "__read-form-edn"))
+      (cond (= n 1) (read-string x 0 (= op "__read-form-edn"))
+            (= n 2) (read-string y x (= op "__read-form-edn"))
+            :else (v/arity! n op))
+      (= op "call-with-read-opts")
+      (let [old (load (current-opts))]
+        (store! (current-opts) x)
+        (let [val (inv/zero y)] (store! (current-opts) old) val))
+      (= op "__numbering-advance!")
+      (let [s (v/string y) (mut r) (begin s 0 true) stop (utf/byte-pos s (v/number w))]
+        (set! (.i r) (utf/byte-pos s (v/number z)))
+        (set! (.line r) (v/number (v/a x))) (set! (.col r) (v/number (v/b x)))
+        (while (< (.i r) stop) (take! (mut r)))
+        (v/put-a! x (v/small (.line r))) (v/put-b! x (v/small (.col r))) 0)
+      (= op "__read-eof") (v/error! "java.lang.RuntimeException" "EOF while reading")
+      :else
+      (let [s (v/string x) pos (if (v/is? y v/LONG) (utf/byte-pos s (v/number y)) 0)
+            (mut r) (begin s 0 (!= z 0))]
+        (set! (.opts r) (load (current-opts)))
+        (when (v/is? z v/BOX) (set! (.line r) (v/number (v/a z))) (set! (.col r) (v/number (v/b z))))
+        (while (< (.i r) pos) (take! (mut r)))
+        (let [val (one! (mut r)) idx (v/small (utf/units (sub s 0 (.i r))))]
+          (cond (= val v/END) 0
+                (= val v/FAIL) (do (when (!= 0 w) (inv/one w idx)) val)
+                :else (vec/from [val idx])))))))
+(defn init! [] (-> void)
+  (gc/root! (current-opts))
+  (sq/init!)
+  (reg/dynamic! "*data-readers*" (col/map-new))
+  (reg/dynamic! "*default-data-reader-fn*" 0)
+  (reg/dynamic! "*read-eval*" v/TRUE)
+  (bind/core! "read-string __read-form-edn __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
+  (bind/host! "call-with-read-opts" (fnptr-of read-op)))

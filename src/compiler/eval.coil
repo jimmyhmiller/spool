@@ -1,0 +1,73 @@
+(module clj.eval)
+(import "clj.forms" :as forms)
+(import "clj.reader" :as rdr)
+(import "clj.lower" :as lower)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.primitive" :as p)
+(import "coil.fs" :as fs)
+(import "coil.cc" :as cc)
+(defn trace [] (-> (ptr bool)) (p/alloc-static bool))
+(defn single! [(form u64)] (-> u64)
+  (block :end
+    (let [ir (forms/analyze form)]
+      (when (= ir v/FAIL) (return-from :end v/FAIL))
+      (when (load (trace)) (eprintln "{}" (pr/text ir)))
+      (let [f (lower/compile! ir)] (if (= v/FAIL f) f (inv/zero f))))))
+;;; A top-level do is a sequence of compilation units. A macro, namespace
+;;; declaration or protocol in an earlier unit is visible to later ones.
+(defn form! [(form u64)] (-> u64)
+  (block :done
+    (let [expanded (if (col/seq? form) (forms/expand (reg/active) form) form)]
+      (when (= expanded v/FAIL) (return-from :done expanded))
+      (if (and (col/seq? expanded) (v/is? (col/first expanded) v/SYM) (= (v/string (col/first expanded)) "do"))
+        (let [(mut s) (col/next expanded) (mut v) (: 0 u64)]
+          (while (!= s 0)
+            (when (= s v/FAIL) (return-from :done v/FAIL))
+            (set! v (form! (col/first-of s)))
+            (when (= v v/FAIL) (return-from :done v/FAIL))
+            (set! s (col/next-of s))) v)
+        (single! expanded)))))
+(defn source! [(s String) (file u64) (echo bool)] (-> u64)
+  (block :end
+    (let [(mut r) (rdr/begin s file true) (mut answer) (: 0 u64) (mut form) (rdr/one! (mut r))]
+      (while (!= v/END form)
+        (when (= form v/FAIL) (return-from :end v/FAIL))
+        (set! answer (form! form))
+        (when (= answer v/FAIL) (return-from :end v/FAIL))
+        (when (and echo (!= 0 answer))
+          (let [s (pr/pr answer)]
+            (when (= s v/FAIL) (return-from :end v/FAIL))
+            (println "{}" (v/string s))))
+        (set! form (rdr/one! (mut r)))) answer)))
+(defn slurp [(path String)] (-> u64)
+  (match (fs/read-file (gc/byte-allocator) path)
+    (Ok [b] (v/text (cast String b)))
+    (Err [_] (v/error! "java.io.FileNotFoundException" path))))
+(defn file! [(path u64)] (-> u64)
+  (let [input (slurp (v/string path))]
+    (if (= input v/FAIL) input
+        (let [f (reg/find-var "clojure.core" "*file*")]
+          (reg/push-frame! (col/assoc (col/map-new) f path))
+          (let [val (source! (v/string input) path false)] (reg/pop-frame!) val)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0)]
+    (cond
+      (= name "eval") (form! x)
+      (= name "load-string") (source! (v/string x) 0 false)
+      (= name "load-file") (file! x)
+      (= name "slurp") (slurp (v/string x))
+      (= name "in-ns") (reg/enter! (v/string x))
+      (= name "ns-name") (if (v/is? x v/NS) (v/a x) (v/illegal! "Expected namespace"))
+      (= name "the-ns") (let [ns (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x)))]
+                          (if (= 0 ns) (v/illegal! (v/string (v/join "No namespace: " (v/string x)))) ns))
+      :else (panic "unknown evaluator operation {}" name))))
+(defn init! [] (-> void)
+  (rdr/init!)
+  (forms/init!)
+  (bind/core! "eval load-string load-file slurp in-ns ns-name the-ns" (fnptr-of op)))

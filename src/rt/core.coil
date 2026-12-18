@@ -7,6 +7,7 @@
 (import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
 (import "clj.value" :as v)
+(import "coil.math" :use [min])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
@@ -139,6 +140,27 @@
                          (and (v/is? x v/LIST) (> (v/length x) 0)) (col/rest x)
                          :else (v/error! "java.lang.IllegalStateException" "Can't pop empty list"))
       :else (panic "unknown collection update {}" op))))
+(defn spread [(f u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [end (- (len args) 1) tail (get args end)
+          target (if (v/is? f v/VAR) (reg/read-var f) f)
+          ar (if (v/is? target v/FN) (v/c (v/b target)) 0)]
+      (if (= 0 ar)
+        (let [buf (v/buffer (+ end 4))]
+          (for [i (range 0 end)] (v/append! buf (get args i)))
+          (if (= v/FAIL (col/append-all! buf tail)) v/FAIL (inv/apply f (v/view buf))))
+        (let [fixed (v/number ar) buf (v/buffer (+ fixed 2)) (mut s) tail]
+          (for [i (range 0 (min fixed end))] (v/append! buf (get args i)))
+          (when (> end fixed)
+            (for [i (range 0 (- end fixed))]
+              (set! s (col/cons (get args (- (- end 1) i)) s))))
+          (set! s (col/seq s))
+          (while (and (!= s 0) (< (v/length buf) fixed))
+            (when (= s v/FAIL) (return-from :done v/FAIL))
+            (v/append! buf (col/first-of s)) (set! s (col/next-of s)))
+          (when (= s v/FAIL) (return-from :done v/FAIL))
+          (when (!= s 0) (v/append! buf v/END) (v/append! buf s))
+          (inv/apply target (v/view buf)))))))
 (defn coll-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
@@ -158,14 +180,12 @@
       (= op "hash-set") (col/from-set xs false)
       (= op "set") (let [buf (col/collect x)] (if (= buf v/FAIL) buf (col/from-set (v/view buf) false)))
       (= op "reduced") (v/one v/REDUCED x)
-      (= op "coll->cells") (col/seq x)
+      ; Our lazy cell directly carries a sequenceable language value.
+      ; col/seq iterates through nested cells without growing the stack.
+      (= op "coll->cells") (if (col/seqable? x) x (col/seq x))
       (= op "make-lazy-seq") (v/one v/LAZY x)
       (= op "make-delay") (v/one v/DELAY x)
-      (= op "apply")
-      (if (< n 2) (v/arity! n op)
-          (let [buf (v/buffer n)]
-            (for [i (range 1 (- n 1))] (v/append! buf (get xs i)))
-            (if (= v/FAIL (col/append-all! buf (get xs (- n 1)))) v/FAIL (inv/apply x (v/view buf)))))
+      (= op "apply") (if (< n 2) (v/arity! n op) (spread x (subslice xs 1 n)))
       :else (panic "unknown collection operation {}" op))))
 (defn reduce-values [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
@@ -287,6 +307,7 @@
   (bind/core! "= not= identical?" (fnptr-of equality))
   (bind/host! "entry-at map-entry" (fnptr-of lookup-fn))
   (bind/core! "get nth contains? find hash key val" (fnptr-of lookup-fn))
+  (bind/host! "pop" (fnptr-of modify))
   (bind/core! "assoc conj dissoc disj pop" (fnptr-of modify))
   (bind/core! "seq first next rest cons list count vector vec hash-map array-map hash-set set reduced coll->cells make-lazy-seq make-delay apply" (fnptr-of coll-fn))
   (bind/core! "reduce-kv reduce" (fnptr-of reduction))

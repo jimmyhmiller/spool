@@ -1,0 +1,96 @@
+;;; Run unmodified Jolt corpus rows against the native compiler. The parent
+;;; never evaluates a row. Each case receives its own copy of the bootstrap,
+;;; so altered Vars, aliases, classes, threads and caches cannot leak.
+(module clj.corpus)
+(import "clj.bootstrap" :as boot)
+(import "clj.eval" :as ev)
+(import "clj.reader" :as rdr)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind)
+(import "clj.utf" :as utf)
+(import "coil.args" :as args)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.math" :use [min])
+(extern alarm :cc (cc/NativeCc::C) [u32] (-> u32))
+(defn compact [(s String)] (-> u64)
+  (let [(mut out) (utf/builder) (mut count) 0]
+    (for [ch s]
+      (when (< count 350) (push! (mut out) (if (< ch 32) (: 32 u8) ch)))
+      (set! count (+ count 1)))
+    (v/finish! (mut out))))
+(defn describe [(ex u64)] (-> u64)
+  (if (v/is? ex v/ERROR)
+      (let [cause (v/d ex)]
+        (if (v/is? cause v/ERROR) (describe cause) (pr/string ex)))
+      (pr/pr ex)))
+(defn render [(x u64)] (-> u64)
+  (reg/root! "clojure.core" "*print-length*" (v/small 30))
+  (reg/root! "clojure.core" "*print-level*" (v/small 8))
+  (pr/pr x))
+(defn report [(id i64) (row u64) (kind String) (reason u64)] (-> void)
+  (let [(mut line) (utf/builder) detail (compact (v/string reason))]
+    (format! (mut line) "{}\t{}\t{}\t{}\t{}\n" id kind (v/string (col/field-of row "suite"))
+      (v/string (compact (v/string (col/field-of row "label")))) (v/string detail))
+    (pr/write-fd 1 (as-str line))))
+(defn case! [(id i64) (row u64)] (-> i32)
+  (reg/root! "clojure.core" "*out*" (pr/capture))
+  (reg/root! "clojure.core" "*err*" (pr/capture))
+  (store! (bind/gap) 0)
+  (let [src (col/field-of row "actual") exp (col/field-of row "expected") throws (= exp (v/kw "throws"))
+        actual (ev/source! (v/string src) 0 false)
+        ex (v/take-error!)
+        expected (if (or throws (= actual v/FAIL)) 0 (ev/source! (v/string exp) 0 false))
+        expected-ex (v/take-error!)
+        ok (if throws (= actual v/FAIL) (and (!= v/FAIL actual) (!= v/FAIL expected) (col/equal? expected actual)))
+        eq-ex (v/take-error!)]
+    (cond
+      (!= 0 (load (bind/gap))) (do (report id row "unsupported" (load (bind/gap))) 34)
+      (and ok (= eq-ex 0)) (if throws 31 30)
+      (= actual v/FAIL) (do (report id row "error" (describe ex)) 33)
+      (= expected v/FAIL) (do (report id row "expected-error" (describe expected-ex)) 33)
+      (!= eq-ex 0) (do (report id row "comparison-error" (describe eq-ex)) 33)
+      :else (do (report id row "mismatch" (render actual)) 32))))
+(defn isolated [(id i64) (row u64) (timeout i64)] (-> i64)
+  (let [pid (c/fork)]
+    (cond
+      (< pid 0) (panic "fork failed")
+      (= pid 0) (do (alarm (p/cast u32 timeout)) (c/_exit (case! id row)))
+      :else
+      (let [(mut status) (: 0 i32)]
+        (when (!= pid (c/waitpid pid (mut status) 0)) (panic "waitpid failed"))
+        (let [signal (& status 127) code (>> status 8)]
+          (cond (and (= signal 0) (>= code 30) (<= code 34)) (p/cast i64 code)
+                (= signal 14) (do (report id row "timeout" 0) 35)
+                :else (do (report id row "abnormal" (pr/pr (v/small (p/cast i64 status)))) 36)))))))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (boot/bootstrap!)
+  (let [file (args/nth 1) input (ev/slurp file)]
+    (when (= input v/FAIL) (boot/failure! -1 0 0))
+    (let [corpus (rdr/read-string input 0 true) start (args/int "--start" 0)
+          timeout (args/int "--timeout" 6) match (args/value "--filter")
+          (mut passed) 0 (mut raised) 0 (mut total) 0 (mut unexpected) 0]
+      (when (= corpus v/FAIL) (boot/failure! -1 0 0))
+      (unless (vec/vector? corpus) (panic "expected a vector of cases"))
+      (gc/collect!)
+      (for [i (range start (min (v/length corpus) (+ start (args/int "--limit" (v/length corpus)))))]
+        (let [row (vec/nth corpus i)]
+          (when (or (= 0 (len match)) (>= (utf/search (v/string (col/field-of row "suite")) match 0 false) 0)
+                    (>= (utf/search (v/string (col/field-of row "label")) match 0 false) 0))
+            (let [outcome (isolated i row timeout)]
+              (set! total (+ 1 total))
+              (when (= 30 outcome) (set! passed (+ 1 passed)))
+              (when (= 31 outcome) (set! raised (+ 1 raised)))
+              (when (>= outcome 35) (set! unexpected (+ 1 unexpected)))
+              (when (= (% total 500) 0) (eprintln "{} checked, {} passed" total (+ passed raised)))))))
+      (eprintln "{} / {} passed ({} values, {} throws), {} failed, {} abnormal or timed out"
+                (+ passed raised) total passed raised (- total (+ passed raised)) unexpected)
+      (if (and (> total 0) (= total (+ passed raised))) 0 1))))

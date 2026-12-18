@@ -1,0 +1,69 @@
+(module clj.order)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.numbers" :as nums)
+(import "clj.numeric" :as num)
+(import "clj.invoke" :as inv)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+(import "coil.primitive" :as p)
+
+(defn cmp [(f u64) (a u64) (b u64)] (-> u64)
+  (if (= f 0) (nums/compare a b)
+      (let [r (inv/two f a b)]
+        (cond (= v/FAIL r) v/FAIL
+              (num/number? r) (v/small (num/cmp r (v/small 0)))
+              (v/truth? r) (v/small -1)
+              :else (let [r2 (inv/two f b a)]
+                      (if (= r2 v/FAIL) r2 (v/small (if (v/truth? r2) 1 0))))))))
+(defn comparator :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (cmp (v/c self) (load argv) (load (index argv 1))) (v/arity! n "comparator")))
+(defn by [(f u64) (key u64) (a u64) (b u64)] (-> u64)
+  (if (= 0 key) (cmp f a b)
+      (let [l (inv/one key a)]
+        (if (= l v/FAIL) l (let [r (inv/one key b)] (if (= r v/FAIL) r (cmp f l r)))))))
+;;; Merge adjacent sorted runs, taking equal values from the left. Both
+;;; working arrays are traced since a comparison can invoke arbitrary code.
+(defn sort! [(buf u64) (f u64) (key u64)] (-> u64)
+  (block :done
+    (let [n (v/length buf) (mut src) (v/a buf) (mut dst) (v/slots n) (mut width) 1]
+      (while (< width n)
+        (let [(mut start) 0]
+          (while (< start n)
+            (let [mid (min (+ start width) n) end (min (+ mid width) n) (mut i) start (mut j) mid]
+              (for [k (range start end)]
+                (let [r (cond (>= j end) (v/small -1) (>= i mid) (v/small 1)
+                              :else (by f key (v/at src i) (v/at src j)))]
+                  (when (= v/FAIL r) (return-from :done v/FAIL))
+                  (if (<= (v/number r) 0)
+                      (do (v/put! dst k (v/at src i)) (set! i (+ 1 i)))
+                      (do (v/put! dst k (v/at src j)) (set! j (+ 1 j))))))
+              (set! start end))))
+        (let [old src] (set! src dst) (set! dst old))
+        (set! width (* 2 width)))
+      (v/put-a! buf src) (v/put-b! buf (p/cast u64 n)) buf)))
+(defn ordered [(xs u64) (cmp u64) (key u64)] (-> u64)
+  (let [buf (col/collect xs)]
+    (cond (= buf v/FAIL) buf (= (v/length buf) 0) (col/empty-list)
+          (= (sort! buf cmp key) v/FAIL) v/FAIL :else (col/indexed buf 0))))
+(defn ops :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
+    (cond
+      (= op "sort") (cond (= n 1) (ordered x 0 0) (= n 2) (ordered y x 0) :else (v/arity! n op))
+      (= op "sort-by") (ordered z y x)
+      (= op "comparator->cmp") (bind/builtin (bind/address (fnptr-of comparator)) "comparator" x)
+      (= op "empty-coll-arm") (let [method (ty/method x "empty")] (if (= 0 method) 0 (inv/one method x)))
+      (= op "frequencies")
+      (let [(mut s) (col/seq x) (mut m) (col/map-new)]
+        (while (and (!= 0 s) (!= v/FAIL s))
+          (let [k (col/first-of s) n (col/lookup m k (v/small 0))]
+            (set! m (col/assoc m k (v/small (+ 1 (v/number n))))))
+          (set! s (col/next-of s)))
+        (if (= v/FAIL s) s m))
+      :else (panic "unknown order operation {}" op))))
+(defn init! [] (-> void)
+  (bind/core! "sort" (fnptr-of ops))
+  (bind/host! "sort-by comparator->cmp empty-coll-arm frequencies" (fnptr-of ops)))
