@@ -93,10 +93,6 @@
           (v/add! (load (ty/classes)) (v/intern s) cl)
           (set! base (col/assoc base (v/symbol "" s) cl)))))
     (store! (auto-imports) base)))
-(defn class-cell? [(vr u64)] (-> bool)
-  (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)
-       (let [name (v/string (v/c vr)) full (ty/cls-name (v/a vr))]
-         (or (= name full) (= name (ty/bare full))))))
 (defn ns-map [(ns u64) (kind String)] (-> u64)
   (block :end
     (when (= ns v/FAIL) (return-from :end ns))
@@ -108,7 +104,7 @@
         (unless (= here "clojure.core")
           (for [vr (v/view (reg/each (v/b (reg/ensure-ns "clojure.core"))))]
             (let [key (v/c vr)]
-              (when (and (not (class-cell? vr)) (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
+              (when (and (not (ty/class-cell? vr)) (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
                 (set! out (col/assoc out key vr)))))))
       (when (or alias all (= kind "ns-refers") (= kind "ns-imports"))
         (for [i (range 0 (p/cast i64 (v/b tab)))]
@@ -120,7 +116,7 @@
               (set! out (col/assoc out (v/symbol "" (v/string nm)) val))))))
       (when (or all (= kind "ns-imports") (= kind "ns-interns") (= kind "ns-publics"))
         (for [vr (v/view (reg/each (v/b ns)))]
-          (if (class-cell? vr)
+          (if (ty/class-cell? vr)
               (when (and (or all (= kind "ns-imports")) (!= (v/d (v/a vr)) 0))
                 (set! out (col/assoc out (v/c vr) (v/a vr))))
               (unless (or (= kind "ns-imports") (and (= kind "ns-publics") (!= 0 (& (v/length vr) reg/PRIVATE))))
@@ -137,6 +133,29 @@
     (let [(mut s) (col/seq coll)]
       (while (and (!= 0 s) (!= v/FAIL s))
         (when (col/equal? (col/first-of s) key) (return-from :found true)) (set! s (col/next-of s)))) false))
+; refer-clojure is additive. Combine the allowed names without
+; materializing all of core, including entries defined after this call.
+(defn refer-policy! [(table u64) (only u64) (excluded u64) (ren u64)] (-> void)
+  (let [old (v/meta table) policy (v/table)]
+    (v/put-c! policy (v/boolean (or (= only 0) (and (!= old 0) (= (v/c old) v/TRUE)))))
+    (for [coll [only excluded ren]]
+      (let [(mut s) (col/seq coll)]
+        (while (and (!= s 0) (!= s v/FAIL))
+          (let [k (if (v/is? coll v/MAP) (col/nth (col/first-of s) 0 0) (col/first-of s))]
+            (when (v/is? k v/SYM) (v/add! policy k v/TRUE))
+            (set! s (col/next-of s))))))
+    (when (!= old 0)
+      (for [i (range 0 (p/cast i64 (v/b old)))]
+        (let [k (v/item old (* 2 i))]
+          (when (!= k 0) (v/add! policy k v/TRUE)))))
+    (for [i (range 0 (p/cast i64 (v/b policy)))]
+      (let [k (v/item policy (* 2 i))]
+        (when (!= 0 k)
+          (let [admit (or (and (!= old 0) (reg/admitted? old (v/string k)))
+                          (and (or (= 0 only) (member? only k)) (not (member? excluded k))
+                               (= 0 (col/get-key ren k 0))))]
+            (v/put-item! policy (+ (* 2 i) 1) (v/boolean admit))))))
+    (v/set-meta! table policy)))
 (defn refer! [(ns u64) (opts u64) (core bool)] (-> u64)
   (block :done
     (when (or (= v/FAIL ns) (= v/FAIL opts)) (return-from :done v/FAIL))
@@ -148,17 +167,18 @@
           (while (!= 0 s)
             (when (= v/FAIL s) (return-from :done s))
             (let [nm (v/string (col/first-of s)) vr (v/lookup (v/b ns) nm)]
-              (when (or (= 0 vr) (!= 0 (& (v/length vr) reg/PRIVATE)))
+              (when (and (not (member? excluded (col/first-of s)))
+                         (or (= 0 vr) (!= 0 (& (v/length vr) reg/PRIVATE))))
                 (let [msg (if (= 0 vr) (v/join nm " does not exist")
-                             (v/join (v/string (v/qualified (reg/ns-name ns) nm)) " is not public"))]
+                             (v/join nm " is not public"))]
                   (return-from :done (v/error! "java.lang.IllegalAccessError" (v/string msg))))))
             (set! s (col/next-of s)))))
-      (unless (and core (= ren 0) (= excluded 0) (= only 0))
+      (when core (refer-policy! table only excluded ren))
+      (unless (and core (= ren 0))
         (for [vr (v/view (reg/each (v/b ns)))]
           (let [k (v/c vr) name (v/string k) alias (col/get-key ren k 0)
                 skip (or (!= 0 (& (v/length vr) reg/PRIVATE))
                          (and (!= only 0) (not (member? only k))) (member? excluded k))]
-            (when (and core (or skip (!= alias 0))) (v/add! table k v/ABSENT))
             (unless skip
               (let [key (if (= alias 0) k alias) old (v/lookup table (v/string key))]
                 (when (and (v/is? old v/VAR) (!= old vr) (!= "clojure.core" (reg/ns-name (v/b old))))
@@ -221,9 +241,10 @@
           (when (= v/FAIL (require-spec! "" x use reload)) (return-from :done v/FAIL))))
       0)))
 (defn resolve [(ns u64) (sym u64)] (-> u64)
-  (if (= ns v/FAIL) ns
-    (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
-      (cond (class-cell? vr) (v/a vr)
+  (cond (= ns v/FAIL) ns
+        (= 0 sym) (v/error! "java.lang.NullPointerException" "Symbol is nil")
+        :else (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
+      (cond (ty/class-cell? vr) (v/a vr)
             (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (ty/resolve here (v/string sym))
             :else 0))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
