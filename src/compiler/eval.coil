@@ -92,15 +92,24 @@
         (let [f (reg/find-var "clojure.core" "*file*")]
           (reg/push-frame! (col/assoc (col/map-new) f path))
           (let [val (source! (v/string input) path false)] (reg/pop-frame!) val)))))
+; Loading a string or reader uses a fresh *ns* binding. Declarations
+; survive the load, but neither in-ns nor set! can leak into the caller.
+(defn load-source! [(s u64)] (-> u64)
+  (let [path (v/intern "NO_SOURCE_FILE")
+        bindings (col/from-pairs [(reg/find-var "clojure.core" "*ns*") (load (reg/current))
+                                  (reg/find-var "clojure.core" "*file*") v/NIL
+                                  (reg/find-var "clojure.core" "*source-path*") path] false)]
+    (if (= v/FAIL (reg/push-frame! bindings)) v/FAIL
+        (let [answer (source! (v/string s) 0 false)] (reg/pop-frame!) answer))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0)]
     (cond
       (= name "eval") (form! x)
-      (= name "load-string") (source! (v/string x) 0 false)
+      (= name "load-string") (load-source! x)
       (= name "load-file") (file! x)
       (= name "slurp") (if (v/is? x v/READER) (input/drain! x false) (slurp (v/string x)))
       (= name "load-reader") (let [s (input/drain! x false)]
-                              (if (= s v/FAIL) s (source! (v/string s) (v/text "NO_SOURCE_FILE") false)))
+                              (if (= s v/FAIL) s (load-source! s)))
       (= name "in-ns") (reg/enter! (v/string x))
       (= name "ns-name") (if (v/is? x v/NS) (v/a x) (v/illegal! "Expected namespace"))
       (= name "the-ns") (let [ns (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x)))]

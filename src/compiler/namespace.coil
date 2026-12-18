@@ -56,8 +56,11 @@
 (defn space [(x u64)] (-> u64)
   (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x))))
 (defn need-space [(x u64)] (-> u64)
-  (let [ns (space x)]
-    (if (= 0 ns) (v/error! "java.lang.Exception" (v/string (v/join "No namespace: " (v/string x)))) ns)))
+  (cond (= 0 x) (v/error! "java.lang.NullPointerException" "Namespace is nil")
+        (not (or (v/is? x v/SYM) (v/is? x v/NS))) (v/type-error! "Expected namespace or symbol")
+        :else (let [ns (space x)]
+                (if (= 0 ns) (v/error! "java.lang.Exception"
+                              (v/string (v/join (v/string (v/join "No namespace: " (v/string x))) " found"))) ns))))
 (defn ns-map [(ns u64) (kind String)] (-> u64)
   (block :end
     (when (= ns v/FAIL) (return-from :end ns))
@@ -184,6 +187,10 @@
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)
         here (load (reg/current))]
     (cond
+      (= name "the-ns") (need-space x)
+      (= name "find-ns") (cond (= 0 x) (v/error! "java.lang.NullPointerException" "Namespace is nil")
+                               (not (v/is? x v/SYM)) (v/type-error! "Expected symbol")
+                               :else (space x))
       (= name "refer-clojure") (refer! (reg/ensure-ns "clojure.core") (col/from-pairs xs false) true)
       (= name "refer") (if (= n 0) (v/arity! n name)
                          (refer! (need-space x) (col/from-pairs (subslice xs 1 n) false) false))
@@ -219,14 +226,16 @@
               (or (not (v/is? y v/SYM)) (!= 0 (v/b y))) (v/illegal! "Can't intern namespace-qualified symbol")
               :else (let [vr (reg/declare! (reg/ns-name ns) (v/string y))]
                       (when (!= 0 (v/meta y)) (v/set-meta! vr (forms/merge (v/meta vr) (v/meta y))))
-                      (when (>= n 3) (v/put-a! vr z)) vr)))
+                      (if (and (>= n 3) (= v/FAIL (reg/set-root! vr z))) v/FAIL vr))))
       (= name "find-var")
       (if (and (v/is? x v/SYM) (!= 0 (v/b x)))
         (reg/find-var (v/string (v/b x)) (v/string (v/c x))) (v/illegal! "Symbol must be namespace-qualified"))
       (= name "resolve") (resolve here (if (= n 2) y x))
       (= name "ns-resolve") (resolve (need-space x) (if (= n 3) z y))
       (= name "ns-name") (let [ns (need-space x)] (if (= v/FAIL ns) ns (v/a ns)))
-      :else (ns-map (need-space x) name))))
+      :else (ns-map (if (and (= name "ns-aliases") (= n 0)) here (need-space x)) name))))
+(defn install! [] (-> void)
+  (bind/core! "the-ns find-ns ns-name" (fnptr-of op)))
 (defn loaded! [] (-> void)
   (for [ns (v/view (reg/each (load (reg/namespaces))))]
     (when (> (v/length (v/b ns)) 0)

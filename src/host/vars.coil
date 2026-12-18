@@ -1,0 +1,94 @@
+;;; clojure.lang.Var. The root lives in the stable cell used by compiled
+;;; code. The dynamic flag is a field, independent of the metadata map.
+(module clj.vars)
+(import "clj.core" :as core)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.types" :as ty)
+(import "clj.value" :as v)
+(import "clj.java-string" :as js)
+(import "coil.cc" :as cc)
+
+(defn local [(value u64)] (-> u64)
+  (v/make v/VAR reg/DYNAMIC value 0 0 (v/intern "<unnamed>")))
+(defn local-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 0) (local v/UNBOUND) (v/arity! n "__local-var")))
+(defn bound :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (for [x (slice::new argv n)]
+      (unless (v/is? x v/VAR) (return-from :done (v/type-error! "Expected Var")))
+      (when (= (reg/value x) v/UNBOUND) (return-from :done v/FALSE)))
+    v/TRUE))
+(defn init! [] (-> void)
+  (bind/core! "__local-var" (fnptr-of local-op))
+  (bind/core! "bound?" (fnptr-of bound)))
+(defn find [(sym u64)] (-> u64)
+  (cond (not (v/is? sym v/SYM)) (v/type-error! "Expected Symbol")
+        (= 0 (v/b sym)) (v/illegal! "Symbol must be namespace-qualified")
+        (= 0 (v/lookup (load (reg/namespaces)) (v/string (v/b sym))))
+        (v/illegal! (v/string (v/join "No such namespace: " (v/string (v/b sym)))))
+        :else (reg/find-var (v/string (v/b sym)) (v/string (v/c sym)))))
+(defn intern! [(ns u64) (sym u64) (args (slice u64))] (-> u64)
+  (let [space (if (and (= (len args) 2) (v/is? ns v/SYM)) (reg/ensure-ns (v/string ns)) ns)]
+    (cond (not (v/is? space v/NS)) (v/type-error! "Expected Namespace")
+          (not (v/is? sym v/SYM)) (v/type-error! "Expected Symbol")
+          (!= 0 (v/b sym)) (v/illegal! "Can't intern namespace-qualified symbol")
+          :else (let [vr (reg/declare! (reg/ns-name space) (v/string sym))]
+                  (if (and (>= (len args) 3)
+                           (or (< (len args) 4) (v/truth? (get args 3)) (= (v/a vr) v/UNBOUND))
+                           (= v/FAIL (reg/set-root! vr (get args 2)))) v/FAIL vr)))))
+(defn static [(nm String) (args (slice u64))] (-> u64)
+  (let [x (arg args 0) n (len args)]
+    (cond (and (= nm "find") (= n 1)) (find x)
+          (and (= nm "intern") (>= n 2) (<= n 4)) (intern! x (get args 1) args)
+          (and (= nm "create") (<= n 1)) (local (if (= n 0) v/UNBOUND x))
+          (and (= nm "getThreadBindings") (= n 0)) (reg/bindings)
+          (and (= nm "pushThreadBindings") (= n 1)) (reg/push-frame! x)
+          (and (= nm "popThreadBindings") (= n 0)) (reg/pop-frame!)
+          :else (bind/unimplemented! "Var." nm))))
+; Lazily attach a stable TBox identity for each binding of each Var.
+; Reads and writes share its owning frame, including after set!.
+(defn box [(x u64)] (-> u64)
+  (let [fr (reg/frame x)]
+    (if (= fr 0) 0
+      (let [table (if (= 0 (v/d fr)) (col/map-new) (v/d fr)) old (col/lookup table x 0)]
+        (if (!= old 0) old
+            (let [b (v/make v/OBJECT 0 (ty/named "clojure.lang.Var$TBox") (col/map-new) 0 (v/two v/BOX fr x))]
+              (v/put-d! fr (col/assoc table x b)) b))))))
+(defn flag! [(x u64) (bit i64) (enabled bool)] (-> u64)
+  (let [flags (v/length x)]
+    (v/set-length! x (if enabled (| flags bit) (& flags (^ bit -1)))) x))
+(defn raw [(x u64)] (-> u64)
+  (if (= (v/a x) v/UNBOUND) (v/one v/UNBOUND-VAR x) (v/a x)))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [y (arg args 0) n (len args)]
+    (cond
+      (and (= nm "setDynamic") (<= n 1)) (flag! x reg/DYNAMIC (or (= n 0) (v/truth? y)))
+      (and (= nm "bindRoot") (= n 1)) (if (= v/FAIL (reg/set-root! x y)) v/FAIL 0)
+      (and (= nm "alterRoot") (= n 2))
+      (let [b (v/buffer 4)]
+        (v/append! b (raw x))
+        (if (= v/FAIL (col/append-all! b (get args 1))) v/FAIL
+          (let [r (inv/apply y (v/view b))] (if (= v/FAIL r) r (reg/set-root! x r)))))
+      (and (= nm "setTag") (= n 1)) (do (v/set-meta! x (col/field! (v/meta x) "tag" y)) 0)
+      (!= n 0) v/ABSENT
+      (= nm "getThreadBinding") (box x)
+      (= nm "isBound") (v/boolean (!= (reg/value x) v/UNBOUND))
+      (= nm "hasRoot") (v/boolean (!= (v/a x) v/UNBOUND))
+      (= nm "isDynamic") (v/boolean (!= 0 (& reg/DYNAMIC (v/length x))))
+      (= nm "isMacro") (v/boolean (v/truth? (col/field-of (v/meta x) "macro")))
+      (= nm "isPublic") (v/boolean (not (v/truth? (col/field-of (v/meta x) "private"))))
+      (= nm "setMacro") (do (flag! x reg/MACRO true) (v/set-meta! x (col/field! (v/meta x) "macro" v/TRUE)) 0)
+      (= nm "getTag") (col/field-of (v/meta x) "tag")
+      (= nm "getRawRoot") (raw x)
+      (= nm "unbindRoot") (do (v/put-a! x v/UNBOUND) 0)
+      (= nm "fn") (let [f (reg/read-var x)]
+                    (if (or (core/ifn? f) (v/is? f v/UNBOUND-VAR)) f (v/type-error! (v/string
+                      (v/join (v/string (v/join "class " (ty/cls-name (ty/of f)))) " cannot be cast to class clojure.lang.IFn")))))
+      (or (= nm "ns") (= nm "-ns")) (v/b x)
+      (or (= nm "sym") (= nm "-sym")) (v/c x)
+      (= nm "toSymbol") (if (= 0 (v/b x)) 0 (v/symbol (reg/ns-name (v/b x)) (v/string (v/c x))))
+      (or (= nm "getName") (= nm "name")) (js/bad-call! x nm n)
+      :else v/ABSENT)))
