@@ -21,14 +21,15 @@
 (const NIL 5)
 (const TEXT 6)
 (const CHAR 7)
-(const ARRAY 8)
-(const FLOOR-DIV 60)
+(const VECTOR 8)
+(const ARRAY 9)
+(const FLOOR-DIV 63)
 (const MATH 64)
 
 ; Typed expressions are scratch records. Local references point directly
 ; at their binding, keeping shadowing and simultaneous recur assignments
 ; independent of the order in which the operands are emitted.
-(defstruct Plan [(params u64) (globals u64) (uses u64) (reads bool) (writes bool)
+(defstruct Plan [(params u64) (globals u64) (hoists u64) (self-recur bool) (uses u64) (reads bool) (writes bool)
                  (recur bool) (flex bool) (prefer-int bool) (inferred-fp bool) (mode i64) (cost i64) (depth i64) (slow u32) (exit u32) (out u32) (region bool)])
 (defn make [(t i64) (op u64) (b u64) (c u64)] (-> u64) (v/make v/BOX t op b c 0))
 (defn kind [(x u64)] (-> i64) (if (= x 0) -1 (v/length x)))
@@ -86,6 +87,11 @@
 (defn result! [(p (ptr Plan)) (i i64) (args u64)] (-> i64)
   (block :out
     (let [n (v/length args)]
+      (when (and (= i 52) (= n 1))
+        (return-from :out (if (demand! (v/item args 0) VECTOR) INT -1)))
+      (when (and (or (= i 51) (= i 53)) (or (= 2 n) (= 3 n)))
+        (return-from :out (if (and (demand! (v/item args 0) VECTOR) (demand! (v/item args 1) INT)
+                                   (or (= 2 n) (demand! (v/item args 2) INT))) INT -1)))
       (unless (or (>= i MATH) (fast/applicable? i n) (and (or (= i 0) (= i 1) (= i 2)) (> n 2))
                   (and (= n 1) (or (and (>= i 42) (<= i 45)) (= i 50) (= i 37) (= i 39) (= i 47) (= i 49)))
                   (and (= n 2) (or (= i 36) (= i 38) (= i 40) (= i 46) (= i 48) (= i FLOOR-DIV)))
@@ -147,6 +153,12 @@
                   (v/append! (.globals p) (v/two v/BOX vr (v/c pos)))
                   (return-from :out (make (kind body) (v/kw "loop") vars body)))))))
         0))))
+(defn invariant? [(args u64)] (-> bool)
+  (block :done
+    (for [x (v/view args)]
+      (unless (or (= (v/a x) (v/kw "const"))
+                  (and (= (v/a x) (v/kw "local")) (= 0 (v/b x))))
+        (return-from :done false))) true))
 (defn call! [(p (ptr Plan)) (node u64) (env u64)] (-> u64)
   (block :out
     (let [f (fld node "fn") op (fld f "op") xs (fld node "args") n (col/count xs)
@@ -162,7 +174,14 @@
           (when (< t 0) (return-from :out 0))
           (when core (set! (.uses p) (| (.uses p) (<< (: 1 u64) (p/cast u64 id)))))
           (set! (.cost p) (+ (.cost p) 1))
-          (make t (v/small id) args 0))))))
+          (let [expr (make t (v/small id) args 0)]
+            ; A speculative miss bails out, so even a zero-trip loop
+            ; never exposes a premature index exception.
+            (if (and (>= id 51) (<= id 53) (invariant? args))
+              (let [x (make t (v/kw "local") expr 0)]
+                (when (= 0 (.hoists p)) (set! (.hoists p) (v/buffer 4)))
+                (v/append! (.hoists p) x) x)
+              expr)))))))
 (defn cast-id [(node u64)] (-> i64)
   (let [cast (v/string (fld node "cast-fn"))]
     (cond (= cast "jolt-int-cast") 43 (= cast "jolt-long-cast") 30 (= cast "jolt-double-cast") 37
@@ -228,6 +247,7 @@
               (when (or (= 0 args) (!= (v/length args) (v/length tail))) (return-from :out 0))
               (for [i (range 0 (v/length tail))]
                 (unless (demand! (v/item args i) (kind (v/item tail i))) (return-from :out 0)))
+              (when (= tail (.params p)) (set! (.self-recur p) true))
               (set! (.recur p) true)
               (make NEVER op args tail)))
         :else 0))))
@@ -358,6 +378,15 @@
         (>= id MATH)
         (let [b (if (= n 1) 0 (v/item args 1))]
           (libm! g (- id MATH) (number! g x t) (if (= b 0) (cir/none) (number! g (expr! p g b) (kind b)))))
+        (= id 52) (e/ld g x 8)
+        (or (= id 51) (= id 53))
+        (let [i (expr! p g (v/item args 1))
+              d (if (= n 3) (expr! p g (v/item args 2)) (cir/none))
+              value (e/raw-call! g link/VECTOR-AT x i x)]
+          (if (= n 2) (int! g value (.slow p))
+            (let [miss (e/cmp g cir/P-EQ value (e/lit g v/ABSENT))]
+              (guard! g (bin g op/OP-OR miss (bin g op/OP-AND value (e/iconst g 1))) (.slow p))
+              (choose g miss d (bin g op/OP-ASHR value (e/iconst g 1))))))
         (= id 37) (number! g x t)
         (or (= id 30) (and (>= id 42) (<= id 45)) (= id 50)) (cast! g id x t (.slow p))
         (= n 1) (if (= t FP) (float-op! g id x (cir/none)) (integer-op! g id x (cir/none) (.slow p)))
@@ -422,8 +451,9 @@
       (do
         (guard! g (e/cmp g cir/P-NE x (e/iconst g 0)) slow)
         (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 0)) slow)
-        (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g (cond (= t FP) v/DOUBLE (= t TEXT) v/STR :else v/ARRAY))) slow)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g (cond (= t FP) v/DOUBLE (= t TEXT) v/STR (= t VECTOR) v/VECTOR :else v/ARRAY))) slow)
         (cond (= t FP) (cir/load-mem! (.f g) op/T-F64 x 24 8 false)
+              (= t VECTOR) x
               (= t TEXT) (do (guard! g (e/raw-call! g link/ASCII x x x) slow) x)
               :else (do (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (- t ARRAY))) slow)
               (when (and (= t ARRAY) (.writes p))
@@ -458,12 +488,18 @@
             (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ root (e/lit g (v/b pair))))))
         (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ
                          (bin g op/OP-AND (e/ld g cell 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0))))))
+    ; Loads from mutable arrays rely on stable storage. If another
+    ; mutator could run, the generic loop supplies polling and rechecks
+    ; for representation changes at every operation.
+    (when (.recur p) (set! checks (bin g op/OP-AND checks (e/exclusive? g))))
     (guard! g checks slow)
     (for [i (range 0 (v/length params))]
       (let [var (v/item params i)]
         (when (or (not (.region p)) (!= UNKNOWN (kind var)))
           (let [x (if (.region p) (e/use! g (p/cast u32 (v/c var))) (e/ld g (.argv g) (* i 8)))]
             (bind! g var (unpack! p g x (kind var)))))))
+    (when (!= 0 (.hoists p))
+      (for [x (v/view (.hoists p))] (bind! g x (expr! p g (v/b x)))))
     (let [head (e/block! g)]
       (e/jump! g head) (e/at! g head) (set! (.target g) head)
       (let [val (expr! p g root)]
@@ -489,6 +525,7 @@
         ; replayable. Bulk fills are also replayable only when they never
         ; read mutable data, even through an aliased parameter.
         (when (and (> (kind root) 0) (!= (kind root) NEVER)
+                   (not (and (.self-recur p) (!= 0 (.hoists p))))
                    (or (= ret UNKNOWN) (= ret (kind root)))
                    (or (.recur p) (>= (.cost p) 3))
                    (not (and (.writes p) (.reads p))))

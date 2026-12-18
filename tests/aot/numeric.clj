@@ -39,4 +39,17 @@
                      (catch IndexOutOfBoundsException _ :oob))))
 (assert (= 1 (mod-sum -7 3)))
 (assert (= -7 (mod-sum 7 -3)))
+;; Invariant access may only be hoisted speculatively. A loop might never
+;; read the element, or a Var may no longer have its original binding.
+(defn sum-reads [v n]
+  (loop [i 0 s 0]
+    (if (< i n)
+      (recur (inc i) (+ (+ s (nth v 2)) (+ (nth v 8 0) (count v))))
+      s)))
+(assert (= 0 (sum-reads [] 0)))
+(assert (= :oob (try (sum-reads [] 1)
+                     (catch IndexOutOfBoundsException _ :oob))))
+(assert (= 7 (sum-reads [0 0 1/2] 2)))
+(assert (= 22 (sum-reads [0 0 8] 2)))
+(assert (= 26 (with-redefs [nth (constantly 5)] (sum-reads [0 0 8] 2))))
 (println "Numeric OK")

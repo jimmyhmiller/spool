@@ -338,10 +338,37 @@
         (if (ty/isa? (ty/of x) iface) (ty/call x (ty/method x "deref") args)
             (v/type-error! (v/string (v/join "Expected " iface)))))
       :else (v/type-error! "Expected IDeref"))))
+; Save and restore roots using the runtime directly. Even nth, inc, count,
+; and alter-var-root itself may be temporarily bound to arbitrary code.
+; Keep unwinding through watch failures so all affected Vars are restored.
+(defn with-redefs! [(m u64) (f u64)] (-> u64)
+  (block :done
+    (when (= 0 m) (return-from :done (inv/zero f)))
+    (unless (v/is? m v/MAP) (return-from :done (v/type-error! "Expected a binding map")))
+    (let [n (v/length m) kv (col/pairs m) saved (v/slots n)
+          (mut i) 0 (mut err) v/NIL (mut result) v/NIL]
+      (for [j (range 0 n)]
+        (let [var (v/at kv (* 2 j))]
+          (unless (v/is? var v/VAR) (return-from :done (v/type-error! "Expected Var")))
+          (v/put! saved j (v/a var))))
+      (while (and (< i n) (= err 0))
+        (let [k (* 2 i)]
+          (set! i (+ i 1))
+          (when (= v/FAIL (reg/set-root! (v/at kv k) (v/at kv (+ 1 k))))
+            (set! err (v/take-error!)))))
+      (when (= err 0)
+        (set! result (inv/zero f))
+        (when (= result v/FAIL) (set! err (v/take-error!))))
+      (while (> i 0)
+        (set! i (- i 1))
+        (when (= v/FAIL (reg/set-root! (v/at kv (* 2 i)) (v/at saved i)))
+          (set! err (v/take-error!))))
+      (if (= err 0) result (v/raise! err)))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)
         args (if (= n 0) xs (subslice xs 1 n))]
     (cond
+      (= nm "with-redefs-fn") (if (= n 2) (with-redefs! x y) (v/arity! n nm))
       (= nm "get-thread-bindings") (reg/bindings)
       (= nm "__txn-running?") (v/boolean (!= (load (txn)) 0))
       (= 0 n) (v/arity! n nm)
@@ -390,7 +417,7 @@
       (= t v/ATOM) (atomic! x nm args)
       :else (v/type-error! "Expected Atom"))))
 (defn install! [] (-> void)
-  (bind/core! "atom ref realized? future? ref? __sync-call __txn-running? ref-set ensure commute alter ref-min-history ref-max-history ref-history-count deref reset! swap! compare-and-set! swap-vals! reset-vals! vreset! alter-var-root reset-meta! alter-meta! add-watch remove-watch set-validator! get-validator __thread-bound? get-thread-bindings" (fnptr-of op)))
+  (bind/core! "with-redefs-fn atom ref realized? future? ref? __sync-call __txn-running? ref-set ensure commute alter ref-min-history ref-max-history ref-history-count deref reset! swap! compare-and-set! swap-vals! reset-vals! vreset! alter-var-root reset-meta! alter-meta! add-watch remove-watch set-validator! get-validator __thread-bound? get-thread-bindings" (fnptr-of op)))
 (defn init! [] (-> void)
   (gc/root! (hooks)) (gc/root! (txn))
   (store! (hooks) (col/map-new))

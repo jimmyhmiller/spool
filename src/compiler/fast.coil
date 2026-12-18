@@ -23,7 +23,8 @@
                "unchecked-inc" "unchecked-dec" "unchecked-add" "unchecked-subtract" "unchecked-multiply"
                "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"
                "mod" "double" "aget" "alength" "/" "aset" "byte" "int" "unchecked-int" "unchecked-long"
-               "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"]]
+               "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"
+               "nth" "count" "get" "nil?" "some?" "not" "identity" "conj" "assoc" "contains?" "str" "first" "next"]]
     (if (< i (len names)) (get names i) "")))
 (defn index-of [(name String)] (-> i64)
   (block :found
@@ -202,7 +203,8 @@
 (defn original? [(g (ptr Gen)) (i i64)] (-> u32)
   (let [vr (reg/declare! "clojure.core" (primitive i)) value (e/ld g (e/lit g vr) 24)
         root (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))]
-    (e/cmp g cir/P-EQ root value)))
+    (bin g op/OP-AND (e/cmp g cir/P-EQ root value)
+         (e/cmp g cir/P-EQ (bin g op/OP-AND (e/ld g (e/lit g vr) 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0)))))
 (defn hint [(pairs u64) (param u64)] (-> u64)
   (block :out
     (for [i (range 0 (col/count pairs))]
@@ -230,9 +232,36 @@
             (for [i (range 0 (- link/COUNT link/ROOTS))]
               (when (!= 0 (& (.uses plan) (<< (: 1 u64) (p/cast u64 i))))
                 (set! tags (bin g op/OP-AND tags (original? g i)))))
+            (when (> (.loops plan) 0) (set! tags (bin g op/OP-AND tags (e/exclusive? g))))
             (guard! g tags slow)
             (let [val (worker-call! g (e/ld g (e/lit g f) 24) (slice vs))]
               (guard! g (e/cmp g cir/P-NE val (e/iconst g 0)) slow)
               (e/ret! g val))
             (free! (mut vs)) (e/at! g slow) (return-from :emitted true)))))
     false)))
+
+; Specialize single operations within otherwise generic functions. The
+; target and operands have already been evaluated in order. On a guard
+; failure or overflow only this operation takes the general calling path.
+(defn dispatch! [(g (ptr Gen)) (i i64) (target u32) (xs (slice u32))] (-> u32)
+  (let [n (len xs) simple (and (>= i 54) (<= i 57) (= n 1))]
+    (if (not (or simple (applicable? i n)))
+      (e/invoke! g link/CALL target xs)
+      (let [slow (e/block! g) exit (e/block! g) out (e/local! g)
+            a (get xs 0) b (if (= n 2) (get xs 1) (cir/none))
+            root (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))
+            (mut ok) (bin g op/OP-AND (e/cmp g cir/P-EQ root target) (e/cmp g cir/P-NE target (e/iconst g 0)))]
+        (unless simple
+          (set! ok (bin g op/OP-AND ok a))
+          (when (= n 2) (set! ok (bin g op/OP-AND ok b))))
+        (guard! g ok slow)
+        (let [r (cond (= i 54) (e/cmp g cir/P-EQ a (e/iconst g 0))
+                      (= i 55) (e/cmp g cir/P-NE a (e/iconst g 0))
+                      (= i 56) (e/cmp g cir/P-EQ (e/test g a) (e/iconst g 0))
+                      (= i 57) a
+                      :else (calculate! g i a b slow))]
+          (e/assign! g out (if (or (predicate? i) (and simple (!= i 57)))
+                               (choose g r (e/lit g v/TRUE) (e/lit g v/FALSE)) r)))
+        (e/jump! g exit)
+        (e/at! g slow) (e/assign! g out (e/invoke! g link/CALL target xs)) (e/jump! g exit)
+        (e/at! g exit) (e/use! g out)))))
