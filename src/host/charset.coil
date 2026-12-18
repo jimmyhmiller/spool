@@ -87,27 +87,51 @@
     (format! (mut s) "Input length = {}" n)
     (v/error! (if malformed "java.nio.charset.MalformedInputException" "java.nio.charset.UnmappableCharacterException")
               (v/string (v/finish! (mut s))))))
-(defn via-icu [(x u64) (cs u64) (encode bool)] (-> u64)
+;;; CharsetEncoder and CharsetDecoder default to REPORT. A Writer or
+;;; String constructed with a charset instead has the replacement policy.
+(extern UCNV_FROM_U_CALLBACK_STOP :cc (cc/NativeCc::C)
+  [(ptr i8) (ptr i8) (ptr u16) i32 i32 i32 (ptr i32)] (-> void))
+(extern UCNV_TO_U_CALLBACK_STOP :cc (cc/NativeCc::C)
+  [(ptr i8) (ptr i8) (ptr u8) i32 i32 (ptr i32)] (-> void))
+(extern ucnv_setFromUCallBack :cc (cc/NativeCc::C)
+  [(ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 i32 i32 (ptr i32)] void)
+   u64 u64 u64 (ptr i32)] (-> void))
+(extern ucnv_setToUCallBack :cc (cc/NativeCc::C)
+  [(ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u8) i32 i32 (ptr i32)] void)
+   u64 u64 u64 (ptr i32)] (-> void))
+(extern ucnv_getInvalidUChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) (ptr i8) (ptr i32)] (-> void))
+(extern ucnv_getInvalidChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u8) (ptr i8) (ptr i32)] (-> void))
+(defn policy! [(cd (ptr i8)) (encode bool) (strict bool) (status (ptr i32))] (-> void)
+  (cond (and strict encode) (ucnv_setFromUCallBack cd (fnptr-of UCNV_FROM_U_CALLBACK_STOP) 0 0 0 status)
+        strict (ucnv_setToUCallBack cd (fnptr-of UCNV_TO_U_CALLBACK_STOP) 0 0 0 status)
+        encode (ucnv_setSubstChars cd c"?" 1 status)
+        :else (do)))
+(defn invalid! [(cd (ptr i8)) (encode bool) (code i32)] (-> u64)
+  (let [(mut n) (: 64 i8) (mut err) (: 0 i32) buffer (input/alloc 64)]
+    (if encode (ucnv_getInvalidUChars cd buffer (mut n) (mut err))
+        (ucnv_getInvalidChars cd (p/cast (ptr u8) buffer) (mut n) (mut err)))
+    (error! (or (= code 11) (= code 12) (not encode)) (if (or (> err 0) (<= n 0)) 1 (p/cast i64 n)))))
+(defn via-icu [(x u64) (cs u64) (encode bool) (strict bool)] (-> u64)
   (let [name (v/string (v/a cs)) (mut status) (: 0 i32) cd (ucnv_open (p/cast (ptr i8) (data name)) (mut status))]
-    (cond (> status 0) (v/error! "java.io.UnsupportedEncodingException" name)
+    (when (<= status 0) (policy! cd encode strict (mut status)))
+    (cond (> status 0) (do (ucnv_close cd) (v/error! "java.io.UnsupportedEncodingException" name))
           encode
           (let [s (v/string x) cap (+ 64 (* 12 (len s))) bytes (bs/buffer cap)]
-            (ucnv_setSubstChars cd c"?" 1 (mut status))
             (let [n (ucnv_fromUChars cd (bs/ptr-of bytes) (p/cast i32 cap) (utf/encode s) (p/cast i32 (utf/units s)) (mut status))]
-              (ucnv_close cd)
-              (if (> status 0) (error! false 1) (do (v/set-length! bytes (p/cast i64 n)) bytes))))
+              (let [r (if (> status 0) (invalid! cd true status) (do (v/set-length! bytes (p/cast i64 n)) bytes))]
+                (ucnv_close cd) r)))
           :else
           (let [cap (+ 16 (* 2 (v/length x))) units (input/alloc cap)
                 n (ucnv_toUChars cd units (p/cast i32 cap) (bs/ptr-of x) (p/cast i32 (v/length x)) (mut status))]
-            (ucnv_close cd)
-            (if (> status 0) (error! true 1) (utf/decode units (p/cast i64 n)))))))
+            (let [r (if (> status 0) (invalid! cd false status) (utf/decode units (p/cast i64 n)))]
+              (ucnv_close cd) r)))))
 (defn encode [(x u64) (encoding u64) (strict bool)] (-> u64)
   (block :done
     (let [cs (resolve encoding)]
       (when (or (= cs v/FAIL) (= x v/FAIL)) (return-from :done v/FAIL))
       (let [s (v/string x) k (v/length cs)]
         (when (= k UTF8) (return-from :done (bs/raw-string s)))
-        (when (= k EXT) (return-from :done (via-icu x cs true)))
+        (when (= k EXT) (return-from :done (via-icu x cs true strict)))
         (let [out (bs/buffer (+ 8 (* 2 (len s)))) le (or (= k UTF16LE) (= k UTF32LE))]
           (when (and (= k UTF16) (> (len s) 0)) (bs/push-uint! out 2 false 65279))
           (for [r (runes s)]
@@ -166,7 +190,7 @@
   (block :done
     (let [cs (resolve encoding)]
       (when (or (= cs v/FAIL) (= x v/FAIL)) (return-from :done v/FAIL))
-      (when (= EXT (v/length cs)) (return-from :done (via-icu x cs false)))
+      (when (= EXT (v/length cs)) (return-from :done (via-icu x cs false strict)))
       (let [(mut k) (v/length cs) (mut out) (utf/builder) end (v/length x)
             (mut i) (bom! x 0 end (mut k)) (mut code) 0]
         (while (< i end)

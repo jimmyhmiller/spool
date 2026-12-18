@@ -2,6 +2,7 @@
 ;;; never evaluates a row. Each case receives its own copy of the bootstrap,
 ;;; so altered Vars, aliases, classes, threads and caches cannot leak.
 (module clj.corpus)
+(import "clj.numeric" :as num)
 (import "clj.bootstrap" :as boot)
 (import "clj.eval" :as ev)
 (import "clj.reader" :as rdr)
@@ -22,8 +23,9 @@
 (extern alarm :cc (cc/NativeCc::C) [u32] (-> u32))
 (defn compact [(s String)] (-> u64)
   (let [(mut out) (utf/builder) (mut count) 0]
-    (for [ch s]
-      (when (< count 350) (push! (mut out) (if (< ch 32) (: 32 u8) ch)))
+    (for [r (runes s)]
+      (when (>= count 350) (break))
+      (let [ch (p/cast i64 (.value r))] (utf/write! (mut out) (if (< ch 32) 32 ch)))
       (set! count (+ count 1)))
     (v/finish! (mut out))))
 (defn describe [(ex u64)] (-> u64)
@@ -70,21 +72,30 @@
           (cond (and (= signal 0) (>= code 30) (<= code 34)) (p/cast i64 code)
                 (= signal 14) (do (report id row "timeout" 0) 35)
                 :else (do (report id row "abnormal" (pr/pr (v/small (p/cast i64 status)))) 36)))))))
+(defn selection [(items String)] (-> u64)
+  (if (= 0 (len items)) 0
+      (let [out (v/buffer 8)]
+        (for [part (split items ",")]
+          (let [id (num/parse-int part 10 false)]
+            (unless (and (v/is? id v/LONG) (>= (v/number id) 0)) (panic "Invalid row number: {}" part))
+            (v/append! out id)))
+        (col/from-set (v/view out) false))))
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
   (boot/bootstrap!)
   (let [file (args/nth 1) input (ev/slurp file)]
     (when (= input v/FAIL) (boot/failure! -1 0 0))
     (let [corpus (rdr/read-string input 0 true) start (args/int "--start" 0)
-          timeout (args/int "--timeout" 6) match (args/value "--filter")
+          timeout (args/int "--timeout" 6) match (args/value "--filter") ids (selection (args/value "--ids"))
           (mut passed) 0 (mut raised) 0 (mut total) 0 (mut unexpected) 0]
       (when (= corpus v/FAIL) (boot/failure! -1 0 0))
       (unless (vec/vector? corpus) (panic "expected a vector of cases"))
       (gc/collect!)
       (for [i (range start (min (v/length corpus) (+ start (args/int "--limit" (v/length corpus)))))]
         (let [row (vec/nth corpus i)]
-          (when (or (= 0 (len match)) (>= (utf/search (v/string (col/field-of row "suite")) match 0 false) 0)
-                    (>= (utf/search (v/string (col/field-of row "label")) match 0 false) 0))
+          (when (and (or (= ids 0) (!= 0 (col/lookup ids (v/small i) 0)))
+                     (or (= 0 (len match)) (>= (utf/search (v/string (col/field-of row "suite")) match 0 false) 0)
+                    (>= (utf/search (v/string (col/field-of row "label")) match 0 false) 0)))
             (let [outcome (isolated i row timeout)]
               (set! total (+ 1 total))
               (when (= 30 outcome) (set! passed (+ 1 passed)))
