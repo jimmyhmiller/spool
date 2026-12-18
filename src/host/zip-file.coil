@@ -1,0 +1,215 @@
+;;; Indexed archives keep one descriptor. Independent entry streams use
+;;; positional reads, including when the archive has a launcher prefix.
+(module clj.zip-file)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.digits" :as digits)
+(import "clj.paths" :as path)
+(import "clj.streams" :as io)
+(import "clj.channels" :as channels)
+(import "clj.pipeline" :as pipeline)
+(import "clj.compression" :as filter :use [zip!])
+(import "clj.zlib" :as z)
+(import "clj.zip-entry" :as ze :use [u])
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.libc" :as c)
+(import "coil.math" :use [min max])
+(defstruct Archive
+  [(file u64) (charset u64) (name u64) (entries u64) (names u64) (comment u64)
+   (manifest u64) (length i64) (start i64) (end i64) (jar bool)])
+(defn state [(x u64)] (-> (ptr Archive)) (p/cast (ptr Archive) (v/d x)))
+(defn closed? [(s (ptr Archive))] (-> bool) (.closed (io/state (.file s))))
+(defn closed! [] (-> u64) (obj/state! "zip file closed"))
+(defn read! [(s (ptr Archive)) (at i64) (b u64) (off i64) (n i64)] (-> i64)
+  (block :done
+    (let [fd (.fd (io/state (.file s)))]
+      (while true
+        (let [count (channels/pread fd (p/cast (ptr i8) (index (bs/ptr-of b) off)) n at)]
+          (cond (> count 0) (return-from :done count)
+                (= count 0) (return-from :done -1)
+                (!= 4 (os/errno)) (do (io/io-err!) (return-from :done io/ERR))
+                :else (do)))) -1)))
+(defn span [(s (ptr Archive)) (at i64) (n i64)] (-> u64)
+  (block :done
+    (unless (bs/valid? (.length s) at n) (return-from :done (zip! "invalid ZIP header (bad offset)")))
+    (let [b (bs/buffer n) (mut i) 0]
+      (while (< i n)
+        (let [k (read! s (+ at i) b i (- n i))]
+          (when (= k io/ERR) (return-from :done v/FAIL))
+          (when (< k 0) (return-from :done (filter/eof!)))
+          (set! i (+ i k))))
+      (v/set-length! b n) b)))
+(defn bad-name! [] (-> u64)
+  (v/take-error!) (zip! "invalid CEN header (bad entry name or comment)"))
+(defn central! [(s (ptr Archive)) (at i64)] (-> i64)
+  (block :done
+    (let [h (span s at 46)]
+      (when (= h v/FAIL) (return-from :done -1))
+      (when (!= ze/CENTRAL (u h 0 4)) (zip! "invalid CEN header (bad signature)") (return-from :done -1))
+      (let [flags (u h 8 2) method (u h 10 2) n (u h 28 2) m (u h 30 2) k (u h 32 2)
+            size (+ n (+ m k)) pos (+ at 46)]
+        (when (!= 0 (& 1 flags)) (zip! "invalid CEN header (encrypted entry)") (return-from :done -1))
+        (unless (or (= 0 method) (= 8 method)) (zip! "invalid CEN header (bad compression method)") (return-from :done -1))
+        (when (> size (- (.end s) pos)) (zip! "invalid CEN header (bad header size)") (return-from :done -1))
+        (let [data (span s pos size)]
+          (when (= data v/FAIL) (return-from :done -1))
+          (let [name (ze/decode (bs/part data 0 n) (.charset s) flags)]
+            (when (= name v/FAIL) (bad-name!) (return-from :done -1))
+            (let [x (ze/create name (.jar s)) e (ze/state x)]
+              (set! (.method e) method) (set! (.flags e) flags)
+              (set! (.time e) (ze/from-dos (u h 12 4))) (set! (.offset e) (u h 42 4))
+              (set! (.crc e) (u h 16 4)) (set! (.packed e) (u h 20 4)) (set! (.size e) (u h 24 4))
+              (when (> k 0)
+                (let [comment (ze/decode (bs/part data (+ n m) k) (.charset s) flags)]
+                  (when (= v/FAIL comment) (bad-name!) (return-from :done -1))
+                  (set! (.comment e) comment)))
+              (when (> m 0) (ze/extra! e (bs/part data n m)))
+              (when (or (< (.packed e) 0) (< (.size e) 0) (< (.offset e) 0) (> (.offset e) (- (.end s) (.start s))))
+                (zip! "invalid CEN header (bad entry size or offset)") (return-from :done -1))
+              (v/add! (.names s) name x) (v/append! (.entries s) x)
+              (+ pos size))))))))
+(defn index! [(s (ptr Archive)) (b u64) (i i64) (pos i64)] (-> u64)
+  (block :done
+    (let [(mut count) (u b (+ i 10) 2) (mut length) (u b (+ i 12) 4) (mut offset) (u b (+ i 16) 4)
+          comment (u b (+ i 20) 2) (mut end) pos]
+      (when (> comment 0) (set! (.comment s) (bs/part b (+ i 22) comment)))
+      (when (and (>= pos 76) (or (= count 65535) (= length ze/LIMIT) (= offset ze/LIMIT)))
+        (let [loc (span s (- pos 20) 20)]
+          (when (= v/FAIL loc) (return-from :done v/FAIL))
+          (when (= ze/ZIP64-LOC (u loc 0 4))
+            (let [z64 (span s (- pos 76) 56)]
+              (when (= v/FAIL z64) (return-from :done v/FAIL))
+              (set! end (- pos 76))
+              (unless (= ze/ZIP64-END (u z64 0 4))
+                (set! end (u loc 8 8)))
+              (let [ext (if (= end (- pos 76)) z64 (span s end 56))]
+                (when (= v/FAIL ext) (return-from :done v/FAIL))
+                (unless (= ze/ZIP64-END (u ext 0 4)) (return-from :done (zip! "invalid ZIP64 END header")))
+                (set! count (u ext 32 8)) (set! length (u ext 40 8)) (set! offset (u ext 48 8)))))))
+      (when (or (< length 0) (> length end) (< count 0) (> count (/ length 46)))
+        (return-from :done (zip! "invalid END header (bad central directory size)")))
+      (when (or (< offset 0) (> offset (- end length)))
+        (return-from :done (zip! "invalid END header (bad central directory offset)")))
+      (set! (.end s) end) (set! (.start s) (- (- end length) offset))
+      (let [(mut at) (- end length)]
+        (while (< at end)
+          (set! at (central! s at))
+          (when (< at 0) (return-from :done v/FAIL)))
+        0))))
+(defn directory! [(s (ptr Archive))] (-> u64)
+  (block :done
+    (let [size (.length s) start (max 0 (- size 65557)) b (span s start (- size start)) (mut i) (- (- size start) 22)]
+      (when (= b v/FAIL) (return-from :done v/FAIL))
+      (while (>= i 0)
+        (when (and (= 80 (bs/at b i)) (= ze/END (u b i 4)) (<= (+ (+ i 22) (u b (+ i 20) 2)) (v/length b)))
+          (return-from :done (index! s b i (+ start i))))
+        (set! i (- i 1)))
+      (zip! (if (= 0 size) "zip file is empty" "zip END header not found")))))
+(defstruct Segment [(owner u64) (pos i64) (left i64) (inflate bool)])
+(defn segment [(x u64)] (-> (ptr Segment)) (p/cast (ptr Segment) (v/d x)))
+(defn stream-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) op (arg args 1) r (segment x) s (state (.owner r))]
+    (cond (= op (v/kw "close"))
+          (do (set! (.closed (io/state x)) true) (if (.inflate r) (io/close! (v/c x)) 0))
+          (closed? s) (io/closed!)
+          (= op (v/kw "available")) (v/small (min 2147483647 (.left r)))
+          (= op (v/kw "read"))
+          (let [b (arg args 2) i (v/number (arg args 3)) count (v/number (arg args 4))
+                got (cond (.inflate r) (io/read! (v/c x) b i count)
+                          (= (.left r) 0) -1
+                          :else (read! s (.pos r) b i (min count (.left r))))]
+            (when (> got 0)
+              (set! (.pos r) (+ (.pos r) got)) (set! (.left r) (max 0 (- (.left r) got))))
+            (if (= got io/ERR) v/FAIL (v/small got)))
+          :else (bind/unimplemented! "Unexpected ZIP entry stream operation " (v/string op)))))
+(defn wrap [(owner u64) (input u64) (pos i64) (n i64)] (-> u64)
+  (let [r (p/cast (ptr Segment) (gc/allocate (sizeof Segment) false))]
+    (set! (.owner r) owner) (set! (.pos r) pos) (set! (.left r) n) (set! (.inflate r) (!= input 0))
+    (io/transform v/BYTE-IN (if (= 0 input) "java.util.zip.ZipFile$ZipFileInputStream"
+                                   "java.util.zip.ZipFile$ZipFileInflaterInputStream") input
+                  (bind/builtin (bind/address (fnptr-of stream-op)) "entry" 0) (p/cast u64 r))))
+(defn stream [(file u64) (entry u64)] (-> u64)
+  (block :done
+    (let [s (state file) e (ze/state entry) at (+ (.start s) (.offset e)) h (span s at 30)]
+      (when (= h v/FAIL) (return-from :done v/FAIL))
+      (unless (= ze/LOCAL (u h 0 4)) (return-from :done (zip! "ZipFile invalid LOC header (bad signature)")))
+      (let [pos (+ (+ at 30) (+ (u h 26 2) (u h 28 2))) input (wrap file 0 pos (.packed e))]
+        (when (> (.packed e) (- (.end s) pos)) (return-from :done (zip! "invalid entry size")))
+        (if (= 0 (.method e)) input
+            (let [codec (z/codec false -1 true)]
+              (when (= codec v/FAIL) (return-from :done v/FAIL))
+              (let [f (filter/stream "java.util.zip.InflaterInputStream" input codec 8192 false false false false)]
+                (set! (.own (filter/state f)) true) (wrap file f 0 (.size e)))))))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (filter/standard x nm args false false false))
+(defn lookup [(s (ptr Archive)) (name String) (dirs bool)] (-> u64)
+  (let [x (v/lookup (.names s) name)]
+    (if (and dirs (= x 0) (not (ty/suffix? name "/")))
+        (v/lookup (.names s) (v/string (v/join name "/"))) x)))
+(defn pull :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cursor (v/c self) s (state (v/a cursor)) i (v/length cursor) entries (.entries s)]
+    (cond (>= i (v/length entries)) v/END (closed? s) (closed!)
+          :else (do (v/set-length! cursor (+ i 1)) (ze/copy (v/item entries i) (.jar s) true)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) arg (arg args 1) s (state x) name (opname self)
+        get (or (= name "getEntry") (= name "getJarEntry")) input (= name "getInputStream")]
+    (cond (!= n (if (or get input) 2 1)) (js/bad-call! x name (- n 1))
+          (= name "getName") (.name s)
+          (= name "close") (io/close! (.file s))
+          (and get (= arg 0)) (ub/npe! "name")
+          (and input (= arg 0)) (ub/npe! "entry")
+          (closed? s) (closed!)
+          (= name "size") (v/small (v/length (.entries s)))
+          (= name "getComment") (if (= 0 (.comment s)) 0 (ze/decode (.comment s) (.charset s) 0))
+          get (if (not (v/is? arg v/STR)) (err/cast-error! arg "java.lang.String")
+                  (let [e (lookup s (v/string arg) true)] (if (= 0 e) 0 (ze/copy e (.jar s) true))))
+          input (if (not (ze/entry? arg)) (err/cast-error! arg "java.util.zip.ZipEntry")
+                    (let [e (lookup s (v/string (.name (ze/state arg))) false)] (if (= 0 e) 0 (stream x e))))
+          :else (let [src (bind/builtin (bind/address (fnptr-of pull)) "zip-next" (v/one v/BOX x))]
+                  (if (= name "stream") (pipeline/source src 0) (obj/enumeration "java.util.Enumeration" src))))))
+(defn open! [(a u64) (mode i64) (charset u64) (jar bool)] (-> u64)
+  (block :done
+    (unless (or (= mode 1) (= mode 5))
+      (return-from :done (v/illegal! (v/string (v/join "Illegal mode: 0x"
+                               (v/string (digits/unsigned (p/cast u64 (p/cast u32 mode)) 16 1)))))))
+    (when (= charset 0) (return-from :done (ub/npe! "charset")))
+    (when (= 0 a) (return-from :done (ub/npe! "file")))
+    (let [name (io/path a)]
+      (when (= 0 name) (return-from :done (err/cast-error! a "java.io.File")))
+      (unless (path/exists? name) (return-from :done (path/nio-error! name)))
+      (let [file (io/open! name false false) s (p/cast (ptr Archive) (gc/allocate (sizeof Archive) false))]
+        (when (= file v/FAIL) (return-from :done v/FAIL))
+        (when (= mode 5) (path/remove! name))
+        (set! (.file s) file) (set! (.charset s) charset) (set! (.name s) name) (set! (.jar s) jar)
+        (set! (.entries s) (v/buffer 16)) (set! (.names s) (v/table))
+        (set! (.length s) (c/lseek (.fd (io/state file)) 0 2))
+        (when (or (< (.length s) 0) (= v/FAIL (directory! s)))
+          (when (< (.length s) 0) (io/io-err!))
+          (io/close! file) (return-from :done v/FAIL))
+        (obj/make (if jar "java.util.jar.JarFile" "java.util.zip.ZipFile") (p/cast u64 s)
+                  (if jar "getName close size getComment getEntry getJarEntry getInputStream stream entries"
+                          "getName close size getComment getEntry getInputStream stream entries")
+                  (bind/address (fnptr-of op)))))))
+(defn construct [(xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) b (arg xs 1) n (len xs)
+        mode? (or (= n 3) (and (= n 2) (v/is? b v/LONG)))
+        cs? (or (= n 3) (and (= n 2) (not mode?)))
+        encoding (if cs? (arg xs (- n 1)) (cs/resolve 0))
+        k (if mode? (ub/integer b true) (v/small 1))]
+    (cond (= k v/FAIL) v/FAIL
+          (or (= n 0) (> n 3)) (filter/bad-ctor! "java.util.zip.ZipFile")
+          (and (!= 0 encoding) (not (v/is? encoding v/CHARSET))) (err/cast-error! encoding "java.nio.charset.Charset")
+          :else (open! a (v/number k) encoding false))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.zip.ZipFile$ZipFileInputStream" "java.io.InputStream java.io.Closeable java.lang.AutoCloseable")
+  (obj/parents! "java.util.zip.ZipFile$ZipFileInflaterInputStream" "java.util.zip.InflaterInputStream java.io.FilterInputStream java.io.InputStream java.io.Closeable java.lang.AutoCloseable"))

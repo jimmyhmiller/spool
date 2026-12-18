@@ -1,0 +1,211 @@
+;;; Streaming ZIP writer. The central directory retains metadata, never the
+;;; contents. Entries of unknown length use a trailing data descriptor.
+(module clj.zip-output)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.calendar" :as cal)
+(import "clj.streams" :as io)
+(import "clj.compression" :as filter :use [zip!])
+(import "clj.zlib" :as z)
+(import "clj.zip-entry" :as ze :use [u put!])
+(import "clj.bind" :as bind :use [arg])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+(defstruct State
+  [(charset u64) (entry u64) (codec u64) (buf u64) (names u64) (entries u64) (comment u64)
+   (method i64) (crc u64) (pos i64) (size i64) (done bool) (jar bool)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn emit! [(x u64) (b u64)] (-> u64)
+  (let [s (state x)]
+    (if (= v/FAIL (io/put! (v/c x) b)) v/FAIL (do (set! (.pos s) (+ (.pos s) (v/length b))) 0))))
+(defn timestamp! [(b u64) (e (ptr ze/Entry)) (central bool)] (-> void)
+  (let [modified (.extended e) access (!= 0 (.access e)) created (!= 0 (.created e))
+        flags (| (if modified 1 0) (| (if access 2 0) (if created 4 0)))]
+    (when (!= flags 0)
+      (let [size (+ 1 (+ (if modified 4 0) (if central 0 (+ (if access 4 0) (if created 4 0)))))]
+        (put! b 2 0x5455) (put! b 2 size) (put! b 1 flags)
+        (when modified (put! b 4 (/ (.time e) 1000)))
+        (when (and access (not central)) (put! b 4 (/ (v/length (.access e)) 1000)))
+        (when (and created (not central)) (put! b 4 (/ (v/length (.created e)) 1000)))))))
+(defn extra [(e (ptr ze/Entry)) (central bool) (desc bool) (magic bool)] (-> u64)
+  (let [out (bs/buffer 32) size (and (not desc) (>= (.size e) ze/LIMIT))
+        pack (and (not desc) (>= (.packed e) ze/LIMIT)) offset (and central (>= (.offset e) ze/LIMIT))
+        both (and (not central) (or size pack)) (mut mark) magic]
+    (when (or size pack offset)
+      (put! out 2 1) (put! out 2 (+ (+ (if (or both size) 8 0) (if (or both pack) 8 0)) (if offset 8 0)))
+      (when (or both size) (put! out 8 (.size e)))
+      (when (or both pack) (put! out 8 (.packed e)))
+      (when offset (put! out 8 (.offset e))))
+    (timestamp! out e central)
+    (when (!= 0 (.extra e))
+      (let [src (bs/unpack (.extra e)) (mut i) 0]
+        (while (<= (+ i 4) (v/length src))
+          (let [id (u src i 2) size (+ 4 (u src (+ i 2) 2)) count (min size (- (v/length src) i))]
+            (when (= id 0xcafe) (set! mark false))
+            (unless (or (= id 1) (= id 0x5455)) (bs/append! out src i count))
+            (set! i (+ i count))))
+        (when (< i (v/length src)) (bs/append! out src i (- (v/length src) i)))))
+    (if mark (let [b (bs/buffer (+ 4 (v/length out)))] (put! b 4 0xcafe) (bs/extend! b out) b) out)))
+(defn header! [(x u64) (entry u64) (central bool) (first bool)] (-> u64)
+  (block :done
+    (let [s (state x) e (ze/state entry) desc (and (not central) (!= 0 (& (.flags e) 8)))
+          magic (and first (.jar s)) wide (and (not desc) (or (>= (.size e) ze/LIMIT) (>= (.packed e) ze/LIMIT)
+                                                           (and central (>= (.offset e) ze/LIMIT))))
+          ver (cond wide 45 (= 0 (.method e)) 10 :else 20)
+          name (cs/encode (.name e) (.charset s) true) b (bs/buffer 128)]
+      (when (= v/FAIL name) (return-from :done v/FAIL))
+      (let [ext (extra e central desc magic)
+            comment (if (and central (!= 0 (.comment e))) (cs/encode (.comment e) (.charset s) true) (bs/buffer 0))]
+        (when (= v/FAIL comment) (return-from :done v/FAIL))
+        (when (or (> (v/length name) 65535) (> (v/length ext) 65535))
+          (return-from :done (zip! "entry too large")))
+        (put! b 4 (if central ze/CENTRAL ze/LOCAL))
+        (when central (put! b 2 ver))
+        (put! b 2 ver) (put! b 2 (.flags e)) (put! b 2 (.method e)) (put! b 4 (ze/dos (.time e)))
+        (put! b 4 (if desc 0 (.crc e)))
+        (put! b 4 (cond desc 0 (and (not central) wide) ze/LIMIT :else (min ze/LIMIT (.packed e))))
+        (put! b 4 (cond desc 0 (and (not central) wide) ze/LIMIT :else (min ze/LIMIT (.size e))))
+        (put! b 2 (v/length name)) (put! b 2 (v/length ext))
+        (when central
+          (put! b 2 (min 65535 (v/length comment))) (put! b 8 0) (put! b 4 (min ze/LIMIT (.offset e))))
+        (bs/extend! b name) (bs/extend! b ext)
+        (when central (bs/append! b comment 0 (min 65535 (v/length comment))))
+        (emit! x b)))))
+(defn descriptor! [(x u64) (e (ptr ze/Entry))] (-> u64)
+  (let [b (bs/buffer 24) width (if (or (>= (.size e) ze/LIMIT) (>= (.packed e) ze/LIMIT)) 8 4)]
+    (put! b 4 ze/EXT) (put! b 4 (.crc e)) (put! b width (.packed e)) (put! b width (.size e)) (emit! x b)))
+(defn close-entry! [(x u64)] (-> u64)
+  (block :done
+    (when (.closed (io/state x)) (return-from :done (io/closed!)))
+    (let [s (state x) entry (.entry s) codec (.codec s) d (z/state codec)]
+      (when (= entry 0) (return-from :done 0))
+      (let [e (ze/state entry) size (.size s) crc (.crc s) (mut packed) size]
+        (when (= 8 (.method e))
+          (set! (.finish d) true)
+          (when (= v/FAIL (filter/push! (v/c x) codec (.buf s) 512 0)) (return-from :done v/FAIL))
+          (set! packed (.written d)))
+        (when (!= 0 (& (.flags e) 8))
+          (set! (.size e) size) (set! (.crc e) (cast i64 crc)) (set! (.packed e) packed))
+        (when (!= size (.size e)) (return-from :done (ze/size-error! "size" (.size e) size)))
+        (when (!= packed (.packed e)) (return-from :done (ze/size-error! "compressed size" (.packed e) packed)))
+        (when (!= crc (p/cast u64 (.crc e))) (return-from :done (ze/crc-error! "crc-32" (.crc e) crc)))
+        (set! (.pos s) (+ (.pos s) packed))
+        (when (and (!= 0 (& (.flags e) 8)) (= v/FAIL (descriptor! x e))) (return-from :done v/FAIL))
+        (when (and (= 8 (.method e)) (= v/FAIL (z/reset! codec))) (return-from :done v/FAIL))
+        (v/append! (.entries s) (ze/copy entry (.jar e) true))
+        (set! (.entry s) 0) 0))))
+(defn put-entry! [(x u64) (entry u64)] (-> u64)
+  (block :done
+    (when (.closed (io/state x)) (return-from :done (io/closed!)))
+    (when (= 0 entry) (return-from :done (filter/null!)))
+    (unless (ze/entry? entry) (return-from :done (err/cast-error! entry "java.util.zip.ZipEntry")))
+    (when (= v/FAIL (close-entry! x)) (return-from :done v/FAIL))
+    (let [s (state x) e (ze/state entry) name (v/string (.name e))]
+      (when (.done s) (return-from :done (zip! "ZIP stream already finished")))
+      (when (= -1 (.time e)) (set! (.time e) (cal/now)))
+      (when (= -1 (.method e)) (set! (.method e) (.method s)))
+      (set! (.flags e) (if (= (v/length (.charset s)) cs/UTF8) 0x800 0))
+      (cond (= 0 (.method e))
+            (do (when (= -1 (.size e)) (set! (.size e) (.packed e)))
+                (when (= -1 (.packed e)) (set! (.packed e) (.size e)))
+                (when (!= (.size e) (.packed e))
+                  (return-from :done (zip! "STORED entry where compressed != uncompressed size")))
+                (when (or (< (.size e) 0) (< (.crc e) 0))
+                  (return-from :done (zip! "STORED entry missing size, compressed size, or crc-32"))))
+            (= 8 (.method e))
+            (when (or (< (.size e) 0) (< (.packed e) 0) (< (.crc e) 0) (not (.packed-set e)))
+              (set! (.flags e) (| 8 (.flags e))))
+            :else (return-from :done (zip! "unsupported compression method")))
+      (when (!= 0 (v/lookup (.names s) name))
+        (return-from :done (zip! (v/string (v/join "duplicate entry: " name)))))
+      (set! (.offset e) (.pos s))
+      (when (= v/FAIL (header! x entry false (= 0 (v/length (.entries s))))) (return-from :done v/FAIL))
+      (v/add! (.names s) (.name e) v/TRUE)
+      (set! (.crc s) 0) (set! (.size s) 0) (set! (.entry s) entry) 0)))
+(defn write! [(x u64) (b u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (let [s (state x) entry (.entry s) codec (.codec s)]
+      (when (= n 0) (return-from :done 0))
+      (when (= entry 0) (return-from :done (zip! "no current ZIP entry")))
+      (let [e (ze/state entry)]
+        (if (= 0 (.method e))
+            (do (when (> (+ n (.size s)) (.size e)) (return-from :done (zip! "attempt to write past end of STORED entry")))
+                (when (= v/FAIL (io/write! (v/c x) b off n)) (return-from :done v/FAIL)))
+            (do (z/feed! codec b off n)
+                (when (= v/FAIL (filter/push! (v/c x) codec (.buf s) 512 0)) (return-from :done v/FAIL))))
+        (set! (.crc s) (z/crc (.crc s) b off n)) (set! (.size s) (+ (.size s) n)) 0))))
+(defn finish! [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x) entries (.entries s) comment (.comment s)]
+      (when (.closed (io/state x)) (return-from :done (io/closed!)))
+      (when (.done s) (return-from :done 0))
+      (when (= v/FAIL (close-entry! x)) (return-from :done v/FAIL))
+      (let [offset (.pos s) count (v/length entries)]
+        (for [i (range 0 count)]
+          (when (= v/FAIL (header! x (v/item entries i) true (= i 0))) (return-from :done v/FAIL)))
+        (let [size (- (.pos s) offset) b (bs/buffer 96)]
+          (when (or (>= count 65535) (>= size ze/LIMIT) (>= offset ze/LIMIT))
+            (put! b 4 ze/ZIP64-END) (put! b 8 44) (put! b 2 45) (put! b 2 45) (put! b 8 0)
+            (put! b 8 count) (put! b 8 count) (put! b 8 size) (put! b 8 offset)
+            (put! b 4 ze/ZIP64-LOC) (put! b 4 0) (put! b 8 (.pos s)) (put! b 4 1))
+          (put! b 4 ze/END) (put! b 4 0) (put! b 2 (min 65535 count)) (put! b 2 (min 65535 count))
+          (put! b 4 (min ze/LIMIT size)) (put! b 4 (min ze/LIMIT offset))
+          (put! b 2 (v/length comment)) (bs/extend! b comment)
+          (when (= v/FAIL (emit! x b)) (return-from :done v/FAIL))
+          (set! (.done s) true) 0)))))
+(defn close! [(x u64)] (-> u64)
+  (let [status (finish! x) error (if (= status v/FAIL) (v/take-error!) 0)]
+    (z/end! (.codec (state x)))
+    (set! (.closed (io/state x)) true)
+    (let [r (io/close! (v/c x))]
+      (cond (= error 0) r
+            (= r v/FAIL) (do (err/add! error (v/take-error!)) (v/raise! error))
+            :else (v/raise! error)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) k (arg args 1)]
+    (cond (= k (v/kw "write")) (write! x (arg args 2) (v/number (arg args 3)) (v/number (arg args 4)))
+          (= k (v/kw "flush")) (io/flush! (v/c x))
+          (= k (v/kw "close")) (close! x)
+          :else (bind/unimplemented! "Unknown ZIP output operation " (v/string k)))))
+(defn create [(parent u64) (charset u64) (jar bool)] (-> u64)
+  (let [codec (z/codec true -1 true) s (p/cast (ptr State) (gc/allocate (sizeof State) false))]
+    (if (= codec v/FAIL) v/FAIL
+      (do (set! (.codec s) codec) (set! (.charset s) charset) (set! (.jar s) jar)
+          (set! (.method s) 8) (set! (.names s) (v/table)) (set! (.entries s) (v/buffer 8))
+          (set! (.buf s) (bs/buffer 512)) (set! (.comment s) (bs/buffer 0))
+          (io/transform v/BYTE-OUT (if jar "java.util.jar.JarOutputStream" "java.util.zip.ZipOutputStream") parent
+                        (bind/builtin (bind/address (fnptr-of op)) "zip-write" 0) (p/cast u64 s))))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) b (arg xs 1) n (len xs)]
+    (cond (!= cl "ZipOutputStream") v/ABSENT
+          (or (= n 0) (> n 2)) (filter/bad-ctor! "java.util.zip.ZipOutputStream")
+          (and (!= a 0) (not (io/out? a))) (err/cast-error! a "java.io.OutputStream")
+          (and (!= b 0) (not (v/is? b v/CHARSET))) (err/cast-error! b "java.nio.charset.Charset")
+          (= a 0) (filter/null!)
+          (and (= n 2) (= b 0)) (ub/npe! "charset is null")
+          :else (create a (cs/resolve b) false))))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [s (state x) n (len args) a (arg args 0)]
+    (cond (or (= name "finish") (= name "closeEntry"))
+          (cond (!= n 0) (js/bad-call! x name n) (= name "finish") (finish! x) :else (close-entry! x))
+          (or (= name "setLevel") (= name "setMethod") (= name "putNextEntry") (= name "setComment"))
+          (cond (!= n 1) (js/bad-call! x name n)
+                (= name "putNextEntry") (put-entry! x a)
+                (= name "setLevel") (z/configure! (z/state (.codec s)) true a)
+                (= name "setMethod") (let [k (ub/integer a true)]
+                                       (if (or (= k v/FAIL) (= v/FAIL (ze/method! (v/number k)))) v/FAIL
+                                           (do (set! (.method s) (v/number k)) 0)))
+                (= a 0) 0
+                (= v/FAIL (ub/param "java.lang.String" a)) v/FAIL
+                :else (let [b (cs/encode a (.charset s) true)]
+                        (cond (= b v/FAIL) v/FAIL (> (v/length b) 65535) (v/illegal! "ZIP file comment too long")
+                              :else (do (set! (.comment s) b) 0))))
+          :else (filter/standard x name args false false false))))
