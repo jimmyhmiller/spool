@@ -61,27 +61,70 @@
         :else (let [ns (space x)]
                 (if (= 0 ns) (v/error! "java.lang.Exception"
                               (v/string (v/join (v/string (v/join "No namespace: " (v/string x))) " found"))) ns))))
+; The default class imports are shared by every namespace. Explicit
+; mappings and unmap tombstones are applied on top of this immutable map.
+(defn auto-imports [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init-imports! [] (-> void)
+  (gc/root! (auto-imports))
+  (let [(mut base) (col/map-new)]
+    (for [group [
+    "AbstractMethodError Appendable ArithmeticException ArrayIndexOutOfBoundsException ArrayStoreException AssertionError"
+    "BigDecimal BigInteger Boolean Byte Callable CharSequence"
+    "Character Class ClassCastException ClassCircularityError ClassFormatError ClassLoader"
+    "ClassNotFoundException CloneNotSupportedException Cloneable Comparable Compiler Deprecated"
+    "Double Enum EnumConstantNotPresentException Error Exception ExceptionInInitializerError"
+    "Float IllegalAccessError IllegalAccessException IllegalArgumentException IllegalMonitorStateException IllegalStateException"
+    "IllegalThreadStateException IncompatibleClassChangeError IndexOutOfBoundsException InheritableThreadLocal InstantiationError InstantiationException"
+    "Integer InternalError InterruptedException Iterable LinkageError Long"
+    "Math NegativeArraySizeException NoClassDefFoundError NoSuchFieldError NoSuchFieldException NoSuchMethodError"
+    "NoSuchMethodException NullPointerException Number NumberFormatException Object OutOfMemoryError"
+    "Override Package Process ProcessBuilder Readable Runnable"
+    "Runtime RuntimeException RuntimePermission SecurityException SecurityManager Short"
+    "StackOverflowError StackTraceElement StrictMath String StringBuffer StringBuilder"
+    "StringIndexOutOfBoundsException SuppressWarnings System Thread Thread$State Thread$UncaughtExceptionHandler"
+    "ThreadDeath ThreadGroup ThreadLocal Throwable TypeNotPresentException UnknownError"
+    "UnsatisfiedLinkError UnsupportedClassVersionError UnsupportedOperationException VerifyError VirtualMachineError Void"]]
+      (for [s (split group " ")]
+        (let [package (cond (or (= s "BigDecimal") (= s "BigInteger")) "java.math"
+                            (= s "Compiler") "clojure.lang"
+                            (= s "Callable") "java.util.concurrent"
+                            :else "java.lang")
+              cl (ty/named (v/string (ty/local-name package s)))]
+          (v/add! (load (ty/classes)) (v/intern s) cl)
+          (set! base (col/assoc base (v/symbol "" s) cl)))))
+    (store! (auto-imports) base)))
+(defn class-cell? [(vr u64)] (-> bool)
+  (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)
+       (let [name (v/string (v/c vr)) full (ty/cls-name (v/a vr))]
+         (or (= name full) (= name (ty/bare full))))))
 (defn ns-map [(ns u64) (kind String)] (-> u64)
   (block :end
     (when (= ns v/FAIL) (return-from :end ns))
     (let [(mut out) (col/map-new) here (reg/ns-name ns) all (= kind "ns-map")
           alias (= kind "ns-aliases") tab (if alias (v/c ns) (v/d ns))]
+      (when (and (or all (= kind "ns-imports")) (!= 0 (load (auto-imports))))
+        (set! out (load (auto-imports))))
       (when (or all (= kind "ns-refers"))
         (unless (= here "clojure.core")
           (for [vr (v/view (reg/each (v/b (reg/ensure-ns "clojure.core"))))]
             (let [key (v/c vr)]
-              (when (and (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
+              (when (and (not (class-cell? vr)) (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
                 (set! out (col/assoc out key vr)))))))
       (when (or alias all (= kind "ns-refers") (= kind "ns-imports"))
         (for [i (range 0 (p/cast i64 (v/b tab)))]
           (let [nm (v/item tab (* i 2)) val (v/item tab (+ 1 (* i 2)))]
+            (when (and (= val v/ABSENT) (!= nm 0) (not alias))
+              (set! out (col/dissoc out (v/symbol "" (v/string nm)))))
             (when (and (!= val 0) (!= val v/ABSENT)
                        (or alias all (if (= kind "ns-imports") (v/is? val v/CLASS) (v/is? val v/VAR))))
               (set! out (col/assoc out (v/symbol "" (v/string nm)) val))))))
-      (when (or all (= kind "ns-interns") (= kind "ns-publics"))
+      (when (or all (= kind "ns-imports") (= kind "ns-interns") (= kind "ns-publics"))
         (for [vr (v/view (reg/each (v/b ns)))]
-          (unless (and (= kind "ns-publics") (!= 0 (& (v/length vr) reg/PRIVATE)))
-            (set! out (col/assoc out (v/c vr) vr)))))
+          (if (class-cell? vr)
+              (when (and (or all (= kind "ns-imports")) (!= (v/d (v/a vr)) 0))
+                (set! out (col/assoc out (v/c vr) (v/a vr))))
+              (unless (or (= kind "ns-imports") (and (= kind "ns-publics") (!= 0 (& (v/length vr) reg/PRIVATE))))
+                (set! out (col/assoc out (v/c vr) vr))))))
       out)))
 (defn alias! [(alias u64) (ns u64)] (-> u64)
   (if (= ns v/FAIL) ns
@@ -180,7 +223,7 @@
 (defn resolve [(ns u64) (sym u64)] (-> u64)
   (if (= ns v/FAIL) ns
     (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
-      (cond (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)) (v/a vr)
+      (cond (class-cell? vr) (v/a vr)
             (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (ty/resolve here (v/string sym))
             :else 0))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -191,6 +234,9 @@
       (= name "find-ns") (cond (= 0 x) (v/error! "java.lang.NullPointerException" "Namespace is nil")
                                (not (v/is? x v/SYM)) (v/type-error! "Expected symbol")
                                :else (space x))
+      (= name "refer-clojure-register!")
+      (let [opts (col/from-pairs [(v/kw "exclude") x (v/kw "only") y (v/kw "rename") z] false)]
+        (refer! (reg/ensure-ns "clojure.core") opts true))
       (= name "refer-clojure") (refer! (reg/ensure-ns "clojure.core") (col/from-pairs xs false) true)
       (= name "refer") (if (= n 0) (v/arity! n name)
                          (refer! (need-space x) (col/from-pairs (subslice xs 1 n) false) false))
@@ -234,8 +280,27 @@
       (= name "ns-resolve") (resolve (need-space x) (if (= n 3) z y))
       (= name "ns-name") (let [ns (need-space x)] (if (= v/FAIL ns) ns (v/a ns)))
       :else (ns-map (if (and (= name "ns-aliases") (= n 0)) here (need-space x)) name))))
+(defn unquote-arg [(x u64)] (-> u64)
+  (if (and (col/seq? x) (= "quote" (v/string (col/first x)))) (col/nth x 1 0) x))
+(defn macro-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) nm (opname self)]
+    (cond (< n 2) (v/arity! n nm)
+          (= nm "defmacro") (inv/one (reg/value (reg/find-var "jolt.analyzer" "defmacro-expansion")) (get xs 0))
+          :else
+          (let [args (v/buffer n) q (v/symbol "" "quote")]
+            (for [i (range 2 n)] (v/append! args (unquote-arg (get xs i))))
+            (let [opts (col/from-pairs (v/view args) false)]
+              (if (= opts v/FAIL) opts
+                 (col/list-of [(v/symbol "clojure.core" "refer-clojure-register!")
+                               (col/list-of [q (col/field-of opts "exclude")])
+                               (col/list-of [q (col/field-of opts "only")])
+                               (col/list-of [q (col/field-of opts "rename")])])))))))
 (defn install! [] (-> void)
-  (bind/core! "the-ns find-ns ns-name" (fnptr-of op)))
+  (init-imports!)
+  (bind/core! "the-ns find-ns ns-name refer-clojure-register!" (fnptr-of op))
+  (for [name ["defmacro" "refer-clojure"]]
+    (let [vr (reg/declare! "clojure.core" name)]
+      (reg/define! vr (bind/builtin (bind/address (fnptr-of macro-op)) name 0) (v/meta vr) true))))
 (defn loaded! [] (-> void)
   (for [ns (v/view (reg/each (load (reg/namespaces))))]
     (when (> (v/length (v/b ns)) 0)

@@ -1,4 +1,5 @@
 (module clj.eval)
+(import "clj.diagnostics" :as diag)
 (import "clj.image" :as im)
 (import "clj.forms" :as forms)
 (import "clj.input" :as input)
@@ -22,7 +23,7 @@
     (or (= op (v/kw "def")) (= op (v/kw "defmacro"))
         (and (= op (v/kw "invoke")) (= "clojure.core" (v/string (col/field-of fn "ns")))
              (or (= name "require") (= name "use") (= name "in-ns") (= name "alias")
-                 (= name "refer") (= name "refer-clojure") (= name "__import") (= name "load")
+                 (= name "refer") (= name "refer-clojure") (= name "refer-clojure-register!") (= name "__import") (= name "load")
                  (= name "import") (= name "alter-meta!") (= name "create-ns") (= name "ns-unmap")
                  (= name "protocol-fresh-def!") (= name "register-protocol-methods!") (= name "register-protocol-fn!")
                  (= name "register-record-type!") (= name "register-inline-method") (= name "register-inline-protocol!")
@@ -44,7 +45,7 @@
 (defn form! [(form u64)] (-> u64)
   (block :done
     (let [expanded (if (col/seq? form) (forms/expand (reg/active) form) form)]
-      (when (= expanded v/FAIL) (return-from :done expanded))
+      (when (= expanded v/FAIL) (return-from :done (diag/expansion! form (forms/position form))))
       (if (and (col/seq? expanded) (v/is? (col/first expanded) v/SYM) (= (v/string (col/first expanded)) "do"))
         (let [(mut s) (col/next expanded) (mut v) (: 0 u64)]
           (while (!= s 0)
@@ -54,6 +55,8 @@
             (set! s (col/next-of s))) v)
         (single! expanded)))))
 (defn source! [(s String) (file u64) (echo bool)] (-> u64)
+  (read-forms! s file echo false))
+(defn read-forms! [(s String) (file u64) (echo bool) (loading bool)] (-> u64)
   (block :end
     (let [(mut r) (rdr/begin s file true) (mut answer) (: 0 u64) (mut form) v/NIL]
       (set! (.defer-records r) true)
@@ -61,7 +64,8 @@
       (while (!= v/END form)
         (when (= form v/FAIL) (return-from :end v/FAIL))
         (set! answer (form! form))
-        (when (= answer v/FAIL) (return-from :end v/FAIL))
+        (when (= answer v/FAIL)
+          (return-from :end (if loading (diag/execution! (forms/position form) false) v/FAIL)))
         (when (and echo (!= 0 answer))
           (let [s (pr/pr answer)]
             (when (= s v/FAIL) (return-from :end v/FAIL))
@@ -100,7 +104,7 @@
                                   (reg/find-var "clojure.core" "*file*") v/NIL
                                   (reg/find-var "clojure.core" "*source-path*") path] false)]
     (if (= v/FAIL (reg/push-frame! bindings)) v/FAIL
-        (let [answer (source! (v/string s) 0 false)] (reg/pop-frame!) answer))))
+        (let [answer (read-forms! (v/string s) 0 false true)] (reg/pop-frame!) answer))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0)]
     (cond

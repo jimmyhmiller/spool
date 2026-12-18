@@ -327,7 +327,24 @@
         (e/release! g)
         (free! (mut captured))
         value))))
+; Only the failure edge visits the compiler diagnostic machinery.
+; The analyzer marks eval sites inside a top-level definition. Lexical
+; catch handlers still see the original exception before it escapes.
 (defn expression! [(g (ptr Gen)) (node u64)] (-> u32)
+  (if (!= (p/cast u64 (.parent g)) 0) (body! g node)
+    (let [site (fld node "eval-site") def? (= (fld node "op") (v/kw "def"))]
+      (if (and (= 0 site) (not def?)) (body! g node)
+        (let [outer (e/error-target! g) handler (e/block! g)]
+          (set! (.handler g) handler)
+          (let [result (body! g node) after (if (e/done? g) (none) (e/block! g))]
+            (set! (.handler g) outer)
+            (when (!= after (none)) (e/jump! g after))
+            (e/at! g handler)
+            (e/raw-call! g link/EVAL-SITE (e/lit g site) (e/iconst g (if def? 1 0)) (e/iconst g 0))
+            (e/jump! g outer)
+            (when (!= after (none)) (e/at! g after))
+            result))))))
+(defn body! [(g (ptr Gen)) (node u64)] (-> u32)
   (let [op (fld node "op")]
     (cond
       (= op (v/kw "local")) (read-local! g (nm node))
