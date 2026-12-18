@@ -186,9 +186,31 @@
         (for [j (range (+ 4 i) (len entry))]
           (when (= (+ 48 position) (p/cast i64 (get entry j))) (return-from :done true)))))
     false))
+; Local ^long and ^double hints affect primitive overloads at use sites.
+; A boxed read of the same local still observes its original class/value.
+(defn unboxes? [(kind u64) (name String) (n i64)] (-> bool)
+  (let [i (fast/index-of name)]
+    (cond (or (= i 0) (= i 2) (= i 7) (= i 8) (= i 23) (= i 25) (= i 40)) (>= n 2)
+          (or (= i 1) (= i 24)) (>= n 1)
+          (or (= i 3) (= i 4) (= i 21) (= i 22) (and (>= i 16) (<= i 18)) (= name "unchecked-negate")) (= n 1)
+          (or (= i 5) (= i 6) (and (>= i 9) (<= i 13))) (= n 2)
+          (!= kind (v/kw "long")) false
+          (or (and (>= i 27) (<= i 29)) (= name "bit-and-not")) (>= n 2)
+          (or (= i 14) (= i 26) (= i 46) (= i 48)) (= n 2)
+          :else (and (= i 47) (= n 1)))))
+(defn call-args! [(g (ptr Gen)) (f u64) (xs u64) (items (mut (ArrayList u32)))] (-> void)
+  (let [core (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns")))) n (count xs)]
+    (for [i (range 0 n)]
+      (unless (e/done? g)
+        (let [expr (nth xs i) value (expression! g expr) k (if core (fld expr "dcast") 0)]
+          (unless (e/done? g)
+            (push! (mut items)
+                   (if (and (!= 0 k) (unboxes? k (v/string (nm f)) n))
+                       (apply! g link/COERCE (e/lit g (v/keyword "param" (v/string k))) [value])
+                       value))))))))
 (defn host-args! [(g (ptr Gen)) (node u64) (items (mut (ArrayList u32)))] (-> void)
   (let [xs (fld node "args") ps (fld node "arg-casts") n (count xs)]
-    (if (!= (count ps) n) (collect-args! g xs (mut items))
+    (if (!= (count ps) n) (call-args! g (fld node "fn") xs (mut items))
       (for [i (range 0 n)]
         (unless (e/done? g)
           (let [v (expression! g (nth xs i)) param (nth ps i)]
@@ -227,15 +249,21 @@
     (fast/enter! g name ar)
     (when (!= 0 name) (bind! g name (.self g) false))
     (for [i (range 0 n)]
-      (push! (mut slots) (bind! g (nth params i) (e/ld g (.argv g) (* 8 i)) false)))
+      (let [param (nth params i) value (e/ld g (.argv g) (* 8 i))
+            number (fast/hint (fld ar "nhints") param)
+            arg (if (= 0 number) value
+                    (apply! g link/COERCE (e/lit g (v/keyword "param" (v/string number))) [value]))]
+        (push! (mut slots) (bind! g param arg false))))
     (when (!= 0 rest)
       (let [tail (e/raw-call! g link/REST (.self g) (e/add g (.argc g) (- 0 n)) (e/add g (.argv g) (* 8 n)))]
         (push! (mut slots) (bind! g rest tail false))))
     (let [head (e/block! g)]
       (e/jump! g head) (e/at! g head)
       (set! (.params g) (slice slots)) (set! (.target g) head)
-      (let [r (expression! g (fld ar "body"))]
-        (unless (e/done? g) (e/ret! g r))))
+      (let [r (expression! g (fld ar "body")) result (fld ar "ret-nhint")]
+        (unless (e/done? g)
+          (e/ret! g (if (= 0 result) r
+                       (apply! g link/COERCE (e/lit g (v/keyword "result" (v/string result))) [r]))))))
     (unbind! g 0)
     (free! (mut slots))))
 (defn function! [(g (ptr Gen)) (node u64)] (-> void)

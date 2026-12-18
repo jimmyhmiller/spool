@@ -21,7 +21,9 @@
   (let [names ["+" "-" "*" "inc" "dec" "quot" "rem" "max" "min"
                "<" "<=" ">" ">=" "==" "=" "not=" "zero?" "pos?" "neg?" "even?" "odd?"
                "unchecked-inc" "unchecked-dec" "unchecked-add" "unchecked-subtract" "unchecked-multiply"
-               "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"]]
+               "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"
+               "mod" "double" "aget" "alength" "/" "aset" "byte" "int" "unchecked-int" "unchecked-long"
+               "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"]]
     (if (< i (len names)) (get names i) "")))
 (defn index-of [(name String)] (-> i64)
   (block :found
@@ -38,7 +40,7 @@
 (defn nth [(xs u64) (i i64)] (-> u64) (col/nth xs i 0))
 (defn predicate? [(i i64)] (-> bool) (and (>= i 9) (< i 21)))
 (defn applicable? [(i i64) (n i64)] (-> bool)
-  (cond (< i 0) false
+  (cond (or (< i 0) (> i 35)) false
         (or (= i 1) (= i 34)) (or (= n 1) (= n 2))
         (or (= i 3) (= i 4) (and (>= i 16) (<= i 22)) (and (>= i 30) (<= i 32))) (= n 1)
         :else (= n 2)))
@@ -64,7 +66,7 @@
             (unless (valid? plan (nth args i) env -1 false) (return-from :done false))) true)
         pred false
         (= op (v/kw "const")) (v/small? (fld node "val"))
-        (= op (v/kw "local")) (!= 0 (col/lookup env (nm node) 0))
+        (= op (v/kw "local")) (and (= 0 (fld node "dcast")) (!= 0 (col/lookup env (nm node) 0)))
         (= op (v/kw "if"))
         (and (valid? plan (fld node "test") env -1 true)
              (valid? plan (fld node "then") env argc false) (valid? plan (fld node "else") env argc false))
@@ -184,6 +186,7 @@
   (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen)) (mut slots) (args)
         (mut env) (col/map-new) params (fld ar "params") n (col/count params)]
     (e/begin-raw! g (p/cast (ptr Gen) 0) (v/join (v/string label) "$integer") (+ n 1))
+    (set! (.optimize g) true)
     (for [i (range 0 n)]
       (let [k (bind! g (cir/arg! (.f g) op/T-I64 false))]
         (push! (mut slots) k)
@@ -200,10 +203,21 @@
   (let [vr (reg/declare! "clojure.core" (primitive i)) value (e/ld g (e/lit g vr) 24)
         root (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))]
     (e/cmp g cir/P-EQ root value)))
+(defn hint [(pairs u64) (param u64)] (-> u64)
+  (block :out
+    (for [i (range 0 (col/count pairs))]
+      (let [pair (nth pairs i)]
+        (when (= (v/string param) (v/string (nth pair 0))) (return-from :out (nth pair 1))))) 0))
+(defn integral? [(ar u64)] (-> bool)
+  (block :out
+    (let [hints (fld ar "nhints") ret (fld ar "ret-nhint")]
+      (when (or (and (!= 0 ret) (!= ret (v/kw "long"))) (!= 0 (fld ar "ahints"))) (return-from :out false))
+      (for [i (range 0 (col/count hints))]
+        (unless (= (nth (nth hints i) 1) (v/kw "long")) (return-from :out false))) true)))
 (defn enter! [(g (ptr Gen)) (name u64) (ar u64)] (-> void)
   (let [params (fld ar "params") n (col/count params)
         (mut plan) (Plan :name name :n n :uses 0 :loops 0 :cost 0 :calls 0)]
-    (when (and (<= n 6) (= 0 (fld ar "rest")))
+    (when (and (<= n 6) (= 0 (fld ar "rest")) (integral? ar))
       (let [(mut scope) (col/map-new)]
         (for [i (range 0 n)] (set! scope (col/assoc scope (nth params i) v/TRUE)))
         (when (and (valid? (mut plan) (fld ar "body") scope n false)

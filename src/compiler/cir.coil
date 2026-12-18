@@ -18,13 +18,14 @@
                      (import "native-backend.machine-x64" :as machine))
 
 (defstruct Backend [(arena (ptr code/Arena)) (work (ptr machine/Work)) (ta asm/Asm)
-                    (count i64) (failed u64) (functions (ArrayList (ptr cir/Func)))])
+                    (count i64) (optimized i64) (failed u64) (fresh machine/Compiled) (functions (ArrayList (ptr cir/Func)))])
 (defn backend [] (-> (ptr Backend)) (p/alloc-static Backend))
 (defn init! [] (-> void)
   (let [b (backend)]
     (set! (.arena b) (code/arena-new))
     (set! (.ta b) (asm/Asm::new))
     (set! (.work b) (machine/work-create))
+    (set! (.fresh b) (machine/compiled-none))
     (set! (.functions b) (ArrayList::new [(ptr cir/Func)] (malloc-allocator)))))
 (defn fail! [(what String) (name String)] (-> void)
   (let [b (backend)]
@@ -34,7 +35,7 @@
 (defstruct Gen
   [(f (ptr cir/Func)) (parent (ptr Gen)) (name u64)
    (self u32) (argc u32) (argv u32) (pool u32) (rt u32) (out u32) (capacity i64)
-   (handler u32) (target u32) (params (slice u32))
+   (optimize bool) (handler u32) (target u32) (params (slice u32))
    (constants u64) (locals (ArrayList Binding)) (captures (ArrayList Binding))
    (args (ArrayList u32)) (flags (ArrayList u32)) (types (ArrayList u8))])
 (defn begin-raw! [(g (ptr Gen)) (parent (ptr Gen)) (name u64) (arity i64)] (-> void)
@@ -45,6 +46,7 @@
     (set! (.f g) f)
     (set! (.parent g) parent)
     (set! (.name g) name)
+    (set! (.optimize g) false)
     (set! (.handler g) (cir/none))
     (set! (.target g) (cir/none))
     (set! (.constants g) (v/buffer 8))
@@ -83,8 +85,17 @@
         (do
           (unless (= (.out g) (cir/none)) (cir/resize-alloca! f (.out g) (* 8 (.capacity g))))
           (cir/finish! f)
-          (machine/compile-quick! (.work b) f (field b ta) false)
-          (let [out (field (.work b) out)]
+          ; Reserve the optimizing backend for specialized procedures.
+          ; Most initializers benefit more from the direct backend's latency.
+          (let [out (if (.optimize g)
+                     (let [(mut settings) (.settings (.work b))]
+                       (set! (.near settings) 0)
+                       (set! (.optimized b) (+ 1 (.optimized b)))
+                       (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (field b ta)
+                                            0 2 -1 false (field b fresh))
+                       (field b fresh))
+                     (do (machine/compile-quick! (.work b) f (field b ta) false)
+                         (field (.work b) out)))]
             (when (!= (len (.reloc-at out)) 0)
               (panic "non-PIC output for {}" (v/string (.name g))))
             (set! (.count b) (+ 1 (.count b)))
