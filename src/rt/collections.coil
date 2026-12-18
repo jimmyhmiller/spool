@@ -8,6 +8,7 @@
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
 (import "clj.value" :as v)
+(import "clj.text-buffer" :as tb)
 (import "clj.hash" :as h)
 (import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
@@ -200,8 +201,18 @@
 (defn iterable? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT)
        (or (!= 0 (v/object-method x "seq")) (!= 0 (v/object-method x "iterator")))))
+(defn character-seq? [(x u64)] (-> bool)
+  (or (v/is? x v/STRING-BUILDER) (v/implements? x "java.lang.CharSequence")))
+(defn char-length [(x u64)] (-> i64)
+  (if (v/is? x v/STRING-BUILDER) (tb/size x)
+    (let [m (v/object-method x "length") r (if (= 0 m) (v/error! "java.lang.AbstractMethodError" "length") (inv/one m x))]
+      (cond (v/is? r v/LONG) (v/number r) (= r v/FAIL) -2 :else (do (v/type-error! "Invalid length") -2)))))
+(defn char-at [(x u64) (i i64)] (-> u64)
+  (if (v/is? x v/STRING-BUILDER) (tb/nth x i)
+    (let [m (v/object-method x "charAt")]
+      (if (= 0 m) (v/error! "java.lang.AbstractMethodError" "charAt") (inv/two m x (v/small i))))))
 (defn seqable? [(x u64)] (-> bool)
-  (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY) (iterable? x)))
+  (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY) (iterable? x) (character-seq? x)))
 (defn delay! [(x u64)] (-> u64)
   (cond
     (= (v/length x) 2) (v/b x)
@@ -251,6 +262,9 @@
         (and (= t v/OBJECT) (!= 0 (v/object-method val "seq")))
         (let [s (inv/one (v/object-method val "seq") val)]
           (if (= s val) (v/type-error! "Seqable.seq returned a non-ISeq receiver") (seq s)))
+        (character-seq? val)
+        (let [n (char-length val)]
+          (cond (= n -2) v/FAIL (<= n 0) 0 :else (v/make v/SEQ n val 0 v/TRUE 0)))
         (and (= t v/OBJECT) (!= 0 (v/object-method val "iterator")))
         (seq (iterator-seq (inv/one (v/object-method val "iterator") val)))
         (= t v/MAP) (dict-seq val 0)
@@ -261,7 +275,7 @@
       (if (v/is? s v/OBJECT) (inv/one (v/object-method s "first") s)
           (if (= v/SEQ (v/tag s))
           (let [x (v/a s) i (p/cast i64 (v/b s))]
-            (cond (vec/vector? x) (vec/nth x i)
+            (cond (= (v/c s) v/TRUE) (char-at x i) (vec/vector? x) (vec/nth x i)
                   (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "nth"))) (inv/two (v/object-method x "nth") x (v/small i))
                   (v/is? x v/STR) (v/character (p/cast i64 (.value (rune-at (v/string x) i))))
                   :else (v/item x i)))
@@ -274,6 +288,8 @@
           (let [m (v/object-method s "more")] (if (= 0 m) (inv/one (v/object-method s "next") s) (inv/one m s)))
           (= t v/QUEUE-SEQ) (seq (dequeue (v/b s)))
           (= t v/TREE-SEQ) (tree/next s)
+          (and (= t v/SEQ) (= (v/c s) v/TRUE))
+          (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (+ (v/b s) 1) v/TRUE 0))
           (and (= t v/SEQ) (= (v/c s) v/END))
           (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (- (v/b s) 1) v/END 0))
           (= t v/SEQ)
@@ -302,7 +318,8 @@
   (let [v (tail-of (seq x))] (if (= v 0) (empty-list) v)))
 (defn count [(x u64)] (-> i64)
   (cond (= x 0) 0
-    (v/is? x v/STR) (utf/units (v/string x))
+    (v/is? x v/STR) (utf/points (v/string x))
+    (character-seq? x) (char-length x)
     (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))
     (let [r (inv/one (v/object-method x "size") x)] (if (v/is? r v/LONG) (v/number r) -1))
     (or (v/is? x v/RECORD) (v/is? x v/TRANSIENT)) (count (if (v/is? x v/RECORD) (v/b x) (v/a x)))
@@ -326,7 +343,8 @@
         (= x 0) d
         (vec/vector? x) (vec/get-or x i d)
         (or (v/is? x v/ARRAY) (v/is? x v/BUFFER)) (if (< i (v/length x)) (v/item x i) d)
-        (v/is? x v/STR) (utf/nth (v/string x) i d)
+        (v/is? x v/STR) (utf/point-at (v/string x) i d)
+        (character-seq? x) (let [n (char-length x)] (cond (= n -2) v/FAIL (< i n) (char-at x i) :else d))
         :else (let [(mut s) (seq x) (mut j) 0]
                 (while (and (!= s v/FAIL) (!= s 0) (< j i)) (set! s (next-of s)) (set! j (+ j 1)))
                 (if (= s 0) d (first-of s)))))
