@@ -25,7 +25,7 @@ build/corpus: $(sources) tests/corpus.coil
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
 corpus: build/corpus
-	build/corpus $(JOLT_ROOT)/test/chez/corpus.edn $(ARGS)
+	JOLT_ROOT="$(JOLT_ROOT)" tools/corpus $(ARGS)
 
 .PHONY: test-aot
 test-aot: build/clj
