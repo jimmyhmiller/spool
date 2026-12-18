@@ -17,7 +17,9 @@
 
 (const PAGE 65536)
 (const PAGES 262144)
-(const MAX-BIN 12)
+; Keep small trie nodes and tuples in 16-byte size classes. Above
+; 1024 bytes each class doubles, up to a single page.
+(const MAX-BIN 69)
 (const USED (: 1 u64))
 (const MARK (: 2 u64))
 (const ATOMIC (: 4 u64))
@@ -32,11 +34,11 @@
     (store! h (| RANGE (load h))) (p/cast (ptr Range) addr)))
 
 ;;; A large block can occupy multiple pages. All its descriptors point to
-;;; the first page. Small allocations occupy a power-of-two slot in a page.
-(defstruct Page [(first i64) (stride i64)])
+;;; the first page. Slots beyond issued have never been initialized.
+(defstruct Page [(first i64) (stride i64) (issued i64)])
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Heap
-  [(base u64) (table (ptr Page)) (pages i64) (bins (ptr u64))
+  [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (bins (ptr u64)) (fresh (ptr u64))
    (image-pages i64) (image-bytes i64) (remembered (ArrayList u64))
    (limit i64) (bytes i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
    (guards (ArrayList u64)) (reclaimed (ArrayList u64))
@@ -54,6 +56,7 @@
   (let [s (state)]
     (set! (.base s) (memory (* PAGE PAGES)))
     (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
+    (set! (.fresh s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.remembered s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.guards s) (ArrayList::new [u64] (malloc-allocator)))
@@ -70,18 +73,20 @@
     (set! (.deferred s) (- (.deferred s) 1))))
 (defn base [(s (ptr Heap)) (i i64)] (-> u64)
   (+ (.base s) (p/cast u64 (* i PAGE))))
-; Small strides are powers of two. A large run has one header
-; regardless of which of its pages an interior pointer refers to.
+; Reject interior addresses in the unused suffix of a small page.
+; A large run has one header regardless of which page holds the pointer.
 (defn header [(s (ptr Heap)) (d (ptr Page)) (v u64)] (-> (ptr u64))
   (let [stride (.stride d) start (base s (.first d))]
-    (p/cast (ptr u64) (if (> stride PAGE) start
-      (+ start (& (- v start) (p/isub (: 0 u64) (p/cast u64 stride))))))))
+    (if (>= stride PAGE) (p/cast (ptr u64) start)
+      (let [i (/ (p/cast i64 (- v start)) stride)]
+        (if (>= i (.issued d)) (p/cast (ptr u64) 0)
+          (p/cast (ptr u64) (+ start (p/cast u64 (* i stride)))))))))
 (defn remember! [(addr u64)] (-> void)
   (let [s (state)]
     (when (>= addr (.base s))
       (let [d (index (.table s) (p/cast i64 (>> (- addr (.base s)) 16)))]
         (when (> (.stride d) 0)
-          (let [h (header s d addr) bits (load h)]
+          (let [h (header s d addr) bits (if (= 0 (p/cast u64 h)) 0 (load h))]
             (when (!= 0 (& BARRIER bits))
               (store! h (^ bits BARRIER))
               (push! (mut (.remembered s)) (p/cast u64 h)))))))))
@@ -92,7 +97,7 @@
     (when (< off (p/cast u64 (* PAGE (- (.pages s) (.image-pages s)))))
       (let [d (index (.table s) (+ (.image-pages s) (p/cast i64 (>> off 16))))]
         (when (> (.stride d) 0)
-          (let [h (header s d v) bits (load h)]
+          (let [h (header s d v) bits (if (= 0 (p/cast u64 h)) 0 (load h))]
             (when (= (& bits 3) USED)
               (store! h (| bits MARK))
               (when (= 0 (& bits ATOMIC)) (push! (mut (.gray s)) (p/cast u64 h))))))))))
@@ -120,17 +125,20 @@
           (set! node (.next t)))))
     (for [root (.roots s)] (mark! s (load root)))
     (for [h (.remembered s)] (push! (mut (.gray s)) h))))
-(defn bin [(size i64)] (-> i64)
-  (let [(mut b) 0 (mut stride) 16]
-    (while (< stride size) (set! stride (* 2 stride)) (set! b (+ b 1)))
-    b))
+(defn bin :inline (Always) [(size i64)] (-> i64)
+  (if (<= size 1024) (>> (- size 1) 4)
+      (+ 53 (- 64 (p/cast i64 (p/clz (p/cast u64 (- size 1))))))))
+(defn class-size :inline (Always) [(b i64)] (-> i64)
+  (if (< b 64) (<< (+ b 1) 4) (<< 1 (- b 53))))
 (defn run-size [(stride i64)] (-> i64) (/ (+ stride (- PAGE 1)) PAGE))
 (defn add-free! [(head (ptr u64)) (h (ptr u64))] (-> void)
   (store! h (load head))
   (store! head (p/cast u64 h)))
 (defn sweep! [(s (ptr Heap))] (-> void)
   (let [(mut i) (.image-pages s) (mut live) (.image-bytes s)]
-    (for [b (range 0 (+ 1 MAX-BIN))] (store! (index (.bins s) b) 0))
+    (set! (.cursor s) (.image-pages s))
+    (for [b (range 0 (+ 1 MAX-BIN))]
+      (store! (index (.bins s) b) 0) (store! (index (.fresh s) b) 0))
     (while (< i (.pages s))
       (let [stride (.stride (index (.table s) i))]
         (if (= stride 0)
@@ -138,7 +146,7 @@
             (let [n (run-size stride) start (base s i)
                   head (index (.bins s) (min MAX-BIN (bin stride)))
                   before (load head) (mut used) 0]
-              (for [j (range 0 (max 1 (/ PAGE stride)))]
+              (for [j (range 0 (.issued (index (.table s) i)))]
                 (let [h (p/cast (ptr u64) (+ start (p/cast u64 (* j stride)))) flags (load h)]
                   (if (= (& flags 3) 3)
                       (do (store! h (p/isub flags MARK))
@@ -146,9 +154,13 @@
                       (do (when (!= 0 (& flags USED))
                             (set! (.freed s) (+ (.freed s) (cast i64 (>> flags 5)))))
                           (add-free! head h)))))
-              (when (= used 0)
-                (store! head before)
-                (for [j (range i (+ i n))] (set! (.stride (index (.table s) j)) 0)))
+              (if (= used 0)
+                (do
+                  (store! head before)
+                  (for [j (range i (+ i n))] (set! (.stride (index (.table s) j)) 0)))
+                (let [page (index (.table s) i)]
+                  (when (< (.issued page) (/ PAGE stride))
+                    (store! (index (.fresh s) (bin stride)) (p/cast u64 page)))))
               (set! i (+ i n))))))
     (set! (.bytes s) live)
     (set! (.limit s) (+ live (max (* 32 (* 1024 1024)) live)))
@@ -218,25 +230,28 @@
       (let [stride (.stride (index (.table s) i))]
         (if (= 0 stride) (set! i (+ 1 i))
           (do
-            (for [j (range 0 (max 1 (/ PAGE stride)))]
+            (for [j (range 0 (.issued (index (.table s) i)))]
               (let [h (p/cast (ptr u64) (+ (base s i) (p/cast u64 (* j stride)))) bits (load h)]
                 (when (!= 0 (& bits USED))
                   (store! h (| bits MARK))
                   (when (= 0 (& bits (| ATOMIC BARRIER)))
                     (push! (mut (.remembered s)) (p/cast u64 h))))))
             (set! i (+ i (run-size stride)))))))
-    (for [b (range 0 (+ 1 MAX-BIN))] (store! (index (.bins s) b) 0))
+    (for [b (range 0 (+ 1 MAX-BIN))]
+      (store! (index (.bins s) b) 0) (store! (index (.fresh s) b) 0))
+    (set! (.cursor s) (.pages s))
     (set! (.image-pages s) (.pages s))
     (set! (.image-bytes s) (.bytes s))
     (store! (boundary) (base s (.pages s)))))
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)
-  (let [n (run-size stride) (mut at) (.image-pages s) (mut i) (.image-pages s)]
+  (let [n (run-size stride) (mut at) (.cursor s) (mut i) (.cursor s)]
     (while (and (< i (.pages s)) (< (- i at) n))
       (when (!= (.stride (index (.table s) i)) 0) (set! at (+ i 1)))
       (set! i (+ i 1)))
     (when (> (+ at n) PAGES) (panic "Clojure heap exhausted"))
     (for [j (range at (+ at n))]
-      (store! (index (.table s) j) (Page :first at :stride stride)))
+      (store! (index (.table s) j) (Page :first at :stride stride :issued (if (> stride PAGE) 1 0))))
+    (set! (.cursor s) (+ at n))
     (set! (.pages s) (max (.pages s) (+ at n)))
     (base s at)))
 (defn take-slot! [(s (ptr Heap)) (size i64)] (-> (ptr u64))
@@ -244,26 +259,32 @@
       (let [stride (* PAGE (run-size size))]
         (set! (.bytes s) (+ (.bytes s) stride))
         (p/cast (ptr u64) (claim! s stride)))
-      (let [b (bin size) stride (<< 16 b) head (index (.bins s) b)]
-        (when (= (load head) 0)
-          (let [page (claim! s stride)]
-            (for [i (range 0 (/ PAGE stride))]
-              (add-free! head (p/cast (ptr u64) (+ page (p/cast u64 (* i stride))))))))
-        (let [h (p/cast (ptr u64) (load head))]
-          (store! head (load h))
-          (set! (.bytes s) (+ (.bytes s) stride))
-          h))))
-(defn storage! [(bytes i64) (mode u64)] (-> u64)
+      (let [b (bin size) stride (class-size b) head (index (.bins s) b)]
+        (set! (.bytes s) (+ (.bytes s) stride))
+        (if (!= 0 (load head))
+            (let [h (p/cast (ptr u64) (load head))]
+              (store! head (load h)) h)
+            (let [entry (index (.fresh s) b)]
+              (when (= 0 (load entry))
+                (let [addr (claim! s stride) idx (p/cast i64 (>> (- addr (.base s)) 16))]
+                  (store! entry (p/cast u64 (index (.table s) idx)))))
+              (let [page (p/cast (ptr Page) (load entry)) offset (* stride (.issued page))]
+                (set! (.issued page) (+ 1 (.issued page)))
+                (when (> (+ offset (* 2 stride)) PAGE) (store! entry 0))
+                (p/cast (ptr u64) (+ (base s (.first page)) (p/cast u64 offset)))))))))
+(defn storage! [(bytes i64) (mode u64) (clear bool)] (-> u64)
   (when (or (< bytes 0) (> bytes (* PAGE PAGES))) (panic "invalid allocation size {}" bytes))
   (let [s (state) size (* 8 (+ 1 (/ (+ (max 1 bytes) 7) 8)))]
     (when (>= (.bytes s) (.limit s)) (collect!))
     (let [h (take-slot! s size) x (index h 1)]
       (store! h (| (<< (p/cast u64 size) 5) (| USED mode)))
-      (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8)))
+      (when clear (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8))))
       (set! (.total s) (+ (.total s) size))
       (p/cast u64 x))))
-(defn allocate [(bytes i64) (atomic bool)] (-> u64) (storage! bytes (if atomic ATOMIC 0)))
-(defn values! [(size i64)] (-> u64) (storage! size BARRIER))
+(defn allocate [(bytes i64) (atomic bool)] (-> u64) (storage! bytes (if atomic ATOMIC 0) true))
+(defn values! [(size i64)] (-> u64) (storage! size BARRIER true))
+; Callers initialize the entire object before any further allocation.
+(defn overwrite! [(size i64)] (-> u64) (storage! size BARRIER false))
 (defn words [(n i64)] (-> (ptr u64)) (p/cast (ptr u64) (allocate (* n 8) false)))
 
 ;;; Limb buffers and packed bytes contain no references. This allocator
