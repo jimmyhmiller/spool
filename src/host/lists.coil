@@ -2,9 +2,12 @@
 ;;; and its structural modification count. Iterators retain the count they
 ;;; saw on creation and refresh it after edits through the iterator itself.
 (module clj.lists)
+(import "clj.monitors" :as mon)
 (import "clj.hash" :as h)
 (import "clj.hashcode" :as hc)
 (import "clj.vector" :as vec)
+(import "clj.registry" :as reg)
+(import "clj.java-string" :as js)
 (import "clj.objects" :as obj)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
@@ -25,15 +28,54 @@
 (const NO-NULL 2)
 (const FIXED 4)
 (const DEQUE 8)
+(const REVERSE 16)
+(const SNAPSHOT 32)
+(const VECTOR 64)
+(const LOCKED 128)
 (defn flags [(x u64)] (-> i64) (v/length (v/d x)))
 (defn has? [(x u64) (f i64)] (-> bool) (!= 0 (& f (flags x))))
 (defn buffer [(x u64)] (-> u64) (v/a (v/d x)))
+; Reverse views invert the physical index. They share the original
+; storage and version, including when that storage is resized.
+(defn at [(x u64) (i i64)] (-> u64)
+  (let [b (buffer x)] (v/item b (if (has? x REVERSE) (- (- (v/length b) 1) i) i))))
+(defn contents [(x u64)] (-> u64)
+  (if (not (has? x REVERSE)) (buffer x)
+    (let [n (v/length (buffer x)) b (v/buffer n)]
+      (for [i (range 0 n)] (v/append! b (at x i))) b)))
+(defn reverse-view [(x u64)] (-> u64)
+  (if (has? x REVERSE) (v/b (v/d x))
+    (let [cl (v/a x) name (ty/cls-name cl)
+          cls (cond (has? x SNAPSHOT) "java.util.concurrent.CopyOnWriteArrayList$Reversed"
+                    (has? x DEQUE) "java.util.ReverseOrderDequeView"
+                    (= name "java.util.LinkedList") "java.util.LinkedList$ReverseOrderLinkedListView"
+                    (ty/isa? cl "java.util.RandomAccess") "java.util.ReverseOrderListView$Rand"
+                    :else "java.util.ReverseOrderListView")
+          rev (wrap cls (buffer x) (| (flags x) REVERSE))]
+      (v/put-b! (v/d rev) x) rev)))
 (defn cme! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.util.ConcurrentModificationException") 0)))
 (defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
 (defn bounds! [(i i64) (n i64)] (-> u64)
   (let [(mut msg) (utf/builder)]
     (format! (mut msg) "Index {} out of bounds for length {}" i n)
     (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut msg))))))
+(defn bad-index! [(x u64) (i i64) (n i64) (position bool)] (-> u64)
+  (let [(mut msg) (utf/builder) name (ty/cls-name (v/a x))
+        array (or (has? x VECTOR) (and (has? x SNAPSHOT) (not position))
+                  (= name "java.util.ImmutableCollections$ListN"))]
+    (cond (and (has? x VECTOR) (>= i 0)) (format! (mut msg) "Array index out of range: {}" i)
+          (= name "java.util.ImmutableCollections$List12") (format! (mut msg) "Index: {} Size: {}" i n)
+          (and position (has? x SNAPSHOT)) (format! (mut msg) "Index: {}, Size: {}" i n)
+          :else (format! (mut msg) "Index {} out of bounds for length {}" i n))
+    (v/error! (if array "java.lang.ArrayIndexOutOfBoundsException" "java.lang.IndexOutOfBoundsException")
+              (v/string (v/finish! (mut msg))))))
+(defn resize! [(b u64) (n i64)] (-> void)
+  (v/put-a! b (v/duplicate (v/a b) (v/length b) n))
+  (v/put-b! b (p/cast u64 n)))
+(defn ensure! [(x u64) (minimum i64)] (-> void)
+  (let [b (buffer x) cap (p/cast i64 (v/b b)) inc (num (v/c (v/d x)) 0)]
+    (when (> minimum cap)
+      (resize! b (max minimum (+ cap (if (has? x VECTOR) (if (> inc 0) inc cap) (/ cap 2))))))))
 (defn array [(buf u64) (target u64)] (-> u64)
   (block :done
     (let [n (v/length buf) dest (if (v/is? target v/ARRAY) target 0)
@@ -50,13 +92,13 @@
     (push! (mut out) 91)
     (for [i (range 0 (v/length buf))]
       (when (> i 0) (push-str! (mut out) ", "))
-      (let [z (v/item buf i)]
+      (let [z (at x i)]
         (push-str! (mut out) (cond (= z 0) "null" (= z x) "(this Collection)" :else (v/string (pr/string z))))))
     (push! (mut out) 93) (v/finish! (mut out))))
 (defn bump! [(buf u64)] (-> void) (v/put-c! buf (+ 1 (v/c buf))))
 (defn valid? [(x u64)] (-> bool)
   (let [state (v/d x) parent (v/b state)]
-    (or (= 0 parent) (and (valid? parent) (= (v/d state) (v/c (buffer parent)))))))
+    (or (= 0 parent) (and (valid? parent) (or (has? x REVERSE) (= (v/d state) (v/c (buffer parent))))))))
 (defn refresh! [(x u64) (n i64)] (-> void)
   (let [state (v/d x) parent (v/b state) b (buffer parent) offset (v/number (v/c state)) part (buffer x)]
     (v/put-a! part (p/cast u64 (index (v/raw (v/a b)) offset)))
@@ -66,6 +108,9 @@
   (let [b (buffer x) name (ty/cls-name (v/a x))]
     (cond (or (< lo 0) (> hi (v/length b))) (bounds! (if (< lo 0) lo hi) (v/length b))
           (> lo hi) (v/illegal! "fromIndex > toIndex")
+          (has? x REVERSE)
+          (let [sub (sublist (v/b (v/d x)) (- (v/length b) hi) (- (v/length b) lo))]
+            (if (= sub v/FAIL) sub (reverse-view sub)))
           :else
           (let [cls (cond (utf/starts? name "java.util.Collections$Unmodifiable") name
                           (or (= name "java.util.ArrayList") (= name "java.util.ArrayList$SubList")) "java.util.ArrayList$SubList"
@@ -77,12 +122,13 @@
 (defn change! [(x u64) (i i64) (val u64) (add bool)] (-> u64)
   (let [buf (buffer x) n (v/length buf)]
     (cond (or (has? x READONLY) (and (or add (= v/ABSENT val)) (has? x FIXED))) (obj/unsupported!)
-          (or (< i 0) (> i n) (and (= i n) (not add))) (bounds! i n)
+          (or (< i 0) (> i n) (and (= i n) (not add))) (bad-index! x i n add)
           (and (= 0 val) (has? x NO-NULL)) (npe!)
+          (has? x REVERSE) (change! (v/b (v/d x)) (- (- n i) (if add 0 1)) val add)
           (!= 0 (v/b (v/d x)))
           (let [st (v/d x) r (change! (v/b st) (+ (v/number (v/c st)) i) val add)]
             (when (!= v/FAIL r) (refresh! x (cond add (+ n 1) (= val v/ABSENT) (- n 1) :else n))) r)
-          add (do (v/append! buf val)
+          add (do (ensure! x (+ n 1)) (v/append! buf val)
                   (let [(mut j) n]
                     (while (> j i) (v/put! (v/a buf) j (v/item buf (- j 1))) (set! j (- j 1))))
                   (v/put! (v/a buf) i val) (bump! buf) 0)
@@ -100,7 +146,7 @@
   (let [nm (opname self) xs (slice::new argv n) it (arg xs 0) a (arg xs 1) state (v/d it) x (v/a state)
         buf (buffer x) size (v/length buf) i (v/length state) rev (= (v/d state) v/TRUE) pos (if rev (- i 1) i)
         last (v/number (v/c state)) edit (or (= nm "remove") (= nm "set") (= nm "add"))]
-    (cond (= nm "hasNext") (v/boolean (if rev (> i 0) (!= i size)))
+    (cond (= nm "hasNext") (v/boolean (cond rev (> i 0) (= "java.util.LinkedList" (ty/cls-name (v/a x))) (< i size) :else (!= i size)))
           (= nm "hasPrevious") (v/boolean (> i 0))
           (= nm "nextIndex") (v/small i)
           (= nm "previousIndex") (v/small (- i 1))
@@ -112,7 +158,7 @@
             (while (if rev (> (v/length state) 0) (< (v/length state) size))
               (let [j (v/length state) idx (if rev (- j 1) j)]
                 (v/set-length! state (if rev (- j 1) (+ 1 j))) (v/put-c! state (v/small idx))
-                (when (= v/FAIL (obj/invoke a "accept" [(v/item buf idx)])) (return-from :done v/FAIL))
+                (when (= v/FAIL (obj/invoke a "accept" [(at x idx)])) (return-from :done v/FAIL))
                 (when (!= (v/b state) (v/c buf)) (return-from :done (cme!))))) 0)
           edit (let [r (change! x (if (= nm "add") i last) (if (= nm "remove") v/ABSENT a) (= nm "add"))]
                  (if (= r v/FAIL) r
@@ -123,16 +169,18 @@
           :else (let [idx (if (= nm "previous") (- i 1) pos)]
                   (if (or (< idx 0) (>= idx size)) (obj/exhausted!)
                       (do (v/set-length! state (if (or rev (= nm "previous")) (- i 1) (+ i 1)))
-                          (v/put-c! state (v/small idx)) (v/item buf idx)))))))
+                          (v/put-c! state (v/small idx)) (at x idx)))))))
 (defn iterator [(x u64) (nm String) (idx i64)] (-> u64)
   (let [b (buffer x) rev (= nm "descendingIterator") list (= nm "listIterator") size (v/length b)
         i (if rev size idx) name (cond (utf/starts? (ty/cls-name (v/a x)) "java.util.Collections$Unmodifiable")
                    (if list "java.util.Collections$UnmodifiableList$1" "java.util.Collections$UnmodifiableCollection$1")
-                   (and list (= "java.util.ArrayList" (ty/cls-name (v/a x)))) "java.util.ArrayList$ListItr"
+                   (has? x VECTOR) (if list "java.util.Vector$ListItr" "java.util.Vector$Itr")
+                   (= "java.util.LinkedList" (ty/cls-name (v/a x))) "java.util.LinkedList$ListItr"
+                   (= "java.util.ArrayList" (ty/cls-name (v/a x))) (if list "java.util.ArrayList$ListItr" "java.util.ArrayList$Itr")
                    list "java.util.ListIterator" :else "java.util.AbstractList$Itr")]
-    (if (or (< i 0) (> i size)) (bounds! i size)
+    (if (or (< i 0) (> i size)) (bad-index! x i size true)
         (obj/make name (v/make v/BOX i x (v/c b) (v/small -1) (v/boolean rev))
-          (if list "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
+          (if (or list (= name "java.util.LinkedList$ListItr")) "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
                    "hasNext next remove forEachRemaining") (bind/address (fnptr-of iter-op))))))
 (defn range-copy [(b u64) (lo i64) (hi i64)] (-> u64)
   (let [out (v/buffer (- hi lo))] (v/block-copy! (v/a out) 0 (v/a b) lo (- hi lo))
@@ -151,7 +199,7 @@
             :else
             (let [(mut j) 0 (mut version) (v/c buf)]
               (while (< j (v/length buf))
-                (let [old (v/item buf j)
+                (let [old (at x j)
                       r (cond (= nm "forEach") (obj/invoke a "accept" [old])
                               (= nm "replaceAll") (obj/invoke a "apply" [old])
                               (= nm "removeIf") (obj/invoke a "test" [old])
@@ -159,32 +207,79 @@
                   (when (= v/FAIL r) (return-from :done r))
                   (when (!= version (v/c buf)) (return-from :done (cme!)))
                   (cond (= nm "forEach") (set! j (+ j 1))
-                        (= nm "replaceAll") (do (v/put! (v/a buf) j r) (set! j (+ j 1)))
+                        (= nm "replaceAll") (do (change! x j r false) (set! j (+ j 1)))
                         (v/truth? r) (do (when (= (change! x j v/ABSENT false) v/FAIL) (return-from :done v/FAIL))
                                          (set! version (v/c buf)))
                         :else (set! j (+ j 1)))))
+              (when (and (= nm "replaceAll") (or (= "java.util.ArrayList" (ty/cls-name (v/a x))) (ty/isa? (v/a x) "java.util.Vector"))) (bump! buf))
               (if (or (= nm "replaceAll") (= nm "forEach")) 0 (v/boolean (!= init (v/length buf)))))))))
+(defn enum-next :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/c f) x (v/a s) i (v/length s)]
+    (if (>= i (v/length (buffer x))) v/END
+        (do (v/set-length! s (+ i 1)) (at x i)))))
+(defn index-from [(x u64) (key u64) (backward bool) (start i64)] (-> u64)
+  (block :end
+    (let [size (v/length (buffer x)) (mut j) start]
+      (when (if backward (>= j size) (< j 0))
+        (return-from :end (bad-index! x j size false)))
+      (while (and (>= j 0) (< j size))
+        (when (col/equal? (at x j) key) (return-from :end (v/small j)))
+        (set! j (if backward (- j 1) (+ j 1))))
+      (v/small -1))))
 (defn list-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1) z (arg xs 2)
+  (let [xs (slice::new argv n) x (arg xs 0) nm (opname self)]
+    (if (not (has? x LOCKED)) (list-method nm xs)
+      (if (= v/FAIL (mon/enter! x)) v/FAIL
+        (let [r (list-method nm xs) done (mon/exit! x)] (if (= v/FAIL done) done r))))))
+(defn list-method [(nm String) (xs (slice u64))] (-> u64)
+  (let [n (len xs) x (arg xs 0) a (arg xs 1) z (arg xs 2)
         b (buffer x) size (v/length b) i (num a -1) tail (or (and (= "java.util.Stack" (ty/cls-name (v/a x))) (or (= nm "peek") (= nm "pop"))) (= nm "pollLast") (= nm "removeLast")
                (= nm "getLast") (= nm "peekLast")) idx (if tail (- size 1) 0)]
     (cond
       (not (valid? x)) (cme!)
       (= nm "subList") (sublist x i (num z -1))
-      (= nm "seq") (col/seq b)
+      (= nm "capacity") (v/small (p/cast i64 (v/b b)))
+      (= nm "trimToSize") (do (bump! b) (resize! b size) 0)
+      (= nm "ensureCapacity")
+      (do (when (and (> i 0) (or (has? x VECTOR) (> i (p/cast i64 (v/b b))))) (bump! b) (ensure! x i)) 0)
+      (= nm "setSize")
+      (if (< i 0) (bad-index! x i size false)
+        (do (ensure! x i) (for [j (range i size)] (v/put! (v/a b) j 0))
+            (v/set-length! b i) (bump! b) 0))
+      (= nm "elements")
+      (obj/enumeration "java.util.Vector$1" (bind/builtin (bind/address (fnptr-of enum-next)) "elements" (v/one v/BOX x)))
+      (= nm "addElement") (change! x size a true)
+      (= nm "insertElementAt") (change! x (num z -1) a true)
+      (= nm "setElementAt") (if (= v/FAIL (change! x (num z -1) a false)) v/FAIL 0)
+      (= nm "removeElementAt") (if (= v/FAIL (change! x i v/ABSENT false)) v/FAIL 0)
+      (= nm "removeElement") (list-method "removeFirstOccurrence" xs)
+      (= nm "removeAllElements") (list-method "clear" xs)
+      (= nm "copyInto") (cond (= 0 a) (npe!) (< (v/length a) size) (bad-index! x size (v/length a) false)
+                              :else (if (= v/FAIL (array b a)) v/FAIL 0))
+      (= nm "search")
+      (let [pos (find b a true)] (v/small (if (= pos -1) -1 (- size pos))))
+      (and (or (= nm "peek") (= nm "pop")) (has? x VECTOR) (= size 0))
+      (v/raise! (v/two v/ERROR (v/intern "java.util.EmptyStackException") 0))
+      (= nm "firstElement") (if (= size 0) (obj/exhausted!) (at x 0))
+      (= nm "lastElement") (if (= size 0) (obj/exhausted!) (at x (- size 1)))
+      (= nm "reversed") (reverse-view x)
+      (= nm "seq") (if (has? x SNAPSHOT) (col/seq (range-copy (contents x) 0 size))
+                      (col/seq (col/iterator-seq (iterator x "iterator" 0))))
       (or (= nm "size") (= nm "count")) (v/small size)
-      (= nm "isEmpty") (v/boolean (= size 0))
-      (or (= nm "get") (= nm "nth")) (if (or (< i 0) (>= i size))
-                                         (if (and (= nm "nth") (> n 2)) z (bounds! i size)) (v/item b i))
-      (= nm "toArray") (array b a)
+      (or (= nm "isEmpty") (= nm "empty")) (v/boolean (= size 0))
+      (or (= nm "get") (= nm "nth") (= nm "elementAt")) (if (or (< i 0) (>= i size))
+                                         (if (and (= nm "nth") (> n 2)) z (bad-index! x i size false)) (at x i))
+      (= nm "toArray") (array (contents x) a)
       (= nm "toString") (text x)
       (= nm "hashCode") (if (v/flavor? x v/JLIST) (hc/value x) (v/small (p/cast i64 (h/identity x))))
-      (= nm "contains") (v/boolean (>= (find b a false) 0))
-      (or (= nm "indexOf") (= nm "lastIndexOf")) (v/small (find b a (= nm "lastIndexOf")))
+      (= nm "contains") (v/boolean (>= (find (contents x) a false) 0))
+      (or (= nm "indexOf") (= nm "lastIndexOf")) (let [rev (= nm "lastIndexOf")]
+        (index-from x a rev (if (= n 3) (num z -1) (if rev (- size 1) 0))))
       (or (= nm "iterator") (= nm "listIterator") (= nm "descendingIterator"))
-      (iterator x nm (if (> n 1) i 0))
+      (if (and (has? x SNAPSHOT) (> n 1) (or (< i 0) (> i size))) (bad-index! x i size true)
+          (iterator (if (has? x SNAPSHOT) (immutable (range-copy (contents x) 0 size)) x) nm (if (> n 1) i 0)))
       (or (= nm "peek") (= nm "peekFirst") (= nm "peekLast") (= nm "element") (= nm "getFirst") (= nm "getLast"))
-      (cond (> size 0) (v/item b idx) (utf/starts? nm "peek") 0 :else (obj/exhausted!))
+      (cond (> size 0) (at x idx) (utf/starts? nm "peek") 0 :else (obj/exhausted!))
       (or (= nm "forEach") (= nm "containsAll")) (many! x nm a 0)
       (= nm "clone") (wrap (ty/cls-name (v/a x)) (range-copy b 0 size) (flags x))
       (has? x READONLY) (obj/unsupported!)
@@ -197,12 +292,14 @@
       (or (= nm "removeIf") (= nm "replaceAll") (= nm "retainAll") (= nm "removeAll")) (many! x nm a 0)
       (and (= nm "remove") (= n 2) (v/is? a v/LONG) (not (has? x DEQUE))) (change! x i v/ABSENT false)
       (or (= nm "removeFirstOccurrence") (= nm "removeLastOccurrence") (and (= nm "remove") (= n 2)))
-      (let [p (find b a (= nm "removeLastOccurrence"))]
+      (let [p (find (contents x) a (= nm "removeLastOccurrence"))]
         (cond (< p 0) v/FALSE (= v/FAIL (change! x p v/ABSENT false)) v/FAIL :else v/TRUE))
       (or (= nm "pop") (utf/starts? nm "poll") (utf/starts? nm "remove"))
       (cond (> size 0) (change! x idx v/ABSENT false) (utf/starts? nm "poll") 0 :else (obj/exhausted!))
-      (= nm "sort") (let [r (order/sort! (range-copy b 0 size) a 0)]
-                        (if (= r v/FAIL) r (do (v/block-copy! (v/a b) 0 (v/a r) 0 size) (bump! b) 0)))
+      (= nm "sort") (let [stamp (v/c b) r (order/sort! (range-copy (contents x) 0 size) a 0)]
+                      (cond (= r v/FAIL) r (!= stamp (v/c b)) (cme!)
+                            :else (do (for [j (range 0 size)] (change! x j (v/item r j) false))
+                                      (unless (= "java.util.LinkedList" (ty/cls-name (v/a x))) (bump! b)) 0)))
       (and (= nm "clear") (!= 0 (v/b (v/d x))))
       (do (for [j (range 0 size)] (change! x (- (- size j) 1) v/ABSENT false)) 0)
       (= nm "clear") (if (has? x FIXED) (obj/unsupported!)
@@ -211,15 +308,64 @@
       :else (bind/unimplemented! "Unknown List operation " nm))))
 (defn wrap [(cls String) (buf u64) (flags i64)] (-> u64)
   (let [x (obj/make cls (v/make v/BOX flags buf 0 0 0)
-            "seq count hashCode size subList isEmpty get nth getFirst getLast set add addAll addFirst addLast push offer offerFirst offerLast remove removeFirst removeLast removeFirstOccurrence removeLastOccurrence peek peekFirst peekLast poll pollFirst pollLast pop element contains containsAll indexOf lastIndexOf removeIf removeAll retainAll replaceAll sort clear clone forEach iterator listIterator descendingIterator toArray toString"
+            "seq count hashCode size reversed subList isEmpty get nth getFirst getLast set add addAll addFirst addLast push offer offerFirst offerLast remove removeFirst removeLast removeFirstOccurrence removeLastOccurrence peek peekFirst peekLast poll pollFirst pollLast pop element contains containsAll indexOf lastIndexOf removeIf removeAll retainAll replaceAll sort clear clone forEach iterator listIterator descendingIterator toArray toString"
             (bind/address (fnptr-of list-op)))]
+    (when (or (!= 0 (& flags VECTOR)) (= cls "java.util.ArrayList"))
+      (obj/methods! (v/a x) "trimToSize ensureCapacity" (bind/address (fnptr-of list-op))))
+    (when (!= 0 (& flags VECTOR))
+      (obj/methods! (v/a x) "capacity elements copyInto setSize addElement insertElementAt setElementAt removeElementAt removeElement removeAllElements firstElement lastElement elementAt"
+                    (bind/address (fnptr-of list-op))))
+    (when (= cls "java.util.Stack")
+      (obj/methods! (v/a x) "search empty" (bind/address (fnptr-of list-op))))
     (v/set-length! x (if (!= 0 (& flags DEQUE)) v/JCOLLECTION v/JLIST)) x))
 (defn immutable [(buf u64)] (-> u64)
   (wrap "java.util.ImmutableCollections$ListN" buf READONLY))
 (defn mutable [(buf u64)] (-> u64) (wrap "java.util.ArrayList" buf 0))
+; java.util.List and Set methods exposed by persistent collections.
+; Distinguish overload resolution from a supported method which
+; attempts an edit. Default methods can finish without any edits.
+(defn persistent [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [n (len args) a (arg args 0) list (not (v/is? x v/SET))
+        end (or (= nm "removeFirst") (= nm "removeLast") (= nm "getFirst") (= nm "getLast"))
+        allowed (cond (= nm "clear") (= n 0)
+                      (or (= nm "add") (= nm "addAll")) (or (= n 1) (and list (= n 2)))
+                      (or (= nm "remove") (= nm "removeAll") (= nm "retainAll") (= nm "removeIf")) (= n 1)
+                      (= nm "set") (and list (= n 2))
+                      (or (= nm "addFirst") (= nm "addLast") (= nm "sort") (= nm "replaceAll")) (and list (= n 1))
+                      (or end (= nm "reversed")) (and list (= n 0))
+                      :else false)]
+    (cond (not allowed) (js/bad-call! x nm n)
+          (= nm "removeIf")
+          (block :end
+            (when (= a 0) (return-from :end (npe!)))
+            (let [(mut s) (col/seq x)]
+              (while (!= 0 s)
+                (when (= s v/FAIL) (return-from :end v/FAIL))
+                (let [r (obj/invoke a "test" [(col/first-of s)])]
+                  (when (= r v/FAIL) (return-from :end r))
+                  (when (v/truth? r) (return-from :end (obj/unsupported!))))
+                (set! s (col/next-of s))) v/FALSE))
+          (= nm "sort")
+          (let [b (col/collect x)]
+            (cond (= b v/FAIL) b (= (v/length b) 0) 0
+                  (= v/FAIL (order/sort! b a 0)) v/FAIL :else (obj/unsupported!)))
+          (= nm "replaceAll")
+          (let [s (col/seq x)]
+            (cond (= a 0) (npe!) (= s v/FAIL) s (= s 0) 0
+                  (= v/FAIL (obj/invoke a "apply" [(col/first-of s)])) v/FAIL
+                  :else (obj/unsupported!)))
+          end (let [s (col/seq x)]
+                (cond (= s v/FAIL) s (= s 0) (obj/exhausted!)
+                      (= nm "getFirst") (col/first-of s)
+                      (= nm "getLast") (inv/one (reg/core "last") x)
+                      :else (obj/unsupported!)))
+          (= nm "reversed")
+          (let [b (col/collect x)]
+            (if (= b v/FAIL) b (reverse-view (immutable b))))
+          :else (obj/unsupported!))))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (block :done
-    (unless (or (= cl "ArrayList") (= cl "ArrayDeque") (= cl "LinkedList") (= cl "Vector") (= cl "Stack"))
+    (unless (or (= cl "ArrayList") (= cl "ArrayDeque") (= cl "LinkedList") (= cl "Vector") (= cl "Stack") (= cl "CopyOnWriteArrayList"))
       (return-from :done v/ABSENT))
     (let [x (arg xs 0) cap (v/is? x v/LONG) dq (= cl "ArrayDeque")
           b (cond (= (len xs) 0) (v/buffer 10) (= 0 x) (npe!)
@@ -228,7 +374,12 @@
                   :else (col/collect x))]
       (when (= v/FAIL b) (return-from :done b))
       (when dq (for [k (v/view b)] (when (= k 0) (return-from :done (npe!)))))
-      (wrap (v/string (v/join "java.util." cl)) b (if dq (| NO-NULL DEQUE) 0)))))
+      (cond (= cl "CopyOnWriteArrayList") (wrap "java.util.concurrent.CopyOnWriteArrayList" b SNAPSHOT)
+            (or (= cl "Vector") (= cl "Stack"))
+            (let [y (wrap (v/string (v/join "java.util." cl)) b (| VECTOR LOCKED))]
+              (when (and (!= 0 (len xs)) (not cap)) (resize! b (v/length b)))
+              (v/put-c! (v/d y) (arg xs 1)) y)
+            :else (wrap (v/string (v/join "java.util." cl)) b (if dq (| NO-NULL DEQUE) 0))))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (let [x (arg xs 0) args (if (and (= 1 (len xs)) (v/is? x v/ARRAY) (> (len (v/string (v/b x))) 2)) (v/view x) xs)]
     (cond
@@ -265,9 +416,16 @@
                                          "java.util.Collections$UnmodifiableList") b READONLY)))))
       :else v/ABSENT)))
 (defn init! [] (-> void)
+  (obj/parents! "java.util.ReverseOrderDequeView" "java.util.Deque java.util.Queue java.util.Collection java.lang.Iterable")
+  (obj/parents! "java.util.LinkedList$ReverseOrderLinkedListView" "java.util.LinkedList java.util.List java.util.Deque")
+  (obj/parents! "java.util.ReverseOrderListView" "java.util.List java.util.Collection java.lang.Iterable")
   (obj/parents! "java.util.Collections$3" "java.util.Enumeration")
+  (obj/parents! "java.util.Vector$1" "java.util.Enumeration")
+  (obj/parents! "java.util.Stack" "java.util.Vector")
+  (for [cls ["java.util.Vector$Itr" "java.util.ArrayList$Itr"]] (obj/parents! cls "java.util.Iterator"))
+  (for [cls ["java.util.Vector$ListItr" "java.util.LinkedList$ListItr"]] (obj/parents! cls "java.util.ListIterator java.util.Iterator"))
   (obj/parents! "java.util.ArrayList$ListItr" "java.util.ListIterator java.util.Iterator")
-  (for [name (split "java.util.ArrayList$SubList java.util.AbstractList$RandomAccessSubList java.util.AbstractList$SubList java.util.ImmutableCollections$ListN java.util.ImmutableCollections$List12 java.util.ArrayList java.util.LinkedList java.util.Vector java.util.Stack java.util.Arrays$ArrayList java.util.Collections$UnmodifiableRandomAccessList java.util.Collections$UnmodifiableList" " ")]
+  (for [name (split "java.util.ArrayList$SubList java.util.AbstractList$RandomAccessSubList java.util.AbstractList$SubList java.util.ImmutableCollections$ListN java.util.ImmutableCollections$List12 java.util.ArrayList java.util.LinkedList java.util.Vector java.util.Stack java.util.concurrent.CopyOnWriteArrayList java.util.concurrent.CopyOnWriteArrayList$Reversed java.util.ReverseOrderListView$Rand java.util.Arrays$ArrayList java.util.Collections$UnmodifiableRandomAccessList java.util.Collections$UnmodifiableList" " ")]
     (obj/parents! name "java.util.List java.util.Collection java.lang.Iterable")
     (unless (or (= name "java.util.AbstractList$SubList") (= name "java.util.LinkedList") (= name "java.util.Collections$UnmodifiableList"))
       (obj/parents! name "java.util.RandomAccess")))
