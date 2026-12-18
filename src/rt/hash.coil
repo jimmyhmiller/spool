@@ -2,6 +2,8 @@
 ;;; wraparound and translate Unicode scalars to UTF-16 for string hashing.
 (module clj.hash)
 (import "clj.value" :as v)
+(import "clj.numeric" :as num)
+(import "clj.big" :as b)
 (import "coil.primitive" :as p)
 (defn rotl [(x u32) (n u32)] (-> u32) (| (<< x n) (>> x (- 32 n))))
 (defn mix-k [(k u32)] (-> u32) (p/imul (rotl (p/imul k 0xcc9e2d51) 15) 0x1b873593))
@@ -48,16 +50,37 @@
         (v/put-d! v (p/cast u64 hash)) hash)))
 (defn step [(x u32) (y u32)] (-> u32) (p/iadd (p/imul x 31) y))
 (defn entry [(key u32) (val u32)] (-> u32) (coll (step (step 1 key) val) 2))
+(defn big-hash [(n b/Big)] (-> u32)
+  (let [mag (.mag n) (mut acc) (: 0 u32)]
+    (for [i (range 0 (len mag))]
+      (let [limb (get mag (- (- (len mag) 1) i))]
+        (set! acc (step (step acc (p/cast u32 (>> limb 32))) (p/cast u32 limb)))))
+    (if (.neg n) (p/isub (: 0 u32) acc) acc)))
+(defn decimal-hash [(v u64) (strip bool)] (-> u32)
+  (let [(mut n) (num/big (v/a v)) (mut scale) (v/length v)]
+    (if (and strip (b/zero? n)) 0
+        (do
+          (when strip
+            (block :done
+              (let [ten (b/from-i64 10) (mut rem) (b/from-i64 0)]
+                (while true
+                  (let [q (b/quotient n ten (mut rem))]
+                    (when (not (b/zero? rem)) (return-from :done (do)))
+                    (set! n q) (set! scale (- scale 1)))))))
+          (step (big-hash n) (p/cast u32 scale))))))
 (defn scalar [(v u64)] (-> u32)
   (let [t (v/tag v)]
     (cond
       (= t v/T-NIL) 0
       (= t v/LONG) (long-hash (v/number v))
+      (= t v/BIGINT) (let [n (num/big v)] (if (b/fits-i64? n) (long-hash (b/to-i64 n)) (big-hash n)))
+      (= t v/DECIMAL) (decimal-hash v true)
+      (= t v/RATIO) (^ (big-hash (num/big (v/a v))) (big-hash (num/big (v/b v))))
       (or (= t v/KEY) (= t v/SYM)) (named v)
       (= t v/STR) (string-hash (v/string v))
       (= t v/UUID) (let [n (^ (v/b v) (v/c v))] (p/cast u32 (^ n (>> n 32))))
       (= t v/INSTANT) (let [n (p/cast u64 (v/length v))] (p/cast u32 (^ n (>> n 32))))
       (= t v/CHAR) (p/cast u32 (v/code v))
       (= t v/BOOL) (if (= v v/TRUE) 1231 1237)
-      (= t v/DOUBLE) (let [b (v/a v)] (if (= 0.0 (v/as-float v)) 0 (p/cast u32 (^ b (>> b 32)))))
+      (or (= t v/DOUBLE) (= t v/FLOAT)) (let [b (v/a v)] (if (= 0.0 (v/as-float v)) 0 (p/cast u32 (^ b (>> b 32)))))
       :else (long-hash (p/cast i64 v)))))
