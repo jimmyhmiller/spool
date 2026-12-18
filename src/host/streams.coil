@@ -1,0 +1,399 @@
+;;; Java byte streams. Bulk operations preserve the read boundaries of the
+;;; upstream provider and drain only as far as the caller requested.
+(module clj.streams)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.input" :as input :use [num])
+(import "clj.types" :as ty)
+(import "clj.invoke" :as inv)
+(import "clj.arrays" :as ar)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.collections" :as col)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.os" :as os)
+(import "coil.libc" :as c)
+(import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
+(extern ioctl :cc (cc/NativeCc::C) [i32 u64 ...] (-> i32))
+(extern fcntl :cc (cc/NativeCc::C) [i32 i32 ...] (-> i32))
+
+(const MEMORY 0)
+(const FILE 1)
+(const BUFFERED 2)
+(const PUSHBACK 3)
+(const FILTER 4)
+(const PIPE 5)
+(const TRANSFORM 6)
+(const SEQUENCE 7)
+(const DESCRIPTOR 8)
+(const ERR -2)
+(defstruct State
+  [(fd i32) (closed bool) (owner bool) (buf u64) (cap i64) (pos i64)
+   (limit i64) (mark i64) (read-ahead i64) (written i64) (ops u64)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/b x)))
+(defn stream? [(x u64)] (-> bool) (or (v/is? x v/BYTE-IN) (v/is? x v/BYTE-OUT)))
+(defn in? [(x u64)] (-> bool) (or (v/is? x v/BYTE-IN) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.InputStream"))))
+(defn out? [(x u64)] (-> bool) (or (v/is? x v/BYTE-OUT) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.OutputStream"))))
+(defn null! [] (-> u64) (v/error! "java.lang.NullPointerException" "Cannot use null stream or buffer"))
+(defn closed! [] (-> u64) (input/err! "Stream closed"))
+(defn io-err! [] (-> u64) (input/err! (os/errno-message (os/errno))))
+(defn read-fail! [(msg String)] (-> i64) (input/err! msg) ERR)
+(defn instance [(tag i64) (kind i64) (name String) (source u64)] (-> u64)
+  (let [x (v/make tag kind (ty/named name) (gc/allocate (sizeof State) false) source 0) s (state x)]
+    (set! (.fd s) -1) (set! (.mark s) -1) x))
+(defn path [(x u64)] (-> u64)
+  (cond (v/is? x v/STR) x (or (v/is? x v/FILE) (v/is? x v/PATH)) (v/a x) :else 0))
+(defn release :cc (cc/NativeCc::C) [(x u64)] (-> void)
+  (let [s (state x)]
+    (when (and (.owner s) (>= (.fd s) 0)) (c/close (.fd s)) (set! (.fd s) -1))))
+(defn assign-fd! [(x u64) (fd i32) (own bool)] (-> u64)
+  (let [s (state x)]
+    (set! (.fd s) fd) (set! (.owner s) own)
+    (when own (gc/on-free! x (fnptr-of release))) x))
+(defn fd-stream [(tag i64) (fd i32)] (-> u64)
+  (assign-fd! (instance tag DESCRIPTOR (if (= tag v/BYTE-IN) "java.io.FileInputStream" "java.io.FileOutputStream") 0) fd false))
+(defn open-failed! [(path u64) (err i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{} ({})" (v/string path) (os/errno-message err))
+    (v/error! "java.io.FileNotFoundException" (v/string (v/finish! (mut b))))))
+(defn open! [(file u64) (write bool) (append bool)] (-> u64)
+  (let [name (path file)]
+    (if (= name 0) (null!)
+      (let [flags (if write (if append 0x209 0x601) 0)
+            fd (c/open (p/cast (ptr i8) (data (v/string name))) (p/cast i32 (| flags 0x1000000)) (: 438 i32))]
+        (if (< fd 0) (open-failed! name (os/errno))
+            (assign-fd! (instance (if write v/BYTE-OUT v/BYTE-IN) FILE
+                          (if write "java.io.FileOutputStream" "java.io.FileInputStream") name) fd true))))))
+(defn memory-in [(arr u64) (off i64) (len i64)] (-> u64)
+  (cond (= 0 arr) (null!) (not (bs/array? arr)) (v/type-error! "Expected byte array")
+        (or (< off 0) (> off (v/length arr)) (< len 0)) (bs/bounds!)
+        :else (let [x (instance v/BYTE-IN MEMORY "java.io.ByteArrayInputStream" arr) s (state x)]
+                (set! (.pos s) off) (set! (.mark s) off)
+                (set! (.limit s) (+ off (min len (- (v/length arr) off)))) x)))
+(defn buffer-in [(blob u64) (name String)] (-> u64)
+  (let [x (instance v/BYTE-IN MEMORY name 0) s (state x)]
+    (set! (.buf s) blob) (set! (.mark s) 0) (set! (.limit s) (v/length blob)) x))
+(defn memory-out [(size i64)] (-> u64)
+  (cond (< size 0) (v/illegal! "Negative initial size")
+        (> size 2147483647) (v/error! "java.lang.OutOfMemoryError" "Buffer size too large")
+        :else (let [x (instance v/BYTE-OUT MEMORY "java.io.ByteArrayOutputStream" 0)]
+                (set! (.buf (state x)) (bs/buffer size)) x)))
+(defn wrap [(in bool) (kind i64) (nm String) (parent u64) (size i64)] (-> u64)
+  (cond (= parent v/FAIL) v/FAIL (= parent 0) (null!)
+        (not (if in (in? parent) (out? parent))) (v/type-error! "Expected stream")
+        (<= size 0) (v/illegal! (if (= kind PUSHBACK) "size <= 0" "Buffer size <= 0"))
+        (> size 2147483647) (v/error! "java.lang.OutOfMemoryError" "Buffer size too large")
+        :else (let [x (instance (if in v/BYTE-IN v/BYTE-OUT) kind nm parent) s (state x)]
+                (set! (.cap s) size)
+                (when (or (= kind BUFFERED) (= kind PUSHBACK)) (set! (.buf s) (bs/buffer size))) x)))
+(defn connect! [(x u64) (y u64)] (-> u64)
+  (let [in (if (v/is? x v/BYTE-IN) x y) out (if (= in x) y x)]
+    (cond (or (not (v/is? in v/BYTE-IN)) (not (v/is? out v/BYTE-OUT))
+              (!= PIPE (v/length in)) (!= PIPE (v/length out))) (v/type-error! "Expected pipe endpoints")
+          (or (!= 0 (v/c in)) (!= 0 (v/c out))) (input/err! "Already connected")
+          :else (let [(mut fds) [(: -1 i32) (: -1 i32)]]
+                  (if (< (c/pipe (p/cast (ptr i32) (mut fds))) 0) (io-err!)
+                      (do (assign-fd! in (get fds 0) true) (assign-fd! out (get fds 1) true)
+                          (fcntl (get fds 0) 2 (: 1 i32)) (fcntl (get fds 1) 2 (: 1 i32))
+                          (fcntl (get fds 1) 48 (: 1 i32))
+                          (v/put-c! in out) (v/put-c! out in) 0))))))
+(defn pipe [(in bool) (parent u64) (size i64)] (-> u64)
+  (let [x (instance (if in v/BYTE-IN v/BYTE-OUT) PIPE (if in "java.io.PipedInputStream" "java.io.PipedOutputStream") 0)]
+    (cond (<= size 0) (v/illegal! "Pipe Size <= 0")
+          (and (!= 0 parent) (= v/FAIL (connect! x parent))) v/FAIL
+          :else (do (set! (.cap (state x)) size) x))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) z (arg xs 2)]
+    (cond
+      (= cl "ByteArrayInputStream") (memory-in x (num y 0) (num z (if (bs/array? x) (v/length x) 0)))
+      (= cl "ByteArrayOutputStream") (memory-out (num x 32))
+      (= cl "BufferedInputStream") (wrap true BUFFERED "java.io.BufferedInputStream" x (num y 8192))
+      (= cl "BufferedOutputStream") (wrap false BUFFERED "java.io.BufferedOutputStream" x (num y 8192))
+      (= cl "PushbackInputStream") (wrap true PUSHBACK "java.io.PushbackInputStream" x (num y 1))
+      (= cl "PipedInputStream") (if (v/is? x v/LONG) (pipe true 0 (num x 0)) (pipe true x (num y 1024)))
+      (= cl "PipedOutputStream") (pipe false x 1024)
+      (= cl "FileInputStream") (open! x false false)
+      (= cl "FileOutputStream") (open! x true (v/truth? y))
+      (= cl "DataInputStream") (wrap true FILTER "java.io.DataInputStream" x 1)
+      (= cl "DataOutputStream") (wrap false FILTER "java.io.DataOutputStream" x 1)
+      :else v/ABSENT)))
+(defn transform [(tag i64) (name String) (parent u64) (ops u64) (private u64)] (-> u64)
+  (let [x (instance tag TRANSFORM name parent)] (set! (.ops (state x)) ops) (v/put-d! x private) x))
+(defn request [(x u64) (op String) (b u64) (start i64) (n i64)] (-> u64)
+  (inv/apply (.ops (state x)) [x (v/kw op) b (v/small start) (v/small n)]))
+(defn available [(x u64)] (-> i64)
+  (block :done
+    (when (not (v/is? x v/BYTE-IN))
+      (let [f (ty/method x "available") k (if (= f 0) 0 (inv/one f x))]
+        (return-from :done (if (= k v/FAIL) ERR (num k 0)))))
+    (let [s (state x) k (v/length x)]
+      (cond
+        (.closed s) (read-fail! "Stream closed")
+        (= k MEMORY) (- (.limit s) (.pos s))
+        (= k FILE)
+        (let [pos (c/lseek (.fd s) 0 1)]
+          (if (< pos 0) 0
+            (let [end (c/lseek (.fd s) 0 2)]
+              (c/lseek (.fd s) pos 0) (min 2147483647 (max (- end pos) 0)))))
+        (or (= k PIPE) (= k DESCRIPTOR))
+        (let [(mut count) (: 0 i32)]
+          (if (< (ioctl (.fd s) 0x4004667f (mut count)) 0) 0 (p/cast i64 count)))
+        (= k TRANSFORM)
+        (let [a (request x "available" 0 0 0)] (if (= a v/FAIL) ERR (num a 0)))
+        :else
+        (let [more (available (v/c x))]
+          (if (< more 0) more (min 2147483647 (+ more (- (.limit s) (.pos s))))))))))
+(defn read-fd! [(fd i32) (b u64) (i i64) (len i64)] (-> i64)
+  (block :end
+    (while true
+      (let [n (p/cast i64 (c/read fd (p/cast (ptr i8) (index (bs/ptr-of b) i)) (p/cast isize len)))]
+        (cond (> n 0) (return-from :end n) (= n 0) (return-from :end -1)
+              (!= 4 (os/errno)) (do (io-err!) (return-from :end ERR)) :else (do)))) ERR))
+(defn read-other! [(x u64) (b u64) (i i64) (len i64)] (-> i64)
+  (let [f (ty/method x "read")]
+    (if (= 0 f) (read-fail! "Expected InputStream")
+        (let [arr (ar/allocate (v/intern "[B") len (v/small 0)) k (ty/call x f [arr (v/small 0) (v/small len)]) n (num k -1)]
+          (cond (= k v/FAIL) ERR (> n len) (read-fail! "Invalid read count")
+                :else (do (for [j (range 0 (max 0 n))] (bs/put! b (+ i j) (bs/byte (v/item arr j)))) n))))))
+(defn copy-buffer! [(s (ptr State)) (dest u64) (off i64) (n i64)] (-> i64)
+  (let [size (min n (- (.limit s) (.pos s)))]
+    (when (> size 0)
+      (c/memcpy (p/cast (ptr i8) (index (bs/ptr-of dest) off))
+                (p/cast (ptr i8) (index (bs/ptr-of (.buf s)) (.pos s))) (p/cast isize size))
+      (set! (.pos s) (+ size (.pos s))))
+    size))
+(defn refresh! [(x u64)] (-> i64)
+  (let [s (state x) buf (.buf s)]
+    (when (and (>= (.mark s) 0) (>= (- (.pos s) (.mark s)) (.read-ahead s))) (set! (.mark s) -1))
+    (if (< (.mark s) 0) (set! (.pos s) 0)
+        (let [k (- (.pos s) (.mark s))]
+          (when (and (> k 0) (> (.mark s) 0))
+            (c/memmove (p/cast (ptr i8) (v/a buf))
+                       (p/cast (ptr i8) (index (bs/ptr-of buf) (.mark s))) (p/cast isize k)))
+          (set! (.pos s) k) (set! (.mark s) 0)
+          (when (= k (.cap s))
+            (set! (.cap s) (min (* 2 k) (.read-ahead s))) (bs/reserve! buf (.cap s)))))
+    (let [n (read! (v/c x) buf (.pos s) (- (.cap s) (.pos s)))]
+      (set! (.limit s) (+ (.pos s) (max 0 n))) n)))
+(defn buffered-read! [(x u64) (dest u64) (off i64) (n i64)] (-> i64)
+  (block :done
+    (let [s (state x) (mut total) 0]
+      (while (< total n)
+        (let [need (- n total) pos (+ off total)
+              got (cond (< (.pos s) (.limit s)) (copy-buffer! s dest pos need)
+                        (and (>= need (.cap s)) (< (.mark s) 0)) (read! (v/c x) dest pos need)
+                        :else (let [k (refresh! x)] (if (<= k 0) k (copy-buffer! s dest pos need))))]
+          (when (<= got 0) (return-from :done (if (or (= got ERR) (= total 0)) got total)))
+          (set! total (+ total got))
+          (when (and (< total n) (<= (available (v/c x)) 0)) (return-from :done total))))
+      total)))
+(defn read! [(x u64) (dest u64) (off i64) (n i64)] (-> i64)
+  (block :done
+    (when (not (v/is? x v/BYTE-IN)) (return-from :done (read-other! x dest off n)))
+    (let [s (state x) k (v/length x)]
+      (cond
+        (.closed s) (read-fail! (if (= k PIPE) "Pipe closed" "Stream closed"))
+        (= k MEMORY)
+        (let [size (min n (- (.limit s) (.pos s)))]
+          (cond (= (.limit s) (.pos s)) -1
+                (= (v/c x) 0) (copy-buffer! s dest off size)
+                :else (do
+                        (for [i (range 0 size)] (bs/put! dest (+ i off) (bs/byte (v/item (v/c x) (+ i (.pos s))))))
+                        (set! (.pos s) (+ (.pos s) size)) size)))
+        (= n 0) 0
+        (and (= k PIPE) (= (v/c x) 0)) (read-fail! "Pipe not connected")
+        (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (read-fd! (.fd s) dest off n)
+        (= k BUFFERED) (buffered-read! x dest off n)
+        (= k PUSHBACK)
+        (let [got (copy-buffer! s dest off n)]
+          (if (= got n) got (let [r (read! (v/c x) dest (+ off got) (- n got))]
+                              (cond (= r ERR) ERR (and (< r 0) (= got 0)) -1 :else (+ got (max r 0))))))
+        (= k TRANSFORM)
+        (let [got (request x "read" dest off n)] (if (= got v/FAIL) ERR (num got -1)))
+        :else (read! (v/c x) dest off n)))))
+(defn read-one! [(x u64)] (-> i64)
+  (if (not (v/is? x v/BYTE-IN))
+      (input/read-foreign! x)
+      (let [s (state x)]
+        (if (and (= (v/length x) PUSHBACK) (= (.pos s) (.limit s)) (not (.closed s)))
+            (read-one! (v/c x))
+            (let [b (bs/buffer 1) n (read! x b 0 1)]
+              (if (<= n 0) n (p/cast i64 (bs/at b 0))))))))
+(defn drain! [(x u64) (limit i64)] (-> u64)
+  (block :done
+    (let [out (bs/buffer (min 8192 limit))]
+      (while (< (v/length out) limit)
+        (let [start (v/length out) n (min 65536 (- limit start))]
+          (bs/reserve! out (+ start n))
+          (let [k (read! x out start n)]
+            (cond (= k ERR) (return-from :done v/FAIL)
+                  (= k -1) (return-from :done out)
+                  (= k 0) (return-from :done (input/err! "InputStream returned zero bytes"))
+                  :else (v/set-length! out (+ start k))))))
+      out)))
+(defn all! [(x u64)] (-> u64) (drain! x 2147483647))
+(defn write-fd! [(fd i32) (b u64) (off i64) (len i64)] (-> u64)
+  (block :done
+    (let [(mut i) 0]
+      (while (< i len)
+        (let [n (p/cast i64 (c/write fd (p/cast (ptr i8) (index (bs/ptr-of b) (+ off i))) (p/cast isize (- len i))))]
+          (cond (> n 0) (set! i (+ i n)) (and (< n 0) (= 4 (os/errno))) (do)
+                :else (return-from :done (io-err!))))) 0)))
+(defn write! [(x u64) (src u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (when (or (= x v/FAIL) (= src v/FAIL)) (return-from :done v/FAIL))
+    (when (= x 0) (return-from :done (null!)))
+    (when (not (v/is? x v/BYTE-OUT))
+      (let [f (ty/method x "write")]
+        (return-from :done (if (= f 0) (v/type-error! "Expected OutputStream")
+                             (ty/call x f [(bs/to-array (bs/part src off n)) (v/small 0) (v/small n)])))))
+    (let [s (state x) k (v/length x) buf (.buf s)]
+      (when (.closed s) (return-from :done (closed!)))
+      (let [status
+            (cond (= k MEMORY) (do (bs/append! buf src off n) 0)
+                  (and (= k PIPE) (= 0 (v/c x))) (input/err! "Pipe not connected")
+                  (and (= k PIPE) (.closed (state (v/c x)))) (input/err! "Pipe closed")
+                  (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (write-fd! (.fd s) src off n)
+                  (= k BUFFERED)
+                  (do (when (> (+ (v/length buf) n) (.cap s))
+                        (when (= v/FAIL (flush-buffer! x)) (return-from :done v/FAIL)))
+                      (if (>= n (.cap s)) (write! (v/c x) src off n) (do (bs/append! buf src off n) 0)))
+                  (= k TRANSFORM) (request x "write" src off n)
+                  :else (write! (v/c x) src off n))]
+        (when (!= status v/FAIL) (set! (.written s) (+ n (.written s)))) status))))
+(defn put! [(x u64) (src u64)] (-> u64)
+  (if (= src v/FAIL) src (write! x src 0 (v/length src))))
+(defn put-one! [(x u64) (n i64)] (-> u64)
+  (let [b (bs/buffer 1)] (bs/push! b (p/cast u8 n)) (put! x b)))
+(defn flush-buffer! [(x u64)] (-> u64)
+  (let [s (state x) buf (.buf s)]
+    (if (or (= buf 0) (= (v/length buf) 0)) 0
+        (if (= v/FAIL (put! (v/c x) buf)) v/FAIL (do (v/set-length! buf 0) 0)))))
+(defn flush! [(x u64)] (-> u64)
+  (cond (not (v/is? x v/BYTE-OUT))
+        (let [f (ty/method x "flush")] (if (!= f 0) (inv/one f x) 0))
+        (= (v/length x) TRANSFORM) (request x "flush" 0 0 0)
+        (and (= (v/length x) BUFFERED) (= v/FAIL (flush-buffer! x))) v/FAIL
+        (or (= (v/length x) BUFFERED) (= (v/length x) FILTER)) (flush! (v/c x))
+        :else 0))
+(defn close! [(x u64)] (-> u64)
+  (cond
+    (not (stream? x)) (let [f (ty/method x "close")] (if (= 0 f) 0 (inv/one f x)))
+    (or (= MEMORY (v/length x)) (.closed (state x))) 0
+    :else (let [k (v/length x) s (state x)
+                status (cond (= k TRANSFORM) (request x "close" 0 0 0)
+                             (v/is? x v/BYTE-OUT) (flush! x) :else 0)
+                err (if (= status v/FAIL) (v/take-error!) 0)]
+            (set! (.closed s) true)
+            (release x)
+            (let [r (if (or (= k BUFFERED) (= k PUSHBACK) (= k FILTER) (= k SEQUENCE))
+                         (close! (v/c x)) 0)]
+              (if (!= err 0) (v/raise! err) r)))))
+(defn skip! [(x u64) (n i64)] (-> u64)
+  (block :done
+    (let [s (state x) k (v/length x)]
+      (when (.closed s) (return-from :done (closed!)))
+      (when (= k FILE)
+        (let [pos (c/lseek (.fd s) 0 1) dest (c/lseek (.fd s) n 1)]
+          (return-from :done (if (< dest 0) (input/err! "Invalid argument") (v/integer (- dest pos))))))
+      (when (<= n 0) (return-from :done (v/small 0)))
+      (when (= k MEMORY)
+        (let [amount (min n (- (.limit s) (.pos s)))]
+          (set! (.pos s) (+ amount (.pos s))) (return-from :done (v/small amount))))
+      (let [b (bs/buffer (min n 8192)) (mut i) 0]
+        (while (< i n)
+          (let [read (read! x b 0 (min 8192 (- n i)))]
+            (when (= read ERR) (return-from :done v/FAIL))
+            (when (<= read 0) (return-from :done (v/integer i)))
+            (set! i (+ i read))))
+        (v/integer i)))))
+(defn unread! [(x u64) (src u64)] (-> u64)
+  (let [s (state x)]
+    (cond (= src v/FAIL) src (.closed s) (closed!)
+          (> (v/length src) (- (.cap s) (- (.limit s) (.pos s)))) (input/err! "Push back buffer is full")
+          :else
+          (let [buf (.buf s) n (v/length src) remaining (- (.limit s) (.pos s))]
+            (when (> remaining 0)
+              (c/memmove (p/cast (ptr i8) (index (bs/ptr-of buf) n))
+                         (p/cast (ptr i8) (index (bs/ptr-of buf) (.pos s))) (p/cast isize remaining)))
+            (c/memcpy (p/cast (ptr i8) (v/a buf)) (p/cast (ptr i8) (v/a src)) (p/cast isize n))
+            (set! (.pos s) 0) (set! (.limit s) (+ n remaining)) 0))))
+(defn array-read! [(x u64) (arr u64) (off i64) (n i64) (multiple bool)] (-> u64)
+  (block :done
+    (when (= arr 0) (return-from :done (null!)))
+    (unless (bs/array? arr) (return-from :done (v/type-error! "Expected byte array")))
+    (unless (bs/valid? (v/length arr) off n) (return-from :done (bs/bounds!)))
+    (let [b (bs/buffer n) (mut got) 0]
+      (when (or (not multiple) (> n 0))
+        (set! got (read! x b 0 n))
+        (when (= ERR got) (return-from :done v/FAIL)))
+      (when multiple
+        (when (< got 0) (return-from :done (v/small 0)))
+        (while (and (< got n) (> got 0))
+          (let [k (read! x b got (- n got))]
+            (when (= k ERR) (return-from :done v/FAIL))
+            (if (<= k 0) (do (bs/copy! b 0 arr off got) (return-from :done (v/small got)))
+                (set! got (+ got k))))))
+      (when (> got 0) (bs/copy! b 0 arr off got))
+      (v/small got))))
+(defn transfer! [(from u64) (to u64)] (-> u64)
+  (block :done
+    (when (= to 0) (return-from :done (null!)))
+    (let [b (bs/buffer 16384) (mut total) 0]
+      (while true
+        (let [n (read! from b 0 16384)]
+          (when (= n ERR) (return-from :done v/FAIL))
+          (when (<= n 0) (return-from :done (v/integer total)))
+          (v/set-length! b n)
+          (when (= v/FAIL (write! to b 0 n)) (return-from :done v/FAIL))
+          (set! total (+ total n)))) (v/integer total))))
+(defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [s (state x) k (v/length x) in (v/is? x v/BYTE-IN) b (.buf s) a (arg xs 0)
+        off (num (arg xs 1) 0) n (num (arg xs 2) (if (bs/array? a) (v/length a) 0))]
+    (cond
+      (= nm "close") (close! x)
+      (and (= k PIPE) (= nm "connect")) (connect! x a)
+      (and in (= nm "read") (= (len xs) 0)) (let [n (read-one! x)] (if (= n ERR) v/FAIL (v/small n)))
+      (and in (= nm "read")) (array-read! x a off n false)
+      (and in (= nm "readNBytes"))
+      (if (= (len xs) 1) (if (< (num a -1) 0) (v/illegal! "len < 0") (bs/to-array (drain! x (v/number a))))
+          (array-read! x a off n true))
+      (and in (= nm "readAllBytes")) (bs/to-array (all! x))
+      (and in (= nm "available")) (let [n (available x)] (if (= ERR n) v/FAIL (v/small n)))
+      (and in (= nm "skip")) (skip! x (num a 0))
+      (and in (= nm "skipNBytes"))
+      (let [requested (num a 0) got (skip! x (max requested 0))]
+        (cond (= got v/FAIL) v/FAIL (< (v/number got) requested) (v/error! "java.io.EOFException" "") :else 0))
+      (and in (= nm "transferTo")) (transfer! x a)
+      (and in (= nm "markSupported"))
+      (if (= k FILTER) (member (v/c x) nm xs) (v/boolean (or (= k MEMORY) (= k BUFFERED))))
+      (and in (= nm "mark"))
+      (cond (= k FILTER) (member (v/c x) nm xs)
+            (or (= k MEMORY) (= k BUFFERED))
+            (do (set! (.mark s) (.pos s)) (set! (.read-ahead s) (num a 0)) 0)
+            :else 0)
+      (and in (= nm "reset"))
+      (cond (.closed s) (closed!) (= k FILTER) (member (v/c x) nm xs)
+            (>= (.mark s) 0) (do (set! (.pos s) (.mark s)) 0)
+            (= k BUFFERED) (input/err! "Resetting to invalid mark")
+            :else (input/err! "mark/reset not supported"))
+      (and (= k PUSHBACK) (= nm "unread"))
+      (cond (= 0 a) (null!) (v/is? a v/LONG)
+            (let [buf (bs/buffer 1)] (bs/push! buf (bs/byte a)) (unread! x buf))
+            :else (unread! x (bs/from-array a off n)))
+      in v/ABSENT
+      (or (= nm "write") (= nm "writeBytes"))
+      (cond (= 0 a) (null!) (v/is? a v/LONG) (put-one! x (v/number a))
+            (and (= nm "writeBytes") (v/is? a v/STR)) v/ABSENT
+            :else (put! x (bs/from-array a off n)))
+      (= nm "size") (v/small (min 2147483647 (if (= k MEMORY) (v/length b) (.written s))))
+      (= nm "flush") (flush! x)
+      (and (= k MEMORY) (= nm "reset")) (do (v/set-length! b 0) 0)
+      (and (= k MEMORY) (= nm "toByteArray")) (bs/to-array b)
+      (and (= k MEMORY) (= nm "writeTo")) (put! a b)
+      (and (= k MEMORY) (= nm "toString")) (cs/decode b a false)
+      :else v/ABSENT)))

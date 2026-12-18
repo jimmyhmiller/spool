@@ -1,0 +1,164 @@
+(module clj.arrayops)
+(import "clj.value" :as v)
+(import "clj.arrays" :as ar)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.input" :use [num])
+(import "clj.invoke" :as inv)
+(import "clj.collections" :as col)
+(import "clj.numeric" :as numeric)
+(import "clj.numbers" :as nums)
+(import "clj.print" :as pr)
+(import "clj.types" :as ty)
+(import "clj.order" :as ord)
+(import "clj.hash" :as hash)
+(import "clj.hashcode" :as hc)
+(import "clj.utf" :as utf)
+(import "coil.libc" :as c)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
+(import "coil.cc" :as cc)
+(defn kind [(x u64)] (-> String)
+  (let [d (v/string (v/b x))] (if (> (len d) 2) "object array" (ar/component d))))
+(defn null! [(right bool)] (-> u64)
+  (v/error! "java.lang.NullPointerException"
+    (if right "Cannot read the array length because \"b\" is null" "Cannot read the array length because \"a\" is null")))
+(defn range! [(x u64) (start i64) (end i64) (right bool)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (cond (= 0 x) (null! right)
+          (not (v/is? x v/ARRAY)) (v/illegal! "Argument is not an array")
+          (> start end)
+          (do (format! (mut b) "fromIndex({}) > toIndex({})" start end) (v/illegal! (v/string (v/finish! (mut b)))))
+          (or (< start 0) (> end (v/length x)))
+          (do (format! (mut b) "Array index out of range: {}" (if (< start 0) start end))
+              (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
+          :else 0)))
+(defn copy-range-error! [(x u64) (role String) (i i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "arraycopy: {} index {} out of bounds for {}[{}]" role i (kind x) (v/length x))
+    (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+(defn arraycopy [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder)]
+      (cond
+        (or (= 0 x) (= 0 y)) (v/error! "java.lang.NullPointerException" "")
+        (or (not (v/is? x v/ARRAY)) (not (v/is? y v/ARRAY)))
+        (let [to (v/is? x v/ARRAY)]
+          (format! (mut b) "arraycopy: {} type {} is not an array" (if to "destination" "source") (ty/cls-name (ty/of (if to y x))))
+          (v/error! "java.lang.ArrayStoreException" (v/string (v/finish! (mut b)))))
+        (!= (kind x) (kind y))
+        (do (format! (mut b) "arraycopy: type mismatch: can not copy {}[] into {}[]" (kind x) (kind y))
+            (v/error! "java.lang.ArrayStoreException" (v/string (v/finish! (mut b)))))
+        (< i 0) (copy-range-error! x "source" i)
+        (< j 0) (copy-range-error! y "destination" j)
+        (< n 0) (do (format! (mut b) "arraycopy: length {} is negative" n)
+                    (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
+        (> (+ i n) (v/length x)) (copy-range-error! x "last source" (+ i n))
+        (> (+ j n) (v/length y)) (copy-range-error! y "last destination" (+ j n))
+        (and (!= (v/b x) (v/b y)) (!= "[Ljava.lang.Object;" (v/string (v/b y))))
+        (do (for [k (range 0 n)]
+              (let [a (ar/element (v/string (v/b y)) (v/item x (+ i k)))]
+                (when (= a v/FAIL) (return-from :done a))
+                (v/put! (v/a y) (+ j k) a))) 0)
+        :else
+        (do (when (> n 0)
+              (c/memmove (p/cast (ptr i8) (index (v/raw (v/a y)) j))
+                         (p/cast (ptr i8) (index (v/raw (v/a x)) i)) (p/cast isize (* n 8)))) 0)))))
+(defn copy-range [(x u64) (start i64) (n i64) (cl u64)] (-> u64)
+  (if (= 0 x) (null! false)
+      (let [kind (if (v/is? cl v/CLASS) (v/a cl) (v/b x)) dest (ar/allocate kind n (ar/fill kind))]
+        (if (or (= dest v/FAIL) (= v/FAIL (arraycopy x start dest 0 (min n (- (v/length x) start))))) v/FAIL dest))))
+(defn compare-float [(x u64) (y u64)] (-> i64)
+  (let [a (v/as-float x) b (v/as-float y)]
+    (cond (!= a a) (if (!= b b) 0 1) (!= b b) -1 (< a b) -1 (> a b) 1
+          :else (- (p/cast i64 (>> (v/a y) 63)) (p/cast i64 (>> (v/a x) 63))))))
+(defn element-cmp [(desc String) (a u64) (b u64) (unsigned bool) (f u64)] (-> u64)
+  (cond
+    (!= 0 f)
+    (let [method (ty/method f "compare")] (if (= method 0) (ord/cmp f a b) (inv/three method f a b)))
+    (= a b) (v/small 0)
+    (or (= desc "[F") (= desc "[D")) (v/small (compare-float a b))
+    (= desc "[C") (v/small (- (v/code a) (v/code b)))
+    (= desc "[Z") (v/small (if (= a v/TRUE) 1 -1))
+    (or (= desc "[S") (= desc "[B"))
+    (let [mask (cond (not unsigned) -1 (= desc "[B") 255 :else 65535)]
+      (v/small (- (& (v/number a) mask) (& (v/number b) mask))))
+    (and unsigned (or (= desc "[I") (= desc "[J")))
+    (v/small (if (< (p/cast u64 (v/number a)) (p/cast u64 (v/number b))) -1 1))
+    :else (nums/compare a b)))
+(defn comparator :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cap (v/c self)] (element-cmp (v/string (v/a cap)) (load argv) (load (index argv 1)) false (v/b cap))))
+(defn compare [(op String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [slice (>= (len xs) 6) x (arg xs 0) y (arg xs (if slice 3 1)) mismatch (= op "mismatch") eq (= op "equals")
+          f (arg xs (if slice 6 2))]
+      (when (and (not slice) (not mismatch) (or (= 0 x) (= y 0)))
+        (return-from :done (if eq (v/boolean (= x y)) (v/small (cond (= x y) 0 (= x 0) -1 :else 1)))))
+      (unless (and (v/is? x v/ARRAY) (v/is? y v/ARRAY))
+        (return-from :done (if (or (= x 0) (= y 0)) (null! (!= x 0)) (v/illegal! "Expected arrays"))))
+      (let [i (if slice (num (arg xs 1) 0) 0) j (if slice (num (arg xs 4) 0) 0)
+            xe (if slice (num (arg xs 2) 0) (v/length x)) ye (if slice (num (arg xs 5) 0) (v/length y))
+            n (- xe i) m (- ye j) desc (v/string (v/b x))]
+        (when (or (= v/FAIL (range! x i xe false)) (= v/FAIL (range! y j ye true))) (return-from :done v/FAIL))
+        (for [k (range 0 (min n m))]
+          (let [a (v/item x (+ i k)) b (v/item y (+ j k))
+                c (if (and (or eq mismatch) (= f 0) (> (len desc) 2))
+                      (v/small (if (col/equal? a b) 0 1))
+                      (element-cmp desc a b (= op "compareUnsigned") f))]
+            (when (= c v/FAIL) (return-from :done v/FAIL))
+            (when (!= 0 (v/number c)) (return-from :done (cond mismatch (v/small k) eq v/FALSE :else c)))))
+        (cond eq (v/boolean (= n m)) mismatch (v/small (if (= n m) -1 (min n m))) :else (v/small (- n m)))))))
+(defn array-str [(x u64)] (-> u64)
+  (if (= x 0) (v/text "null")
+      (let [(mut s) (utf/builder)]
+        (push! (mut s) 91)
+        (for [i (range 0 (v/length x))]
+          (when (> i 0) (push-str! (mut s) ", "))
+          (let [item (v/item x i)]
+            (push-str! (mut s) (if (= 0 item) "null" (v/string (pr/string item))))))
+        (push! (mut s) 93) (v/finish! (mut s)))))
+(defn hash-code [(x u64)] (-> u64)
+  (if (= x 0) (v/small 0)
+      (let [desc (v/string (v/b x)) (mut acc) (: 1 u32)]
+        (for [i (range 0 (v/length x))]
+          (let [a (v/item x i) code (if (or (= desc "[B") (= desc "[S") (= desc "[I"))
+                                      (p/cast u32 (v/number a)) (hc/hash a))]
+            (set! acc (hash/step acc code))))
+        (v/small (p/cast i64 (p/cast i32 acc))))))
+(defn arrays [(op String) (xs (slice u64))] (-> u64)
+  (let [n (len xs) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
+    (cond
+      (or (= op "compare") (= op "compareUnsigned") (= op "mismatch") (= op "equals")) (compare op xs)
+      (and (!= x 0) (not (v/is? x v/ARRAY))) (v/illegal! "Expected array")
+      (= op "hashCode") (hash-code x)
+      (= op "toString") (array-str x)
+      (= x 0) (null! false)
+      (= op "copyOf") (copy-range x 0 (num y 0) z)
+      (= op "copyOfRange")
+      (let [i (num y 0) end (num z 0)]
+        (if (> i end)
+            (let [(mut b) (utf/builder)] (format! (mut b) "{} > {}" i end) (v/illegal! (v/string (v/finish! (mut b)))))
+            (copy-range x i (- end i) (arg xs 3))))
+      (or (= op "fill") (= op "sort") (= op "parallelSort"))
+      (let [start (if (>= n 3) (num y 0) 0) end (if (>= n 3) (num z 0) (v/length x))
+            item (if (>= n 3) (arg xs 3) y)]
+        (cond (= v/FAIL (range! x start end false)) v/FAIL
+              (= op "fill") (let [val (ar/element (v/string (v/b x)) item)]
+                              (if (= v/FAIL val) val (do (for [i (range start end)] (v/put! (v/a x) i val)) 0)))
+              :else (let [n (- end start) buf (v/buffer n)
+                          cmp (bind/builtin (bind/address (fnptr-of comparator)) "compare" (v/two v/BOX (v/b x) item))]
+                      (v/block-copy! (v/a buf) 0 (v/a x) start n) (v/set-length! buf n)
+                      (if (= v/FAIL (ord/sort! buf cmp 0)) v/FAIL
+                          (do (v/block-copy! (v/a x) start (v/a buf) 0 n) 0)))))
+      :else (bind/unimplemented! "Unknown Arrays method " op))))
+(defn reflect [(op String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1)]
+    (cond (= op "newInstance")
+          (if (v/is? y v/ARRAY) (ar/create (ar/descriptor x) (slice::new (v/raw (v/a y)) (v/length y)))
+              (ar/create (ar/descriptor x) [y]))
+          (= x 0) (null! false)
+          (not (v/is? x v/ARRAY)) (v/illegal! "Argument is not an array")
+          (= op "getLength") (v/small (v/length x))
+          (utf/starts? op "get") (ar/read-write x y v/ABSENT)
+          (utf/starts? op "set") (if (= v/FAIL (ar/read-write x y (arg xs 2))) v/FAIL 0)
+          :else (bind/unimplemented! "Unknown Array method " op))))

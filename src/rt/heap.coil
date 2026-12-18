@@ -24,10 +24,11 @@
 ;;; A large block can occupy multiple pages. All its descriptors point to
 ;;; the first page. Small allocations occupy a power-of-two slot in a page.
 (defstruct Page [(first i64) (stride i64)])
+(defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Heap
   [(base u64) (table (ptr Page)) (pages i64) (bins (ptr u64))
    (limit i64) (bytes i64) (total i64) (cycles i64) (deferred i64)
-   (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
+   (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
 (defn state [] (-> (ptr Heap)) (p/alloc-static Heap))
 (defn memory [(size i64)] (-> u64)
@@ -40,6 +41,7 @@
     (set! (.base s) (memory (* PAGE PAGES)))
     (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
     (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
+    (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
     (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
     (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.limit s) (* 64 (* 1024 1024)))))
@@ -106,6 +108,18 @@
     (set! (.bytes s) live)
     (set! (.limit s) (+ live (max (* 32 (* 1024 1024)) live)))
     (set! (.cycles s) (+ 1 (.cycles s)))))
+;;; Only non-allocating operations on external resources belong here. The
+;;; list never marks an object. Release runs after tracing and before sweep,
+;;; while both the unmarked object and its payload are still addressable.
+(defn on-free! [(obj u64) (f (fnptr (cc/NativeCc::C) [u64] void))] (-> void)
+  (push! (mut (.cleanup (state))) (Cleanup :object obj :release f)))
+(defn release-unmarked! [(s (ptr Heap))] (-> void)
+  (let [(mut retained) 0]
+    (for [i (range 0 (len (.cleanup s)))]
+      (let [obj (get (.cleanup s) i) header (load (p/cast (ptr u64) (- (.object obj) 8)))]
+        (if (= 0 (& MARK header)) (let [f (.release obj)] (f (.object obj)))
+            (do (set! (mut (.cleanup s)) retained obj) (set! retained (+ retained 1))))))
+    (while (> (len (.cleanup s)) retained) (pop! (mut (.cleanup s))))))
 (defn collect! [] (-> void)
   (let [s (state)]
     (when (= 0 (.deferred s))
@@ -116,6 +130,7 @@
             (scan! s (+ h 8) (+ h n)))
           (set! i (+ i 1))))
       (clear! (mut (.gray s)))
+      (release-unmarked! s)
       (sweep! s))))
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)
   (let [n (run-size stride) (mut at) 0 (mut i) 0]
