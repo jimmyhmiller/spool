@@ -68,3 +68,31 @@
       :else x)))
 (defn instantiate :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (realize! x))
+
+; A constant literal belongs to one occurrence in the source. Preserve
+; identity on repeated calls without merging distinct occurrences. Retain
+; ordinary evaluation whenever an element runs code or needs class loading.
+(defn constant [(node u64)] (-> u64)
+  (let [op (col/field-of node "op")]
+    (cond
+      (= op (v/kw "const")) (col/field-of node "val")
+      (= op (v/kw "quote")) (col/field-of node "form")
+      (= op (v/kw "vector")) (freeze node v/VECTOR)
+      (= op (v/kw "map")) (freeze node v/MAP)
+      (= op (v/kw "set")) (freeze node v/SET)
+      :else v/ABSENT)))
+(defn freeze [(node u64) (kind i64)] (-> u64)
+  (block :dynamic
+    (let [map (= kind v/MAP) vector (= kind v/VECTOR)
+          items (col/field-of node (if map "pairs" "items"))
+          n (col/count items) (mut out) (cond vector (v/buffer n) map (col/map-new) :else (col/set-new))]
+      (for [i (range 0 n)]
+        (let [item (col/nth items i 0)
+              k (constant (if map (col/nth item 0 0) item))]
+          (when (or (= k v/ABSENT) (deferred? k)) (return-from :dynamic v/ABSENT))
+          (if vector (v/append! out k)
+            (let [x (if map (constant (col/nth item 1 0)) k)]
+              (when (or (= x v/ABSENT) (deferred? x)) (return-from :dynamic v/ABSENT))
+              (set! out (col/assoc out k x))
+              (when (= (v/length out) i) (return-from :dynamic v/ABSENT))))))
+      (if vector (vec/from-buffer out) out))))

@@ -63,3 +63,14 @@
     (assert (= 7/2 (reduce + [1 2 1/2])))
     (assert (= 42 (with-redefs [+ (fn [_ _] 42)] (reduce + [1 2]))))))
 (check-tree-boundaries)
+
+;; Unique constants per site. Only the immutable branches can be shared.
+(defn literal-a [] {:path ['user :x] :options #{:safe :fast}})
+(defn literal-b [] {:path ['user :x] :options #{:safe :fast}})
+(assert (= (literal-a) (literal-b)))
+(assert (identical? (literal-a) (literal-a)))
+(assert (not (identical? (literal-a) (literal-b))))
+(def hits (atom 0))
+(defn dynamic-literal [] {:path [:id (swap! hits inc)] :flags #{1 2}})
+(assert (= [:id 1] (:path (dynamic-literal))))
+(assert (= [:id 2] (:path (dynamic-literal))))

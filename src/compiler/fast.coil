@@ -24,7 +24,8 @@
                "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"
                "mod" "double" "aget" "alength" "/" "aset" "byte" "int" "unchecked-int" "unchecked-long"
                "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"
-               "nth" "count" "get" "nil?" "some?" "not" "identity" "conj" "assoc" "contains?" "str" "first" "next"]]
+               "nth" "count" "get" "nil?" "some?" "not" "identity" "conj" "assoc" "contains?" "str" "first" "next"
+               "true?" "false?" "boolean?" "identical?"]]
     (if (< i (len names)) (get names i) "")))
 (defn index-of [(name String)] (-> i64)
   (block :found
@@ -229,7 +230,7 @@
             (for [i (range 0 n)]
               (let [x (e/ld g (.argv g) (* i 8))]
                 (push! (mut vs) x) (set! tags (bin g op/OP-AND tags x))))
-            (for [i (range 0 (- link/COUNT link/ROOTS))]
+            (for [i (range 0 64)]
               (when (!= 0 (& (.uses plan) (<< (: 1 u64) (p/cast u64 i))))
                 (set! tags (bin g op/OP-AND tags (original? g i)))))
             (when (> (.loops plan) 0) (set! tags (bin g op/OP-AND tags (e/exclusive? g))))
@@ -243,8 +244,20 @@
 ; Specialize single operations within otherwise generic functions. The
 ; target and operands have already been evaluated in order. On a guard
 ; failure or overflow only this operation takes the general calling path.
+; A Var read must observe setDynamic even if the Var looked static
+; when we compiled the file. An unbound cell also needs a wrapper.
+(defn read! [(g (ptr Gen)) (vr u64)] (-> u32)
+  (let [x (e/lit g vr) raw (e/ld g x 24) out (e/local! g)
+        dynamic (bin g op/OP-AND (e/ld g x 8) (e/iconst g reg/DYNAMIC))
+        slow (e/block! g) done (e/block! g)]
+    (e/assign! g out raw)
+    (e/branch! g (bin g op/OP-OR dynamic (e/cmp g cir/P-EQ raw (e/lit g v/UNBOUND))) slow done)
+    (e/at! g slow)
+    (e/assign! g out (e/invoke! g link/READ x [])) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
 (defn dispatch! [(g (ptr Gen)) (i i64) (target u32) (xs (slice u32))] (-> u32)
-  (let [n (len xs) simple (and (>= i 54) (<= i 57) (= n 1))]
+  (let [n (len xs) simple (or (and (= n 1) (or (and (>= i 54) (<= i 57)) (and (>= i 64) (<= i 66))))
+                                 (and (= n 2) (= i 67)))]
     (if (not (or simple (applicable? i n)))
       (e/invoke! g link/CALL target xs)
       (let [slow (e/block! g) exit (e/block! g) out (e/local! g)
@@ -259,6 +272,11 @@
                       (= i 55) (e/cmp g cir/P-NE a (e/iconst g 0))
                       (= i 56) (e/cmp g cir/P-EQ (e/test g a) (e/iconst g 0))
                       (= i 57) a
+                      (= i 64) (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
+                      (= i 65) (e/cmp g cir/P-EQ a (e/lit g v/FALSE))
+                      (= i 66) (bin g op/OP-OR (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
+                                                (e/cmp g cir/P-EQ a (e/lit g v/FALSE)))
+                      (= i 67) (e/cmp g cir/P-EQ a b)
                       :else (calculate! g i a b slow))]
           (e/assign! g out (if (or (predicate? i) (and simple (!= i 57)))
                                (choose g r (e/lit g v/TRUE) (e/lit g v/FALSE)) r)))
