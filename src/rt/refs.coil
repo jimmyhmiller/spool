@@ -2,6 +2,7 @@
 ;;; on an immutable history chain. Each transaction reads a fixed snapshot
 ;;; and keeps private writes until all its validators have succeeded.
 (module clj.refs)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.enums" :as en)
@@ -179,20 +180,52 @@
 (const ENSURED 1)
 (const WRITE 2)
 (const COMMUTE 3)
-(defn entry! [(tx u64) (r u64)] (-> u64)
+(defn snapshot [(tx u64) (r u64)] (-> u64)
   (block :done
-    (for [e (v/view (v/a tx))] (when (= r (v/a e)) (return-from :done e)))
     (let [(mut ver) (v/length r) (mut val) (v/a r) hist (v/d r) (mut h) (v/c hist)]
       (while (> ver (v/length tx))
         (when (= h 0)
           (v/put-d! hist v/TRUE) (v/put-c! tx v/TRUE)
           (return-from :done (illegal-state! "Stale transaction snapshot")))
         (set! ver (v/length h)) (set! val (v/a h)) (set! h (v/b h)))
-      (let [e (v/make v/BOX READ r val val 0)]
-        (v/append! (v/a tx) e) e))))
+      val)))
+(defn entry! [(tx u64) (r u64)] (-> u64)
+  (block :done
+    (for [e (v/view (v/a tx))] (when (= r (v/a e)) (return-from :done e)))
+    (let [val (snapshot tx r)]
+      (if (= val v/FAIL) val
+          (let [e (v/make v/BOX READ r val val 0)]
+            (v/append! (v/a tx) e) e)))))
 (defn read-ref [(r u64)] (-> u64)
   (let [tx (load (txn))]
-    (if (= tx 0) (v/a r) (let [e (entry! tx r)] (if (= e v/FAIL) v/FAIL (v/c e))))))
+    (block :done
+      (when (= tx 0) (return-from :done (v/a r)))
+      ;; Plain reads resolve the original read point against the current
+      ;; history each time. A discarded version causes a history fault.
+      (for [e (v/view (v/a tx))]
+        (when (= r (v/a e)) (return-from :done (v/c e))))
+      (snapshot tx r))))
+;;; Prioritize long-running writers on retry. Each Ref has at most one
+;;; reservation. Older contenders can displace younger ones. Waiting is
+;;; outside the transaction after all its reservations have been dropped.
+(defn reserve! [(tx u64) (r u64)] (-> bool)
+  (let [history (v/d r) owner (v/meta history) birth (v/number (v/d tx))
+        aged (>= (- (sched/now) birth) 10000000)]
+    (cond (= tx owner) true
+          (and (!= 0 owner) (or (not aged) (>= birth (v/number (v/d owner)))))
+          (do (v/put-c! tx owner) false)
+          aged (do (when (!= 0 owner) (v/put-c! owner tx))
+                   (v/set-meta! history tx) true)
+          :else true)))
+(defn release! [(tx u64)] (-> void)
+  (when (!= (v/d tx) 0)
+    (let [(mut changed) false]
+      (for [e (v/view (v/a tx))]
+        (let [history (v/d (v/a e))]
+          (when (= (v/meta history) tx)
+            (v/set-meta! history 0) (set! changed true))))
+      (v/put-d! tx 0)
+      (when changed (sched/signal!)))))
 (defn after-commit! [(f u64)] (-> void) (v/append! (v/b (load (txn))) f))
 (defn write! [(r u64) (op String) (f u64) (args (slice u64))] (-> u64)
   (let [tx (load (txn))]
@@ -201,6 +234,8 @@
           :else
           (let [e (entry! tx r)]
             (cond (= e v/FAIL) v/FAIL
+                  (and (!= op "commute") (not (reserve! tx r)))
+                  (illegal-state! "Conflicting transaction")
                   (= op "ensure") (do (when (= READ (v/length e)) (v/set-length! e ENSURED)) (v/c e))
                   (and (!= op "commute") (!= (v/d e) 0)) (illegal-state! "Can't set after commute")
                   :else
@@ -232,6 +267,7 @@
     (let [entries (v/a tx) stamp (load (clock))]
       (for [e (v/view entries)]
         (let [r (v/a e) mode (v/length e)]
+          (when (and (>= mode ENSURED) (not (reserve! tx r))) (return-from :done v/ABSENT))
           (when (and (or (= mode WRITE) (= mode ENSURED)) (> (v/length r) (v/length tx)))
             (return-from :done v/ABSENT))
           (when (= mode COMMUTE)
@@ -243,11 +279,19 @@
       (for [e (v/view entries)]
         (when (and (>= (v/length e) WRITE) (= v/FAIL (validate-ref! (v/a e) (v/c e))))
           (return-from :done v/FAIL)))
-      ; No user code may run between this check and publication.
-      (when (!= stamp (load (clock))) (return-from :done v/ABSENT))
-      (store! (clock) (+ stamp 1))
-      (for [e (v/view entries)]
-        (when (>= (v/length e) WRITE) (commit-value! (v/a e) (v/c e) (+ stamp 1))))
+      ;; A validator or commute may have run another transaction. Check
+      ;; the actual read dependencies, not unrelated changes to the clock.
+      ;; No user code runs between this check and publication.
+      (when (!= 0 (v/c tx)) (return-from :done v/ABSENT))
+      (when (!= stamp (load (clock)))
+        (for [e (v/view entries)]
+          (when (and (>= (v/length e) ENSURED) (> (v/length (v/a e)) stamp))
+            (return-from :done v/ABSENT))))
+      (let [point (+ 1 (load (clock)))]
+        (store! (clock) point)
+        (for [e (v/view entries)]
+          (when (>= (v/length e) WRITE) (commit-value! (v/a e) (v/c e) point))))
+      (release! tx)
       (store! (txn) 0)
       (for [e (v/view entries)]
         (when (and (>= (v/length e) WRITE) (= v/FAIL (notify! (v/a e) (v/b e) (v/c e))))
@@ -257,14 +301,21 @@
 (defn sync! [(f u64)] (-> u64)
   (block :done
     (when (!= 0 (load (txn))) (return-from :done (inv/zero f)))
-    (for [attempt (range 0 10000)]
-      (let [tx (v/make v/BOX (load (clock)) (v/buffer 4) (v/buffer 4) 0 0)]
-        (store! (txn) tx)
-        (let [result (inv/zero f)
-              status (cond (!= 0 (v/c tx)) (do (v/take-error!) v/ABSENT)
-                           (= result v/FAIL) v/FAIL :else (commit! tx))]
-          (store! (txn) 0)
-          (when (!= status v/ABSENT) (return-from :done (if (= status v/FAIL) v/FAIL result))))))
+    (let [birth (v/integer (sched/now))]
+      (for [attempt (range 0 10000)]
+        (let [tx (v/make v/BOX (load (clock)) (v/buffer 4) (v/buffer 4) 0 birth)]
+          (store! (txn) tx)
+          (let [result (inv/zero f)
+                status (cond (!= 0 (v/c tx)) (do (v/take-error!) v/ABSENT)
+                             (= result v/FAIL) v/FAIL :else (commit! tx))]
+            (store! (txn) 0)
+            (release! tx)
+            (when (!= status v/ABSENT) (return-from :done (if (= status v/FAIL) v/FAIL result)))
+            (let [owner (v/c tx)]
+              (when (v/is? owner v/BOX)
+                (let [until (sched/ms 100)]
+                  (while (and (!= 0 (v/d owner)) (not (sched/expired? until)))
+                    (sched/await! until)))))))))
     (illegal-state! "Transaction failed after reaching retry limit")))
 
 (defn deref [(x u64) (args (slice u64))] (-> u64)
