@@ -112,7 +112,8 @@
           (let [sub (sublist (v/b (v/d x)) (- (v/length b) hi) (- (v/length b) lo))]
             (if (= sub v/FAIL) sub (reverse-view sub)))
           :else
-          (let [cls (cond (utf/starts? name "java.util.Collections$Unmodifiable") name
+          (let [cls (cond (has? x SNAPSHOT) "java.util.concurrent.CopyOnWriteArrayList$COWSubList"
+                          (utf/starts? name "java.util.Collections$Unmodifiable") name
                           (or (= name "java.util.ArrayList") (= name "java.util.ArrayList$SubList")) "java.util.ArrayList$SubList"
                           (ty/isa? (v/a x) "java.util.RandomAccess") "java.util.AbstractList$RandomAccessSubList"
                           :else "java.util.AbstractList$SubList")
@@ -170,6 +171,12 @@
                   (if (or (< idx 0) (>= idx size)) (obj/exhausted!)
                       (do (v/set-length! state (if (or rev (= nm "previous")) (- i 1) (+ i 1)))
                           (v/put-c! state (v/small idx)) (at x idx)))))))
+(defn cow-iterator [(snapshot u64) (idx i64)] (-> u64)
+  (let [x (immutable snapshot)]
+    (obj/make "java.util.concurrent.CopyOnWriteArrayList$COWIterator"
+      (v/make v/BOX idx x (v/c snapshot) (v/small -1) v/FALSE)
+      "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
+      (bind/address (fnptr-of iter-op)))))
 (defn iterator [(x u64) (nm String) (idx i64)] (-> u64)
   (let [b (buffer x) rev (= nm "descendingIterator") list (= nm "listIterator") size (v/length b)
         i (if rev size idx) name (cond (utf/starts? (ty/cls-name (v/a x)) "java.util.Collections$Unmodifiable")
@@ -255,6 +262,15 @@
             (v/set-length! b i) (bump! b) 0))
       (= nm "elements")
       (obj/enumeration "java.util.Vector$1" (bind/builtin (bind/address (fnptr-of enum-next)) "elements" (v/one v/BOX x)))
+      (= nm "addIfAbsent")
+      (cond (>= (find b a false) 0) v/FALSE (= v/FAIL (change! x size a true)) v/FAIL :else v/TRUE)
+      (= nm "addAllAbsent")
+      (block :end
+        (let [all (col/collect a)]
+          (when (= all v/FAIL) (return-from :end v/FAIL))
+          (for [item (v/view all)]
+            (when (and (< (find b item false) 0) (= v/FAIL (change! x (v/length b) item true))) (return-from :end v/FAIL)))
+          (v/small (- (v/length b) size))))
       (= nm "addElement") (change! x size a true)
       (= nm "insertElementAt") (change! x (num z -1) a true)
       (= nm "setElementAt") (if (= v/FAIL (change! x (num z -1) a false)) v/FAIL 0)
@@ -284,7 +300,8 @@
         (index-from x a rev (if (= n 3) (num z -1) (if rev (- size 1) 0))))
       (or (= nm "iterator") (= nm "listIterator") (= nm "descendingIterator"))
       (if (and (has? x SNAPSHOT) (> n 1) (or (< i 0) (> i size))) (bad-index! x i size true)
-          (iterator (if (has? x SNAPSHOT) (immutable (range-copy (contents x) 0 size)) x) nm (if (> n 1) i 0)))
+          (if (has? x SNAPSHOT) (cow-iterator (range-copy (contents x) 0 size) (if (> n 1) i 0))
+              (iterator x nm (if (> n 1) i 0))))
       (or (= nm "peek") (= nm "peekFirst") (= nm "peekLast") (= nm "element") (= nm "getFirst") (= nm "getLast"))
       (cond (> size 0) (at x idx) (utf/starts? nm "peek") 0 :else (obj/exhausted!))
       (or (= nm "forEach") (= nm "containsAll")) (many! x nm a 0)
@@ -322,6 +339,8 @@
     (when (!= 0 (& flags VECTOR))
       (obj/methods! (v/a x) "capacity elements copyInto setSize addElement insertElementAt setElementAt removeElementAt removeElement removeAllElements firstElement lastElement elementAt"
                     (bind/address (fnptr-of list-op))))
+    (when (= cls "java.util.concurrent.CopyOnWriteArrayList")
+      (obj/methods! (v/a x) "addIfAbsent addAllAbsent" (bind/address (fnptr-of list-op))))
     (when (= cls "java.util.Stack")
       (obj/methods! (v/a x) "search empty" (bind/address (fnptr-of list-op))))
     (v/set-length! x (if (!= 0 (& flags DEQUE)) v/JCOLLECTION v/JLIST)) x))
@@ -429,6 +448,8 @@
   (obj/parents! "java.util.LinkedList$ReverseOrderLinkedListView" "java.util.LinkedList java.util.List java.util.Deque")
   (obj/parents! "java.util.ReverseOrderListView" "java.util.List java.util.Collection java.lang.Iterable")
   (obj/parents! "java.util.Collections$3" "java.util.Enumeration")
+  (obj/parents! "java.util.concurrent.CopyOnWriteArrayList$COWIterator" "java.util.ListIterator java.util.Iterator")
+  (obj/parents! "java.util.concurrent.CopyOnWriteArrayList$COWSubList" "java.util.List java.util.Collection java.util.RandomAccess")
   (obj/parents! "java.util.Vector$1" "java.util.Enumeration")
   (obj/parents! "java.util.Stack" "java.util.Vector")
   (for [cls ["java.util.Vector$Itr" "java.util.ArrayList$Itr"]] (obj/parents! cls "java.util.Iterator"))
