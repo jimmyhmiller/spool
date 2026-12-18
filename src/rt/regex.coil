@@ -1,6 +1,12 @@
-;;; ICU ships with macOS. The matcher owns its original text and the UTF-16
-;;; offsets of every submatch. ICU borrows the encoded text for one search.
+;;; A Pattern retains one immutable ICU template and a native automaton
+;;; when representable. A Matcher owns its cursor, region and captures.
 (module clj.regex)
+(import "clj.nfa" :as nfa)
+(import "clj.pattern" :as pat)
+(import "clj.look" :as look)
+(import "clj.print" :as pr)
+(import "clj.input" :use [num])
+(import "coil.string" :use [StringBuilder format!])
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -20,63 +26,346 @@
 (extern uregex_end :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i32))
 (extern u_errorName :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
 (import "coil.string" :as str)
-(defn compile [(regex u64) (status (ptr i32))] (-> (ptr i8))
-  (let [raw (v/string (v/a regex)) s (if (= 0 (len raw)) "(?:)" raw)]
-    (uregex_open (utf/encode s) (p/cast i32 (utf/units s)) (p/cast u32 (v/b regex)) (p/cast (ptr i8) 0) status)))
+(extern uregex_clone :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> (ptr i8)))
+(extern uregex_setRegionAndStart :cc (cc/NativeCc::C) [(ptr i8) i64 i64 i64 (ptr i32)] (-> void))
+(extern uregex_findNext :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> i8))
+(extern uregex_lookingAt :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i8))
+(extern uregex_hitEnd :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> i8))
+(extern uregex_requireEnd :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> i8))
+(extern uregex_useTransparentBounds :cc (cc/NativeCc::C) [(ptr i8) i8 (ptr i32)] (-> void))
+(extern uregex_useAnchoringBounds :cc (cc/NativeCc::C) [(ptr i8) i8 (ptr i32)] (-> void))
+(extern uregex_groupNumberFromName :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(defstruct State
+  [(re (ptr i8)) (text (ptr u16)) (size i64) (lo i64) (hi i64) (copied i64) (previous i64) (ascii bool)
+   (explicit bool) (continuing bool) (transparent bool) (anchor bool) (hit bool) (require bool)])
+(defn state [(m u64)] (-> (ptr State)) (p/cast (ptr State) (v/d m)))
+(defn release :cc (cc/NativeCc::C) [(owner u64)] (-> void)
+  (uregex_close (p/cast (ptr i8) (v/a owner))))
+(defn dispose :cc (cc/NativeCc::C) [(p u64)] (-> void)
+  (let [s (p/cast (ptr State) p)]
+    (when (!= 0 (p/cast u64 (.re s))) (uregex_close (.re s)))))
 (defn error! [(status i32)] (-> u64)
-  (v/error! "java.util.regex.PatternSyntaxException" (str/from-cstr (u_errorName status))))
-(defn pattern [(x u64)] (-> u64)
-  (cond (v/is? x v/REGEX) x
-        (v/is? x v/STR)
-        (let [re (v/one v/REGEX x) (mut status) (: 0 i32) p (compile re (mut status))]
-          (if (> status 0) (error! status) (do (uregex_close p) re)))
-        :else (v/type-error! "Expected string or Pattern")))
+  (let [s (str/from-cstr (u_errorName status))]
+    (pat/syntax! (cond (= s "U_REGEX_INVALID_RANGE") "Illegal character range"
+                       (= s "U_REGEX_MISMATCHED_PAREN") "Unclosed group"
+                       (= s "U_REGEX_MISSING_CLOSE_BRACKET") "Unclosed character class" :else s))))
+(defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
+(defn bounded [(source u64) (flags i64) (previous i64) (limit i64) (dynamic (ptr bool))] (-> u64)
+  (let [translated (pat/translate (v/string source) flags previous)]
+    (if (or (= translated v/FAIL) (!= 0 (& flags pat/LITERAL))) translated
+        (let [special (look/rewrite (v/string translated) limit)]
+          (if (= 0 special) translated (do (store! dynamic true) special))))))
+(defn prepare! [(re u64)] (-> u64)
+  (block :done
+    (when (!= (v/c re) 0) (return-from :done re))
+    (let [flags (p/cast i64 (v/b re)) (mut dynamic) false translated (bounded (v/a re) flags -1 1 (mut dynamic))]
+      (when (= v/FAIL translated) (return-from :done v/FAIL))
+      (let [raw (v/string translated) s (if (= (len raw) 0) "(?:)" raw)
+            (mut status) (: 0 i32) mask (p/cast u32 (& flags (if (= (len raw) 0) 43 59)))
+            template (uregex_open (utf/encode s) (p/cast i32 (utf/units s)) mask (p/cast (ptr i8) 0) (mut status))]
+        (when (> status 0) (return-from :done (error! status)))
+        (let [groups (p/cast i64 (uregex_groupCount template (mut status))) holder (v/make v/BOX (p/cast i64 mask) (p/cast u64 template) (v/boolean dynamic)
+                 (v/boolean (>= (utf/search raw "\\G" 0 false) 0)) 0)]
+          (v/set-length! re groups) (v/put-c! re holder) (gc/on-free! holder (fnptr-of release))
+          (when (= mask 0) (v/put-d! re (nfa/compile raw groups)))
+          re)))))
+(defn compile [(x u64) (flags i64)] (-> u64)
+  (cond (= x 0) (npe!)
+        (not (v/is? x v/STR)) (v/type-error! "Expected pattern string")
+        (or (< flags 0) (> flags 511)) (v/illegal! "Unknown flag")
+        :else (prepare! (v/two v/REGEX x (p/cast u64 (if (= 0 (& flags 256)) flags (| flags 64)))))))
+(defn pattern [(x u64)] (-> u64) (if (v/is? x v/REGEX) x (compile x 0)))
+(defn region! [(m u64) (lo i64) (hi i64)] (-> u64)
+  (let [st (state m)]
+    (cond (or (< lo 0) (> lo (.size st))) (v/error! "java.lang.IndexOutOfBoundsException" "start")
+          (or (< hi 0) (> hi (.size st))) (v/error! "java.lang.IndexOutOfBoundsException" "end")
+          (> lo hi) (v/error! "java.lang.IndexOutOfBoundsException" "start > end")
+          :else (do (when (and (.explicit st) (!= 0 (p/cast u64 (.re st))))
+                      (uregex_close (.re st)) (set! (.re st) (p/cast (ptr i8) 0)))
+                    (set! (.previous st) lo) (set! (.continuing st) false) (set! (.explicit st) false) (set! (.lo st) lo) (set! (.hi st) hi) (set! (.copied st) 0)
+                    (v/set-length! m lo) (v/put-c! m 0) m))))
+(defn reset! [(m u64) (source u64)] (-> u64)
+  (block :done
+    (let [st (state m) text (if (or (v/is? source v/STRING-BUILDER)
+                       (and (!= 0 (v/object-method source "charAt")) (!= 0 (v/object-method source "length"))))
+                       (pr/string source) source)]
+      (when (= 0 source) (return-from :done (npe!)))
+      (when (= v/FAIL text) (return-from :done text))
+      (unless (v/is? text v/STR) (return-from :done (v/type-error! "Expected CharSequence")))
+      (when (!= text (v/b m))
+        (let [s (v/string text)]
+          (v/put-b! m text)
+          (set! (.size st) (utf/units s))
+          (set! (.ascii st) (= (.size st) (len s)))
+          (set! (.text st) (p/cast (ptr u16) 0))
+          (when (!= 0 (p/cast u64 (.re st)))
+            (uregex_close (.re st)) (set! (.re st) (p/cast (ptr i8) 0)))))
+      (region! m 0 (.size st)))))
 (defn matcher [(re u64) (text u64)] (-> u64)
-  (if (and (v/is? re v/REGEX) (v/is? text v/STR)) (v/two v/MATCHER re text) (v/type-error! "Expected Pattern and string")))
+  (cond (or (= re v/FAIL) (= text v/FAIL)) v/FAIL
+        (or (= re 0) (= text 0)) (npe!)
+        (not (v/is? re v/REGEX)) (v/type-error! "Expected Pattern")
+        (= (prepare! re) v/FAIL) v/FAIL
+        :else (let [m (v/make v/MATCHER 0 re 0 0 (gc/allocate (sizeof State) false))]
+                (set! (.anchor (state m)) true) (gc/on-free! (v/d m) (fnptr-of dispose)) (reset! m text))))
+(defn subtext [(m u64) (a i64) (b i64)] (-> u64)
+  (let [s (state m)]
+    (if (.ascii s) (v/text (sub (v/string (v/b m)) a b))
+        (utf/decode (index (.text s) a) (- b a)))))
+(defn group-id [(m u64) (name String)] (-> i64)
+  (let [(mut status) (: 0 i32)
+        number (uregex_groupNumberFromName (p/cast (ptr i8) (v/a (v/c (v/a m))))
+                        (utf/encode name) (p/cast i32 (utf/units name)) (mut status))]
+    (if (> status 0) -1 (p/cast i64 number))))
+(defn offset [(m u64) (i i64) (end bool)] (-> i64)
+  (v/number (v/item (v/c m) (+ (* 2 i) (if end 1 0)))))
 (defn group [(m u64) (i i64) (op String)] (-> u64)
   (cond (= 0 (v/c m)) (v/error! "java.lang.IllegalStateException" "No match found")
-        (or (< i 0) (>= (* 2 i) (v/length (v/c m)))) (v/error! "java.lang.IndexOutOfBoundsException" "No such group")
-        :else (let [a (v/item (v/c m) (* i 2)) b (v/item (v/c m) (+ 1 (* i 2)))]
-                (cond (= op "start") a (= op "end") b (< (v/number a) 0) 0
-                      :else (utf/subs (v/string (v/b m)) (v/number a) (v/number b))))))
+        (or (< i 0) (> i (v/length (v/a m))))
+        (let [(mut b) (utf/builder)] (format! (mut b) "No group {}" i)
+          (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
+        :else (let [a (offset m i false) b (offset m i true)]
+                (cond (= op "start") (v/small a) (= op "end") (v/small b) (< a 0) 0
+                      :else (subtext m a b)))))
 (defn groups [(m u64)] (-> u64)
   (cond (not (v/is? m v/MATCHER)) (v/type-error! "Expected Matcher")
         (= 0 (v/c m)) (v/error! "java.lang.IllegalStateException" "No match found")
         (= 2 (v/length (v/c m))) (group m 0 "group")
         :else (let [n (/ (v/length (v/c m)) 2) b (v/buffer n)]
                 (for [i (range 0 n)] (v/append! b (group m i "group"))) (vec/from-buffer b))))
-(defn search! [(m u64) (full bool)] (-> u64)
+(defn icu! [(m u64) (start i64) (mode i64)] (-> u64)
   (block :done
+    (let [s (state m) (mut status) (: 0 i32)]
+      (let [pattern (v/a m) holder (v/c pattern)
+            anchored (and (= v/TRUE (v/c holder)) (.explicit s))]
+        (when (and anchored (!= 0 (p/cast u64 (.re s))))
+          (uregex_close (.re s)) (set! (.re s) (p/cast (ptr i8) 0)) (set! (.continuing s) false))
+        (when (= 0 (p/cast u64 (.re s)))
+          (if (or anchored (= v/TRUE (v/b holder)))
+              (let [(mut dynamic) false
+                    pos (if anchored (if (.ascii s) (.previous s) (let [(mut k) 0]
+                              (for [r (runes (v/string (utf/subs (v/string (v/b m)) 0 (.previous s))))] (set! k (+ k 1))) k)) -1)
+                    result (bounded (v/a pattern) (p/cast i64 (v/b pattern)) pos (.size s) (mut dynamic))]
+                (when (= result v/FAIL) (return-from :done v/FAIL))
+                (let [source (v/string result)]
+                  (set! (.re s) (uregex_open (utf/encode source) (p/cast i32 (utf/units source))
+                                      (p/cast u32 (v/length holder)) (p/cast (ptr i8) 0) (mut status)))))
+                (set! (.re s) (uregex_clone (p/cast (ptr i8) (v/a holder)) (mut status))))
+          (when (> status 0) (return-from :done (error! status)))
+          (when (= 0 (p/cast u64 (.text s)))
+            (set! (.text s) (utf/encode (v/string (v/b m)))))
+          (uregex_setText (.re s) (.text s) (p/cast i32 (.size s)) (mut status))))
+      (let [re (.re s)]
+        (uregex_useAnchoringBounds re (if (.anchor s) 1 0) (mut status))
+        (uregex_useTransparentBounds re (if (.transparent s) 1 0) (mut status))
+        (unless (and (.continuing s) (= mode 0))
+          (uregex_setRegionAndStart re (.lo s) (.hi s) start (mut status)))
+        (let [ok (cond (= mode 1) (uregex_matches re -1 (mut status))
+                       (= mode 2) (uregex_lookingAt re -1 (mut status))
+                       :else (uregex_findNext re (mut status)))]
+          (set! (.continuing s) (and (!= ok 0) (= mode 0)))
+          (set! (.hit s) (!= 0 (uregex_hitEnd re (mut status))))
+          (set! (.require s) (!= 0 (uregex_requireEnd re (mut status))))
+          (cond (> status 0) (error! status) (= ok 0) 0
+                :else (let [count (+ 1 (v/length (v/a m))) slots (v/buffer (* 2 count))]
+                        (for [i (range 0 count)]
+                          (v/append! slots (v/small (p/cast i64 (uregex_start re (p/cast i32 i) (mut status)))))
+                          (v/append! slots (v/small (p/cast i64 (uregex_end re (p/cast i32 i) (mut status))))))
+                        (if (> status 0) (error! status) slots))))))))
+(defn run! [(m u64) (mode i64)] (-> u64)
+  (block :done
+    (when (= m v/FAIL) (return-from :done m))
     (unless (v/is? m v/MATCHER) (return-from :done (v/type-error! "Expected Matcher")))
     (v/put-c! m 0)
-    (let [s (v/string (v/b m)) size (utf/units s) start (if full 0 (v/length m))]
-      (when (> start size) (return-from :done 0))
-      (let [(mut status) (: 0 i32) re (compile (v/a m) (mut status))]
-        (when (> status 0) (return-from :done (error! status)))
-        (gc/defer!)
-        (uregex_setText re (utf/encode s) (p/cast i32 size) (mut status))
-        (let [ok (if full (uregex_matches re 0 (mut status)) (uregex_find re (p/cast i32 start) (mut status)))]
-          (when (and (!= ok 0) (<= status 0))
-            (let [cnt (+ 1 (p/cast i64 (uregex_groupCount re (mut status)))) slots (v/buffer (* cnt 2))]
-              (for [i (range 0 cnt)]
-                (let [a (p/cast i64 (uregex_start re (p/cast i32 i) (mut status)))
-                      b (p/cast i64 (uregex_end re (p/cast i32 i) (mut status)))]
-                  (v/append! slots (v/small a)) (v/append! slots (v/small b))
-                  (when (= 0 i) (v/set-length! m (if (= a b) (+ 1 b) b)))))
-              (v/put-c! m slots)))
-          (uregex_close re) (gc/resume!)
-          (cond (> status 0) (error! status) (= ok 0) 0 :else (groups m)))))))
+    (let [st (state m) start (if (= mode 0) (v/length m) (.lo st)) prog (v/d (v/a m))
+          fast (and (!= prog 0) (.ascii st) (.anchor st) (not (.transparent st)))]
+      (when (> start (.hi st)) (set! (.hit st) true) (return-from :done v/FALSE))
+      (let [slots (if fast (nfa/search prog (v/string (v/b m)) (.lo st) (.hi st) start mode) (icu! m start mode))]
+        (cond (= slots v/FAIL) v/FAIL
+              (= slots 0) (do (when fast (set! (.hit st) true))
+                              (when (= mode 0) (v/set-length! m (+ 1 (.hi st)))) v/FALSE)
+              :else (do (v/put-c! m slots)
+                        (let [a (offset m 0 false) b (offset m 0 true)]
+                          (set! (.previous st) b)
+                          (v/set-length! m (if (= a b) (+ b 1) b))
+                          (when fast (set! (.hit st) (= b (.hi st)))) v/TRUE)))))))
+(defn search! [(m u64) (full bool)] (-> u64)
+  (let [r (run! m (if full 1 0))] (cond (= r v/FAIL) r (= r v/FALSE) 0 :else (groups m))))
 (defn more [(m u64)] (-> u64)
   (let [result (search! m false)]
     (if (or (= 0 result) (= v/FAIL result)) result
       (col/cons result (v/one v/LAZY (bind/builtin (bind/address (fnptr-of next-match)) "re-seq" m))))))
 (defn next-match :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (more (v/c self)))
+(defn absent-name [(name String) (replacement bool)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (if replacement (format! (mut b) "No group with name {{{}}}" name)
+        (format! (mut b) "No group with name <{}>" name))
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn expand [(m u64) (s String)] (-> u64)
+  (block :done
+    (let [(mut out) (utf/builder) (mut i) 0 count (v/length (v/a m))]
+      (while (< i (len s))
+        (let [c (get s i)]
+          (set! i (+ i 1))
+          (cond
+            (= c 92)
+            (do (when (>= i (len s)) (return-from :done (v/illegal! "character to be escaped is missing")))
+                (push! (mut out) (get s i)) (set! i (+ i 1)))
+            (= c 36)
+            (let [(mut id) 0]
+              (when (>= i (len s)) (return-from :done (v/illegal! "Illegal group reference: group index is missing")))
+              (cond
+                (= 123 (get s i))
+                (let [from (+ i 1)]
+                  (set! i from)
+                  (while (and (< i (len s)) (or (pat/digit? (get s i)) (pat/letter? (get s i)))) (set! i (+ i 1)))
+                  (when (= from i) (return-from :done (v/illegal! "named capturing group has 0 length name")))
+                  (when (or (= i (len s)) (!= (get s i) 125))
+                    (return-from :done (v/illegal! "named capturing group is missing trailing '}'")))
+                  (let [name (sub s from i)]
+                    (when (pat/digit? (get s from))
+                      (let [(mut msg) (utf/builder)]
+                        (format! (mut msg) "capturing group name {{{}}} starts with digit character" name)
+                        (return-from :done (v/illegal! (v/string (v/finish! (mut msg)))))))
+                    (set! id (group-id m name))
+                    (when (< id 0) (return-from :done (absent-name name true))))
+                  (set! i (+ i 1)))
+                (pat/digit? (get s i))
+                (do (set! id (- (p/cast i64 (get s i)) 48)) (set! i (+ i 1))
+                    (block :digits
+                      (while (and (< i (len s)) (pat/digit? (get s i)))
+                        (let [next (+ (* id 10) (- (p/cast i64 (get s i)) 48))]
+                          (when (> next count) (return-from :digits (do)))
+                          (set! id next) (set! i (+ i 1))))))
+                :else (return-from :done (v/illegal! "Illegal group reference")))
+              (let [part (group m id "group")]
+                (when (= part v/FAIL) (return-from :done part))
+                (push-str! (mut out) (v/string part))))
+            :else (push! (mut out) c))))
+      (v/finish! (mut out)))))
+(defn replacement [(m u64) (r u64) (literal bool)] (-> u64)
+  (cond (= r 0) (npe!) literal (pr/string r)
+        (v/is? r v/STR) (expand m (v/string r))
+        (v/is? r v/STRING-BUILDER) (expand m (v/string (pr/string r)))
+        :else (let [x (inv/one r (groups m))] (if (= x v/FAIL) v/FAIL (pr/string x)))))
+(defn replace! [(m u64) (r u64) (all bool) (literal bool)] (-> u64)
+  (block :done
+    (when (= m v/FAIL) (return-from :done m))
+    (reset! m (v/b m))
+    (let [(mut b) (utf/builder) st (state m)]
+      (block :stop
+        (while true
+          (let [ok (run! m 0)]
+            (when (= ok v/FAIL) (return-from :done ok))
+            (when (= ok v/FALSE) (return-from :stop (do)))
+            (let [part (replacement m r literal)]
+              (when (= part v/FAIL) (return-from :done v/FAIL))
+              (push-str! (mut b) (v/string (subtext m (.copied st) (offset m 0 false))))
+              (push-str! (mut b) (v/string part))
+              (set! (.copied st) (offset m 0 true))
+              (unless all (return-from :stop (do)))))))
+      (push-str! (mut b) (v/string (subtext m (.copied st) (.size st))))
+      (v/finish! (mut b)))))
+(defn split [(re u64) (s u64) (limit i64) (array bool)] (-> u64)
+  (block :done
+    (let [m (matcher (if (v/is? re v/STR) (compile re pat/LITERAL) re) s)
+          parts (v/buffer 8) (mut pos) 0]
+      (when (= m v/FAIL) (return-from :done m))
+      (block :stop
+        (while (or (<= limit 0) (< (+ 1 (v/length parts)) limit))
+          (let [r (run! m 0)]
+            (when (= r v/FAIL) (return-from :done r))
+            (when (= r v/FALSE) (return-from :stop (do)))
+            (let [a (offset m 0 false) b (offset m 0 true)]
+              (when (!= b 0) (v/append! parts (subtext m pos a)) (set! pos b))))))
+      (v/append! parts (if (= 0 pos) (v/b m) (subtext m pos (.size (state m)))))
+      (when (and (= limit 0) (> (v/length parts) 1))
+        (while (and (> (v/length parts) 0) (= (len (v/string (v/item parts (- (v/length parts) 1)))) 0))
+          (v/set-length! parts (- (v/length parts) 1))))
+      (if array (v/make v/ARRAY (v/length parts) (v/a parts) (v/intern "[Ljava.lang.String;") 0 0)
+          (vec/from-buffer parts)))))
+(defn static [(name String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) bit (pat/flag name)]
+    (cond (>= bit 0) (v/small bit)
+          (= name "compile") (compile x (num y 0))
+          (or (= name "quote") (= name "quoteReplacement"))
+          (if (= x 0) (npe!) (pat/quote (v/string x) (= name "quoteReplacement")))
+          (= name "matches") (run! (matcher (compile x 0) y) 1)
+          :else v/ABSENT)))
+(defn string-member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [y (arg args 0) z (arg args 1)]
+    (cond (= name "matches") (run! (matcher (compile y 0) x) 1)
+          (= name "split") (split (compile y 0) x (num z 0) true)
+          (= name "replace") (if (or (= 0 y) (= 0 z)) (npe!)
+                               (replace! (matcher (compile (pr/string y) pat/LITERAL) x) z true true))
+          (or (= name "replaceFirst") (= name "replaceAll"))
+          (replace! (matcher (compile y 0) x) z (= name "replaceAll") false)
+          :else v/ABSENT)))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [y (arg args 0) z (arg args 1)]
+    (cond
+      (= name "pattern") (v/a x)
+      (v/is? x v/REGEX)
+      (cond (= name "flags") (v/small (p/cast i64 (v/b x)))
+            (= name "split") (split x y (num z 0) true)
+            (= name "matcher") (matcher x y)
+            :else v/ABSENT)
+      :else
+      (let [st (state x)]
+        (cond
+          (= name "find")
+          (if (= 0 (len args)) (run! x 0)
+              (let [i (num y -1)]
+                (if (or (< i 0) (> i (.size st))) (v/error! "java.lang.IndexOutOfBoundsException" "Illegal start index")
+                    (do (reset! x (v/b x)) (set! (.explicit st) true) (set! (.previous st) i) (v/set-length! x i) (run! x 0)))))
+          (= name "matches") (run! x 1)
+          (= name "lookingAt") (run! x 2)
+          (= name "groupCount") (v/small (v/length (v/a x)))
+          (or (= name "group") (= name "start") (= name "end"))
+          (if (v/is? y v/STR)
+            (let [id (group-id x (v/string y))]
+              (if (and (!= (v/c x) 0) (< id 0)) (absent-name (v/string y) false) (group x id name)))
+            (group x (num y 0) name))
+          (= name "region") (region! x (num y -1) (num z -1))
+          (= name "regionStart") (v/small (.lo st))
+          (= name "regionEnd") (v/small (.hi st))
+          (= name "useTransparentBounds") (do (set! (.transparent st) (v/truth? y)) x)
+          (= name "hasTransparentBounds") (v/boolean (.transparent st))
+          (= name "useAnchoringBounds") (do (set! (.anchor st) (v/truth? y)) x)
+          (= name "hasAnchoringBounds") (v/boolean (.anchor st))
+          (= name "hitEnd") (v/boolean (.hit st))
+          (= name "requireEnd") (v/boolean (.require st))
+          (= name "reset") (reset! x (if (= 0 (len args)) (v/b x) y))
+          (= name "usePattern")
+          (cond (not (v/is? y v/REGEX)) (v/illegal! "Pattern cannot be null")
+                (= v/FAIL (prepare! y)) v/FAIL
+                :else (do (v/put-a! x y) (v/put-c! x 0) (set! (.continuing st) false)
+                          (when (!= 0 (p/cast u64 (.re st))) (uregex_close (.re st)) (set! (.re st) (p/cast (ptr i8) 0))) x))
+          (or (= name "replaceFirst") (= name "replaceAll")) (replace! x y (= name "replaceAll") false)
+          (= name "appendReplacement")
+          (if (= 0 (v/c x)) (v/error! "java.lang.IllegalStateException" "No match available")
+            (let [part (replacement x z false)]
+              (cond (= part v/FAIL) v/FAIL
+                    (= v/FAIL (pr/append! y (subtext x (.copied st) (offset x 0 false)))) v/FAIL
+                    (= v/FAIL (pr/append! y part)) v/FAIL
+                    :else (do (set! (.copied st) (offset x 0 true)) x))))
+          (= name "appendTail")
+          (if (= v/FAIL (pr/append! y (if (= 0 (.copied st)) (v/b x) (subtext x (.copied st) (.size st))))) v/FAIL y)
+          :else v/ABSENT)))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond (= name "re-pattern") (pattern x)
           (= name "re-matcher") (matcher x y)
           (= name "re-groups") (groups x)
+          (= name "regex?") (v/boolean (v/is? x v/REGEX))
+          (= name "str-split") (split x y (num (arg xs 2) -1) false)
+          (or (= name "str-replace") (= name "str-replace-all"))
+          (let [literal (not (v/is? x v/REGEX))]
+            (if (and literal (not (or (v/is? x v/STR) (v/is? x v/CHAR))))
+                (v/illegal! "Invalid match arg")
+                (replace! (matcher (if literal (compile (pr/string x) pat/LITERAL) x) (arg xs 2))
+                          y (= name "str-replace-all") literal)))
           (= name "re-seq") (more (matcher x y))
           :else (search! (if (= n 1) x (matcher x y)) (= name "re-matches")))))
 (defn init! [] (-> void)
-  (bind/core! "re-pattern re-matcher re-groups re-seq re-matches re-find" (fnptr-of op)))
+  (bind/core! "regex? str-replace str-replace-all str-split re-pattern re-matcher re-groups re-seq re-matches re-find" (fnptr-of op)))

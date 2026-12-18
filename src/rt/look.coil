@@ -1,0 +1,109 @@
+;;; ICU needs a finite upper bound inside a look-behind. The input size
+;;; itself is a safe bound. Check Java's overflow rule for non-greedy and
+;;; possessive loops before specializing those quantifiers to the subject.
+(module clj.look)
+(import "clj.value" :as v)
+(import "clj.pattern" :as pat)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.math" :use [min max])
+(defn at [(s String) (i i64)] (-> u8) (if (< i (len s)) (get s i) 0))
+(defn through [(s String) (from i64) (c u8)] (-> i64)
+  (let [(mut i) from]
+    (while (and (< i (len s)) (!= c (get s i))) (set! i (+ i 1)))
+    (min (len s) (+ 1 i))))
+(defn escape [(s String) (from i64)] (-> i64)
+  (let [c (at s (+ from 1)) i (+ from 2)]
+    (cond (and (or (= c 112) (= c 80) (= c 120) (= c 78)) (= 123 (at s i))) (through s i 125)
+          (and (= c 107) (= 60 (at s i))) (through s i 62)
+          (= c 117) (min (len s) (+ i 4))
+          (= c 120) (min (len s) (+ i 2))
+          :else (min (len s) i))))
+(defn bracket [(s String) (from i64)] (-> i64)
+  (let [(mut i) (+ from 1) (mut depth) 1]
+    (while (and (< i (len s)) (> depth 0))
+      (let [c (at s i)]
+        (when (= c 91) (set! depth (+ depth 1)))
+        (when (= c 93) (set! depth (- depth 1)))
+        (set! i (if (= c 92) (escape s i) (+ i 1))))) i))
+(defn branches? [(s String) (from i64)] (-> bool)
+  (block :done
+    (let [(mut depth) 0 (mut i) from]
+      (while (< i (len s))
+        (let [c (at s i)]
+          (cond (= c 92) (set! i (escape s i))
+                (= c 91) (set! i (bracket s i))
+                (and (= depth 0) (= c 124)) (return-from :done true)
+                (and (= depth 0) (= c 41)) (return-from :done false)
+                :else (do (when (= c 40) (set! depth (+ depth 1)))
+                          (when (= c 41) (set! depth (- depth 1)))
+                          (set! i (+ i 1)))))) false)))
+(defn behind? [(s String) (i i64)] (-> bool)
+  (and (= 40 (at s i)) (= 63 (at s (+ i 1))) (= 60 (at s (+ i 2)))
+       (or (= 61 (at s (+ i 3))) (= 33 (at s (+ i 3))))))
+(defstruct Rewrite [(out StringBuilder) (start i64) (size i64)])
+(defn walk! [(s String) (start i64) (prior bool) (r (ptr Rewrite)) (depth i64)] (-> i64)
+  (block :done
+    (when (> depth 250) (return-from :done -1))
+    (let [(mut i) start (mut seen) prior]
+      (while (< i (len s))
+        (let [c (at s i) next (at s (+ i 1)) (mut consumes) true]
+          (cond
+            (= c 41) (return-from :done (+ 1 i))
+            (= c 124) (do (set! seen false) (set! consumes false) (set! i (+ 1 i)))
+            (or (= c 94) (= c 36)) (do (set! consumes false) (set! i (+ 1 i)))
+            (= c 91) (set! i (bracket s i))
+            (= c 92)
+            (do (when (or (= next 98) (= next 66) (= next 65) (= next 90) (= next 122) (= next 71))
+                  (set! consumes false))
+                (when (or (= next 107) (and (> next 48) (<= next 57))) (return-from :done -1))
+                (set! i (escape s i)))
+            (= c 40)
+            (let [ext (at s (+ i 2)) behind (behind? s i)
+                  assertion (and (= next 63) (or behind (= ext 33) (= ext 61)))
+                  (mut j) (+ 1 i)]
+              (when (= next 63)
+                (set! j (cond behind (+ i 4) (or assertion (= ext 62) (= ext 58)) (+ i 3)
+                              (= ext 60) (through s (+ i 3) 62)
+                              :else (let [(mut k) (+ i 2)]
+                                      (while (and (< k (len s)) (!= 41 (at s k)) (!= 58 (at s k))) (set! k (+ k 1)))
+                                      (if (= 58 (at s k)) (+ 1 k) k)))))
+              (let [branch (branches? s j)]
+                (set! consumes (and (not assertion) (not branch) (!= 41 (at s j))))
+                (when branch (set! seen false))
+                (set! i (walk! s j (and (not branch) (not assertion) seen) r (+ 1 depth)))
+                (when (< i 0) (return-from :done i))))
+            :else (set! i (+ i 1)))
+          (let [q (at s i) (mut j) i (mut lower) 0 (mut bound) false]
+            (cond (or (= q 43) (= q 42) (= q 63))
+                  (do (set! j (+ 1 i)) (set! lower (if (= q 43) 1 0)) (set! bound (!= q 63)))
+                  (and (= q 123) (pat/digit? (at s (+ i 1))))
+                  (do (set! j (+ i 1))
+                      (while (pat/digit? (at s j))
+                        (set! lower (+ (* 10 (min 100000000 lower)) (- (p/cast i64 (at s j)) 48))) (set! j (+ j 1)))
+                      (set! bound (and (= 44 (at s j)) (= 125 (at s (+ 1 j)))))
+                      (set! j (through s j 125)))
+                  :else (do))
+            (let [marked (and (!= j i) (or (= (at s j) 43) (= (at s j) 63)))]
+              (when bound
+                (when (and marked seen) (return-from :done -1))
+                (push-str! (mut (.out r)) (sub s (.start r) i))
+                (format! (mut (.out r)) "{{{},{}}}" lower (max lower (.size r)))
+                (set! (.start r) j))
+              (set! i (if marked (+ 1 j) j))
+              (when consumes (set! seen true)))))) i)))
+(defn rewrite [(s String) (size i64)] (-> u64)
+  (block :done
+    (let [(mut r) (Rewrite :out (utf/builder) :start 0 :size size) (mut i) 0]
+      (while (< i (len s))
+        (let [c (get s i)]
+          (cond (= c 92) (set! i (escape s i))
+                (= c 91) (set! i (bracket s i))
+                (behind? s i)
+                (do (set! i (walk! s (+ i 4) false (mut r) 0))
+                    (when (< i 0) (return-from :done (pat/syntax! "Look-behind group does not have an obvious maximum length"))))
+                :else (set! i (+ i 1)))))
+      (if (= (.start r) 0) 0
+          (do (push-str! (mut (.out r)) (sub s (.start r) (len s)))
+              (v/finish! (mut (.out r))))))))
