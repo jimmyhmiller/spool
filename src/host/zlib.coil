@@ -1,0 +1,238 @@
+;;; zlib owns its compression window. The GC owns the stable z_stream and
+;;; keeps the input alive across calls. Only pin contiguous byte spans for
+;;; the duration of a call so an array or a ByteBuffer can change in place.
+(module clj.zlib)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.nio-buffer" :as nb)
+(import "clj.bytes" :as bs)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.string" :use [format! from-cstr])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defstruct ZStream
+  [(next-in (ptr u8)) (avail-in u32) (total-in u64)
+   (next-out (ptr u8)) (avail-out u32) (total-out u64)
+   (msg (ptr i8)) (internal u64) (alloc u64) (release u64) (opaque u64)
+   (data-type i32) (adler u64) (reserved u64)])
+(extern zlibVersion :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(extern deflateInit2_ :cc (cc/NativeCc::C) [(ptr ZStream) i32 i32 i32 i32 i32 (ptr i8) i32] (-> i32))
+(extern inflateInit2_ :cc (cc/NativeCc::C) [(ptr ZStream) i32 (ptr i8) i32] (-> i32))
+(extern inflate :cc (cc/NativeCc::C) [(ptr ZStream) i32] (-> i32))
+(extern deflate :cc (cc/NativeCc::C) [(ptr ZStream) i32] (-> i32))
+(extern inflateReset :cc (cc/NativeCc::C) [(ptr ZStream)] (-> i32))
+(extern deflateReset :cc (cc/NativeCc::C) [(ptr ZStream)] (-> i32))
+(extern deflateParams :cc (cc/NativeCc::C) [(ptr ZStream) i32 i32] (-> i32))
+(extern inflateSetDictionary :cc (cc/NativeCc::C) [(ptr ZStream) (ptr u8) u32] (-> i32))
+(extern deflateSetDictionary :cc (cc/NativeCc::C) [(ptr ZStream) (ptr u8) u32] (-> i32))
+(extern inflateEnd :cc (cc/NativeCc::C) [(ptr ZStream)] (-> i32))
+(extern deflateEnd :cc (cc/NativeCc::C) [(ptr ZStream)] (-> i32))
+(extern crc32 :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> u64))
+(extern adler32 :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> u64))
+
+(defstruct State
+  [(z (ptr ZStream)) (input u64) (off i64) (len i64)
+   (consumed i64) (written i64) (produced i64) (level i32) (strategy i32)
+   (deflater bool) (ended bool) (finished bool) (finish bool) (dictionary bool) (params bool)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn illegal! [] (-> u64) (nb/exception! "java.lang.IllegalArgumentException"))
+(defn closed! [(s (ptr State))] (-> u64)
+  (ub/npe! (if (.deflater s) "Deflater has been closed" "Inflater has been closed")))
+(defn fail! [(s (ptr State)) (code i32)] (-> u64)
+  (let [msg (.msg (.z s))]
+    (v/error! (cond (= code -3) "java.util.zip.DataFormatException"
+                    (= code -4) "java.lang.OutOfMemoryError"
+                    :else "java.lang.InternalError")
+              (if (= 0 (p/cast u64 msg)) "zlib error" (from-cstr msg)))))
+(defn end! [(x u64)] (-> void)
+  (let [s (state x)]
+    (unless (.ended s)
+      (set! (.ended s) true)
+      (set! (.input s) 0) (set! (.len s) 0)
+      (if (.deflater s) (deflateEnd (.z s)) (inflateEnd (.z s))))))
+(defn release :cc (cc/NativeCc::C) [(x u64)] (-> void) (end! x))
+(defn codec [(compress bool) (level i64) (raw bool)] (-> u64)
+  (let [s (p/cast (ptr State) (gc/allocate (sizeof State) false))
+        z (p/cast (ptr ZStream) (gc/allocate (sizeof ZStream) true))
+        bits (cast i32 (if raw -15 15)) size (cast i32 (sizeof ZStream))]
+    (set! (.z s) z) (set! (.deflater s) compress) (set! (.level s) (cast i32 level))
+    (let [rc (if compress (deflateInit2_ z (.level s) 8 bits 8 0 (zlibVersion) size)
+                          (inflateInit2_ z bits (zlibVersion) size))]
+      (cond (= rc -2) (illegal!)
+            (!= rc 0) (fail! s rc)
+            :else
+            (let [x (obj/make (if compress "java.util.zip.Deflater" "java.util.zip.Inflater")
+                         (p/cast u64 s)
+                         (if compress
+                           "setInput setDictionary setStrategy setLevel needsInput finish finished deflate getAdler getTotalIn getBytesRead getTotalOut getBytesWritten reset end"
+                           "setInput setDictionary getRemaining needsInput needsDictionary finished inflate getAdler getTotalIn getBytesRead getTotalOut getBytesWritten reset end")
+                         (bind/address (fnptr-of op)))]
+              (gc/on-free! x (fnptr-of release)) x)))))
+(defn feed! [(x u64) (source u64) (off i64) (n i64)] (-> void)
+  (let [s (state x)] (set! (.input s) source) (set! (.off s) off) (set! (.len s) n)))
+(defn remaining [(x u64)] (-> i64)
+  (let [s (state x)] (if (nb/byte? (.input s)) (nb/remaining (.input s)) (.len s))))
+(defn reset! [(x u64)] (-> u64)
+  (let [s (state x)]
+    (if (.ended s) (closed! s)
+      (let [rc (if (.deflater s) (deflateReset (.z s)) (inflateReset (.z s)))]
+        (feed! x 0 0 0) (set! (.finished s) false) (set! (.finish s) false)
+        (set! (.dictionary s) false) (set! (.consumed s) 0) (set! (.written s) 0)
+        (if (= rc 0) 0 (fail! s rc))))))
+(defn backing [(x u64)] (-> u64) (if (nb/byte? x) (.storage (nb/state x)) x))
+(defn start [(x u64) (off i64)] (-> i64)
+  (if (nb/byte? x) (let [b (nb/state x)] (+ (.pos b) (.base b))) off))
+(defn bytes [(a u64) (off i64) (n i64)] (-> u64)
+  (cond (= a 0) 0 (v/is? a v/BYTES) a :else (bs/from-array a off n)))
+(defn address [(src u64) (a u64) (off i64)] (-> (ptr u8))
+  (if (= 0 src) (p/cast (ptr u8) 0) (index (bs/ptr-of src) (if (= a src) off 0))))
+(defn dictionary! [(x u64) (data u64) (off i64) (n i64)] (-> u64)
+  (let [s (state x) a (backing data) i (start data off) buf (bytes a i n)]
+    (cond (.ended s) (closed! s)
+          (= buf v/FAIL) v/FAIL
+          :else (let [p (address buf a i) k (cast u32 n)
+                      rc (if (.deflater s) (deflateSetDictionary (.z s) p k) (inflateSetDictionary (.z s) p k))]
+                  (cond (or (= rc -3) (= rc -2)) (illegal!)
+                        (!= rc 0) (fail! s rc)
+                        :else (do (set! (.dictionary s) false) (when (nb/byte? data) (nb/advance! data n)) 0))))))
+;;; Account for partially consumed input and output even on a bad trailer.
+;;; getBytesRead excludes preset dictionaries and getTotalIn wraps at 32 bits.
+(defn pump! [(x u64) (dest u64) (off i64) (n i64) (flush i64)] (-> i64)
+  (block :done
+    (let [s (state x) z (.z s) input (.input s) count (remaining x)]
+      (set! (.produced s) 0)
+      (when (.ended s) (closed! s) (return-from :done -2))
+      (when (.finished s) (return-from :done 0))
+      (let [a (backing input) i (start input (.off s)) buf (bytes a i count)]
+        (when (= buf v/FAIL) (return-from :done -2))
+        (set! (.next-in z) (address buf a i)) (set! (.avail-in z) (cast u32 count))
+        (set! (.next-out z) (index (bs/ptr-of dest) off)) (set! (.avail-out z) (cast u32 n))
+        (let [code (cond (not (.deflater s)) (inflate z 0)
+                         (.params s) (deflateParams z (.level s) (.strategy s))
+                         :else (deflate z (if (.finish s) 4 (cast i32 flush))))
+              taken (- count (cast i64 (.avail-in z))) made (- n (cast i64 (.avail-out z)))]
+          (set! (.next-in z) (p/cast (ptr u8) 0)) (set! (.next-out z) (p/cast (ptr u8) 0))
+          (when (nb/byte? input) (nb/advance! input taken))
+          (set! (.off s) (+ (.off s) taken)) (set! (.len s) (- count taken))
+          (set! (.produced s) made) (set! (.written s) (+ (.written s) made))
+          (set! (.consumed s) (+ (.consumed s) taken))
+          (cond (= code 1) (set! (.finished s) true)
+                (= code 2) (set! (.dictionary s) true)
+                (= code 0) (set! (.params s) false)
+                (!= code -5) (do (fail! s code) (return-from :done -2)))
+          made)))))
+(defn pump-array! [(x u64) (out u64) (off i64) (n i64) (flush i64)] (-> u64)
+  (let [a (backing out) j (start out off) direct (v/is? a v/BYTES)
+        buf (if direct a (bs/buffer n)) k (pump! x buf (if direct j 0) n flush) m (.produced (state x))]
+    (unless direct (bs/copy! buf 0 a j m))
+    (when (nb/byte? out) (nb/advance! out m))
+    (if (< k 0) v/FAIL (v/small k))))
+(defn crc [(value u64) (b u64) (off i64) (n i64)] (-> u64)
+  (crc32 value (index (bs/ptr-of b) off) (cast u32 n)))
+(defn adler? [(x u64)] (-> bool) (= (ty/cls-name (v/a x)) "java.util.zip.Adler32"))
+(defn check! [(x u64) (data u64) (off i64) (n i64)] (-> u64)
+  (let [a (backing data) i (start data off) buf (bytes a i n)]
+    (if (= buf v/FAIL) v/FAIL
+        (let [p (address buf a i) k (cast u32 n)]
+          (v/put-d! x (if (adler? x) (adler32 (v/d x) p k) (crc32 (v/d x) p k)))
+          (when (nb/byte? data) (nb/advance! data n)) 0))))
+(defn range! [(cls String) (off i64) (n i64) (size i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Range [{}, {} + {}) out of bounds for length {}" off off n size)
+    (v/error! cls (v/string (v/finish! (mut b))))))
+(defn nil-array! [(name String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Cannot read the array length because \"{}\" is null"
+             (cond (= name "setDictionary") "dictionary" (or (= name "inflate") (= name "deflate")) "output" :else "input"))
+    (ub/npe! (v/string (v/finish! (mut b))))))
+(defn span! [(x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [a (arg args 1) n (- (len args) 1) defl (= name "deflate") buffer (nb/byte? a)
+          flush (and defl (or (= n 2) (= n 4))) triple (>= n 3)]
+      (unless (or (= n 1) (= n 3) flush) (return-from :done (js/bad-call! x name n)))
+      (when (and (= name "update") (= n 1) (v/is? a v/LONG))
+        (let [i (ub/integer a true) b (bs/buffer 1)]
+          (when (= i v/FAIL) (return-from :done v/FAIL))
+          (bs/push! b (bs/byte i)) (return-from :done (check! x b 0 1))))
+      (when (and (!= a 0) (not (bs/array? a)) (or triple (not buffer)) (!= n 2))
+        (return-from :done (if triple (err/cast-error! a "[B") (js/bad-call! x name n))))
+      (when (and (= n 2) (!= a 0) (not buffer)) (return-from :done (err/cast-error! a "java.nio.ByteBuffer")))
+      (let [size (cond (= a 0) 0 buffer (nb/remaining a) :else (v/length a))
+            i (if triple (ub/integer (arg args 2) true) (v/small 0))]
+        (when (= i v/FAIL) (return-from :done v/FAIL))
+        (let [k (if triple (ub/integer (arg args 3) true) (v/small size))]
+          (when (= k v/FAIL) (return-from :done v/FAIL))
+          (let [f (if flush (ub/integer (arg args n) true) (v/small 0)) off (v/number i) len (v/number k)]
+            (when (= f v/FAIL) (return-from :done v/FAIL))
+            (cond (= a 0) (nil-array! name)
+                  (not (bs/valid? size off len)) (range! "java.lang.ArrayIndexOutOfBoundsException" off len size)
+                  (= name "setInput") (do (feed! x a off len) 0)
+                  (= name "setDictionary") (dictionary! x a off len)
+                  (= name "update") (check! x a off len)
+                  (and buffer (.ro (nb/state a))) (nb/read-only!)
+                  (not (or (= f (v/small 0)) (= f (v/small 2)) (= f (v/small 3)))) (illegal!)
+                  :else (pump-array! x a off len (v/number f)))))))))
+(defn checksum-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) args (slice::new argv n) x (arg args 0)]
+    (cond (= name "update") (span! x name args)
+          (!= n 1) (js/bad-call! x name (- n 1))
+          (= name "reset") (do (v/put-d! x (if (adler? x) 1 0)) 0)
+          :else (v/small (cast i64 (v/d x))))))
+(defn configure! [(s (ptr State)) (level bool) (a u64)] (-> u64)
+  (let [k (ub/integer a true)]
+    (if (= k v/FAIL) v/FAIL
+      (let [i (cast i32 (v/number k))]
+        (cond (and level (or (< i -1) (> i 9))) (v/illegal! "invalid compression level")
+              (and (not level) (or (< i 0) (> i 2))) (illegal!)
+              :else (do (unless (= i (if level (.level s) (.strategy s)))
+                          (set! (.params s) true)
+                          (if level (set! (.level s) i) (set! (.strategy s) i))) 0))))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) args (slice::new argv n) x (arg args 0) s (state x)]
+    (cond (or (= name "setInput") (= name "setDictionary") (= name "deflate") (= name "inflate"))
+          (span! x name args)
+          (or (= name "setLevel") (= name "setStrategy"))
+          (if (= n 2) (configure! s (= name "setLevel") (arg args 1)) (js/bad-call! x name (- n 1)))
+          (!= n 1) (js/bad-call! x name (- n 1))
+          (= name "finish") (do (set! (.finish s) true) 0)
+          (= name "finished") (v/boolean (.finished s))
+          (= name "needsInput") (v/boolean (= (remaining x) 0))
+          (= name "needsDictionary") (v/boolean (.dictionary s))
+          (= name "getRemaining") (v/small (remaining x))
+          (= name "end") (do (end! x) 0)
+          (.ended s) (closed! s)
+          (= name "getBytesRead") (v/integer (.consumed s))
+          (= name "getBytesWritten") (v/integer (.written s))
+          (= name "getTotalIn") (v/small (cast i64 (p/cast i32 (.consumed s))))
+          (= name "getTotalOut") (v/small (cast i64 (p/cast i32 (.written s))))
+          (= name "getAdler") (v/small (cast i64 (p/cast i32 (.adler (.z s)))))
+          :else (reset! x))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [n (len xs) d (= cl "Deflater")]
+    (cond (and (= n 0) (or (= cl "CRC32") (= cl "Adler32")))
+          (obj/make (if (= cl "CRC32") "java.util.zip.CRC32" "java.util.zip.Adler32")
+                    (if (= cl "CRC32") 0 1) "update reset getValue" (bind/address (fnptr-of checksum-op)))
+          (and (or d (= cl "Inflater")) (<= n (if d 2 1)))
+          (let [level (if (and d (> n 0)) (ub/integer (arg xs 0) true) (v/small -1))
+                flag (if (= n (if d 2 1)) (arg xs (- n 1)) v/FALSE)]
+            (cond (= level v/FAIL) v/FAIL
+                  (= flag 0) (ub/npe! "Cannot invoke \"java.lang.Boolean.booleanValue()\" because \"null\" is null")
+                  (not (or (= flag v/TRUE) (= flag v/FALSE))) (err/cast-error! flag "java.lang.Boolean")
+                  :else (codec d (v/number level) (= flag v/TRUE))))
+          :else v/ABSENT)))
+(defn constant [(name String)] (-> u64)
+  (cond (= name "DEFLATED") (v/small 8)
+        (or (= name "NO_COMPRESSION") (= name "DEFAULT_STRATEGY") (= name "NO_FLUSH")) (v/small 0)
+        (or (= name "BEST_SPEED") (= name "FILTERED")) (v/small 1)
+        (or (= name "HUFFMAN_ONLY") (= name "SYNC_FLUSH")) (v/small 2)
+        (= name "FULL_FLUSH") (v/small 3)
+        (= name "BEST_COMPRESSION") (v/small 9)
+        (= name "DEFAULT_COMPRESSION") (v/small -1)
+        :else v/ABSENT))
