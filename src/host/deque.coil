@@ -1,0 +1,125 @@
+;;; ArrayDeque has physical cursors, not a version counter. Growth keeps
+;;; the low run in place and slides the high run to the end of the new
+;;; array. Iterators retain their physical index and remaining count.
+(module clj.deque)
+(import "clj.value" :as v)
+(import "clj.objects" :as obj)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [max])
+(defn cap [(b u64)] (-> i64) (p/cast i64 (v/b b)))
+(defn head [(b u64)] (-> i64) (v/number (v/d b)))
+(defn wrap [(i i64) (n i64)] (-> i64)
+  (cond (< i 0) (+ i n) (>= i n) (- i n) :else i))
+(defn physical [(b u64) (i i64)] (-> i64) (wrap (+ i (head b)) (cap b)))
+(defn tail [(b u64)] (-> i64) (physical b (v/length b)))
+(defn at [(b u64) (i i64)] (-> u64) (v/item b (physical b i)))
+(defn cme! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.util.ConcurrentModificationException") 0)))
+(defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
+(defn create [(buf u64) (room i64)] (-> u64)
+  (let [n (v/length buf) b (v/buffer (+ 1 (max n room)))]
+    (v/block-copy! (v/a b) 0 (v/a buf) 0 n) (v/set-length! b n) (v/put-d! b (v/small 0)) b))
+(defn grow! [(b u64) (needed i64)] (-> void)
+  (let [n (cap b) inc (max needed (if (< n 64) (+ 2 n) (/ n 2))) h (head b) next (+ n inc) a (v/slots next)]
+    (if (>= (+ h (v/length b)) n)
+      (do (v/block-copy! a 0 (v/a b) 0 h)
+          (v/block-copy! a (+ h inc) (v/a b) h (- n h))
+          (v/put-d! b (v/small (+ h inc))))
+      (v/block-copy! a 0 (v/a b) 0 n))
+    (v/put-a! b a) (v/put-b! b (p/cast u64 next))))
+(defn add! [(b u64) (x u64) (first bool)] (-> void)
+  (let [pos (if first (wrap (- (head b) 1) (cap b)) (tail b))]
+    (v/put-item! b pos x)
+    (when first (v/put-d! b (v/small pos)))
+    (v/set-length! b (+ 1 (v/length b)))
+    (when (= (v/length b) (cap b)) (grow! b 1))))
+; Return true when the tail moved toward the head.
+(defn delete! [(b u64) (slot i64)] (-> bool)
+  (let [n (v/length b) before (wrap (- slot (head b)) (cap b)) after (- (- n before) 1)
+        shift (>= before after)]
+    (if shift
+      (do (for [i (range before (- n 1))] (v/put-item! b (physical b i) (at b (+ i 1))))
+          (v/put-item! b (physical b (- n 1)) 0))
+      (do (for [j (range 0 before)]
+            (let [i (- before j)] (v/put-item! b (physical b i) (at b (- i 1)))))
+          (v/put-item! b (head b) 0)
+          (v/put-d! b (v/small (physical b 1)))))
+    (v/set-length! b (- n 1)) shift))
+(defn each! [(b u64) (fn u64) (rev bool) (cursor i64) (count i64)] (-> u64)
+  (block :done
+    (when (= fn 0) (return-from :done (npe!)))
+    (when (= count 0) (return-from :done 0))
+    (let [storage (v/a b) n (cap b) stop (if rev (head b) (tail b))
+          (mut i) cursor step (if rev -1 1)]
+      (when (or (= 0 (v/at storage i))
+                (!= count (wrap (if rev (+ 1 (- i stop)) (- stop i)) n)))
+        (return-from :done (cme!)))
+      (for [j (range 0 count)]
+        (when (= v/FAIL (obj/invoke fn "accept" [(v/at storage i)])) (return-from :done v/FAIL))
+        (set! i (wrap (+ i step) n)))
+      (if (= stop (if rev (head b) (tail b))) 0 (cme!)))))
+(defn iter-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) b (v/a s) op (opname f) count (v/length s)
+        i (v/number (v/b s)) last (v/number (v/c s)) rev (= v/TRUE (v/d s)) step (if rev -1 1)]
+    (cond (= op "hasNext") (v/boolean (> count 0))
+          (= op "remove")
+          (cond (< last 0) (obj/state! "")
+                (= 0 (v/item b last)) (cme!)
+                :else (do (when (!= rev (delete! b last)) (v/put-b! s (v/small (wrap (- i step) (cap b)))))
+                          (v/put-c! s (v/small -1)) 0))
+          (= op "forEachRemaining")
+          (do (v/set-length! s 0)
+              (let [r (each! b (arg (slice::new argv n) 1) rev i count)]
+                (when (and (!= r v/FAIL) (> count 0))
+                  (v/put-c! s (v/small (if rev (head b) (physical b (- (v/length b) 1))))))
+                r))
+          (= count 0) (obj/exhausted!)
+          :else (let [x (v/item b i)]
+                  (if (= x 0) (cme!)
+                    (do (v/put-c! s (v/small i)) (v/put-b! s (v/small (wrap (+ i step) (cap b))))
+                        (v/set-length! s (- count 1)) x))))))
+(defn iterator [(b u64) (rev bool)] (-> u64)
+  (let [cls (if rev "java.util.ArrayDeque$DescendingIterator" "java.util.ArrayDeque$DeqIterator")
+        i (if rev (physical b (- (v/length b) 1)) (head b))]
+    (obj/make cls (v/make v/BOX (v/length b) b (v/small i) (v/small -1) (v/boolean rev))
+              "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))))
+(defn test [(nm String) (fn u64) (items u64) (value u64)] (-> u64)
+  (block :end
+    (when (= nm "removeIf") (return-from :end (obj/invoke fn "test" [value])))
+    (for [a (v/view items)]
+      (when (col/equal? a value) (return-from :end (v/boolean (= nm "removeAll")))))
+    (v/boolean (= nm "retainAll"))))
+; The first removal establishes the fence of the marking pass. A
+; callback may have extended the deque before or during that pass.
+(defn compact! [(b u64) (nm String) (fn u64) (items u64) (start i64)] (-> u64)
+  (block :done
+    (let [n (cap b) end (tail b) old (v/a b) count (wrap (- end start) n)
+          removed (v/slots count) (mut amt) 1]
+      (when (= count 0)
+        (return-from :done (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Index 0 out of bounds for length 0")))
+      (for [j (range 1 count)]
+        (let [r (test nm fn items (v/at old (wrap (+ start j) n)))]
+          (when (= r v/FAIL) (return-from :done r))
+          (when (v/truth? r) (v/put! removed j 1) (set! amt (+ amt 1)))))
+      (let [(mut w) start]
+        (for [i (range 1 count)]
+          (when (= 0 (v/at removed i))
+            (v/put! old w (v/at old (wrap (+ start i) n)))
+            (set! w (wrap (+ w 1) n))))
+        (when (!= end (tail b)) (return-from :done (cme!)))
+        (while (!= w end) (v/put! old w 0) (set! w (wrap (+ w 1) n)))
+        (v/set-length! b (- (v/length b) amt)) v/TRUE))))
+(defn remove-many! [(b u64) (nm String) (fn u64)] (-> u64)
+  (block :done
+    (when (= fn 0) (return-from :done (npe!)))
+    (let [n (cap b) end (tail b) old (v/a b) (mut i) (head b)
+          items (if (= nm "removeIf") 0 (col/collect fn))]
+      (when (= v/FAIL items) (return-from :done items))
+      (while (!= i end)
+        (let [r (test nm fn items (v/at old i))]
+          (when (= v/FAIL r) (return-from :done r))
+          (when (v/truth? r) (return-from :done (compact! b nm fn items i)))
+          (set! i (wrap (+ i 1) n))))
+      (if (= end (tail b)) v/FALSE (cme!)))))
