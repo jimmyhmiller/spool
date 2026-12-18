@@ -1,6 +1,9 @@
-;;; Parameter conversions on statically resolved host calls.
+;;; Resolved calls do checked primitive narrowing. The Reflector calls
+;;; Number.intValue/longValue and Class.cast after selecting an overload.
 (module clj.unbox)
 (import "clj.value" :as v)
+(import "clj.signatures" :as sig)
+(import "clj.vector" :as vec)
 (import "clj.types" :as ty)
 (import "clj.arrays" :as ar)
 (import "clj.throwable" :as err)
@@ -26,8 +29,8 @@
     (unless (num/number? x) (return-from :done (err/cast-error! x "java.lang.Number")))
     (when (num/float? x)
       (let [f (v/as-float x)]
-        (when (or (>= f 9223372036854775808.0) (< f -9223372036854775808.0))
-          (let [msg (if (= (* f 0.5) f) (if (> f 0.0) "Infinity" "-Infinity") (v/string (pr/string x)))]
+        (when (or (> f 9223372036854775808.0) (< f -9223372036854775808.0))
+          (let [msg (if (= (* f 0.5) f) (if (> f 0.0) "Infinity" "-Infinity") (v/string (pr/string (v/floating f))))]
             (return-from :done (v/illegal! (v/string (v/join "Value out of range for long: " msg))))))))
     (let [k (if (v/is? x v/LONG) x (nums/casts "long" x))]
       (cond (= k v/FAIL) k
@@ -55,3 +58,69 @@
         (and (ty/isa? (ty/of x) "clojure.lang.IFn") (or (utf/starts? target "java.util.function.")
              (= target "java.util.Comparator") (= target "java.lang.Runnable") (= target "java.util.concurrent.Callable"))) x
         :else (err/cast-error! x target)))
+
+(defn reference? [(target String) (x u64)] (-> bool)
+  (cond (or (= target "java.lang.Object") (= x 0)) true
+        (utf/starts? target "[") (and (v/is? x v/ARRAY) (ar/assignable? target (v/string (v/b x))))
+        (ty/isa? (ty/of x) target) true
+        :else (and (ty/isa? (ty/of x) "clojure.lang.IFn")
+                   (or (utf/starts? target "java.util.function.") (= target "java.util.Comparator")
+                       (= target "java.lang.Runnable") (= target "java.util.concurrent.Callable")))))
+(defn reflect [(target String) (x u64)] (-> u64)
+  (cond (not (ty/primitive? target)) (if (reference? target x) x (err/reflect-error! x target))
+        (= x 0) (npe! "Cannot invoke \"Object.getClass()\" because \"arg\" is null")
+        (and (= target "char") (v/is? x v/CHAR)) x
+        (and (= target "boolean") (v/is? x v/BOOL)) x
+        (or (not (num/number? x)) (= target "boolean") (= target "char"))
+        (let [(mut msg) (utf/builder)]
+          (format! (mut msg) "Unexpected param type, expected: {}, given: {}" target (ty/cls-name (ty/of x)))
+          (v/illegal! (v/string (v/finish! (mut msg)))))
+        (= target "int") (v/small (num/int-value x))
+        (= target "long") (if (v/is? x v/LONG) x (nums/casts "unchecked-long" x))
+        (= target "float") (nums/casts "unchecked-float" x)
+        (= target "double") (nums/casts "double" x)
+        (= target "byte") (nums/casts "unchecked-byte" x)
+        (= target "short") (nums/casts "unchecked-short" x)
+        :else (v/illegal! "Invalid parameter type")))
+(defn accepts? [(target String) (x u64)] (-> bool)
+  (cond (not (ty/primitive? target)) (reference? target x)
+        (= target "int") (v/is? x v/LONG)
+        (= target "long") (v/is? x v/LONG)
+        (= target "float") (v/is? x v/FLOAT)
+        (= target "double") (v/is? x v/DOUBLE)
+        (= target "char") (v/is? x v/CHAR)
+        (= target "boolean") (v/is? x v/BOOL)
+        :else false))
+(defn score [(params u64) (args (slice u64))] (-> i64)
+  (block :done
+    (let [(mut rank) 0]
+      (for [i (range 0 (len args))]
+        (let [p (v/string (vec/nth params i)) x (get args i)]
+          (unless (accepts? p x) (return-from :done -1))
+          (set! rank (+ rank (cond (= x 0) 0 (= p "java.lang.Object") 1
+                                   (= p "int") 2 (ty/primitive? p) 3
+                                   (= p (ty/cls-name (ty/of x))) 4 :else 2)))))
+      rank)))
+(defn select [(cs u64) (args (slice u64))] (-> u64)
+  (if (= (v/length cs) 1) (v/item cs 0)
+    (let [(mut best) (: 0 u64) (mut rank) -1]
+      (for [sig (v/view cs)]
+        (let [r (score (v/c sig) args)]
+          (when (> r rank) (set! best sig) (set! rank r))))
+      best)))
+(defn missing! [(name String) (arity i64) (cls String)] (-> u64)
+  (let [(mut msg) (utf/builder)]
+    (format! (mut msg) "No matching method {} found taking {} args for class {}" name arity cls)
+    (v/illegal! (v/string (v/finish! (mut msg))))))
+; argv is the outgoing call area owned by this call site. The conversion
+; runs after all expressions are evaluated, before entering the method.
+(defn reflect-args! [(x u64) (name String) (argv (ptr u64)) (n i64)] (-> u64)
+  (block :done
+    (when (or (= n 0) (= x 0) (= 0 (v/lookup (load (sig/methods)) name))) (return-from :done 0))
+    (let [cl (ty/cls-name (ty/of x)) cs (sig/candidates cl name false n)]
+      (when (= 0 (v/length cs)) (return-from :done 0))
+      (let [method (select cs (slice::new argv n))]
+        (when (= 0 method) (return-from :done (missing! name n cl)))
+        (for [i (range 0 n)]
+          (let [where (index argv i) y (reflect (v/string (vec/nth (v/c method) i)) (load where))]
+            (when (= v/FAIL y) (return-from :done v/FAIL)) (store! where y))) 0))))

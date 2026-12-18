@@ -2,6 +2,10 @@
 ;;; shared bounds in the owner's order. Reversal changes only traversal and
 ;;; the meaning of the next request for a head, tail, or neighboring key.
 (module clj.navigable)
+(import "clj.boxed" :as boxed)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "coil.string" :use [format!])
 (import "clj.tree" :as tree)
 (import "clj.heap" :as gc)
 (import "clj.value" :as v)
@@ -24,13 +28,42 @@
               (= t v/ENUM) (= t v/UUID) (= t v/INSTANT) (= t v/URI) (= t v/FILE) (= t v/PATH)
               (= t v/FILE-TIME) (= t v/CHARSET) (num/number? a) (vec/vector? a)
               (!= 0 (ty/method a "compareTo"))) v/TRUE
-          :else (v/type-error! "Key does not implement Comparable"))))
+          :else (err/cast-error! a "java.lang.Comparable"))))
+(defn null-compare! [(target String)] (-> u64)
+  (let [(mut msg) (utf/builder)]
+    (cond (= target "java.io.File") (push-str! (mut msg) "Cannot invoke \"java.io.File.getPath()\" because \"f2\" is null")
+          (= target "java.util.UUID") (push-str! (mut msg) "Cannot read field \"mostSigBits\" because \"val\" is null")
+          (= target "java.net.URI") (push-str! (mut msg) "Cannot read field \"scheme\" because \"that\" is null")
+          (= target "java.math.BigDecimal") (push-str! (mut msg) "Cannot read field \"scale\" because \"val\" is null")
+          (= target "java.lang.Number") (push-str! (mut msg) "Cannot invoke \"Object.getClass()\" because \"x\" is null")
+          :else (format! (mut msg) "Cannot read field \"value\" because \"another{}\" is null" (ty/bare target)))
+    (v/error! "java.lang.NullPointerException" (v/string (v/finish! (mut msg))))))
+; compareTo(Object) bridges cast the key to the concrete Comparable
+; type. Reflective calls instead invoke Class.cast before the method.
+(defn compare-to [(a u64) (b u64) (reflect bool)] (-> u64)
+  (block :done
+    (let [t (v/tag a)]
+      (unless (or (= t v/LONG) (= t v/DOUBLE) (= t v/FLOAT) (= t v/DECIMAL) (= t v/RATIO)
+                  (= t v/CHAR) (= t v/STR) (= t v/SYM) (= t v/KEY) (= t v/UUID) (= t v/BOOL)
+                  (= t v/FILE) (= t v/URI))
+        (return-from :done v/ABSENT))
+      (when (or (= b 0) (if (= t v/RATIO) (not (num/number? b)) (!= t (v/tag b))))
+        (let [name (if (= t v/RATIO) "java.lang.Number" (ty/cls-name (ty/of a)))]
+          (return-from :done
+            (cond (= b 0) (null-compare! name)
+                  (or (not reflect) (= t v/KEY) (= t v/SYM) (= t v/RATIO)) (err/cast-error! b name)
+                  :else (err/reflect-error! b name)))))
+      (cond (= t v/CHAR) (v/small (- (v/code a) (v/code b)))
+            (num/float? a) (v/small (boxed/compare-real (v/as-float a) (v/as-float b)))
+            :else (nums/compare a b)))))
 (defn natural-compare [(a u64) (b u64)] (-> u64)
   (cond (and (v/small? a) (v/small? b)) (v/small (cond (< (v/number a) (v/number b)) -1 (> (v/number a) (v/number b)) 1 :else 0))
         (or (= a 0) (= b 0)) (v/error! "java.lang.NullPointerException" "")
-        (and (num/number? a) (num/number? b) (!= (ty/of a) (ty/of b))) (v/type-error! "Incompatible Comparable types")
         (= v/FAIL (comparable! a)) v/FAIL
-        :else (nums/compare a b)))
+        :else (let [r (compare-to a b false)]
+                (cond (!= r v/ABSENT) r
+                      (!= 0 (ty/method a "compareTo")) (obj/invoke a "compareTo" [b])
+                      :else (nums/compare a b)))))
 (defn comparator-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) b (arg xs 2)]
     (cond (= (opname self) "reversed")
