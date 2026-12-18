@@ -84,30 +84,31 @@
         :else (v/illegal! "Invalid parameter type")))
 (defn accepts? [(target String) (x u64)] (-> bool)
   (cond (not (ty/primitive? target)) (reference? target x)
-        (= target "int") (v/is? x v/LONG)
-        (= target "long") (v/is? x v/LONG)
+        (or (= target "int") (= target "long") (= target "byte") (= target "short")) (v/is? x v/LONG)
         (= target "float") (v/is? x v/FLOAT)
         (= target "double") (v/is? x v/DOUBLE)
         (= target "char") (v/is? x v/CHAR)
         (= target "boolean") (v/is? x v/BOOL)
         :else false))
-(defn score [(params u64) (args (slice u64))] (-> i64)
+(defn fits-all? [(params u64) (args (slice u64)) (widen bool)] (-> bool)
   (block :done
-    (let [(mut rank) 0]
-      (for [i (range 0 (len args))]
-        (let [p (v/string (vec/nth params i)) x (get args i)]
-          (unless (accepts? p x) (return-from :done -1))
-          (set! rank (+ rank (cond (= x 0) 0 (= p "java.lang.Object") 1
-                                   (= p "int") 2 (ty/primitive? p) 3
-                                   (= p (ty/cls-name (ty/of x))) 4 :else 2)))))
-      rank)))
+    (for [i (range 0 (len args))]
+      (let [p (v/string (vec/nth params i)) x (get args i)]
+        (unless (if (and widen (v/is? x v/FLOAT)) (= p "double") (accepts? p x))
+          (return-from :done false))))
+    true))
+; Method rows are registered by prepending. Walk them in declaration
+; order, replacing a fit only with a strictly more specific overload.
+(defn find-match [(cs u64) (args (slice u64)) (widen bool)] (-> u64)
+  (let [(mut best) (: 0 u64)]
+    (for [i (range 0 (v/length cs))]
+      (let [sig (v/item cs (- (- (v/length cs) 1) i))]
+        (when (and (fits-all? (v/c sig) args widen) (or (= best 0) (sig/narrower? (v/c sig) (v/c best))))
+          (set! best sig))))
+    best))
 (defn select [(cs u64) (args (slice u64))] (-> u64)
-  (if (= (v/length cs) 1) (v/item cs 0)
-    (let [(mut best) (: 0 u64) (mut rank) -1]
-      (for [sig (v/view cs)]
-        (let [r (score (v/c sig) args)]
-          (when (> r rank) (set! best sig) (set! rank r))))
-      best)))
+  (let [best (find-match cs args false)]
+    (if (!= best 0) best (find-match cs args true))))
 (defn missing! [(name String) (arity i64) (cls String)] (-> u64)
   (let [(mut msg) (utf/builder)]
     (format! (mut msg) "No matching method {} found taking {} args for class {}" name arity cls)
@@ -119,7 +120,7 @@
     (when (or (= n 0) (= x 0) (= 0 (v/lookup (load (sig/methods)) name))) (return-from :done 0))
     (let [cl (ty/cls-name (ty/of x)) cs (sig/candidates cl name false n)]
       (when (= 0 (v/length cs)) (return-from :done 0))
-      (let [method (select cs (slice::new argv n))]
+      (let [method (if (= 1 (v/length cs)) (v/item cs 0) (select cs (slice::new argv n)))]
         (when (= 0 method) (return-from :done (missing! name n cl)))
         (for [i (range 0 n)]
           (let [where (index argv i) y (reflect (v/string (vec/nth (v/c method) i)) (load where))]

@@ -7,6 +7,7 @@
 (import "clj.atomics" :as atomic)
 (import "clj.stages" :as cf)
 (import "clj.priority" :as pq)
+(import "clj.signatures" :as sig)
 (import "clj.clojure-rt" :as crt)
 (import "clj.big-decimal" :as bd)
 (import "clj.pool" :as pool)
@@ -188,6 +189,17 @@
                   (utf/starts? item "[") (if (= v/FAIL (class-for-name item)) v/FAIL (ty/named s))
                   :else (v/error! "java.lang.ClassNotFoundException" s)))
           :else (v/error! "java.lang.ClassNotFoundException" s))))
+(defn reflect-math [(cl String) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [full (v/string (v/join "java.lang." cl)) cs (sig/candidates full name true (len args))
+          method (ub/select cs args)]
+      (when (= method 0) (return-from :done (ub/no-match! name (len args))))
+      (let [params (v/c method) entry (sig/overload method name params) converted (v/buffer (len args))]
+        (for [i (range 0 (len args))]
+          (let [val (ub/reflect (v/string (vec/nth params i)) (get args i))]
+            (when (= val v/FAIL) (return-from :done val))
+            (v/append! converted val)))
+        (jm/call name (v/string entry) (v/view converted))))))
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
         nav-static (nav/static cl member xs)
@@ -235,7 +247,8 @@
       (or (and (= cl "Long") (= member "getLong")) (and (= cl "Integer") (= member "getInteger"))
           (and (= cl "Boolean") (= member "getBoolean"))) (sys/number cl x y)
       (and (= cl "URI") (= member "create")) (uri/create-uri x)
-      (and (= cl "File") (= member "createTempFile")) (paths/temp! (arg xs 2) x y false v/FILE)
+      (and (= cl "File") (= member "createTempFile"))
+      (if (= x 0) (ub/npe! "Cannot invoke \"String.length()\" because \"prefix\" is null") (paths/temp! (arg xs 2) x y false v/FILE))
       (and (= cl "File") (= member "separator")) (v/text "/")
       (and (= cl "File") (= member "separatorChar")) (v/character 47)
       (and (= cl "File") (= member "pathSeparator")) (v/text ":")
@@ -270,7 +283,8 @@
       (and (= cl "String") (= member "CASE_INSENSITIVE_ORDER")) (load (js/comparator))
       (and (= cl "String") (or (= member "valueOf") (= member "copyValueOf")))
       (cond (input/is-chars? x) (cs/from-array x (input/num y 0) (input/num (arg xs 2) (v/length x)) 0)
-            (or (= member "copyValueOf") (= entry "valueOf([C)")) (ub/npe! "null character array")
+            (or (= member "copyValueOf") (= entry "valueOf([C)") (= 3 (len xs)))
+            (ub/npe! "Cannot read the array length because \"value\" is null")
             (= x 0) (v/intern "null") :else (pr/string x))
       (and (= cl "String") (= member "format"))
       (if (v/is? y v/ARRAY) (fmt/format-args x (v/view y) "," ".")
@@ -281,7 +295,7 @@
       (let [t (time/SystemTime::now)] (v/integer (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
       (and (= cl "System") (= member "gc")) (do (gc/collect!) 0)
       (or (= cl "Math") (= cl "StrictMath"))
-      (let [r (jm/call member entry xs)]
+      (let [r (if (utf/ends? entry "(reflect)") (reflect-math cl member xs) (jm/call member entry xs))]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown Math method " member) r))
       (and (= cl "Character") (!= member "TYPE"))
       (let [r (ch/static member xs)] (if (= r v/ABSENT) (bind/unimplemented! "Character." member) r))
@@ -319,7 +333,9 @@
       (= cl "RT")
       (let [r (crt/static member xs)]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown RT method " member) r))
-      (and (= cl "String") (= member "join")) (inv/two (reg/core "str-join") y x)
+      (and (= cl "String") (= member "join"))
+      (if (or (= x 0) (= y 0)) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
+        (inv/two (reg/core "str-join") y x))
       (= member "EMPTY") (empty-field cl)
       (= member "TYPE") (ty/named (cond (= cl "Long") "long" (= cl "Integer") "int"
                                       (= cl "Double") "double" (= cl "Float") "float"
