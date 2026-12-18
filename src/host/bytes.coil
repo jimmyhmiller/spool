@@ -1,0 +1,75 @@
+;;; Contiguous byte storage for native codecs, stream buffers and files.
+;;; Boundaries with Java byte[] preserve signed byte values and array identity.
+(module clj.bytes)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.arrays" :as ar)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.math" :use [min max])
+(defn array? [(x u64)] (-> bool)
+  (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
+(defn signed [(n u8)] (-> u64) (v/small (p/cast i64 (p/cast i8 n))))
+(defn byte [(n u64)] (-> u8) (p/cast u8 (v/number n)))
+(defn valid? [(n i64) (off i64) (k i64)] (-> bool) (and (>= k 0) (>= off 0) (<= off (- n k))))
+(defn bounds! [] (-> u64) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds"))
+(defn ptr-of [(x u64)] (-> (ptr u8)) (p/cast (ptr u8) (v/a x)))
+(defn at [(x u64) (i i64)] (-> u8) (load (index (ptr-of x) i)))
+(defn put! [(x u64) (i i64) (ch u8)] (-> void) (store! (index (ptr-of x) i) ch))
+(defn buffer [(cap i64)] (-> u64)
+  (v/make v/BYTES 0 (p/cast u64 (gc/bytes! (+ 1 cap))) (p/cast u64 cap) 0 0))
+(defn from-memory [(src (ptr u8)) (n i64)] (-> u64)
+  (let [b (buffer n)]
+    (when (> n 0) (c/memcpy (p/cast (ptr i8) (v/a b)) (p/cast (ptr i8) src) (p/cast isize n)))
+    (v/set-length! b n) b))
+(defn raw-string [(s String)] (-> u64) (from-memory (data s) (len s)))
+(defn part [(x u64) (off i64) (n i64)] (-> u64)
+  (if (valid? (v/length x) off n) (from-memory (index (ptr-of x) off) n) (bounds!)))
+(defn reserve! [(x u64) (capacity i64)] (-> void)
+  (when (> capacity (p/cast i64 (v/b x)))
+    (let [n (max capacity (+ 16 (* 2 (p/cast i64 (v/b x))))) dest (gc/bytes! (+ 1 n))]
+      (c/memcpy dest (p/cast (ptr i8) (v/a x)) (p/cast isize (v/length x)))
+      (v/put-a! x (p/cast u64 dest)) (v/put-b! x (p/cast u64 n)))))
+(defn push! [(x u64) (byte u8)] (-> void)
+  (let [i (v/length x)] (reserve! x (+ 1 i)) (put! x i byte) (v/set-length! x (+ 1 i))))
+(defn append! [(buf u64) (src u64) (off i64) (n i64)] (-> void)
+  (let [start (v/length buf)]
+    (reserve! buf (+ start n))
+    (when (> n 0)
+      (c/memcpy (p/cast (ptr i8) (index (ptr-of buf) start)) (p/cast (ptr i8) (index (ptr-of src) off)) (p/cast isize n)))
+    (v/set-length! buf (+ start n))))
+(defn extend! [(buf u64) (source u64)] (-> void) (append! buf source 0 (v/length source)))
+(defn from-array [(x u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (unless (array? x) (return-from :done (v/type-error! "Expected a byte array")))
+    (unless (valid? (v/length x) off n) (return-from :done (bounds!)))
+    (let [out (buffer n)]
+      (for [i (range 0 n)]
+        (let [val (v/item x (+ i off))]
+          (unless (v/is? val v/LONG) (return-from :done (v/type-error! "Expected a byte")))
+          (put! out i (byte val))))
+      (v/set-length! out n) out)))
+(defn copy! [(buf u64) (i i64) (arr u64) (off i64) (n i64)] (-> void)
+  (for [j (range 0 n)] (v/put! (v/a arr) (+ off j) (signed (at buf (+ i j))))))
+(defn to-array [(buf u64)] (-> u64)
+  (if (= buf v/FAIL) v/FAIL
+    (let [n (v/length buf) dest (ar/allocate (v/intern "[B") n 0)]
+      (copy! buf 0 dest 0 n) dest)))
+(defn unpack [(arr u64)] (-> u64)
+  (cond (= arr v/FAIL) arr (array? arr) (from-array arr 0 (v/length arr))
+        :else (v/type-error! "Expected a byte array")))
+(defn string [(blob u64)] (-> String)
+  (cast String (slice::new (ptr-of blob) (v/length blob))))
+(defn uint [(b u64) (off i64) (width i64) (le bool)] (-> u64)
+  (let [(mut num) (: 0 u64)]
+    (for [i (range 0 width)]
+      (let [j (if le (- (- width i) 1) i)]
+        (set! num (| (<< num 8) (p/cast u64 (at b (+ off j)))))))
+    num))
+(defn set-uint! [(b u64) (off i64) (width i64) (le bool) (num u64)] (-> void)
+  (for [i (range 0 width)]
+    (let [j (if le i (- (- width i) 1))]
+      (put! b (+ off j) (p/cast u8 (>> num (p/cast u64 (* 8 i))))))))
+(defn push-uint! [(b u64) (width i64) (le bool) (num u64)] (-> void)
+  (let [off (v/length b)]
+    (reserve! b (+ width off)) (set-uint! b off width le num) (v/set-length! b (+ off width))))

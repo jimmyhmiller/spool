@@ -1,0 +1,276 @@
+;;; Byte <-> Unicode bridge. The Java UTF-8 decoder consumes a malformed
+;;; prefix as one replacement, except for overlong or out-of-range leads.
+(module clj.charset)
+(import "coil.string" :use [format!])
+(import "clj.bytes" :as bs)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.input" :as input)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.print" :as pr)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [max min])
+
+(extern ucnv_open :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> (ptr i8)))
+(extern ucnv_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern ucnv_setSubstChars :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i8 (ptr i32)] (-> void))
+(extern ucnv_fromUChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u8) i32 (ptr u16) i32 (ptr i32)] (-> i32))
+(extern ucnv_toUChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr u8) i32 (ptr i32)] (-> i32))
+
+(const UTF8 1)
+(const ASCII 2)
+(const LATIN1 3)
+(const UTF16 4)
+(const UTF16LE 5)
+(const UTF16BE 6)
+(const UTF32 7)
+(const UTF32LE 8)
+(const UTF32BE 9)
+(const EXT 10)
+
+(defn cache [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [] (-> void) (gc/root! (cache)) (store! (cache) (v/table)))
+(defn canonical [(s String)] (-> String)
+  (cond
+    (or (= s "US-ASCII") (= s "ASCII") (= s "ANSI_X3.4-1968") (= s "ISO646-US") (= s "646") (= s "US") (= s "ISO-IR-6")) "US-ASCII"
+    (or (= s "UTF-8") (= s "UTF8") (= s "UNICODE-1-1-UTF-8")) "UTF-8"
+    (or (= s "L1") (= s "ISO8859_1") (= s "ISO_8859-1") (= s "LATIN1") (= s "8859_1") (= s "ISO8859-1") (= s "ISO-8859-1")) "ISO-8859-1"
+    (or (= s "UTF-16") (= s "UTF16") (= s "UTF_16") (= s "UNICODE") (= s "UNICODEBIG")) "UTF-16"
+    (or (= s "UTF16LE") (= s "UTF_16LE") (= s "X-UTF-16LE") (= s "UNICODELITTLEUNMARKED")) "UTF-16LE"
+    (or (= s "UTF16BE") (= s "UTF_16BE") (= s "X-UTF-16BE") (= s "UNICODEBIGUNMARKED")) "UTF-16BE"
+    (or (= s "UTF32") (= s "UTF_32")) "UTF-32"
+    (or (= s "UTF32LE") (= s "UTF_32LE") (= s "X-UTF-32LE")) "UTF-32LE"
+    (or (= s "UTF32BE") (= s "UTF_32BE") (= s "X-UTF-32BE")) "UTF-32BE"
+    (or (= s "WINDOWS-1252") (= s "CP1252")) "windows-1252"
+    (or (= s "SHIFT_JIS") (= s "SHIFT-JIS") (= s "SJIS") (= s "MS_KANJI")) "Shift_JIS"
+    (or (= s "EUC_JP") (= s "EUCJP")) "EUC-JP"
+    :else s))
+(defn kind [(s String)] (-> i64)
+  (cond (= s "UTF-8") UTF8 (= s "US-ASCII") ASCII (= s "ISO-8859-1") LATIN1
+        (= s "UTF-16") UTF16 (= s "UTF-16LE") UTF16LE (= s "UTF-16BE") UTF16BE
+        (= s "UTF-32") UTF32 (= s "UTF-32LE") UTF32LE (= s "UTF-32BE") UTF32BE :else EXT))
+(defn alnum? [(c u8)] (-> bool)
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))
+(defn legal? [(s String)] (-> bool)
+  (block :done
+    (when (= (len s) 0) (return-from :done false))
+    (for [i (range 0 (len s))]
+      (let [c (get s i)]
+        (unless (or (alnum? c) (and (> i 0) (or (= c 45) (= c 43) (= c 46) (= c 58) (= c 95))))
+          (return-from :done false)))) true))
+(defn external? [(name u64)] (-> bool)
+  (let [(mut status) (: 0 i32) cd (ucnv_open (p/cast (ptr i8) (data (v/string name))) (mut status))]
+    (when (!= (p/cast u64 cd) 0) (ucnv_close cd))
+    (<= status 0)))
+(defn named [(s String) (io bool)] (-> u64)
+  (block :done
+    (let [cached (v/lookup (load (cache)) s)]
+      (when (!= 0 cached) (return-from :done cached)))
+    (unless (legal? s)
+      (return-from :done (v/error! (if io "java.io.UnsupportedEncodingException" "java.nio.charset.IllegalCharsetNameException") s)))
+    (let [name (v/intern (canonical (v/string (utf/change-case s true)))) full (v/string name)
+          k (kind full) cached (v/lookup (load (cache)) full)]
+      (when (and (= k EXT) (= 0 cached) (not (external? name)))
+        (return-from :done (v/error! (if io "java.io.UnsupportedEncodingException" "java.nio.charset.UnsupportedCharsetException") s)))
+      (let [cs (if (= 0 cached) (v/add! (load (cache)) name (v/make v/CHARSET k name 0 0 0)) cached)]
+        (if (= full s) cs (v/add! (load (cache)) (v/intern s) cs))))))
+(defn resolve [(x u64)] (-> u64)
+  (cond (or (= x v/FAIL) (v/is? x v/CHARSET)) x
+        (v/is? x v/CODER) (v/a x)
+        (= 0 x) (named "UTF-8" false)
+        (v/is? x v/STR) (named (v/string x) true)
+        :else (v/type-error! "Expected charset")))
+(defn error! [(malformed bool) (n i64)] (-> u64)
+  (let [(mut s) (utf/builder)]
+    (format! (mut s) "Input length = {}" n)
+    (v/error! (if malformed "java.nio.charset.MalformedInputException" "java.nio.charset.UnmappableCharacterException")
+              (v/string (v/finish! (mut s))))))
+(defn via-icu [(x u64) (cs u64) (encode bool)] (-> u64)
+  (let [name (v/string (v/a cs)) (mut status) (: 0 i32) cd (ucnv_open (p/cast (ptr i8) (data name)) (mut status))]
+    (cond (> status 0) (v/error! "java.io.UnsupportedEncodingException" name)
+          encode
+          (let [s (v/string x) cap (+ 64 (* 12 (len s))) bytes (bs/buffer cap)]
+            (ucnv_setSubstChars cd c"?" 1 (mut status))
+            (let [n (ucnv_fromUChars cd (bs/ptr-of bytes) (p/cast i32 cap) (utf/encode s) (p/cast i32 (utf/units s)) (mut status))]
+              (ucnv_close cd)
+              (if (> status 0) (error! false 1) (do (v/set-length! bytes (p/cast i64 n)) bytes))))
+          :else
+          (let [cap (+ 16 (* 2 (v/length x))) units (input/alloc cap)
+                n (ucnv_toUChars cd units (p/cast i32 cap) (bs/ptr-of x) (p/cast i32 (v/length x)) (mut status))]
+            (ucnv_close cd)
+            (if (> status 0) (error! true 1) (utf/decode units (p/cast i64 n)))))))
+(defn encode [(x u64) (encoding u64) (strict bool)] (-> u64)
+  (block :done
+    (let [cs (resolve encoding)]
+      (when (or (= cs v/FAIL) (= x v/FAIL)) (return-from :done v/FAIL))
+      (let [s (v/string x) k (v/length cs)]
+        (when (= k UTF8) (return-from :done (bs/raw-string s)))
+        (when (= k EXT) (return-from :done (via-icu x cs true)))
+        (let [out (bs/buffer (+ 8 (* 2 (len s)))) le (or (= k UTF16LE) (= k UTF32LE))]
+          (when (and (= k UTF16) (> (len s) 0)) (bs/push-uint! out 2 false 65279))
+          (for [r (runes s)]
+            (let [c (p/cast u64 (.value r))]
+              (cond
+                (or (= k LATIN1) (= k ASCII))
+                (cond (< c (if (= k LATIN1) 256 128)) (bs/push! out (p/cast u8 c))
+                      strict (return-from :done (error! false (if (> c 65535) 2 1)))
+                      :else (bs/push! out 63))
+                (>= k UTF32) (bs/push-uint! out 4 le c)
+                (< c 65536) (bs/push-uint! out 2 le c)
+                :else (do (bs/push-uint! out 2 le (+ 55296 (>> (- c 65536) 10)))
+                          (bs/push-uint! out 2 le (+ 56320 (& 1023 c)))))))
+          out)))))
+;;; Decode one complete codepoint. Width zero requests another input chunk,
+;;; negative width reports the length of the malformed prefix.
+(defn next [(b u64) (i i64) (end i64) (k i64) (final bool) (out (ptr i64))] (-> i64)
+  (block :done
+    (let [lead (bs/at b i) available (- end i)]
+      (when (and (<= k LATIN1) (or (< lead 128) (= k LATIN1)))
+        (store! out (p/cast i64 lead)) (return-from :done 1))
+      (when (= k ASCII) (return-from :done -1))
+      (when (= k UTF8)
+        (when (or (< lead 194) (> lead 244)) (return-from :done -1))
+        (let [width (if (< lead 224) 2 (if (< lead 240) 3 4))
+              (mut c) (& (p/cast i64 lead) (>> 127 width))]
+          (for [j (range 1 width)]
+            (when (>= j available) (return-from :done (if final (- 0 j) 0)))
+            (let [x (bs/at b (+ i j))]
+              (when (or (< x 128) (> x 191)
+                        (and (= j 1) (or (and (= lead 224) (< x 160))
+                                        (and (= lead 240) (< x 144)) (and (= lead 244) (>= x 144)))))
+                (return-from :done (- 0 j)))
+              (set! c (| (<< c 6) (p/cast i64 (& x 63))))))
+          (when (and (>= c 55296) (< c 57344)) (return-from :done -3))
+          (store! out c) (return-from :done width)))
+      (let [width (if (>= k UTF32) 4 2) le (or (= k UTF16LE) (= k UTF32LE))]
+        (when (< available width) (return-from :done (if final (- 0 available) 0)))
+        (let [c (p/cast i64 (bs/uint b i width le))]
+          (cond (and (= width 2) (>= c 55296) (< c 56320))
+                (do (when (< available 4) (return-from :done (if final (- 0 available) 0)))
+                    (let [lo (p/cast i64 (bs/uint b (+ i 2) 2 le))]
+                      (if (and (>= lo 56320) (< lo 57344))
+                          (do (store! out (+ 65536 (+ (<< (- c 55296) 10) (- lo 56320)))) 4) -4)))
+                (or (> c 1114111) (and (>= c 55296) (< c 57344))) (- 0 width)
+                :else (do (store! out c) width)))))))
+(defn bom! [(b u64) (i i64) (end i64) (k (ptr i64))] (-> i64)
+  (let [kind (load k) n (- end i) wide (>= kind UTF32) width (if wide 4 2)]
+    (cond (or (< kind UTF16) (> kind UTF32BE) (< n width)) 0
+          (and (or (= kind UTF16) (= kind UTF32) (= kind UTF32LE)) (= 65279 (bs/uint b i width true)))
+          (do (store! k (if wide UTF32LE UTF16LE)) width)
+          (and (or (= kind UTF16) (= kind UTF32) (= kind UTF32BE)) (= 65279 (bs/uint b i width false)))
+          (do (store! k (if wide UTF32BE UTF16BE)) width)
+          :else 0)))
+(defn decode [(x u64) (encoding u64) (strict bool)] (-> u64)
+  (block :done
+    (let [cs (resolve encoding)]
+      (when (or (= cs v/FAIL) (= x v/FAIL)) (return-from :done v/FAIL))
+      (when (= EXT (v/length cs)) (return-from :done (via-icu x cs false)))
+      (let [(mut k) (v/length cs) (mut out) (utf/builder) end (v/length x)
+            (mut i) (bom! x 0 end (mut k)) (mut code) 0]
+        (while (< i end)
+          (let [width (next x i end k true (mut code))]
+            (if (< width 0)
+              (do (when strict (return-from :done (error! true (- 0 width))))
+                  (utf/write! (mut out) 65533) (set! i (- i width)))
+              (do (utf/write! (mut out) code) (set! i (+ i width))))))
+        (v/finish! (mut out))))))
+(defn string-range! [(n i64) (off i64) (count i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Range [{}, {} + {}) out of bounds for length {}" off off count n)
+    (v/error! "java.lang.StringIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+(defn from-array [(arr u64) (off i64) (n i64) (encoding u64)] (-> u64)
+  (cond (not (bs/valid? (v/length arr) off n)) (string-range! (v/length arr) off n)
+        (bs/array? arr) (decode (bs/from-array arr off n) encoding false)
+        (input/is-chars? arr)
+        (let [p (input/alloc n)]
+          (for [i (range 0 n)] (store! (index p i) (p/cast u16 (v/code (v/item arr (+ off i))))))
+          (utf/decode p n))
+        (= (v/string (v/b arr)) "[I")
+        (block :done
+          (let [(mut b) (utf/builder)]
+            (for [i (range 0 n)]
+              (let [c (input/num (v/item arr (+ off i)) -1)]
+                (when (or (< c 0) (> c 1114111)) (return-from :done (v/illegal! "Invalid code point")))
+                (utf/write! (mut b) c)))
+            (v/finish! (mut b))))
+        :else (v/type-error! "Expected char[], byte[] or int[]")))
+(defn new-string [(xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) z (arg xs 2) n (len xs)]
+    (cond (= n 0) (v/text "") (= x 0) (v/error! "java.lang.NullPointerException" "String is null")
+          (v/is? x v/STR) (v/text (v/string x))
+          (v/is? x v/STRING-BUILDER) (pr/captured x)
+          (v/is? x v/ARRAY)
+          (if (>= n 3) (from-array x (input/num y -1) (input/num z -1) (arg xs 3)) (from-array x 0 (v/length x) y))
+          :else (v/type-error! "No matching constructor found for java.lang.String"))))
+(defn compare [(x u64) (y u64)] (-> u64)
+  (if (v/is? y v/CHARSET)
+      (v/small (utf/cmp (v/string (utf/change-case (v/string (v/a x)) false))
+                        (v/string (utf/change-case (v/string (v/a y)) false))))
+      (v/type-error! "Expected Charset")))
+(defn coder [(cs u64) (encode bool)] (-> u64)
+  (v/make v/CODER (if encode 1 0) cs (v/intern "REPORT") (v/intern "REPORT") (v/text "�")))
+(defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [y (arg xs 0)]
+    (cond (v/is? x v/CODER)
+          (cond (= nm "charset") (v/a x)
+                (= nm "replacement") (v/d x)
+                (= nm "replaceWith") (do (v/put-d! x y) x)
+                :else v/ABSENT)
+          (or (= nm "name") (= nm "displayName") (= nm "toString")) (v/a x)
+          (= nm "newDecoder") (coder x false)
+          (= nm "newEncoder") (coder x true)
+          (= nm "canEncode") v/TRUE
+          (= nm "compareTo") (compare x y)
+          :else v/ABSENT)))
+(defn static [(cl String) (nm String) (x u64)] (-> u64)
+  (cond
+    (= cl "StandardCharsets")
+    (cond (= nm "UTF_8") (resolve 0) (= nm "US_ASCII") (named "US-ASCII" false)
+          (= nm "ISO_8859_1") (named "ISO-8859-1" false) (= nm "UTF_16") (named "UTF-16" false)
+          (= nm "UTF_16BE") (named "UTF-16BE" false) (= nm "UTF_16LE") (named "UTF-16LE" false)
+          :else v/ABSENT)
+    (and (= cl "Charset") (= nm "defaultCharset")) (resolve 0)
+    (and (= cl "Charset") (= nm "forName"))
+    (if (= 0 x) (v/illegal! "Null charset name") (named (v/string x) false))
+    (and (= cl "Charset") (= nm "isSupported"))
+    (let [s (v/string x) cs (named s false)]
+      (cond (!= v/FAIL cs) v/TRUE (not (legal? s)) v/FAIL :else (do (v/take-error!) v/FALSE)))
+    :else v/ABSENT))
+(defn form-safe? [(c u8)] (-> bool) (or (alnum? c) (= c 45) (= c 95) (= c 46) (= c 42)))
+(defn url-encode [(s String) (enc u64)] (-> u64)
+  (block :done
+    (let [cs (resolve enc) (mut out) (utf/builder) (mut i) 0 digits "0123456789ABCDEF"]
+      (when (= cs v/FAIL) (return-from :done v/FAIL))
+      (while (< i (len s))
+        (let [ch (get s i)]
+          (if (or (form-safe? ch) (= ch 32))
+              (do (push! (mut out) (if (= ch 32) 43 ch)) (set! i (+ i 1)))
+              (let [start i]
+                (while (and (< i (len s)) (not (form-safe? (get s i))) (!= (get s i) 32)) (set! i (+ i 1)))
+                (let [blob (encode (v/text (sub s start i)) cs false)]
+                  (when (= blob v/FAIL) (return-from :done v/FAIL))
+                  (for [j (range 0 (v/length blob))]
+                    (let [code (p/cast i64 (bs/at blob j))]
+                      (push! (mut out) 37) (push! (mut out) (get digits (>> code 4))) (push! (mut out) (get digits (& code 15))))))))))
+      (v/finish! (mut out)))))
+(defn url-decode [(s String) (enc u64) (plus bool)] (-> u64)
+  (block :done
+    (let [cs (resolve enc) (mut out) (utf/builder) (mut i) 0]
+      (when (= cs v/FAIL) (return-from :done v/FAIL))
+      (while (< i (len s))
+        (let [ch (get s i)]
+          (if (!= ch 37)
+              (do (push! (mut out) (if (and plus (= ch 43)) 32 ch)) (set! i (+ i 1)))
+              (let [buf (bs/buffer 16)]
+                (while (and (< i (len s)) (= 37 (get s i)))
+                  (when (> (+ i 3) (len s)) (return-from :done (v/illegal! "URLDecoder: Incomplete trailing escape (%) pattern")))
+                  (let [hi (num/digit (get s (+ i 1))) lo (num/digit (get s (+ i 2)))]
+                    (when (or (>= hi 16) (>= lo 16)) (return-from :done (v/illegal! "URLDecoder: Illegal hex characters in escape (%) pattern")))
+                    (bs/push! buf (p/cast u8 (+ (* 16 hi) lo))) (set! i (+ i 3))))
+                (let [part (decode buf cs false)]
+                  (when (= part v/FAIL) (return-from :done v/FAIL))
+                  (push-str! (mut out) (v/string part)))))))
+      (v/finish! (mut out)))))
