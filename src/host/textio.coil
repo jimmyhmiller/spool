@@ -81,6 +81,12 @@
           (return-from :done 0))
         (set! (.at st) (cs/bom! buf 0 n (field st kind)))
         (set! (.started st) true))
+      (when (and (= 0 (.at st))
+                 (or (= (.kind st) cs/UTF8) (= (.kind st) cs/ASCII) (= (.kind st) cs/LATIN1))
+                 (utf/ascii-bytes? (bs/ptr-of buf) n))
+        (utf/widen-ascii! (.chars st) (bs/ptr-of buf) n)
+        (set! (.count st) n) (set! (.at st) n)
+        (return-from :done 0))
       (while (< (.at st) n)
         (let [width (cs/next buf (.at st) n (.kind st) (.end st) (mut code))]
           (cond (= width 0) (return-from :done 0)
@@ -118,9 +124,32 @@
             (when (= v/FAIL (decode! st)) (return-from :done v/FAIL)))))
       (let [i (.pos st)] (set! (.pos st) (+ i 1))
         (v/small (p/cast i64 (load (index (.chars st) i))))))))
+; Decoding stays in get-char!, including pending input at chunk
+; boundaries. Copy the whole decoded span and only check availability
+; when the decoder would otherwise need another blocking read.
+(defn read-into! [(ctx u64) (dest u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (let [st (codec ctx) out (index (p/cast (ptr u16) (v/a dest)) off) (mut total) 0]
+      (while (< total n)
+        (when (>= (.pos st) (.count st))
+          (when (> total 0)
+            (when (or (.end st) (!= 0 (.deferred st))) (return-from :done (v/small total)))
+            (let [ready (io/available (v/b ctx))]
+              (when (= ready io/ERR) (return-from :done v/FAIL))
+              (when (= ready 0) (return-from :done (v/small total)))))
+          (let [first (get-char! ctx)]
+            (when (= first v/FAIL) (return-from :done v/FAIL))
+            (when (= first (v/small -1)) (return-from :done (if (= total 0) first (v/small total))))
+            (set! (.pos st) (- (.pos st) 1))))
+        (let [count (min (- n total) (- (.count st) (.pos st)))]
+          (c/memcpy (p/cast (ptr i8) (index out total)) (p/cast (ptr i8) (index (.chars st) (.pos st)))
+                    (cast isize (* 2 count)))
+          (set! (.pos st) (+ (.pos st) count)) (set! total (+ total count))))
+      (v/small total))))
 (defn reader-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [ctx (v/c f) st (codec ctx) op (if (= 0 n) 0 (load argv))]
-    (cond (= op 0) (get-char! ctx)
+    (cond (= n 3) (read-into! ctx op (v/number (load (index argv 1))) (v/number (load (index argv 2))))
+          (= op 0) (get-char! ctx)
           (= op (v/kw "ready"))
           (if (< (.pos st) (.count st)) v/TRUE
               (let [k (io/available (v/b ctx))] (if (= k io/ERR) v/FAIL (v/boolean (> k 0)))))

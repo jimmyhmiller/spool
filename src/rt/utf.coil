@@ -83,22 +83,61 @@
 (import "coil.cc" :as cc)
 (extern u_strToUpper :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
 (extern u_strToLower :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+(defn ascii-bytes? [(src (ptr u8)) (n i64)] (-> bool)
+  (let [(mut i) 0 (mut mask) (: 0 u64)]
+    (while (<= (+ i 8) n)
+      (set! mask (| mask (load (p/cast (ptr u64) (index src i)))))
+      (set! i (+ i 8)))
+    (while (< i n)
+      (set! mask (| mask (p/cast u64 (load (index src i))))) (set! i (+ i 1)))
+    (= 0 (& 0x8080808080808080 mask))))
+; Widen four adjacent ASCII bytes into four UTF-16 units. Both the
+; managed byte storage and the target's native words are little endian.
+(defn widen-ascii! [(out (ptr u16)) (src (ptr u8)) (n i64)] (-> void)
+  (let [(mut i) 0]
+    (while (<= (+ i 4) n)
+      (let [w (cast u64 (load (p/cast (ptr u32) (index src i))))
+            pairs (& (| w (<< w 16)) 0x0000ffff0000ffff)]
+        (store! (p/cast (ptr u64) (index out i)) (& (| pairs (<< pairs 8)) 0x00ff00ff00ff00ff)))
+      (set! i (+ 4 i)))
+    (while (< i n)
+      (store! (index out i) (cast u16 (load (index src i)))) (set! i (+ 1 i)))))
 (defn encode [(s String)] (-> (ptr u16))
   (let [out (p/cast (ptr u16) (gc/bytes! (* 2 (+ (len s) 1)))) (mut i) 0]
-    (for [r (runes s)]
+    (if (ascii-bytes? (data s) (len s)) (widen-ascii! out (data s) (len s))
+      (for [r (runes s)]
       (let [c (p/cast i64 (.value r))]
         (when (> c 65535)
           (store! (index out i) (p/cast u16 (+ 55296 (>> (- c 65536) 10)))) (set! i (+ i 1)))
-        (store! (index out i) (p/cast u16 (if (> c 65535) (+ 56320 (& 1023 c)) c))) (set! i (+ i 1))))
+        (store! (index out i) (p/cast u16 (if (> c 65535) (+ 56320 (& 1023 c)) c))) (set! i (+ i 1)))))
     out))
+(defn ascii-chars? [(src (ptr u16)) (n i64)] (-> bool)
+  (let [(mut i) 0 (mut mask) (: 0 u64)]
+    (while (<= (+ i 4) n)
+      (set! mask (| mask (load (p/cast (ptr u64) (index src i)))))
+      (set! i (+ i 4)))
+    (while (< i n)
+      (set! mask (| mask (p/cast u64 (load (index src i))))) (set! i (+ i 1)))
+    (= 0 (& 0xff80ff80ff80ff80 mask))))
+(defn decode-ascii [(src (ptr u16)) (n i64)] (-> u64)
+  (let [text (v/text-space n) out (p/cast (ptr u8) (+ text 16)) (mut i) 0]
+    (while (<= (+ i 4) n)
+      (let [w (load (p/cast (ptr u64) (index src i)))
+            pairs (& (| w (>> w 8)) 0x0000ffff0000ffff)]
+        (store! (p/cast (ptr u32) (index out i)) (p/cast u32 (| pairs (>> pairs 16)))))
+      (set! i (+ 4 i)))
+    (while (< i n)
+      (store! (index out i) (p/cast u8 (load (index src i)))) (set! i (+ 1 i)))
+    (when (< n 4294967295) (store! (v/text-cache text) (p/cast u32 (+ n 1)))) text))
 (defn decode [(p (ptr u16)) (n i64)] (-> u64)
+  (if (ascii-chars? p n) (decode-ascii p n)
   (let [(mut i) 0 (mut b) (builder)]
     (while (< i n)
       (let [x (p/cast i64 (load (index p i))) y (if (< (+ 1 i) n) (p/cast i64 (load (index p (+ 1 i)))) 0)]
         (if (and (>= x 55296) (< x 56320) (>= y 56320) (< y 57344))
             (do (write! (mut b) (+ 65536 (+ (<< (- x 55296) 10) (- y 56320)))) (set! i (+ 2 i)))
             (do (write! (mut b) x) (set! i (+ 1 i))))))
-    (v/finish! (mut b))))
+    (v/finish! (mut b)))))
 (defn change-case [(s String) (upper bool)] (-> u64)
   (let [size (units s) cap (+ 2 (* 3 size)) dest (p/cast (ptr u16) (gc/bytes! (* 2 cap)))
         src (encode s) (mut status) (: 0 i32)
