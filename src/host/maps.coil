@@ -1,0 +1,246 @@
+;;; Java collections retain an independently mutable backing cell. A
+;;; structural edit advances its generation. Keys, entries and values
+;;; observe the same generation as their owner.
+(module clj.maps)
+(import "clj.objects" :as obj)
+(import "clj.lists" :as jl)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.hashcode" :as hc)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(const READONLY 1)
+(const LINKED 2)
+(const NONNULL 4)
+(const SET 8)
+(const IDENTITY 16)
+(defn flags [(x u64)] (-> i64) (v/length (v/d x)))
+(defn has? [(x u64) (flag i64)] (-> bool) (!= 0 (& flag (flags x))))
+(defn root [(x u64)] (-> u64) (v/a (v/d x)))
+(defn backing [(x u64)] (-> u64) (v/a (root x)))
+(defn bump! [(cell u64)] (-> void) (v/set-length! cell (+ 1 (v/length cell))))
+(defn change! [(x u64) (key u64) (val u64)] (-> u64)
+  (block :done
+    (when (has? x READONLY) (return-from :done (obj/unsupported!)))
+    (when (and (has? x NONNULL) (or (= key 0) (= val 0))) (return-from :done (jl/npe!)))
+    (let [cell (root x) b (v/a cell) prev (col/lookup b key v/ABSENT) remove (= val v/ABSENT)]
+      (when (= prev v/FAIL) (return-from :done v/FAIL))
+      (when (and remove (= prev v/ABSENT)) (return-from :done v/ABSENT))
+      (let [m (if remove (col/dissoc b key) (col/assoc b key val))]
+        (when (= v/FAIL m) (return-from :done v/FAIL))
+        (v/put-a! cell m)
+        (when (or remove (= prev v/ABSENT))
+          (bump! cell)
+          (when (has? x LINKED)
+            (let [order (v/b cell)]
+              (if (not remove) (v/append! order key)
+                  (let [i (jl/find order key false) n (v/length order)]
+                    (when (>= i 0)
+                      (for [j (range (+ i 1) n)] (v/put! (v/a order) (- j 1) (v/item order j)))
+                      (v/put! (v/a order) (- n 1) 0) (v/set-length! order (- n 1))))))))
+        prev))))
+(defn present [(r u64)] (-> u64) (if (= r v/ABSENT) 0 r))
+(defn seq-items [(x u64) (mode i64)] (-> u64)
+  (let [b (backing x)]
+    (if (not (has? x LINKED)) (col/dict-seq b mode)
+        (let [buf (v/b (root x)) out (v/buffer (v/length buf))]
+          (for [k (v/view buf)]
+            (let [val (col/lookup b k 0)]
+              (v/append! out (cond (= mode 1) k (= mode 2) val :else (vec/entry k val)))))
+          (col/seq out)))))
+(defn as-text [(x u64)] (-> u64)
+  (let [(mut out) (utf/builder) set (has? x SET) (mut s) (seq-items x (if set 1 0)) (mut first) true]
+    (push! (mut out) (if set 91 123))
+    (while (and (!= 0 s) (!= v/FAIL s))
+      (unless first (push-str! (mut out) ", ")) (set! first false)
+      (let [item (col/first-of s)]
+        (for [i (range 0 (if set 1 2))]
+          (when (= i 1) (push! (mut out) 61))
+          (let [val (if set item (vec/nth item i))]
+            (push-str! (mut out) (cond (= val 0) "null" (= val x) (if set "(this Collection)" "(this Map)")
+                                      :else (v/string (pr/string val)))))))
+      (set! s (col/next-of s)))
+    (push! (mut out) (if set 93 125)) (v/finish! (mut out))))
+(defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) st (v/d (load argv)) x (v/a st) p (v/b st) mode (v/number (v/c st)) cell (root x)]
+    (cond (= nm "hasNext") (v/boolean (!= p 0))
+          (and (= nm "remove") (has? x READONLY)) (obj/unsupported!)
+          (and (= nm "remove") (= (v/d st) v/ABSENT)) (obj/state! "")
+          (!= (v/length st) (v/length cell)) (jl/cme!)
+          (= nm "remove")
+          (let [r (change! x (v/d st) v/ABSENT)]
+            (if (= r v/FAIL) r (do (v/put-d! st v/ABSENT) (v/set-length! st (v/length cell)) 0)))
+          (= 0 p) (obj/exhausted!)
+          :else (let [k (col/first-of p) val (col/lookup (v/a cell) k 0)]
+                  (v/put-d! st k) (v/put-b! st (col/next-of p))
+                  (cond (= mode 1) k (= mode 2) val :else (vec/entry k val))))))
+(defn iterator [(x u64) (mode i64)] (-> u64)
+  (let [st (v/make v/BOX (v/length (root x)) x (seq-items x 1) (v/small mode) v/ABSENT)]
+    (obj/make "java.util.HashMap$HashIterator" st "hasNext next remove" (bind/address (fnptr-of iter-op)))))
+(defn view-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) view (arg xs 0) st (v/d view) x (v/a st) nm (opname self) mode (v/length st) a (arg xs 1)]
+    (cond (= nm "seq") (seq-items x mode)
+          (or (= nm "size") (= nm "count")) (v/small (v/length (backing x)))
+          (= nm "isEmpty") (v/boolean (= 0 (v/length (backing x))))
+          (= nm "iterator") (iterator x mode)
+          (= nm "toArray") (jl/array (col/collect (seq-items x mode)) a)
+          (= nm "contains") (v/boolean (>= (jl/find (col/collect (seq-items x mode)) a false) 0))
+          (has? x READONLY) (obj/unsupported!)
+          (= nm "clear") (clear! x)
+          (= nm "remove")
+          (block :done
+            (let [(mut r) (seq-items x 0)]
+              (while (!= 0 r)
+                (let [e (col/first-of r) k (vec/nth e 0)]
+                  (when (col/equal? (cond (= mode 1) k (= mode 2) (vec/nth e 1) :else e) a)
+                    (return-from :done (if (= v/FAIL (change! x k v/ABSENT)) v/FAIL v/TRUE))))
+                (set! r (col/next-of r))) v/FALSE))
+          :else (obj/unsupported!))))
+(defn view [(x u64) (mode i64)] (-> u64)
+  (let [cls (cond (= mode 1) "java.util.HashMap$KeySet" (= mode 2) "java.util.HashMap$Values" :else "java.util.HashMap$EntrySet")
+        result (obj/make cls (v/make v/BOX mode x 0 0 0) "seq count size isEmpty iterator toArray contains add remove clear"
+                         (bind/address (fnptr-of view-op)))]
+    result))
+(defn clear! [(x u64)] (-> u64)
+  (let [cell (root x)]
+    (v/put-a! cell (if (has? x SET) (col/set-new) (col/map-new)))
+    (v/put-b! cell (v/buffer 4)) (bump! cell) 0))
+(defn each! [(x u64) (fn u64) (replace bool)] (-> u64)
+  (block :done
+    (let [cell (root x) prev (v/length cell) set (has? x SET) (mut s) (seq-items x (if set 1 0))]
+      (while (and (!= s 0) (!= s v/FAIL))
+        (let [e (col/first-of s) k (if set e (vec/nth e 0))
+              r (if set (obj/invoke fn "accept" [k]) (obj/invoke fn (if replace "apply" "accept") [k (vec/nth e 1)]))]
+          (when (= r v/FAIL) (return-from :done r))
+          (when (!= prev (v/length cell)) (return-from :done (jl/cme!)))
+          (when (and replace (= v/FAIL (change! x k r))) (return-from :done v/FAIL)))
+        (set! s (col/next-of s))) s)))
+(defn put-all! [(x u64) (items u64)] (-> u64)
+  (block :done
+    (let [set (has? x SET) before (v/length (backing x)) (mut s) (col/seq items)]
+      (while (and (!= s 0) (!= s v/FAIL))
+        (let [e (col/first-of s)]
+          (unless (or set (and (vec/vector? e) (= 2 (v/length e)))) (return-from :done (v/type-error! "Expected map entry")))
+          (when (= v/FAIL (if set (change! x e e) (change! x (vec/nth e 0) (vec/nth e 1)))) (return-from :done v/FAIL)))
+        (set! s (col/next-of s)))
+      (if (or (= v/FAIL s) (not set)) s (v/boolean (!= before (v/length (backing x))))))))
+(defn update! [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 1) b (arg xs 2) c (arg xs 3) n (len xs) m (backing x) set (has? x SET)
+        old (col/lookup m a v/ABSENT) empty (= old v/ABSENT) value (present old)]
+    (cond
+      (has? x READONLY) (obj/unsupported!)
+      (= nm "clear") (clear! x)
+      (or (= nm "removeAll") (= nm "retainAll") (= nm "removeIf"))
+      (block :done
+        (let [items (if (= nm "removeIf") 0 (col/collect a)) (mut s) (seq-items x 1)]
+          (when (= items v/FAIL) (return-from :done v/FAIL))
+          (while (and (!= 0 s) (!= s v/FAIL))
+            (let [k (col/first-of s)
+                  match (if (= nm "removeIf") (obj/invoke a "test" [k])
+                            (v/boolean (= (= nm "retainAll") (< (jl/find items k false) 0))))]
+              (when (= match v/FAIL) (return-from :done match))
+              (when (v/truth? match) (change! x k v/ABSENT)))
+            (set! s (col/next-of s)))
+          (v/boolean (!= (v/length m) (v/length (backing x))))))
+      (or (= nm "putAll") (= nm "addAll")) (put-all! x a)
+      (= nm "replaceAll") (each! x a true)
+      (= nm "add") (let [r (change! x a a)] (if (= r v/FAIL) r (v/boolean (= r v/ABSENT))))
+      (or (= nm "put") (= nm "setProperty")) (present (change! x a b))
+      (= nm "putIfAbsent") (if (= 0 value) (present (change! x a b)) value)
+      (= nm "replace")
+      (cond (= n 3) (if empty 0 (change! x a b))
+            (or empty (not (col/equal? old b))) v/FALSE
+            :else (if (= v/FAIL (change! x a c)) v/FAIL v/TRUE))
+      (= nm "remove")
+      (if (or set (= n 3))
+          (cond (or empty (and (not set) (not (col/equal? old b)))) v/FALSE
+                (= v/FAIL (change! x a v/ABSENT)) v/FAIL :else v/TRUE)
+          (present (change! x a v/ABSENT)))
+      (and (= nm "computeIfAbsent") (!= value 0)) value
+      (and (= nm "computeIfPresent") (= value 0)) 0
+      (and (= nm "merge") (= b 0)) (jl/npe!)
+      (or (= nm "merge") (utf/starts? nm "compute"))
+      (let [generation (v/length (root x))
+            val (cond (= nm "computeIfAbsent") (obj/invoke b "apply" [a])
+                      (= nm "merge") (if (= value 0) b (obj/invoke c "apply" [value b]))
+                      :else (obj/invoke b "apply" [a value]))]
+        (cond (= v/FAIL val) val
+              (!= generation (v/length (root x))) (jl/cme!)
+              (and (= nm "computeIfAbsent") (= val 0)) 0
+              (= v/FAIL (change! x a (if (= 0 val) v/ABSENT val))) v/FAIL :else val))
+      :else (bind/unimplemented! "Unknown Java collection method " nm))))
+(defn map-for-each :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [xs (slice::new argv n) x (arg xs 0) fn (arg xs 1)]
+      (when (!= 0 (ty/method x "forEach")) (return-from :done (obj/invoke x "forEach" [fn])))
+      (let [(mut s) (col/seq x)]
+        (while (and (!= 0 s) (!= s v/FAIL))
+          (let [item (col/first-of s)]
+            (when (= v/FAIL (obj/invoke fn "accept" [(col/nth item 0 0) (col/nth item 1 0)]))
+              (return-from :done v/FAIL)))
+          (set! s (col/next-of s))) s))))
+(defn map-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)
+        b (backing x) set (has? x SET) mode (if set 1 0)]
+    (cond
+      (= nm "seq") (seq-items x mode)
+      (= nm "snapshot") b
+      (or (= nm "size") (= nm "count")) (v/small (v/length b))
+      (= nm "isEmpty") (v/boolean (= (v/length b) 0))
+      (= nm "hashCode") (hc/value b)
+      (= nm "toString") (as-text x)
+      (= nm "iterator") (iterator x mode)
+      (= nm "toArray") (jl/array (col/collect (seq-items x mode)) k)
+      (= nm "keySet") (view x 1)
+      (= nm "values") (view x 2)
+      (= nm "entrySet") (view x 0)
+      (= nm "forEach") (each! x k false)
+      (or (= nm "containsKey") (and set (= nm "contains"))) (v/boolean (!= (col/lookup b k v/ABSENT) v/ABSENT))
+      (or (= nm "containsValue") (= nm "contains"))
+      (v/boolean (>= (jl/find (col/collect (seq-items x 2)) k false) 0))
+      (or (= nm "get") (= nm "valAt") (= nm "getOrDefault")) (col/lookup b k d)
+      (= nm "getProperty")
+      (let [val (col/lookup b k 0) defaults (v/b (v/d x))]
+        (cond (v/is? val v/STR) val (= defaults 0) d :else (obj/invoke defaults "getProperty" [k d])))
+      (= nm "clone") (new (ty/cls-name (v/a x)) (flags x) x)
+      :else (update! x nm xs))))
+(defn wrap [(name String) (cell u64) (flags i64)] (-> u64)
+  (let [set (!= 0 (& flags SET))
+        x (obj/make name (v/make v/BOX flags cell 0 0 0)
+            (if set "seq snapshot size count isEmpty hashCode toString iterator toArray forEach contains valAt add addAll remove removeAll retainAll removeIf clear clone"
+                    "seq snapshot size count isEmpty hashCode toString keySet values entrySet forEach contains containsValue containsKey get valAt getOrDefault put putAll putIfAbsent replace replaceAll compute computeIfAbsent computeIfPresent merge clear remove clone getProperty setProperty")
+            (bind/address (fnptr-of map-op)))]
+    (v/set-length! x (if set v/JSET v/JMAP)) x))
+(defn new [(name String) (flags i64) (items u64)] (-> u64)
+  (let [set (!= 0 (& flags SET)) cell (v/two v/BOX (if set (col/set-new) (col/map-new)) (v/buffer 4))
+        x (wrap name cell (& flags -2))]
+    (if (and (!= items 0) (= v/FAIL (put-all! x items))) v/FAIL (do (v/set-length! (v/d x) flags) x))))
+(defn map-of [(items u64)] (-> u64) (new "java.util.HashMap" 0 items))
+(defn set-of [(items u64)] (-> u64) (new "java.util.HashSet" SET items))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) items (if (v/is? a v/LONG) 0 a)]
+    (cond (= cl "HashMap") (map-of items)
+          (= cl "HashSet") (set-of items)
+          (= cl "LinkedHashMap") (new "java.util.LinkedHashMap" LINKED items)
+          (= cl "LinkedHashSet") (new "java.util.LinkedHashSet" (| LINKED SET) items)
+          (= cl "Hashtable") (new "java.util.Hashtable" NONNULL items)
+          (= cl "Properties")
+          (let [p (new "java.util.Properties" NONNULL 0)] (v/put-b! (v/d p) items) p)
+          :else v/ABSENT)))
+(defn init! [] (-> void)
+  (bind/host! "map-for-each" (fnptr-of map-for-each))
+  (obj/parents! "java.util.HashMap$HashIterator" "java.util.Iterator")
+  (for [cls (split "java.util.HashMap java.util.LinkedHashMap java.util.Hashtable java.util.Properties" " ")]
+    (obj/parents! cls "java.util.Map"))
+  (for [cls (split "java.util.HashSet java.util.LinkedHashSet java.util.HashMap$KeySet java.util.HashMap$EntrySet" " ")]
+    (obj/parents! cls "java.util.Set java.util.Collection java.lang.Iterable"))
+  (obj/parents! "java.util.HashMap$Values" "java.util.Collection java.lang.Iterable"))

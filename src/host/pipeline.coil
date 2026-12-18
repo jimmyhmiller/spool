@@ -1,0 +1,363 @@
+;;; Single-use Java streams. A pull returns one element or END, so a
+;;; terminal operation can stop before asking for a subsequent element.
+;;; All derived stages share ownership of the source and close actions.
+(module clj.pipeline)
+(import "clj.maps" :as maps)
+(import "clj.format" :as fmt)
+(import "clj.objects" :as obj)
+(import "clj.lists" :as jl)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.hashcode" :as hc)
+(import "clj.numeric" :as num)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.order" :as order)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.input" :as input)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(defn fn0 [(entry u64) (name String) (capture u64)] (-> u64) (bind/builtin entry name capture))
+(defn optional-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1) val (v/d x)
+        empty (= val 0)]
+    (cond
+      (= nm "isPresent") (v/boolean (not empty))
+      (= nm "isEmpty") (v/boolean empty)
+      (= nm "hashCode") (hc/value val)
+      (or (= nm "equiv") (= nm "equals"))
+      (v/boolean (and (v/is? a v/OBJECT) (= (v/a x) (v/a a))
+                 (or (= (v/tag val) (v/tag (v/d a))) (and (col/sequential? val) (col/sequential? (v/d a))))
+                 (col/equal? val (v/d a))))
+      (= nm "toString") (let [(mut b) (utf/builder) cl (ty/bare (ty/cls-name (v/a x)))]
+                          (if empty (format! (mut b) "{}.empty" cl)
+                              (format! (mut b) "{}[{}]" cl (v/string (pr/string val))))
+                          (v/finish! (mut b)))
+      (= nm "orElse") (if empty a val)
+      (= nm "orElseGet") (if empty (obj/invoke a "get" []) val)
+      (= nm "or") (if empty (obj/invoke a "get" []) x)
+      (= nm "ifPresent") (if (or empty (!= v/FAIL (obj/invoke a "accept" [val]))) 0 v/FAIL)
+      (= nm "ifPresentOrElse") (let [r (if empty (obj/invoke (arg xs 2) "run" []) (obj/invoke a "accept" [val]))]
+                                  (if (= r v/FAIL) r 0))
+      (= nm "map") (if empty x (optional 0 (obj/invoke a "apply" [val])))
+      (= nm "flatMap") (if empty x (obj/invoke a "apply" [val]))
+      (= nm "filter") (if empty x (let [r (obj/invoke a "test" [val])]
+                                     (cond (= v/FAIL r) r (v/truth? r) x :else (optional 0 0))))
+      (= nm "stream") (from-seq (if empty 0 (col/cons val 0)) 0)
+      (not empty) val
+      (and (= nm "orElseThrow") (> n 1)) (let [e (obj/invoke a "get" [])] (if (= e v/FAIL) e (v/raise! e)))
+      :else (v/error! "java.util.NoSuchElementException" "No value present"))))
+(defn optional [(kind i64) (val u64)] (-> u64)
+  (if (= val v/FAIL) val
+      (obj/make (cond (= kind 1) "java.util.OptionalInt" (= kind 2) "java.util.OptionalLong"
+                       (= kind 3) "java.util.OptionalDouble" :else "java.util.Optional") val
+        "get getAsLong getAsInt getAsDouble hashCode toString isEmpty isPresent equals equiv orElse orElseGet orElseThrow or ifPresent ifPresentOrElse filter map flatMap stream"
+        (bind/address (fnptr-of optional-op)))))
+(defn kind-of [(cl String)] (-> i64)
+  (cond (or (= cl "IntStream") (= cl "OptionalInt")) 1
+        (or (= cl "LongStream") (= cl "OptionalLong")) 2
+        (or (= cl "DoubleStream") (= cl "OptionalDouble")) 3 :else 0))
+(defn kind [(x u64)] (-> i64) (kind-of (ty/bare (ty/cls-name (v/a x)))))
+(defn stage [(pull u64) (closers u64) (kind i64)] (-> u64)
+  (let [cl (cond (= kind 1) "java.util.stream.IntStream" (= kind 2) "java.util.stream.LongStream"
+                 (= kind 3) "java.util.stream.DoubleStream" :else "java.util.stream.Stream")]
+    (obj/make cl (v/two v/BOX pull closers)
+      "close onClose iterator isParallel sequential unordered filter map mapToObj mapToInt mapToLong mapToDouble mapMulti flatMap flatMapToDouble flatMapToLong flatMapToInt peek distinct sorted limit skip takeWhile dropWhile boxed asLongStream asDoubleStream count sum min max average reduce anyMatch allMatch noneMatch toList toArray forEach forEachOrdered collect findFirst findAny summaryStatistics"
+      (bind/address (fnptr-of stream-op)))))
+(defn source [(pull u64) (close u64)] (-> u64)
+  (let [b (v/buffer 2)] (when (!= close 0) (v/append! b close)) (stage pull b 0)))
+(defn from-seq [(seq u64) (kind i64)] (-> u64) (stage (obj/source seq) (v/buffer 1) kind))
+(defn close! [(handlers u64)] (-> u64)
+  (block :done
+    (when (!= 0 (v/c handlers)) (return-from :done 0))
+    (v/put-c! handlers v/TRUE)
+    (let [(mut error) (: 0 u64)]
+      (for [f (v/view handlers)]
+        (when (= v/FAIL (obj/invoke f "run" []))
+          (let [e (v/take-error!)] (when (= 0 error) (set! error e)))))
+      (if (= 0 error) 0 (v/raise! error)))))
+(defn drain! [(pull u64)] (-> u64)
+  (block :done
+    (let [buf (v/buffer 16)]
+      (while true
+        (let [x (inv/zero pull)]
+          (when (= x v/FAIL) (return-from :done v/FAIL))
+          (when (= x v/END) (return-from :done buf))
+          (v/append! buf x))) buf)))
+(defn into-buf :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (v/append! (v/d (load argv)) (arg (slice::new argv n) 1)) 0)
+(defn generate :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/c f) op (opname f) a (v/a s) b (v/b s) c (v/c s)]
+    (cond (= op "generate") (obj/invoke a "get" [])
+          (= op "iterate")
+          (let [next (if (= 0 (v/length s)) a (obj/invoke (if (= c 0) b c) "apply" [a]))]
+            (v/set-length! s 1) (v/put-a! s next)
+            (if (or (= 0 c) (= v/FAIL next)) next
+                (let [r (obj/invoke b "test" [next])]
+                  (cond (= r v/FAIL) r (v/truth? r) next :else v/END))))
+          (= op "concat") (let [first (if (= a 0) v/END (inv/zero a))]
+                            (if (!= first v/END) first (do (v/put-a! s 0) (inv/zero b))))
+          :else
+          (let [i (v/number a) hi (v/number b)]
+            (cond (or (= 1 (v/length s)) (> i hi) (and (= i hi) (= op "range"))) v/END
+                  :else (do (if (= i hi) (v/set-length! s 1) (v/put-a! s (v/integer (+ i 1)))) a))))))
+(defn transformed :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [s (v/c f) op (opname f) pull (v/a s) fn (v/b s) multi (= op "mapMulti") flat (utf/starts? op "flatMap")]
+      (when (= op "sorted")
+        (when (= 0 (v/c s))
+          (let [items (drain! pull)]
+            (when (or (= v/FAIL items) (= v/FAIL (order/sort! items fn 0))) (return-from :done v/FAIL))
+            (v/put-c! s (obj/source items))))
+        (return-from :done (inv/zero (v/c s))))
+      (when (and (= op "limit") (>= (v/length s) (v/number fn))) (return-from :done v/END))
+      (while true
+        (when (and (or multi flat) (!= 0 (v/c s)))
+          (let [inner (inv/zero (v/c s))]
+            (when (!= inner v/END) (return-from :done inner))
+            (when (and (!= 0 (v/d s)) (= v/FAIL (close! (v/d s)))) (return-from :done v/FAIL))
+            (v/put-c! s 0) (v/put-d! s 0)))
+        (let [x (inv/zero pull)]
+          (when (or (= x v/FAIL) (= x v/END)) (return-from :done x))
+          (cond
+            (= op "limit") (do (v/set-length! s (+ 1 (v/length s))) (return-from :done x))
+            (= op "skip") (if (< (v/length s) (v/number fn)) (v/set-length! s (+ 1 (v/length s))) (return-from :done x))
+            (= op "distinct")
+            (let [seen (if (= (v/c s) 0) (col/set-new) (v/c s))]
+              (when (= v/ABSENT (col/lookup seen x v/ABSENT))
+                (v/put-c! s (col/assoc seen x x)) (return-from :done x)))
+            (= op "peek") (return-from :done (if (= v/FAIL (obj/invoke fn "accept" [x])) v/FAIL x))
+            (= op "filter")
+            (let [r (obj/invoke fn "test" [x])]
+              (when (= r v/FAIL) (return-from :done r)) (when (v/truth? r) (return-from :done x)))
+            (= op "takeWhile")
+            (let [r (obj/invoke fn "test" [x])]
+              (return-from :done (cond (= r v/FAIL) r (v/truth? r) x :else v/END)))
+            (= op "dropWhile")
+            (let [r (if (= (v/length s) 0) (obj/invoke fn "test" [x]) v/FALSE)]
+              (when (= r v/FAIL) (return-from :done r))
+              (unless (v/truth? r) (v/set-length! s 1) (return-from :done x)))
+            multi
+            (let [buf (v/buffer 4) receiver (obj/make "java.util.function.Consumer" buf "accept" (bind/address (fnptr-of into-buf)))]
+              (when (= v/FAIL (obj/invoke fn "accept" [x receiver])) (return-from :done v/FAIL))
+              (v/put-c! s (obj/source buf)))
+            flat
+            (let [stream (obj/invoke fn "apply" [x])]
+              (when (= v/FAIL stream) (return-from :done v/FAIL))
+              (when (!= stream 0)
+                (unless (and (v/is? stream v/OBJECT) (ty/isa? (v/a stream) "java.util.stream.BaseStream"))
+                  (return-from :done (v/type-error! "Expected stream")))
+                (let [st (v/d stream)]
+                  (when (= (take! st) v/FAIL) (return-from :done v/FAIL))
+                  (v/put-c! s (v/a st)) (v/put-d! s (v/b st)))))
+            :else
+            (let [method (cond (= op "mapToLong") "applyAsLong" (= op "mapToDouble") "applyAsDouble"
+                               (= op "mapToInt") "applyAsInt" :else "apply")]
+              (return-from :done (obj/invoke fn method [x])))))) v/END)))
+(defn terminal [(nm String) (pull u64) (kind i64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [a (arg args 0) b (arg args 1) binary (= nm "reduce") identity (and binary (>= (len args) 2))
+          (mut acc) (cond identity a (or (= nm "sum") (= nm "average")) (if (= kind 3) (v/floating 0.0) (v/small 0))
+                          :else v/ABSENT)
+          (mut size) 0]
+      (while true
+        (let [x (inv/zero pull)]
+          (when (= x v/END) (break))
+          (when (= x v/FAIL) (return-from :done x))
+          (set! size (+ size 1))
+          (cond
+            (or (= nm "anyMatch") (= nm "allMatch") (= nm "noneMatch"))
+            (let [r (obj/invoke a "test" [x])]
+              (when (= r v/FAIL) (return-from :done r))
+              (when (!= (v/truth? r) (= nm "allMatch")) (return-from :done (v/boolean (= nm "anyMatch")))))
+            (or (= nm "findFirst") (= nm "findAny"))
+            (return-from :done (if (= x 0) (jl/npe!) (optional kind x)))
+            (or (= nm "forEach") (= nm "forEachOrdered"))
+            (when (= v/FAIL (obj/invoke a "accept" [x])) (return-from :done v/FAIL))
+            (= nm "count") (do)
+            (or (= nm "sum") (= nm "average")) (set! acc (num/binary num/PLUS num/WRAP acc x))
+            (= acc v/ABSENT) (set! acc x)
+            binary (set! acc (obj/invoke (if identity b a) "apply" [acc x]))
+            :else (let [r (order/cmp a acc x)]
+                    (when (= v/FAIL r) (return-from :done r))
+                    (when (if (= nm "max") (< (v/number r) 0) (> (v/number r) 0)) (set! acc x))))
+          (when (= acc v/FAIL) (return-from :done acc))))
+      (cond (= nm "count") (v/integer size)
+            (= nm "anyMatch") v/FALSE (or (= nm "noneMatch") (= nm "allMatch")) v/TRUE
+            (or (= nm "forEach") (= nm "forEachOrdered")) 0
+            (= nm "average") (optional 3 (if (= size 0) 0 (v/floating (/ (num/real acc) (cast f64 size)))))
+            (or (= nm "sum") identity) acc
+            :else (optional kind (if (= acc v/ABSENT) 0 acc))))))
+(defn consumed! [] (-> u64) (obj/state! "stream has already been operated upon or closed"))
+(defn take! [(s u64)] (-> u64)
+  (if (or (!= 0 (v/length s)) (!= 0 (v/c (v/b s)))) (consumed!)
+      (do (v/set-length! s 1) (v/a s))))
+(defn stream-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1)
+          k (kind x) s (v/d x) closers (v/b s) pull (v/a s)]
+      (when (= nm "close") (return-from :done (close! closers)))
+      (when (= nm "isParallel") (return-from :done v/FALSE))
+      (when (or (!= 0 (v/length s)) (!= 0 (v/c closers))) (return-from :done (consumed!)))
+      (when (= nm "onClose")
+        (when (= a 0) (return-from :done (jl/npe!)))
+        (v/append! closers a) (return-from :done x))
+      (when (or (= nm "sequential") (= nm "unordered")) (return-from :done x))
+      (v/set-length! s 1)
+      (cond
+        (= nm "iterator") (obj/cursor pull)
+        (or (= nm "boxed") (= nm "asLongStream") (= nm "asDoubleStream"))
+        (stage pull closers (cond (= nm "boxed") 0 (= nm "asLongStream") 2 :else 3))
+        (or (= nm "toList") (= nm "toArray"))
+        (let [b (drain! pull)]
+          (cond (= b v/FAIL) b (= nm "toList") (jl/immutable b)
+                :else (let [dest (cond (!= a 0) (obj/invoke a "apply" [(v/integer (v/length b))])
+                                       (= k 0) 0
+                                       :else (v/make v/ARRAY 0 0 (v/intern (cond (= k 1) "[I" (= k 2) "[J" :else "[D")) 0 0))]
+                        (if (= dest v/FAIL) dest (jl/array b dest)))))
+        (or (utf/starts? nm "map") (utf/starts? nm "flatMap") (= nm "filter") (= nm "peek") (= nm "takeWhile")
+            (= nm "dropWhile") (= nm "sorted") (= nm "distinct") (= nm "skip") (= nm "limit"))
+        (let [kind (cond (utf/ends? nm "ToObj") 0 (utf/ends? nm "ToInt") 1
+                         (utf/ends? nm "ToLong") 2 (utf/ends? nm "ToDouble") 3 :else k)]
+          (when (or (= nm "skip") (= nm "limit"))
+            (unless (v/is? a v/LONG) (return-from :done (v/type-error! "Expected long")))
+            (when (< (v/number a) 0) (return-from :done (v/illegal! (v/string (pr/string a))))))
+          (stage (fn0 (bind/address (fnptr-of transformed)) nm (v/two v/BOX pull a)) closers kind))
+        (= nm "collect") (collect! pull a)
+        (= nm "summaryStatistics") (statistics! pull k)
+        :else (terminal nm pull k (subslice xs 1 n))))))
+(defn summary-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (load argv) cl (ty/bare (ty/cls-name (v/a x))) s (v/d x) sum (v/a s)
+        count (v/length s) avg (v/floating (if (= count 0) 0.0 (/ (num/real sum) (cast f64 count))))]
+    (cond (= nm "getCount") (v/integer count) (= nm "getSum") sum
+          (= nm "getMin") (v/b s) (= nm "getMax") (v/c s) (= nm "getAverage") avg
+          :else (fmt/format-args
+                 (v/text (if (= cl "DoubleSummaryStatistics")
+                           "%s{count=%d, sum=%f, min=%f, average=%f, max=%f}"
+                           "%s{count=%d, sum=%d, min=%d, average=%f, max=%d}"))
+                 [(v/text cl) (v/integer count) sum (v/b s) avg (v/c s)] "," "."))))
+(defn statistics! [(pull u64) (kind i64)] (-> u64)
+  (block :done
+    (let [double (= kind 3) int (= kind 1)
+          cls (cond double "java.util.DoubleSummaryStatistics" int "java.util.IntSummaryStatistics"
+                    :else "java.util.LongSummaryStatistics")
+          min (cond double (v/one v/DOUBLE 0x7ff0000000000000) int (v/small 2147483647) :else (v/integer 9223372036854775807))
+          max (cond double (v/one v/DOUBLE 0xfff0000000000000) int (v/small -2147483648) :else (v/integer -9223372036854775808))
+          s (v/make v/BOX 0 (if double (v/floating 0.0) (v/small 0)) min max 0)]
+      (while true
+        (let [r (inv/zero pull)]
+          (when (= r v/FAIL) (return-from :done r))
+          (when (= r v/END) (break))
+          (let [sum (num/binary num/PLUS num/WRAP (v/a s) r)]
+            (when (= v/FAIL sum) (return-from :done sum))
+            (v/set-length! s (+ 1 (v/length s))) (v/put-a! s sum)
+            (when (< (num/cmp r (v/b s)) 0) (v/put-b! s r))
+            (when (> (num/cmp r (v/c s)) 0) (v/put-c! s r)))))
+      (obj/make cls s "getCount getSum getMin getMax getAverage toString" (bind/address (fnptr-of summary-op))))))
+(defn collector [(nm String) (args (slice u64))] (-> u64)
+  (v/make v/OBJECT 0 (ty/named "java.util.stream.Collector") (col/map-new) 0
+          (v/make v/BOX 0 (v/intern nm) (arg args 0) (arg args 1) (arg args 2))))
+(defn collect! [(pull u64) (f u64)] (-> u64)
+  (block :done
+    (when (or (not (v/is? f v/OBJECT)) (!= "java.util.stream.Collector" (ty/cls-name (v/a f))))
+      (return-from :done (v/type-error! "Expected Collector")))
+    (let [s (v/d f) nm (v/string (v/a s)) a (v/b s) b (v/c s) c (v/d s)]
+      (cond
+        (= nm "counting") (terminal "count" pull 0 [])
+        (or (= nm "toList") (= nm "toSet") (= nm "toUnmodifiableList") (= nm "toUnmodifiableSet"))
+        (let [buf (drain! pull)]
+          (cond (= v/FAIL buf) buf (= nm "toList") (jl/mutable buf)
+                (= nm "toUnmodifiableList") (jl/immutable buf)
+                (= nm "toSet") (maps/set-of buf)
+                :else (maps/new "java.util.ImmutableCollections$SetN" (| maps/SET maps/READONLY) buf)))
+        (= nm "joining")
+        (let [(mut sb) (utf/builder) (mut first) true]
+          (push-str! (mut sb) (v/string b))
+          (while true
+            (let [r (inv/zero pull)]
+              (when (= v/FAIL r) (return-from :done r))
+              (when (= v/END r) (break))
+              (unless first (push-str! (mut sb) (v/string a)))
+              (push-str! (mut sb) (if (= 0 r) "null" (v/string (pr/string r)))) (set! first false)))
+          (push-str! (mut sb) (v/string c)) (v/finish! (mut sb)))
+        (= nm "toMap")
+        (let [out (maps/map-of 0)]
+          (while true
+            (let [r (inv/zero pull)]
+              (when (= r v/FAIL) (return-from :done r))
+              (when (= r v/END) (break))
+              (let [key (obj/invoke a "apply" [r])]
+                (when (= v/FAIL key) (return-from :done v/FAIL))
+                (let [val (obj/invoke b "apply" [r]) prev (col/lookup (maps/backing out) key v/ABSENT)]
+                  (when (= val v/FAIL) (return-from :done v/FAIL))
+                  (when (= val 0) (return-from :done (jl/npe!)))
+                  (when (and (!= prev v/ABSENT) (= c 0))
+                    (let [(mut msg) (utf/builder)]
+                      (format! (mut msg) "Duplicate key {} (attempted merging values {} and {})" (v/string (pr/string key))
+                               (v/string (pr/string prev)) (v/string (pr/string val)))
+                      (return-from :done (obj/state! (v/string (v/finish! (mut msg)))))))
+                  (let [res (if (= prev v/ABSENT) val (obj/invoke c "apply" [prev val]))]
+                    (when (or (= res v/FAIL) (= v/FAIL (maps/change! out key (if (= 0 res) v/ABSENT res))))
+                      (return-from :done v/FAIL))))))) out)
+        (or (= nm "partitioningBy") (= nm "groupingBy"))
+        (let [part (= nm "partitioningBy") (mut groups) (if part (col/from-pairs [v/FALSE (v/buffer 4) v/TRUE (v/buffer 4)] false) (col/map-new))
+              down (if (= 0 b) (collector "toList" []) b) out (maps/map-of 0)]
+          (while true
+            (let [r (inv/zero pull)]
+              (when (= r v/FAIL) (return-from :done r))
+              (when (= r v/END) (break))
+              (let [key (obj/invoke a (if part "test" "apply") [r])]
+                (when (= v/FAIL key) (return-from :done v/FAIL))
+                (when (= key 0) (return-from :done (v/error! "java.lang.NullPointerException" "element cannot be mapped to a null key")))
+                (let [k (if part (v/boolean (v/truth? key)) key) existing (col/lookup groups k 0)]
+                  (if (= existing 0)
+                      (let [buf (v/buffer 4)] (v/append! buf r) (set! groups (col/assoc groups k buf)))
+                      (v/append! existing r))))))
+          (let [ps (col/pairs groups)]
+            (for [i (range 0 (v/length groups))]
+              (let [r (collect! (obj/source (v/at ps (+ 1 (* i 2)))) down)]
+                (when (= v/FAIL r) (return-from :done v/FAIL))
+                (maps/change! out (v/at ps (* i 2)) r)))) out)
+        :else (bind/unimplemented! "Unknown Collector " nm)))))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) b (arg args 1) c (arg args 2) kind (kind-of cl)]
+    (cond
+      (or (= cl "Optional") (= cl "OptionalInt") (= cl "OptionalLong") (= cl "OptionalDouble"))
+      (cond (= nm "empty") (optional kind 0) (= nm "ofNullable") (optional kind a)
+            (= nm "of") (if (= 0 a) (jl/npe!) (optional kind a)) :else v/ABSENT)
+      (= cl "Collectors")
+      (if (or (= nm "joining") (= nm "counting") (= nm "toSet") (= nm "toList") (= nm "toUnmodifiableList")
+              (= nm "toUnmodifiableSet") (= nm "partitioningBy") (= nm "groupingBy") (= nm "toMap"))
+          (collector nm args) v/ABSENT)
+      (and (= cl "Arrays") (= nm "stream"))
+      (cond (= 0 a) (jl/npe!) (not (v/is? a v/ARRAY)) (v/type-error! "Expected array")
+            :else (let [d (v/string (v/b a)) lo (input/num b 0) hi (input/num c (v/length a))]
+                    (if (or (< lo 0) (> hi (v/length a)) (> lo hi)) (jl/bounds! lo hi)
+                        (from-seq (if (= 1 (len args)) a (jl/range-copy a lo hi))
+                              (cond (= d "[I") 1 (= d "[J") 2 (= d "[D") 3 :else 0)))))
+      (or (= cl "Stream") (= cl "IntStream") (= cl "LongStream") (= cl "DoubleStream"))
+      (cond
+        (= nm "empty") (from-seq 0 kind)
+        (= nm "ofNullable") (from-seq (if (= a 0) 0 (col/cons a 0)) kind)
+        (= nm "of") (from-seq (if (and (= (len args) 1) (v/is? a v/ARRAY)) a (vec/from args)) kind)
+        (or (= nm "generate") (= nm "iterate") (= nm "range") (= nm "rangeClosed"))
+        (if (and (utf/starts? nm "range") (not (and (v/is? a v/LONG) (v/is? b v/LONG)))) (v/type-error! "Expected integer")
+            (stage (fn0 (bind/address (fnptr-of generate)) nm (v/make v/BOX 0 a b c 0)) (v/buffer 1) kind))
+        (= nm "concat")
+        (if (not (and (v/is? a v/OBJECT) (v/is? b v/OBJECT) (ty/isa? (v/a a) "java.util.stream.BaseStream")
+                      (ty/isa? (v/a b) "java.util.stream.BaseStream"))) (v/type-error! "Expected streams")
+            (let [l (take! (v/d a)) r (take! (v/d b)) closers (v/buffer 4)]
+              (for [s [a b]] (for [f (v/view (v/b (v/d s)))] (v/append! closers f)))
+              (if (or (= v/FAIL l) (= v/FAIL r)) v/FAIL
+                  (stage (fn0 (bind/address (fnptr-of generate)) nm (v/two v/BOX l r)) closers kind))))
+        :else v/ABSENT)
+      :else v/ABSENT)))
+(defn init! [] (-> void)
+  (for [nm ["java.util.stream.Stream" "java.util.stream.LongStream" "java.util.stream.IntStream" "java.util.stream.DoubleStream"]]
+    (obj/parents! nm "java.util.stream.BaseStream java.lang.AutoCloseable")))
