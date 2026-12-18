@@ -107,4 +107,5 @@
 (let [r (java.util.Random. -142857)]
   (assert (= [55 -5336780775167901168 513541410]
              [(.nextInt r 256) (.nextLong r) (.nextInt r 1073741825)])))
+(assert (= 1234.56M (BigDecimal. (biginteger 123456) 2)))
 (println "Numeric OK")
