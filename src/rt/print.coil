@@ -120,14 +120,38 @@
     (if (and (v/is? mf v/MULTI) (> (v/length (v/b mf)) 1))
         (let [t (col/field-of (v/meta x) "type")]
           (col/lookup (v/b mf) (if (v/is? t v/KEY) t (tag x)) 0)) 0)))
+; Namespace-map syntax is valid only when every key has the same
+; nonempty namespace. Keep the original entry order for the print walk.
+(defn shared-ns [(entries u64)] (-> u64)
+  (block :done
+    (when (and (!= 0 entries) (v/truth? (reg/core "*print-namespace-maps*")))
+      (let [(mut s) entries (mut ns) v/NIL]
+        (while (!= s 0)
+          (when (= s v/FAIL) (return-from :done v/FAIL))
+          (let [k (col/nth (col/first-of s) 0 0)]
+            (when (= k v/FAIL) (return-from :done v/FAIL))
+            (unless (and (or (v/is? k v/SYM) (v/is? k v/KEY)) (!= (v/b k) 0)
+                         (or (= ns 0) (= ns (v/b k)))) (return-from :done 0))
+            (set! ns (v/b k)) (set! s (col/next-of s))))
+        (return-from :done ns)))
+    0))
+(defn print-key [(k u64) (ns u64)] (-> u64)
+  (cond (= ns 0) k (v/is? k v/KEY) (v/kw (v/string (v/c k)))
+        :else (v/symbol "" (v/string (v/c k)))))
 (defn emit-coll! [(out (mut StringBuilder)) (x u64) (style Style) (depth i64)] (-> u64)
   (block :done
+    (when (v/is? x v/RECORD) (push! (mut out) 35) (push-str! (mut out) (ty/cls-name (v/a x))))
     (when (and (>= (.level style) 0) (>= depth (.level style)))
       (push! (mut out) 35) (return-from :done 0))
-    (let [t (v/tag x) map? (or (= t v/MAP) (= t v/RECORD) (v/flavor? x v/JMAP)) vec? (or (vec/vector? x) (and (v/flavor? x v/JLIST) (not (v/abstract-list? x))
-            (!= (ty/cls-name (v/a x)) "java.util.LinkedList")) (v/flavor? x v/JCOLLECTION)) set? (or (= t v/SET) (v/flavor? x v/JSET) (v/implements? x "java.util.Set"))
-          end (cond (or map? set?) 125 vec? 93 :else 41) (mut s) (col/seq x) (mut i) 0]
-      (when (= t v/RECORD) (push! (mut out) 35) (push-str! (mut out) (ty/cls-name (v/a x))))
+    (let [t (v/tag x) seq? (v/implements? x "clojure.lang.ISeq")
+          map? (or (= t v/MAP) (= t v/RECORD) (v/flavor? x v/JMAP) (v/implements? x "clojure.lang.IPersistentMap"))
+          vec? (or (vec/vector? x) (and (not seq?) (v/implements? x "clojure.lang.IPersistentVector"))
+                   (and (v/flavor? x v/JLIST) (not (v/abstract-list? x))
+            (!= (ty/cls-name (v/a x)) "java.util.LinkedList")) (v/flavor? x v/JCOLLECTION)) set? (or (= t v/SET) (v/implements? x "clojure.lang.IPersistentSet") (v/flavor? x v/JSET) (v/implements? x "java.util.Set"))
+          end (cond (or map? set?) 125 vec? 93 :else 41) (mut s) (col/seq x) (mut i) 0
+          ns (if (and map? (!= t v/RECORD)) (shared-ns s) 0)]
+      (when (= ns v/FAIL) (return-from :done ns))
+      (when (!= 0 ns) (push-str! (mut out) "#:") (push-str! (mut out) (v/string ns)))
       (push-str! (mut out) (cond map? "{" vec? "[" set? "#{" :else "("))
       (while (!= 0 s)
         (when (= s v/FAIL) (return-from :done v/FAIL))
@@ -136,7 +160,7 @@
           (push-str! (mut out) "...") (push! (mut out) (p/cast u8 end)) (return-from :done 0))
         (let [elem (col/first-of s)]
           (when map?
-            (when (= v/FAIL (emit! (mut out) (col/nth elem 0 0) style (+ 1 depth) false true)) (return-from :done v/FAIL))
+            (when (= v/FAIL (emit! (mut out) (print-key (col/nth elem 0 0) ns) style (+ 1 depth) false true)) (return-from :done v/FAIL))
             (push! (mut out) 32))
           (when (= v/FAIL (emit! (mut out) (if map? (col/nth elem 1 0) elem) style (+ 1 depth) false true))
             (return-from :done v/FAIL)))
@@ -285,7 +309,9 @@
                             (push! (mut out) 32) (push-str! (mut out) (text (v/c x)))))
         (and str? (= t v/RECORD)) (return-from :done (emit-object! (mut out) x style depth true))
         (or (col/sequential? x) (col/dict? x) (= t v/RECORD)
-            (and (not str?) (or (v/implements? x "java.util.Set") (col/java-dict? x) (v/flavor? x v/JLIST) (v/flavor? x v/JCOLLECTION))))
+            (and (not str?) (or (v/implements? x "clojure.lang.ISeq") (v/implements? x "clojure.lang.IPersistentMap")
+                                (v/implements? x "clojure.lang.IPersistentVector") (v/implements? x "clojure.lang.IPersistentSet")
+                                (v/implements? x "java.util.Set") (col/java-dict? x) (v/flavor? x v/JLIST) (v/flavor? x v/JCOLLECTION))))
         (return-from :done (emit-coll! (mut out) x style depth))
         (= t v/UNBOUND-VAR) (format! (mut out) "Unbound: #'{}" (v/string (v/d (v/a x))))
         (v/flavor? x v/JNUMBER) (format! (mut out) "{}" (v/number (v/item (v/d x) 0)))
