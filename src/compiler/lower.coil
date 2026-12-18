@@ -1,0 +1,301 @@
+;;; Jolt's host-neutral expression IR -> Coil CIR -> native functions.
+;;; No source generation or interpretation is involved. The same entry
+;;; compiles the bootstrap, a file, an eval form or an interactive expression.
+(module clj.lower)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.registry" :as reg)
+(import "clj.links" :as link)
+(import "clj.cir" :as e :use [Gen Binding])
+(import "clj.code" :as code)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+
+(defn fld [(node u64) (key String)] (-> u64) (col/field-of node key))
+(defn nm [(node u64)] (-> u64) (fld node "name"))
+(defn nth [(xs u64) (i i64)] (-> u64) (col/nth xs i 0))
+(defn none [] (-> u32) (cir/none))
+(defn args [] (-> (ArrayList u32)) (ArrayList::new [u32] (malloc-allocator)))
+(defn count [(xs u64)] (-> i64) (col/count xs))
+
+(defn bind! [(g (ptr Gen)) (name u64) (val u32) (box bool)] (-> u32)
+  (let [slot (e/local! g)]
+    (e/assign! g slot val)
+    (push! (mut (.locals g)) (Binding :name name :local slot :free -1 :boxed box))
+    slot))
+(defn unbind! [(g (ptr Gen)) (base i64)] (-> void)
+  (while (> (len (.locals g)) base) (pop! (mut (.locals g)))))
+(defn resolve! [(g (ptr Gen)) (name u64)] (-> Binding)
+  (block :found
+    (let [(mut i) (len (.locals g)) text (v/string name)]
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [x (get (.locals g) i)]
+          (when (= text (v/string (.name x))) (return-from :found x))))
+      (for [j (range 0 (len (.captures g)))]
+        (let [x (get (.captures g) j)]
+          (when (= text (v/string (.name x)))
+            (return-from :found (Binding :name name :local (none) :free j :boxed (.boxed x))))))
+      (when (= 0 (p/cast u64 (.parent g)))
+        (e/fail! "Unbound local " text)
+        (return-from :found (Binding :name name :local (none) :free -1 :boxed false)))
+      ; Pass a distant capture through every intermediate closure.
+      (let [from (resolve! (.parent g) name) i (len (.captures g))]
+        (push! (mut (.captures g)) from)
+        (Binding :name name :local (none) :free i :boxed (.boxed from))))))
+(defn read-binding! [(g (ptr Gen)) (b Binding)] (-> u32)
+  (cond (>= (.free b) 0) (e/ld g (e/ld g (.self g) 40) (* 8 (.free b)))
+        (= (none) (.local b)) (e/iconst g 0)
+        :else (e/use! g (.local b))))
+(defn read-local! [(g (ptr Gen)) (name u64)] (-> u32)
+  (let [b (resolve! g name) x (read-binding! g b)]
+    (if (.boxed b) (e/ld g x 24) x)))
+(defn cell [(node u64)] (-> u64)
+  (reg/declare! (v/string (fld node "ns")) (v/string (nm node))))
+(defn literal! [(g (ptr Gen)) (x u64)] (-> u32) (e/lit g x))
+(defn collect-args! [(g (ptr Gen)) (nodes u64) (items (mut (ArrayList u32)))] (-> void)
+  (for [i (range 0 (count nodes))]
+    (unless (e/done? g) (push! (mut items) (expression! g (nth nodes i))))))
+(defn apply! [(g (ptr Gen)) (slot i64) (x u32) (vals (slice u32))] (-> u32)
+  (if (e/done? g) (none) (e/invoke! g slot x vals)))
+(defn conditional! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [test (expression! g (fld node "test"))]
+    (if (e/done? g) (none)
+        (let [yes (e/block! g) no (e/block! g) result (e/local! g) (mut done) (none)]
+          (e/branch! g (e/test g test) yes no)
+          (e/at! g yes)
+          (let [y (expression! g (fld node "then"))]
+            (unless (e/done? g)
+              (set! done (e/block! g))
+              (e/assign! g result y)
+              (e/jump! g done)))
+          (e/at! g no)
+          (let [n (expression! g (fld node "else"))]
+            (unless (e/done? g)
+              (when (= done (none)) (set! done (e/block! g)))
+              (e/assign! g result n)
+              (e/jump! g done)))
+          (if (= done (none)) done
+              (do (e/at! g done) (e/use! g result)))))))
+(defn bindings! [(g (ptr Gen)) (node u64) (loop? bool)] (-> u32)
+  (let [base (len (.locals g)) bs (fld node "bindings") recursive (v/truth? (fld node "letrec"))
+        old-target (.target g) old-params (.params g) (mut params) (args)]
+    (when recursive
+      (for [i (range 0 (count bs))]
+        (let [b (nth bs i) box (apply! g link/BOX (e/lit g v/UNBOUND) [])]
+          (bind! g (nth b 0) box true))))
+    ; Initializers run in order. A later initializer can see an earlier one.
+    (for [i (range 0 (count bs))]
+      (unless (e/done? g)
+        (let [b (nth bs i) val (expression! g (nth b 1))]
+          (unless (e/done? g)
+            (if recursive
+                (e/st! g (read-binding! g (get (.locals g) (+ base i))) 24 val)
+                (let [var (bind! g (nth b 0) val false)]
+                  (when loop? (push! (mut params) var))))))))
+    (when (and loop? (not (e/done? g)))
+      (let [head (e/block! g)]
+        (set! (.target g) head)
+        (set! (.params g) (slice params))
+        (e/jump! g head) (e/at! g head)))
+    (let [r (if (e/done? g) (none) (expression! g (fld node "body")))]
+      (set! (.target g) old-target)
+      (set! (.params g) old-params)
+      (free! (mut params))
+      (unbind! g base)
+      r)))
+(defn recur! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [(mut vals) (args)]
+    ; Recur operands all observe the previous iteration.
+    (collect-args! g (fld node "args") (mut vals))
+    (unless (e/done? g)
+      (if (or (= (none) (.target g)) (!= (len vals) (len (.params g))))
+          (e/fail! "Invalid recur in " (v/string (.name g)))
+          (do (for [i (range 0 (len vals))] (e/assign! g (get (.params g) i) (get vals i)))
+              (e/jump! g (.target g)))))
+    (free! (mut vals))
+    (if (e/done? g) (none) (e/iconst g 0))))
+(defn arm! [(g (ptr Gen)) (result u32) (val u32) (exit (ptr u32))] (-> void)
+  (unless (e/done? g)
+    (when (= (load exit) (none)) (store! exit (e/block! g)))
+    (e/assign! g result val)
+    (e/jump! g (load exit))))
+(defn try! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [outer (.handler g) result (e/local! g) (mut exit) (none)
+        fin (fld node "finally") handler (fld node "catch-body")]
+    (set! (.handler g) (none))
+    (arm! g result (expression! g (fld node "body")) (mut exit))
+    (when (and (!= 0 handler) (!= (none) (.handler g)))
+      (e/at! g (.handler g))
+      (set! (.handler g) (none))
+      (let [base (len (.locals g)) exception (apply! g link/CATCH (e/iconst g 0) [])]
+        (bind! g (fld node "catch-sym") exception false)
+        (bind! g (fld node "catch-raw-sym") exception false)
+        (arm! g result (expression! g handler) (mut exit))
+        (unbind! g base)))
+    ; A finally that throws supersedes the original exception. Save the
+    ; original in a native local while calls in the cleanup can use TLS.
+    (let [cleanup (.handler g)]
+      (set! (.handler g) outer)
+      (when (!= cleanup (none))
+        (e/at! g cleanup)
+        (when (!= 0 fin)
+          (let [ex (apply! g link/CATCH (e/iconst g 0) [])]
+            (expression! g fin)
+            (unless (e/done? g) (apply! g link/THROW ex []))))
+        (unless (e/done? g) (e/jump! g (e/error-target! g)))))
+    (if (= exit (none)) (none)
+        (do (e/at! g exit)
+            (when (!= 0 fin) (expression! g fin))
+            (if (e/done? g) (none) (e/use! g result))))))
+(defn def! [(g (ptr Gen)) (node u64) (macro? bool)] (-> u32)
+  (let [vr (literal! g (cell node)) init (fld node (if macro? "fn" "init"))
+        meta-expr (fld node "meta-expr")
+        val (if (= 0 init) (e/lit g v/ABSENT) (expression! g init))]
+    (if (e/done? g) (none)
+        (let [meta (if (= meta-expr 0) (e/lit g (fld node "meta")) (expression! g meta-expr))]
+          (apply! g (if macro? link/MACRO link/DEFINE) vr [val meta])))))
+(defn collection! [(g (ptr Gen)) (node u64) (kind i64)] (-> u32)
+  (let [(mut items) (args) z (e/iconst g 0)]
+    (if (= kind link/MAP)
+        (let [pairs (fld node "pairs")]
+          (for [i (range 0 (count pairs))]
+            (collect-args! g (nth pairs i) (mut items))))
+        (collect-args! g (fld node "items") (mut items)))
+    (let [r (apply! g kind z (slice items))]
+      (free! (mut items)) r)))
+(defn invoke! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [f (fld node "fn") static? (= (fld f "op") (v/kw "host-static"))
+        target (if static? (e/lit g f) (expression! g f))
+        (mut items) (args)]
+    (collect-args! g (fld node "args") (mut items))
+    (let [val (apply! g (if static? link/HOST link/CALL) target (slice items))]
+      (free! (mut items)) val)))
+(defn interop! [(g (ptr Gen)) (node u64) (op u64)] (-> u32)
+  (let [(mut items) (args)
+        desc (col/field! (col/field! (col/field! (col/field! (col/field! (col/map-new)
+                "op" op) "class" (fld node "class")) "member" (fld node "member"))
+                "method" (fld node "method")) "field" (fld node "field"))]
+    (cond
+      (= op (v/kw "host-call")) (do (push! (mut items) (expression! g (fld node "target"))) (do))
+      (= op (v/kw "set-field"))
+      (do (push! (mut items) (expression! g (fld node "obj")))
+          (unless (e/done? g) (push! (mut items) (expression! g (fld node "val")))))
+      :else (do))
+    (collect-args! g (fld node "args") (mut items))
+    (let [val (if (e/done? g) (none) (apply! g link/HOST (e/lit g desc) (slice items)))]
+      (free! (mut items)) val)))
+
+(defn emit-arity! [(g (ptr Gen)) (name u64) (ar u64)] (-> void)
+  (let [params (fld ar "params") n (count params) rest (fld ar "rest") (mut slots) (args)]
+    (when (!= 0 name) (bind! g name (.self g) false))
+    (for [i (range 0 n)]
+      (push! (mut slots) (bind! g (nth params i) (e/ld g (.argv g) (* 8 i)) false)))
+    (when (!= 0 rest)
+      (let [tail (e/raw-call! g link/REST (.self g) (e/add g (.argc g) (- 0 n)) (e/add g (.argv g) (* 8 n)))]
+        (push! (mut slots) (bind! g rest tail false))))
+    (let [head (e/block! g)]
+      (e/jump! g head) (e/at! g head)
+      (set! (.params g) (slice slots)) (set! (.target g) head)
+      (let [r (expression! g (fld ar "body"))]
+        (unless (e/done? g) (e/ret! g r))))
+    (unbind! g 0)
+    (free! (mut slots))))
+(defn function! [(g (ptr Gen)) (node u64)] (-> void)
+  (let [ars (fld node "arities") name (nm node)]
+    ; Fixed arities have priority, including when a variadic overload
+    ; appeared first in the source.
+    (for [mode (range 0 2)]
+      (for [i (range 0 (count ars))]
+        (let [ar (nth ars i) rest? (!= 0 (fld ar "rest"))]
+          (when (= rest? (= mode 1))
+            (let [ok (e/block! g) no (e/block! g) n (count (fld ar "params"))
+                  c (e/cmp g (if rest? cir/P-SGE cir/P-EQ) (.argc g) (e/iconst g n))]
+              (e/branch! g c ok no) (e/at! g ok)
+              (emit-arity! g name ar)
+              (e/at! g no))))))
+    (e/ret! g (e/raw-call! g link/ARITY (.self g) (.argc g) (.argv g)))))
+(defn finish! [(g (ptr Gen))] (-> u64)
+  (unless (= (none) (.handler g))
+    (e/at! g (.handler g)) (e/ret! g (e/lit g v/FAIL)))
+  (e/complete! g))
+(defn closure! [(parent (ptr Gen)) (node u64) (once? bool)] (-> u32)
+  (let [(mut child) (zeroed Gen) g (p/cast (ptr Gen) (mut child))
+        name (nm node) class (fld node "class")
+        label (cond (!= class 0) class (!= name 0) name :else (v/intern "anonymous"))]
+    (e/begin! g parent label)
+    (if once?
+        (let [r (expression! g node)] (unless (e/done? g) (e/ret! g r)))
+        (function! g node))
+    (let [template (finish! g) (mut captured) (args)]
+      (for [x (.captures g)] (push! (mut captured) (read-binding! parent x)))
+      (let [lit (e/lit parent template)
+            value (apply! parent link/CLOSURE lit (slice captured))]
+        (e/release! g)
+        (free! (mut captured))
+        value))))
+(defn expression! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [op (fld node "op")]
+    (cond
+      (= op (v/kw "local")) (read-local! g (nm node))
+      (= op (v/kw "const")) (literal! g (fld node "val"))
+      (= op (v/kw "var")) (apply! g link/READ (e/lit g (cell node)) [])
+      (= op (v/kw "invoke")) (invoke! g node)
+      (= op (v/kw "if")) (conditional! g node)
+      (= op (v/kw "let")) (bindings! g node false)
+      (= op (v/kw "fn")) (closure! g node false)
+      (= op (v/kw "loop")) (bindings! g node true)
+      (= op (v/kw "recur")) (recur! g node)
+      (= op (v/kw "map")) (collection! g node link/MAP)
+      (= op (v/kw "vector")) (collection! g node link/VECTOR)
+      (= op (v/kw "set")) (collection! g node link/SET)
+      (= op (v/kw "quote")) (literal! g (fld node "form"))
+      (= op (v/kw "def")) (def! g node false)
+      (= op (v/kw "the-var")) (e/lit g (cell node))
+      (= op (v/kw "defmacro")) (def! g node true)
+      (= op (v/kw "set-var")) (let [vr (e/lit g (cell (fld node "the-var")))
+                                      x (expression! g (fld node "val"))]
+                                  (apply! g link/SET-VAR vr [x]))
+      (= op (v/kw "do"))
+      (let [xs (fld node "statements")]
+        (for [i (range 0 (count xs))] (unless (e/done? g) (expression! g (nth xs i))))
+        (if (e/done? g) (none) (expression! g (fld node "ret"))))
+      (= op (v/kw "try")) (try! g node)
+      (= op (v/kw "throw"))
+      (let [val (expression! g (fld node "expr"))]
+        (unless (e/done? g)
+          (apply! g link/THROW val [])
+          (e/jump! g (e/error-target! g)))
+        (none))
+      (= op (v/kw "regex")) (e/lit g (v/one v/REGEX (fld node "source")))
+      (= op (v/kw "coerce"))
+      (let [cast (fld node "cast-fn") desc (e/lit g (if (= cast 0) (fld node "kind") cast))
+            x (expression! g (fld node "expr"))]
+        (apply! g link/COERCE desc [x]))
+      (= op (v/kw "load-time-value"))
+      (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) thunk (closure! g (fld node "expr") true)]
+        (apply! g link/ONCE cell [thunk]))
+      (or (= op (v/kw "host-new")) (= op (v/kw "host-static"))
+          (= op (v/kw "host-call")) (= op (v/kw "set-field"))) (interop! g node op)
+      :else (do (e/fail! "Unknown Jolt IR operation " (v/string op)) (e/iconst g 0)))))
+(defn top! [(node u64)] (-> u64)
+  (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen))
+        b (e/backend) label (nm node)]
+    (gc/defer!)
+    (set! (.failed b) 0)
+    (e/begin! g (p/cast (ptr Gen) 0) (if (= 0 label) (v/intern "top") label))
+    (let [result (expression! g node)] (unless (e/done? g) (e/ret! g result)))
+    (let [out (finish! g)]
+      (e/release! g)
+      (gc/resume!)
+      (if (= out v/FAIL) (v/error! "clojure.lang.Compiler$CompilerException" (v/string (.failed b))) out))))
+(defn compile! [(node u64)] (-> u64)
+  (let [arena (.arena (e/backend))]
+    (code/begin-batch! arena)
+    (let [val (top! node)]
+      (code/end-batch! arena)
+      val)))

@@ -1,0 +1,92 @@
+;;; Where compiled code lives. Code is written in batches (one top-level form
+;;; and the procedures in it): each batch starts on a page of its own, its
+;;; pages writable while it is written and executable after, never both.
+;;; Code is never freed.
+(module clj.code)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+
+(extern mmap :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern mprotect :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
+(extern getpagesize :cc (cc/NativeCc::C) [] (-> i32))
+
+(os/os-pick
+  (extern __clear_cache :cc (cc/NativeCc::C) [(ptr u8) (ptr u8)] (-> void))
+  (extern sys_icache_invalidate :cc (cc/NativeCc::C) [(ptr u8) i64] (-> void))
+  (do))
+
+(const CHUNK 8388608)
+
+(defstruct Arena
+  [(chunk (ptr u8))
+   (used i64)
+   (size i64)
+   (page i64)
+   ; The batch being written: where it starts in the current chunk.
+   (batch-chunk (ptr u8))
+   (batch-start i64)
+   (bytes i64)])
+
+(defn arena-new [] (-> (ptr Arena))
+  (alloc/box! (malloc-allocator) Arena
+              (Arena :chunk (primitive/cast (ptr u8) 0) :used 0 :size 0 :page (cast i64 (getpagesize))
+                     :batch-chunk (primitive/cast (ptr u8) 0) :batch-start 0 :bytes 0)))
+
+(defn round-up [(n i64) (to i64)] (-> i64) (* (/ (+ n (- to 1)) to) to))
+
+(defn new-chunk! [(a (ptr Arena)) (need i64)] (-> void)
+  (let [size (round-up (if (> need CHUNK) need CHUNK) (.page a))
+        p (mmap (primitive/cast (ptr u8) 0) size 3 (os/os-pick 0x22 0x1002 0) -1 0)]
+    (when (= (primitive/cast i64 p) -1) (panic "clojure: cannot map memory for code"))
+    (set! (.chunk a) p)
+    (set! (.size a) size)
+    (set! (.used a) 0)))
+
+(defn begin-batch! [(a (ptr Arena))] (-> void)
+  (when (= (primitive/cast u64 (.chunk a)) 0) (new-chunk! a CHUNK))
+  (set! (.used a) (round-up (.used a) (.page a)))
+  (when (>= (.used a) (.size a)) (new-chunk! a CHUNK))
+  (set! (.batch-chunk a) (.chunk a))
+  (set! (.batch-start a) (.used a)))
+
+(defn protect-batch! [(a (ptr Arena))] (-> void)
+  (let [start (.batch-start a)
+        end (round-up (.used a) (.page a))
+        base (primitive/index (.batch-chunk a) start)]
+    (when (> end start)
+      (when (!= (mprotect base (- end start) 5) 0) (panic "clojure: cannot make code executable"))
+      (os/os-pick (__clear_cache base (primitive/index (.batch-chunk a) (.used a)))
+                  (sys_icache_invalidate base (- (.used a) start))
+                  (do)))))
+
+;;; The entry stays aligned. Its preceding word describes which parameters
+;;; accept a continuation token. Stubs and other entries use zero.
+(const ENTRY-CERTIFICATE -8)
+(const ENTRY-PREFIX 16)
+
+(defn certificate [(entry u64)] (-> u64)
+  (load (primitive/cast (ptr u64) (primitive/index (primitive/cast (ptr u8) entry) ENTRY-CERTIFICATE))))
+
+;;; Where `code` will run; it is written now, runnable once the batch ends.
+(defn place! [(a (ptr Arena)) (code (ArrayList u8)) (certificate u64)] (-> u64)
+  (let [n (len code)
+        at (round-up (.used a) 16)
+        bytes (+ ENTRY-PREFIX n)]
+    (when (> (+ at bytes) (.size a))
+      (protect-batch! a)
+      (new-chunk! a bytes)
+      (set! (.batch-chunk a) (.chunk a))
+      (set! (.batch-start a) 0))
+    (let [start (round-up (.used a) 16)
+          p (primitive/index (.chunk a) (+ start ENTRY-PREFIX))]
+      (store! (primitive/cast (ptr u64) (primitive/index p ENTRY-CERTIFICATE)) certificate)
+      (for [i (range 0 n)] (set! (index p i) (get code i)))
+      (set! (.used a) (+ start bytes))
+      (set! (.bytes a) (+ (.bytes a) n))
+      (primitive/cast u64 p))))
+
+(defn end-batch! [(a (ptr Arena))] (-> void)
+  (protect-batch! a))

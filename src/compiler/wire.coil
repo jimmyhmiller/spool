@@ -1,0 +1,85 @@
+;;; The bootstrap format is a stream of typed Clojure forms. References
+;;; share text, never code or process addresses. Lengths are unsigned LEB128.
+(module clj.wire)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as coll)
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as p)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Input [(bytes (slice u8)) (i i64) (strings u64)])
+(defn remaining [(in (ptr Input))] (-> i64) (- (len (.bytes in)) (.i in)))
+(defn byte! [(in (ptr Input))] (-> u64)
+  (when (<= (remaining in) 0) (panic "unexpected end of input at byte {}" (.i in)))
+  (let [b (get (.bytes in) (.i in))]
+    (set! (.i in) (+ 1 (.i in)))
+    (p/cast u64 b)))
+(defn take! [(in (ptr Input)) (n i64)] (-> (slice u8))
+  (when (or (< n 0) (> n (remaining in))) (panic "bad byte count at byte {}" (.i in)))
+  (let [i (.i in)] (set! (.i in) (+ i n)) (subslice (.bytes in) i (+ i n))))
+(defn unsigned! [(in (ptr Input))] (-> u64)
+  (let [(mut x) (: 0 u64) (mut shift) (: 0 u64)]
+    (block :done
+      (while (< shift 64)
+        (let [b (byte! in)]
+          (when (and (= shift 63) (> b 1)) (panic "oversized input integer"))
+          (set! x (| x (<< (& b 127) shift)))
+          (when (< b 128) (return-from :done x))
+          (set! shift (+ 7 shift))))
+      (panic "invalid input integer"))))
+(defn size! [(in (ptr Input))] (-> i64)
+  (let [n (unsigned! in)]
+    (when (> n (p/cast u64 (remaining in))) (panic "invalid size in seed at {}" (.i in)))
+    (p/cast i64 n)))
+(defn word! [(in (ptr Input))] (-> u64)
+  (let [b (take! in 8) (mut x) (: 0 u64)]
+    (for [i (range 0 8)]
+      (set! x (| x (<< (p/cast u64 (get b i)) (p/cast u64 (* i 8))))))
+    x))
+(defn text! [(in (ptr Input))] (-> u64)
+  (let [k (unsigned! in) table (.strings in)]
+    (cond (= k 0)
+          (let [s (v/text (cast String (take! in (size! in))))]
+            (v/append! table s) s)
+          (<= k (p/cast u64 (v/length table))) (v/item table (- (p/cast i64 k) 1))
+          :else (panic "forward string reference at {}" (.i in)))))
+(defn value! [(in (ptr Input))] (-> u64)
+  (let [op (byte! in)]
+    (cond
+      (= op 0) v/NIL (= op 1) v/FALSE (= op 2) v/TRUE
+      (= op 3) (let [z (unsigned! in) n (p/cast i64 (>> z 1))]
+                 (v/integer (if (= 1 (& z 1)) (- -1 n) n)))
+      (= op 4) (v/one v/DOUBLE (word! in))
+      (= op 5) (text! in)
+      (or (= op 6) (= op 7))
+      (let [space (v/string (text! in)) name (v/string (text! in))]
+        (if (= op 6) (v/keyword space name) (v/symbol space name)))
+      (= op 8) (v/character (p/cast i64 (unsigned! in)))
+      (and (>= op 9) (<= op 12))
+      (let [n (size! in) count (if (= op 10) (* 2 n) n)
+            buf (v/slots count) xs (slice::new (v/raw buf) count)]
+        (for [i (range 0 count)] (v/put! buf i (value! in)))
+        (let [x (cond (= op 9) (vec/from xs) (= op 10) (coll/from-pairs xs true)
+                      (= op 11) (coll/from-set xs true) :else (coll/list-of xs))]
+          (when (= x v/FAIL) (panic "invalid collection at byte {}" (.i in))) x))
+      (= op 13) (let [m (value! in) x (value! in)]
+                  (when (or (not (v/ptr? x)) (v/is? x v/STR)) (panic "invalid metadata"))
+                  (v/set-meta! x m))
+      (= op 14) (v/one v/BIGINT (text! in))
+      (= op 15) (v/one v/REGEX (text! in))
+      :else (panic "unknown value tag {} at {}" op (.i in)))))
+(defn input [(b (slice u8))] (-> Input) (Input :bytes b :i 0 :strings (v/buffer 256)))
+(defn file [(path String)] (-> (slice u8))
+  (match (fs/read-file (malloc-allocator) path)
+    (Ok [b] b)
+    (Err [_] (panic "cannot open {}" path))))
+(defn seed [(b (slice u8))] (-> Input)
+  (let [(mut in) (input b)]
+    (unless (= "CCIR1" (cast String (take! (mut in) 5))) (panic "invalid compiler seed"))
+    in))
+(defn more! [(in (ptr Input))] (-> bool)
+  (let [flag (byte! in)]
+    (when (or (> flag 1) (and (= flag 0) (!= 0 (remaining in)))) (panic "invalid form boundary"))
+    (= flag 1)))

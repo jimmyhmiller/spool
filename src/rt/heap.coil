@@ -1,0 +1,152 @@
+;;; Non-moving heap. Compiled functions and the Coil runtime use the same
+;;; native stack. An interior pointer into a live buffer keeps its owner alive.
+;;; Page descriptors and the mark stack are outside the traced heap.
+(module clj.heap)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.math" :use [max min])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+(extern _setjmp :cc (cc/NativeCc::C) [(ptr u8)] (-> i32))
+
+(const PAGE 65536)
+(const PAGES 262144)
+(const MAX-BIN 12)
+(const USED (: 1 u64))
+(const MARK (: 2 u64))
+(const ATOMIC (: 4 u64))
+
+;;; A large block can occupy multiple pages. All its descriptors point to
+;;; the first page. Small allocations occupy a power-of-two slot in a page.
+(defstruct Page [(first i64) (stride i64)])
+(defstruct Heap
+  [(base u64) (table (ptr Page)) (pages i64) (bins (ptr u64))
+   (limit i64) (bytes i64) (total i64) (cycles i64) (deferred i64)
+   (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
+
+(defn state [] (-> (ptr Heap)) (p/alloc-static Heap))
+(defn memory [(size i64)] (-> u64)
+  (let [addr (c/mmap (p/cast (ptr i8) 0) size 3 4098 -1 0)]
+    (when (= -1 (p/cast i64 addr)) (panic "could not reserve {} bytes" size))
+    (p/cast u64 addr)))
+
+(defn start! [] (-> void)
+  (let [s (state)]
+    (set! (.base s) (memory (* PAGE PAGES)))
+    (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
+    (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
+    (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
+    (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
+    (set! (.limit s) (* 64 (* 1024 1024)))))
+(defn root! [(x (ptr u64))] (-> void) (push! (mut (.roots (state))) x))
+(defn defer! [] (-> void) (let [s (state)] (set! (.deferred s) (+ 1 (.deferred s)))))
+(defn resume! [] (-> void)
+  (let [s (state)]
+    (when (<= (.deferred s) 0) (panic "unbalanced GC scope"))
+    (set! (.deferred s) (- (.deferred s) 1))))
+(defn base [(s (ptr Heap)) (i i64)] (-> u64)
+  (+ (.base s) (p/cast u64 (* i PAGE))))
+(defn mark! [(s (ptr Heap)) (v u64)] (-> void)
+  (let [off (p/isub v (.base s))]
+    (when (< off (p/cast u64 (* PAGE (.pages s))))
+      (let [d (index (.table s) (p/cast i64 (>> off 16)))
+            stride (.stride d) first (base s (.first d))]
+        (when (> stride 0)
+          (let [slot (/ (p/cast i64 (- v first)) stride)
+                h (p/cast (ptr u64) (+ first (p/cast u64 (* stride slot))))
+                bits (load h)]
+            (when (= (& bits 3) USED)
+              (store! h (| bits MARK))
+              (when (= 0 (& bits ATOMIC)) (push! (mut (.gray s)) (p/cast u64 h))))))))))
+(defn scan! [(s (ptr Heap)) (start u64) (end u64)] (-> void)
+  (let [(mut q) start]
+    (while (< q end)
+      (mark! s (load (p/cast (ptr u64) q)))
+      (set! q (+ q 8)))))
+(defn shade-roots! [(s (ptr Heap))] (-> void)
+  ; The callee-save registers are part of the root set.
+  (let [(mut regs) (zeroed (array u64 64))
+        addr (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+    (when (!= 0 (_setjmp (p/cast (ptr u8) addr))) (panic "unexpected GC jump"))
+    (scan! s addr (pthread_get_stackaddr_np (pthread_self)))
+    (for [root (.roots s)] (mark! s (load root)))))
+(defn bin [(size i64)] (-> i64)
+  (let [(mut b) 0 (mut stride) 16]
+    (while (< stride size) (set! stride (* 2 stride)) (set! b (+ b 1)))
+    b))
+(defn run-size [(stride i64)] (-> i64) (/ (+ stride (- PAGE 1)) PAGE))
+(defn add-free! [(head (ptr u64)) (h (ptr u64))] (-> void)
+  (store! h (load head))
+  (store! head (p/cast u64 h)))
+(defn sweep! [(s (ptr Heap))] (-> void)
+  (let [(mut i) 0 (mut live) 0]
+    (for [b (range 0 (+ 1 MAX-BIN))] (store! (index (.bins s) b) 0))
+    (while (< i (.pages s))
+      (let [stride (.stride (index (.table s) i))]
+        (if (= stride 0)
+            (set! i (+ i 1))
+            (let [n (run-size stride) start (base s i)
+                  head (index (.bins s) (min MAX-BIN (bin stride)))
+                  before (load head) (mut used) 0]
+              (for [j (range 0 (max 1 (/ PAGE stride)))]
+                (let [h (p/cast (ptr u64) (+ start (p/cast u64 (* j stride)))) flags (load h)]
+                  (if (= (& flags 3) 3)
+                      (do (store! h (p/isub flags MARK))
+                          (set! used (+ 1 used)) (set! live (+ live stride)))
+                      (add-free! head h))))
+              (when (= used 0)
+                (store! head before)
+                (for [j (range i (+ i n))] (set! (.stride (index (.table s) j)) 0)))
+              (set! i (+ i n))))))
+    (set! (.bytes s) live)
+    (set! (.limit s) (+ live (max (* 32 (* 1024 1024)) live)))
+    (set! (.cycles s) (+ 1 (.cycles s)))))
+(defn collect! [] (-> void)
+  (let [s (state)]
+    (when (= 0 (.deferred s))
+      (shade-roots! s)
+      (let [(mut i) 0]
+        (while (< i (len (.gray s)))
+          (let [h (get (.gray s) i) n (>> (load (p/cast (ptr u64) h)) 3)]
+            (scan! s (+ h 8) (+ h n)))
+          (set! i (+ i 1))))
+      (clear! (mut (.gray s)))
+      (sweep! s))))
+(defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)
+  (let [n (run-size stride) (mut at) 0 (mut i) 0]
+    (while (and (< i (.pages s)) (< (- i at) n))
+      (when (!= (.stride (index (.table s) i)) 0) (set! at (+ i 1)))
+      (set! i (+ i 1)))
+    (when (> (+ at n) PAGES) (panic "Clojure heap exhausted"))
+    (for [j (range at (+ at n))]
+      (store! (index (.table s) j) (Page :first at :stride stride)))
+    (set! (.pages s) (max (.pages s) (+ at n)))
+    (base s at)))
+(defn take-slot! [(s (ptr Heap)) (size i64)] (-> (ptr u64))
+  (if (> size PAGE)
+      (let [stride (* PAGE (run-size size))]
+        (set! (.bytes s) (+ (.bytes s) stride))
+        (p/cast (ptr u64) (claim! s stride)))
+      (let [b (bin size) stride (<< 16 b) head (index (.bins s) b)]
+        (when (= (load head) 0)
+          (let [page (claim! s stride)]
+            (for [i (range 0 (/ PAGE stride))]
+              (add-free! head (p/cast (ptr u64) (+ page (p/cast u64 (* i stride))))))))
+        (let [h (p/cast (ptr u64) (load head))]
+          (store! head (load h))
+          (set! (.bytes s) (+ (.bytes s) stride))
+          h))))
+(defn allocate [(bytes i64) (atomic bool)] (-> u64)
+  (when (or (< bytes 0) (> bytes (* PAGE PAGES))) (panic "invalid allocation size {}" bytes))
+  (let [s (state) size (* 8 (+ 1 (/ (+ (max 1 bytes) 7) 8)))]
+    (when (>= (.bytes s) (.limit s)) (collect!))
+    (let [h (take-slot! s size) x (index h 1)]
+      (store! h (| (<< (p/cast u64 size) 3) (if atomic (| USED ATOMIC) USED)))
+      (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8)))
+      (set! (.total s) (+ (.total s) size))
+      (p/cast u64 x))))
+(defn words [(n i64)] (-> (ptr u64)) (p/cast (ptr u64) (allocate (* n 8) false)))

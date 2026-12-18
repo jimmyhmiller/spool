@@ -1,0 +1,64 @@
+;;; A persistent radix-32 tree. A node contains exactly its occupied prefix.
+;;; The tree height is in bits (0 for vectors up to 32). Appends never mutate
+;;; an existing path. The fourth field is reserved for the hash cache.
+(module clj.vector)
+(import "clj.value" :as v)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min])
+
+(defn shift-for [(n i64)] (-> i64)
+  (let [(mut s) 0] (while (> n (<< 32 s)) (set! s (+ s 5))) s))
+(defn construct [(ptr (ptr u64)) (n i64) (s i64)] (-> u64)
+  (if (= 0 s)
+      (v/duplicate (p/cast u64 ptr) n n)
+      (let [width (<< 1 s) k (/ (+ n (- width 1)) width) node (v/slots k)]
+        (for [i (range 0 k)]
+          (let [off (* width i)]
+            (v/put! node i (construct (index ptr off) (min (- n off) width) (- s 5)))))
+        node)))
+(defn from [(xs (slice u64))] (-> u64)
+  (let [n (len xs) shift (shift-for n)]
+    (v/make v/VECTOR n (construct (data xs) n shift) (p/cast u64 shift) 0 0)))
+(defn from-buffer [(buf u64)] (-> u64) (from (v/view buf)))
+(defn empty [] (-> u64) (v/make v/VECTOR 0 0 0 0 0))
+(defn entry [(key u64) (val u64)] (-> u64)
+  (let [arr (v/slots 2)] (v/put! arr 0 key) (v/put! arr 1 val) (v/make v/ENTRY 2 arr 0 0 0)))
+(defn vector? [(x u64)] (-> bool) (or (v/is? x v/VECTOR) (v/is? x v/ENTRY)))
+(defn nth [(x u64) (i i64)] (-> u64)
+  (let [(mut s) (p/cast i64 (v/b x)) (mut n) (v/a x)]
+    (while (> s 0) (set! n (v/at n (& 31 (>> i s)))) (set! s (- s 5)))
+    (v/at n (& 31 i))))
+(defn get-or [(x u64) (i i64) (d u64)] (-> u64)
+  (if (and (>= i 0) (< i (v/length x))) (nth x i) d))
+(defn write-path [(node u64) (n i64) (s i64) (i i64) (val u64)] (-> u64)
+  (let [width (<< 1 s)
+        count (/ (+ n (- width 1)) width)
+        ix (>> i s) old (< ix count)
+        dest (v/duplicate node count (if old count (+ count 1)))]
+    (v/put! dest ix
+      (if (= s 0) val
+          (let [off (* ix width)]
+            (write-path (if old (v/at node ix) 0) (min width (- n off)) (- s 5) (- i off) val))))
+    dest))
+(defn assoc [(x u64) (i i64) (val u64)] (-> u64)
+  (let [n (v/length x)]
+    (if (or (< i 0) (> i n)) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
+        (let [len (if (= i n) (+ n 1) n) s (shift-for len)
+              root (if (> s (p/cast i64 (v/b x)))
+                        (let [r (v/slots 1)] (v/put! r 0 (v/a x)) r) (v/a x))]
+          (v/set-meta!
+            (v/make v/VECTOR len (write-path root n s i val) (p/cast u64 s) 0 0)
+            (v/meta x))))))
+(defn conj [(x u64) (val u64)] (-> u64) (assoc x (v/length x) val))
+(defn shrink [(node u64) (n i64) (shift i64)] (-> u64)
+  (let [ix (>> (- n 1) shift) dest (v/duplicate node (+ ix 1) (+ ix 1))]
+    (when (> shift 0)
+      (v/put! dest ix (shrink (v/at node ix) (- n (<< ix shift)) (- shift 5))))
+    dest))
+(defn pop [(x u64)] (-> u64)
+  (let [n (- (v/length x) 1)]
+    (if (< n 0) (v/error! "java.lang.IllegalStateException" "Can't pop empty vector")
+        (let [s (shift-for n)
+              r (cond (= n 0) 0 (< s (p/cast i64 (v/b x))) (v/at (v/a x) 0)
+                      :else (shrink (v/a x) n s))]
+          (v/set-meta! (v/make v/VECTOR n r (p/cast u64 s) 0 0) (v/meta x))))))

@@ -1,0 +1,61 @@
+;;; Clojure hasheq. Keep the Murmur3 operations unsigned for the 32-bit
+;;; wraparound and translate Unicode scalars to UTF-16 for string hashing.
+(module clj.hash)
+(import "clj.value" :as v)
+(import "coil.primitive" :as p)
+(defn rotl [(x u32) (n u32)] (-> u32) (| (<< x n) (>> x (- 32 n))))
+(defn mix-k [(k u32)] (-> u32) (p/imul (rotl (p/imul k 0xcc9e2d51) 15) 0x1b873593))
+(defn mix [(h u32) (k u32)] (-> u32)
+  (p/iadd (p/imul (rotl (^ h (mix-k k)) 13) 5) 0xe6546b64))
+(defn final [(h u32) (n i64)] (-> u32)
+  (let [x (^ h (p/cast u32 n))
+        y (p/imul (^ x (>> x 16)) 0x85ebca6b)
+        z (p/imul (^ y (>> y 13)) 0xc2b2ae35)]
+    (^ z (>> z 16))))
+(defn coll [(h u32) (n i64)] (-> u32) (final (mix 0 h) n))
+(defn long-hash [(x i64)] (-> u32)
+  (if (= x 0) 0 (final (mix (mix 0 (p/cast u32 x)) (p/cast u32 (>> x 32))) 8)))
+(defn java [(s String)] (-> u32)
+  (let [(mut h) (: 0 u32)]
+    (for [r (runes s)]
+      (let [n (.value r)]
+        (if (< n 65536)
+            (set! h (p/iadd (p/imul h 31) n))
+            (do (set! h (p/iadd (p/imul h 31) (+ 55296 (>> (- n 65536) 10))))
+                (set! h (p/iadd (p/imul h 31) (+ 56320 (& n 1023))))))))
+    h))
+(defn string-hash [(s String)] (-> u32)
+  (let [h (java s)] (if (= h 0) 0 (final (mix 0 h) 4))))
+(defstruct Pairing [(h u32) (pending u32) (n i64)])
+(defn unit! [(st (ptr Pairing)) (x u32)] (-> void)
+  (if (= 0 (& 1 (.n st))) (set! (.pending st) x)
+      (set! (.h st) (mix (.h st) (| (.pending st) (<< x 16)))))
+  (set! (.n st) (+ 1 (.n st))))
+(defn unencoded [(s String)] (-> u32)
+  (let [(mut st) (zeroed Pairing)]
+    (for [r (runes s)]
+      (let [n (.value r)]
+        (if (< n 65536) (unit! (mut st) n)
+            (do (unit! (mut st) (+ 55296 (>> (- n 65536) 10)))
+                (unit! (mut st) (+ 56320 (& n 1023)))))))
+    (final (if (= 0 (& 1 (.n st))) (.h st) (^ (.h st) (mix-k (.pending st)))) (* 2 (.n st)))))
+(defn named [(v u64)] (-> u32)
+  (if (!= (v/d v) 0) (p/cast u32 (v/d v))
+      (let [s (unencoded (v/string (v/c v))) space (java (v/string (v/b v)))
+            extra (p/iadd (<< s 6) (p/cast u32 (>> (p/cast i32 s) 2)))
+            base (^ s (p/iadd (p/iadd space 0x9e3779b9) extra))
+            hash (if (v/is? v v/KEY) (p/iadd base 0x9e3779b9) base)]
+        (v/put-d! v (p/cast u64 hash)) hash)))
+(defn step [(x u32) (y u32)] (-> u32) (p/iadd (p/imul x 31) y))
+(defn entry [(key u32) (val u32)] (-> u32) (coll (step (step 1 key) val) 2))
+(defn scalar [(v u64)] (-> u32)
+  (let [t (v/tag v)]
+    (cond
+      (= t v/T-NIL) 0
+      (= t v/LONG) (long-hash (v/number v))
+      (or (= t v/KEY) (= t v/SYM)) (named v)
+      (= t v/STR) (string-hash (v/string v))
+      (= t v/CHAR) (p/cast u32 (v/code v))
+      (= t v/BOOL) (if (= v v/TRUE) 1231 1237)
+      (= t v/DOUBLE) (let [b (v/a v)] (if (= 0.0 (v/as-float v)) 0 (p/cast u32 (^ b (>> b 32)))))
+      :else (long-hash (p/cast i64 v)))))

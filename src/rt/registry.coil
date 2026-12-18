@@ -1,0 +1,95 @@
+;;; A Var is a stable cell. Definitions change its root without invalidating
+;;; references already held by compiled code. Thread bindings shadow roots.
+(module clj.registry)
+(import "clj.value" :as v)
+(import "clj.collections" :as coll)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.alloc" :use [malloc-allocator])
+
+(const DYNAMIC 1)
+(const MACRO 2)
+(const PRIVATE 4)
+
+(defn namespaces [] (-> (ptr u64)) (p/alloc-static u64))
+(defn current [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn stack [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn ensure-ns [(name String)] (-> u64)
+  (let [db (load (namespaces)) old (v/lookup db name)]
+    (if (!= 0 old) old
+        (let [nm (v/symbol "" name)
+              ns (v/make v/NS 0 nm (v/table) (v/table) (v/table))]
+          (v/add! db (v/a nm) ns)))))
+(defn ns-name [(x u64)] (-> String) (v/string (v/a x)))
+(defn active [] (-> String) (ns-name (load (current))))
+(defn find-var [(ns String) (name String)] (-> u64)
+  (let [space (v/lookup (load (namespaces)) ns)]
+    (if (= space 0) 0 (v/lookup (v/b space) name))))
+(defn declare! [(ns String) (name String)] (-> u64)
+  (let [space (ensure-ns ns) table (v/b space) var (v/lookup table name)]
+    (if (!= var 0) var
+        (let [nm (v/symbol "" name) id (v/qualified ns name)
+              var (v/make v/VAR 0 v/UNBOUND space nm id)]
+          (v/set-meta! var (coll/field! (coll/field! (coll/map-new) "ns" space) "name" nm))
+          (v/add! table (v/a nm) var)))))
+(defn define! [(var u64) (value u64) (meta u64) (macro bool)] (-> u64)
+  (let [m (if (v/is? meta v/MAP) meta (coll/map-new))
+        mm (coll/field! (coll/field! m "ns" (v/b var)) "name" (v/c var))
+        dyn (v/truth? (coll/field-of mm "dynamic"))
+        is-macro (or macro (v/truth? (coll/field-of mm "macro")))
+        private (v/truth? (coll/field-of mm "private"))]
+    (v/set-meta! var (if macro (coll/field! mm "macro" v/TRUE) mm))
+    (v/set-length! var (+ (if dyn DYNAMIC 0) (+ (if is-macro MACRO 0) (if private PRIVATE 0))))
+    (when (!= v/ABSENT value) (v/put-a! var value))
+    var))
+(defn root! [(ns String) (nm String) (value u64)] (-> u64)
+  (let [var (declare! ns nm)] (v/put-a! var value) var))
+(defn dynamic! [(nm String) (value u64)] (-> u64)
+  (let [var (root! "clojure.core" nm value)]
+    (v/set-length! var DYNAMIC)
+    (v/set-meta! var (coll/field! (v/meta var) "dynamic" v/TRUE)) var))
+(defn push-frame! [(bindings u64)] (-> u64)
+  (store! (stack) (v/two v/BOX bindings (load (stack)))) v/NIL)
+(defn pop-frame! [] (-> u64)
+  (if (= (load (stack)) 0) (v/error! "java.lang.IllegalStateException" "Pop without matching push")
+      (do (store! (stack) (v/b (load (stack)))) v/NIL)))
+(defn frame [(var u64)] (-> u64)
+  (block :found
+    (let [(mut node) (load (stack))]
+      (while (!= 0 node)
+        (when (!= 0 (coll/find-pair (v/a node) var)) (return-from :found node))
+        (set! node (v/b node))))
+    0))
+(defn value [(var u64)] (-> u64)
+  (if (= 0 var) v/UNBOUND
+      (let [binding (if (= 0 (& (v/length var) DYNAMIC)) 0 (frame var))]
+        (if (= binding 0) (v/a var) (coll/lookup (v/a binding) var v/UNBOUND)))))
+(defn set-binding! [(var u64) (val u64)] (-> u64)
+  (let [f (frame var)]
+    (if (= f 0) (v/error! "java.lang.IllegalStateException" "Can't change/establish root binding of Var with set")
+        (do (v/put-a! f (coll/assoc (v/a f) var val)) val))))
+(defn read-var [(var u64)] (-> u64)
+  (let [x (value var)] (if (= x v/UNBOUND) (v/one v/UNBOUND-VAR var) x)))
+(defn core [(name String)] (-> u64) (value (find-var "clojure.core" name)))
+(defn enter! [(name String)] (-> u64)
+  (let [space (ensure-ns name) var (declare! "clojure.core" "*ns*")]
+    (store! (current) space)
+    (if (= 0 (frame var)) (v/put-a! var space) (do (set-binding! var space) (do)))
+    space))
+(defn start! [] (-> void)
+  (gc/root! (namespaces)) (gc/root! (current)) (gc/root! (stack))
+  (store! (namespaces) (v/table))
+  (let [core (ensure-ns "clojure.core")]
+    (store! (current) core)
+    (dynamic! "*ns*" core)
+    (dynamic! "*file*" v/NIL)
+    (dynamic! "*command-line-args*" v/NIL)
+    (dynamic! "*unchecked-math*" v/FALSE)
+    (dynamic! "*warn-on-reflection*" v/FALSE)
+    (dynamic! "*print-readably*" v/TRUE)
+    (dynamic! "*print-meta*" v/FALSE)
+    (dynamic! "*print-level*" v/NIL)
+    (dynamic! "*print-length*" v/NIL)
+    (dynamic! "*assert*" v/TRUE)
+    (do)))
