@@ -1,0 +1,179 @@
+;;; Filesystem paths and Darwin operations. A File is a pathname, not an
+;;; open descriptor. Construction normalizes separators, never dot segments.
+(module clj.paths)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.input" :as input :use [num])
+(import "clj.invoke" :as inv)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "coil.string" :use [format! from-cstr])
+(import "coil.libc" :as c)
+
+(defstruct Stat
+  [(dev i32) (mode u16) (links u16) (inode u64) (uid u32) (gid u32) (rdev i32) (padding u32)
+   (atime i64) (atime-ns i64) (mtime i64) (mtime-ns i64) (ctime i64) (ctime-ns i64)
+   (birth i64) (birth-ns i64) (size i64) (blocks i64) (block-size i32) (flags u32)
+   (gen u32) (spare i32) (q1 i64) (q2 i64)])
+(extern stat :cc (cc/NativeCc::C) [(ptr i8) (ptr Stat)] (-> i32))
+(extern lstat :cc (cc/NativeCc::C) [(ptr i8) (ptr Stat)] (-> i32))
+(extern realpath :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern mkstemps :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern mkdtemp :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern chmod :cc (cc/NativeCc::C) [(ptr i8) u16] (-> i32))
+(extern utimes :cc (cc/NativeCc::C) [(ptr i8) (ptr i64)] (-> i32))
+(extern atexit :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [] void)] (-> i32))
+(defn exit-queue [] (-> (ptr u64)) (p/alloc-static u64))
+(defn fs-cell [] (-> (ptr u64)) (p/alloc-static u64))
+(defn ptr-of [(str u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string str))))
+(defn raw [(x u64)] (-> u64) (cond (v/is? x v/STR) x (or (v/is? x v/FILE) (v/is? x v/PATH)) (v/a x) :else 0))
+(defn text [(x u64)] (-> String) (v/string (raw x)))
+(defn absolute? [(s String)] (-> bool) (and (> (len s) 0) (= 47 (get s 0))))
+(defn has-nul? [(s String)] (-> bool)
+  (block :out (for [x s] (when (= x 0) (return-from :out true))) false))
+(defn clean [(s String)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (when (absolute? s) (push! (mut out) 47))
+    (let [(mut first) true]
+      (for [segment (split s "/")]
+        (when (> (len segment) 0)
+          (unless first (push! (mut out) 47)) (push-str! (mut out) segment)
+          (set! first false))))
+    (v/finish! (mut out))))
+(defn create [(k i64) (s String)] (-> u64)
+  (cond (and (= k v/PATH) (has-nul? s))
+        (v/error! "java.nio.file.InvalidPathException" (v/string (v/join "Nul character not allowed: " s)))
+        :else (v/one k (clean s))))
+(defn file [(s String)] (-> u64) (create v/FILE s))
+(defn path [(s String)] (-> u64) (create v/PATH s))
+(defn join [(base String) (name String)] (-> u64)
+  (cond (= "" name) (v/text base) (= "" base) (v/text name)
+        :else (clean (v/string (v/qualified base name)))))
+(defn components [(name String)] (-> u64)
+  (let [b (v/buffer 4)]
+    (for [part (split name "/")] (when (!= "" part) (v/append! b (v/text part))))
+    (when (= name "") (v/append! b (v/text ""))) b))
+(defn build [(b u64) (lo i64) (hi i64) (absolute bool)] (-> u64)
+  (let [(mut s) (utf/builder)]
+    (when absolute (push! (mut s) 47))
+    (for [i (range lo hi)]
+      (when (> i lo) (push! (mut s) 47))
+      (push-str! (mut s) (v/string (v/item b i))))
+    (v/finish! (mut s))))
+(defn normalize [(s String)] (-> u64)
+  (let [b (v/buffer 4) abs (absolute? s)]
+    (for [part (split s "/")]
+      (let [n (v/length b)]
+        (cond (or (= "" part) (= "." part)) (do)
+              (and (= ".." part) (> n 0) (!= (v/string (v/item b (- n 1))) "..")) (v/set-length! b (- n 1))
+              (and abs (= ".." part)) (do)
+              :else (v/append! b (v/text part)))))
+    (build b 0 (v/length b) abs)))
+(defn last-slash [(s String)] (-> i64)
+  (let [(mut i) (len s)]
+    (while (and (> i 0) (!= 47 (get s (- i 1)))) (set! i (- i 1)))
+    (- i 1)))
+(defn basename [(s String)] (-> String) (sub s (+ 1 (last-slash s)) (len s)))
+(defn parent [(s String)] (-> u64)
+  (let [i (last-slash s)]
+    (cond (or (< i 0) (= s "/")) 0 (= i 0) (v/text "/") :else (v/text (sub s 0 i)))))
+(defn cwd [] (-> u64)
+  (let [b (gc/bytes! 4096)]
+    (if (= 0 (p/cast u64 (c/getcwd b 4096))) (input/err! (os/errno-message (os/errno))) (v/text (from-cstr b)))))
+(defn absolute [(s String)] (-> u64)
+  (if (absolute? s) (v/text s) (join (v/string (cwd)) s)))
+(defn canonical [(s String) (strict bool)] (-> u64)
+  (block :done
+    (let [result (gc/bytes! 4096) (mut prefix) (absolute s) (mut rest) (v/text "")]
+      (while (!= 0 prefix)
+        (when (!= 0 (p/cast u64 (realpath (ptr-of prefix) result)))
+          (return-from :done (normalize (v/string (join (from-cstr result) (v/string rest))))))
+        (when strict (return-from :done (nio-error! prefix)))
+        (set! rest (join (basename (v/string prefix)) (v/string rest)))
+        (set! prefix (parent (v/string prefix))))
+      (normalize (v/string (absolute s))))))
+(defn attribute [(path u64) (follow bool) (out (ptr Stat))] (-> bool)
+  (and (!= path 0) (not (has-nul? (v/string path)))
+       (= 0 (if follow (stat (ptr-of path) out) (lstat (ptr-of path) out)))))
+(defn file-kind [(path u64) (follow bool)] (-> i64)
+  (let [(mut data) (p/zeroed Stat)]
+    (if (attribute path follow (mut data)) (& (p/cast i64 (.mode data)) 61440) 0)))
+(defn dir? [(s u64)] (-> bool) (= 16384 (file-kind s true)))
+(defn regular? [(s u64)] (-> bool) (= 32768 (file-kind s true)))
+(defn exists? [(s u64)] (-> bool) (!= 0 (file-kind s true)))
+(defn nio-error! [(name u64)] (-> u64)
+  (let [err (os/errno) msg (v/string name)]
+    (cond (= err 2) (v/error! "java.nio.file.NoSuchFileException" msg)
+          (= err 13) (v/error! "java.nio.file.AccessDeniedException" msg)
+          (= err 17) (v/error! "java.nio.file.FileAlreadyExistsException" msg)
+          (= err 66) (v/error! "java.nio.file.DirectoryNotEmptyException" msg)
+          :else (v/error! "java.nio.file.FileSystemException"
+                  (v/string (v/join (v/string (v/join msg ": ")) (os/errno-message err)))))))
+(defn mkdir! [(name u64) (parents bool)] (-> bool)
+  (block :done
+    (when (or (= 0 name) (has-nul? (v/string name)) (exists? name)) (return-from :done false))
+    (when parents
+      (let [p (parent (v/string name))]
+        (when (and (!= 0 p) (not (dir? p)) (not (mkdir! p true))) (return-from :done false))))
+    (= 0 (c/mkdir (ptr-of name) 511))))
+(defn remove! [(name u64)] (-> bool)
+  (and (!= name 0) (not (has-nul? (v/string name)))
+       (= 0 (if (= 16384 (file-kind name false)) (c/rmdir (ptr-of name)) (c/unlink (ptr-of name))))))
+(defn delete-later! [(x u64)] (-> u64)
+  (v/append! (load (exit-queue)) x) 0)
+(defn on-exit :cc (cc/NativeCc::C) [] (-> void)
+  (let [q (load (exit-queue))]
+    (when (!= 0 q)
+      (for [i (range 0 (v/length q))] (remove! (v/item q (- (- (v/length q) 1) i)))))))
+(defn temp-root [] (-> u64)
+  (match (os/get-env (gc/byte-allocator) "TMPDIR")
+    (Ok [v] (match v (Some [s] (if (= s "") (v/text "/tmp") (clean s))) (None [] (v/text "/tmp"))))
+    (Err [_] (v/text "/tmp"))))
+(defn temp! [(base u64) (prefix u64) (suffix u64) (dir bool) (k i64)] (-> u64)
+  (block :done
+    (let [pre (v/string prefix) suf (if (= 0 suffix) (if dir "" ".tmp") (v/string suffix))
+          dir-name (if (= 0 base) (temp-root) (raw base))]
+      (when (and (= k v/FILE) (< (utf/units pre) 3))
+        (let [(mut msg) (utf/builder)]
+          (format! (mut msg) "Prefix string \"{}\" too short: length must be at least 3" pre)
+          (return-from :done (v/illegal! (v/string (v/finish! (mut msg)))))))
+      (when (or (has-nul? pre) (has-nul? suf) (>= (last-slash suf) 0)
+                (and (= k v/PATH) (>= (last-slash pre) 0)))
+        (return-from :done (v/illegal! "Invalid prefix or suffix")))
+      (let [(mut b) (utf/builder)]
+        (format! (mut b) "{}/{}XXXXXXXXXXXX{}" (v/string dir-name) (basename pre) suf)
+        (let [name (v/finish! (mut b)) ptr (ptr-of name)]
+          (if dir (when (= 0 (p/cast u64 (mkdtemp ptr))) (return-from :done (nio-error! name)))
+              (let [fd (mkstemps ptr (p/cast i32 (len suf)))]
+                (when (< fd 0) (return-from :done (if (= k v/FILE) (input/err! (os/errno-message (os/errno))) (nio-error! name))))
+                (c/close fd) (do)))
+          (create k (v/string name)))))))
+(defn listing [(x u64) (files bool) (filter u64)] (-> u64)
+  (block :done
+    (match (fs/Directory::list (gc/byte-allocator) (text x))
+      (Err [_] 0)
+      (Ok [names]
+        (let [items (v/buffer (len names))]
+          (for [name names]
+            (let [item (v/text name) child (create (v/tag x) (v/string (join (text x) name)))
+                  accept (if (= 0 filter) v/TRUE
+                            (let [f (ty/method filter "accept")]
+                              (cond (= 0 f) (inv/one filter child)
+                                    (ty/isa? (ty/of filter) "java.io.FilenameFilter") (inv/three f filter x item)
+                                    :else (inv/two f filter child))))]
+              (when (= accept v/FAIL) (return-from :done v/FAIL))
+              (when (v/truth? accept) (v/append! items (if files child item)))))
+          (v/make v/ARRAY (v/length items) (v/a items)
+                   (v/intern (cond (not files) "[Ljava.lang.String;" (v/is? x v/PATH) "[Ljava.nio.file.Path;"
+                                   :else "[Ljava.io.File;")) 0 0))))))
+(defn init! [] (-> void)
+  (gc/root! (exit-queue)) (gc/root! (fs-cell))
+  (store! (exit-queue) (v/buffer 4)) (store! (fs-cell) (v/one v/FILE-SYSTEM 0))
+  (atexit (fnptr-of on-exit)) (do))

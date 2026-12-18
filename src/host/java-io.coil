@@ -1,0 +1,268 @@
+;;; Clojure's IOFactory and Coercions. Openers wrap existing streams without
+;;; reopening them. copy leaves caller-owned targets open, slurp and spit
+;;; close the reader or writer they acquire even after errors.
+(module clj.java-io)
+(import "clj.paths" :as path)
+(import "clj.address" :as uri)
+(import "clj.textio" :as txt)
+(import "clj.streams" :as io)
+(import "clj.input" :as input)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.files" :as files)
+(import "clj.registry" :as reg)
+(import "clj.namespace" :as ns)
+(import "clj.print" :as pr)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.invoke" :as inv)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(import "coil.slice" :use [subslice])
+
+(defn error [(prefix String) (x u64) (suffix String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}{}{}" prefix (if (= 0 x) "nil" (v/string (pr/string x))) suffix)
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn opts [(xs (slice u64)) (start i64)] (-> u64)
+  (cond (<= (len xs) start) (col/map-new)
+        (and (= (len xs) (+ 1 start)) (v/is? (get xs start) v/MAP)) (get xs start)
+        (!= 0 (& 1 (- (len xs) start))) (error "No value supplied for key: " (get xs (- (len xs) 1)) "")
+        :else (col/from-pairs (subslice xs start (len xs)) false)))
+(defn is-reader? [(x u64)] (-> bool)
+  (or (v/is? x v/READER) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.Reader"))))
+(defn is-writer? [(x u64)] (-> bool)
+  (or (v/is? x v/WRITER) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.Writer"))))
+(defn is-url? [(x u64)] (-> bool) (or (v/is? x v/URL) (v/is? x v/URI)))
+(defn as-file [(x u64)] (-> u64)
+  (cond (or (= x 0) (v/is? x v/FILE)) x
+        (is-url? x)
+        (let [p (uri/file-name x)] (if (= p v/FAIL) p (path/file (v/string p))))
+        (or (v/is? x v/STR) (v/is? x v/PATH)) (path/file (path/text x))
+        :else (error "Cannot coerce " x " to a file.")))
+(defn relative [(x u64)] (-> u64)
+  (let [f (as-file x)]
+    (cond (= f v/FAIL) f (= f 0) (io/null!)
+          (path/absolute? (path/text f)) (error "" f " is not a relative path")
+          :else (v/a f))))
+(defn file [(args (slice u64))] (-> u64)
+  (block :done
+    (let [(mut result) (as-file (arg args 0))]
+      (for [i (range 1 (len args))]
+        (let [part (relative (get args i))]
+          (when (or (= part v/FAIL) (= result v/FAIL)) (return-from :done v/FAIL))
+          (set! result (files/file [result part]))))
+      result)))
+(defn resource [(name u64) (loader u64)] (-> u64)
+  (block :done
+    (when (!= 0 loader)
+      (let [f (ty/method loader "getResource")]
+        (when (!= 0 f) (return-from :done (inv/two f loader name)))))
+    (let [s (v/string name)]
+      (when (path/absolute? s) (return-from :done 0))
+      (for [root (v/view (load (ns/roots)))]
+        (let [file (path/join (v/string root) s)]
+          (when (path/exists? file) (return-from :done (uri/from-file (path/file (v/string file)) true))))) 0)))
+(defn url-stream! [(u u64)] (-> u64)
+  (let [a (uri/address u)]
+    (cond
+      (!= 0 (.handler a))
+      (let [conn (uri/member u "openConnection" []) m (ty/method conn "getInputStream")]
+        (cond (= conn v/FAIL) v/FAIL (= 0 m) (input/err! "No input stream") :else (inv/one m conn)))
+      (= "file" (v/string (.scheme a))) (let [p (uri/file-name u)] (if (= v/FAIL p) p (io/open! p false false)))
+      :else (bind/unimplemented! "No stream provider for protocol " (v/string (.scheme a))))))
+(defn open-stream! [(x u64) (write bool) (options u64)] (-> u64)
+  (block :done
+    (let [append (v/truth? (col/field-of options "append")) s (v/string x)
+          target (if (and (v/is? x v/STR) (or (utf/starts? s "file:") (utf/starts? s "jar:")
+                         (utf/starts? s "http://") (utf/starts? s "https://"))) (uri/parse s true false) x)]
+      (cond (= target v/FAIL) target
+            (and (not write) (io/in? x)) x
+            (and (not write) (bs/array? x)) (io/memory-in x 0 (v/length x))
+            (and write (io/out? x)) x
+            (and (is-url? target) (not write)) (url-stream! target)
+            (is-url? target)
+            (if (!= "file" (v/string (.scheme (uri/address target))))
+                (error "Can not write to non-file URL <" target ">")
+                (let [p (uri/file-name target)] (if (= p v/FAIL) p (io/open! p true append))))
+            (!= 0 (path/raw target)) (io/open! target write append)
+            :else (error "Cannot open <" x (if write "> as an OutputStream." "> as an InputStream."))))))
+
+(defn factory-method [(x u64) (op String)] (-> u64)
+  (if (or (= x 0) (not (ty/instance? x))) 0
+      (let [key (v/string (v/join "make-" op)) cl (ty/of x)
+            own (ty/method x key)]
+        (if (!= own 0) own (v/lookup (ty/lookup-extension (ty/protocol "clojure.java.io/IOFactory") cl) key)))))
+(defn acquire! [(op String) (x u64) (options u64)] (-> u64)
+  (block :done
+    (let [write (or (= op "writer") (= op "output-stream")) chars (or (= op "writer") (= op "reader"))
+          f (factory-method x op) encoding (col/field-of options "encoding")]
+      (when (!= 0 f) (return-from :done (inv/two f x options)))
+      (when (and chars (= 0 x)) (return-from :done (error "Cannot open <" 0 (if write "> as a Writer." "> as a Reader."))))
+      (when (and (= op "reader") (or (is-reader? x) (input/is-chars? x)))
+        (let [r (if (input/is-chars? x) (input/chars-reader x 0 (v/length x)) x)]
+          (return-from :done (if (ty/isa? (ty/of r) "java.io.BufferedReader") r
+                                (input/wrapper input/BUFFERED "java.io.BufferedReader" r 8192)))))
+      (when (and (= op "writer") (is-writer? x))
+        (return-from :done (if (ty/isa? (ty/of x) "java.io.BufferedWriter") x (txt/buffered x 8192))))
+      (let [stream (open-stream! x write options)]
+        (when (= stream v/FAIL) (return-from :done stream))
+        (cond
+          (not chars)
+          (let [name (if write "java.io.BufferedOutputStream" "java.io.BufferedInputStream")]
+            (if (ty/isa? (ty/of stream) name) stream (io/wrap (not write) io/BUFFERED name stream 8192)))
+          :else
+          (let [w (if write (txt/writer stream encoding "java.io.OutputStreamWriter")
+                            (txt/reader stream encoding "java.io.InputStreamReader"))]
+            (cond (= w v/FAIL) (do (when (!= x stream) (io/close! stream)) w)
+                  write (txt/buffered w 8192)
+                  :else (input/wrapper input/BUFFERED "java.io.BufferedReader" w 8192))))))))
+(defn finish! [(stream u64) (value u64)] (-> u64)
+  (let [err (if (= v/FAIL value) (v/take-error!) 0)
+        closed (cond (io/stream? stream) (io/close! stream)
+                     (is-reader? stream) (input/close! stream)
+                     :else (pr/close! stream))]
+    (cond (!= 0 err) (v/raise! err) (= closed v/FAIL) closed :else value)))
+(defn slurp! [(x u64) (options u64)] (-> u64)
+  (let [r (acquire! "reader" x options)]
+    (if (= r v/FAIL) r (finish! r (input/drain! r false)))))
+(defn spit! [(x u64) (data u64) (options u64)] (-> u64)
+  (let [w (acquire! "writer" x options)]
+    (if (= w v/FAIL) w (finish! w (pr/append! w (pr/string data))))))
+
+(defn transfer-text! [(reader u64) (dest u64)] (-> u64)
+  (block :done
+    (let [out (v/buffer 8192)]
+      (while true
+        (let [c (input/read! reader)]
+          (when (= -2 c) (return-from :done v/FAIL))
+          (when (>= c 0) (v/append! out (v/character c)))
+          (when (and (or (< c 0) (>= (v/length out) 8192))
+                     (> (v/length out) 0) (or (< c 55296) (> c 56319)))
+            (when (= v/FAIL (pr/append! dest (input/as-text out))) (return-from :done v/FAIL))
+            (v/set-length! out 0))
+          (when (< c 0) (return-from :done 0)))) 0)))
+(defn transfer! [(src u64) (out u64) (encoding u64)] (-> u64)
+  (let [text (cond (v/is? src v/STR) src (input/is-chars? src) (input/as-text src) :else 0)
+        bytes (if (bs/array? src) (io/memory-in src 0 (v/length src)) src)]
+    (cond
+      (!= text 0) (if (io/out? out) (io/put! out (cs/encode text encoding false)) (pr/append! out text))
+      (io/in? bytes)
+      (if (io/out? out) (io/transfer! bytes out)
+          (let [r (txt/reader bytes encoding "java.io.InputStreamReader")]
+            (if (= v/FAIL r) v/FAIL (transfer-text! r out))))
+      (is-reader? src)
+      (if (not (io/out? out)) (transfer-text! src out)
+          (let [w (txt/writer out encoding "java.io.OutputStreamWriter")]
+            (if (or (= w v/FAIL) (= v/FAIL (transfer-text! src w))) v/FAIL (pr/flush! w))))
+      :else (error "Cannot copy from " src ""))))
+(defn copy! [(x u64) (y u64) (options u64)] (-> u64)
+  (let [src (if (or (v/is? x v/FILE) (v/is? x v/PATH) (is-url? x)) (open-stream! x false options) x)
+        out (if (and (!= v/FAIL src) (!= 0 (path/raw y))) (io/open! y true false) y)
+        result (cond (or (= src v/FAIL) (= out v/FAIL)) v/FAIL
+                     (or (io/out? out) (is-writer? out)) (transfer! src out (col/field-of options "encoding"))
+                     :else (error "Cannot copy to " out ""))
+        a (if (and (!= y out) (!= out v/FAIL)) (finish! out result) result)
+        b (if (and (!= x src) (!= src v/FAIL)) (finish! src a) a)]
+    (if (= b v/FAIL) v/FAIL 0)))
+(defn stdin [] (-> (ptr u64)) (p/alloc-static u64))
+(defn system-in [] (-> (ptr u64)) (p/alloc-static u64))
+(defn system-out [] (-> (ptr u64)) (p/alloc-static u64))
+(defn system-err [] (-> (ptr u64)) (p/alloc-static u64))
+(defn chunk! [(r u64)] (-> u64)
+  (block :done
+    (let [buf (v/buffer 128)]
+      (while true
+        (let [c (input/read! r)]
+          (when (= c -2) (return-from :done v/FAIL))
+          (when (>= c 0) (v/append! buf (v/character c)))
+          (when (or (= c 10) (< c 0) (>= (v/length buf) 8192) (= (input/ready? r) v/FALSE))
+            (return-from :done (if (= 0 (v/length buf)) 0 (input/as-text buf)))))) 0)))
+(defn list-dir [(x u64)] (-> u64)
+  (let [fs (path/listing (path/file (path/text x)) true 0)]
+    (if (= 0 fs) 0
+        (let [out (v/buffer (v/length fs))]
+          (for [i (range 0 (v/length fs))] (v/append! out (v/a (v/item fs i))))
+          (vec/from (v/view out))))))
+(defn make-parents! [(x u64)] (-> u64)
+  (cond (= 0 x) (io/null!) (= x v/FAIL) x
+        :else (let [parent (path/parent (path/text x))]
+                (v/boolean (and (!= parent 0) (path/mkdir! parent true))))))
+(defn delete! [(f u64) (quiet u64)] (-> u64)
+  (cond (= f v/FAIL) f (= f 0) (io/null!)
+        (path/remove! (v/a f)) v/TRUE (v/truth? quiet) quiet
+        :else (input/err! (v/string (v/join "Couldn't delete " (path/text f))))))
+(defn as-url [(x u64)] (-> u64)
+  (cond (or (= x 0) (v/is? x v/URL)) x
+        (v/is? x v/URI) (uri/member x "toURL" [])
+        (v/is? x v/STR) (uri/parse (v/string x) true false)
+        (or (v/is? x v/FILE) (v/is? x v/PATH)) (uri/from-file x true)
+        :else (error "Cannot coerce " x " to a URL.")))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond
+      (= nm "__stdin-read-line") (input/drain! (load (stdin)) true)
+      (= nm "__stdin-read-chunk") (chunk! (load (stdin)))
+      (= nm "__stdin-ready?") (input/ready? (load (stdin)))
+      (= nm "__file?") (v/boolean (v/is? x v/FILE))
+      (= nm "__dir?") (v/boolean (and (!= 0 (path/raw x)) (path/dir? (path/raw x))))
+      (= nm "__list-dir") (list-dir x)
+      (= nm "file") (file xs)
+      (= nm "as-file") (as-file x)
+      (= nm "as-url") (as-url x)
+      (= nm "as-relative-path") (relative x)
+      (= nm "resource") (resource x y)
+      (= nm "make-parents") (make-parents! (file xs))
+      (= nm "delete-file") (delete! (as-file x) y)
+      (utf/starts? nm "make-") (acquire! (sub nm 5 (len nm)) x y)
+      :else
+      (let [options (opts xs (if (or (= nm "copy") (= nm "spit")) 2 1))]
+        (cond (= options v/FAIL) v/FAIL
+              (= nm "spit") (spit! x y options)
+              (= nm "slurp") (slurp! x options)
+              (= nm "copy") (copy! x y options)
+              :else (acquire! nm x options))))))
+(defn default-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) opts (arg xs 1)]
+    (cond (= nm "make-input-stream") (error "Cannot open <" x "> as an InputStream.")
+          (= nm "make-output-stream") (error "Cannot open <" x "> as an OutputStream.")
+          :else (let [r (= nm "make-reader") stream (acquire! (if r "input-stream" "output-stream") x opts)]
+                  (if (= stream v/FAIL) stream (acquire! (if r "reader" "writer") stream opts))))))
+(defn protocol! [(name String) (methods String)] (-> void)
+  (let [(mut desc) (col/assoc (col/map-new) (v/keyword "jolt" "type") (v/keyword "jolt" "protocol"))
+        (mut meths) (col/map-new) (mut keys) (col/map-new) (mut sigs) (col/map-new) (mut defaults) (col/map-new)
+        names (v/buffer 4) ns "clojure.java.io"]
+    (for [m (split methods " ")]
+      (let [k (v/kw m)]
+        (v/append! names (v/intern m))
+        (set! meths (col/assoc meths k (col/field! (col/map-new) "name" (v/intern m))))
+        (set! sigs (col/assoc sigs k (col/field! (col/map-new) "name" (v/symbol "" m))))
+        (set! keys (col/assoc keys k k))
+        (set! defaults (col/assoc defaults k (bind/builtin (bind/address (fnptr-of default-op)) m 0)))))
+    (set! desc (col/field! desc "name" (v/symbol ns name)))
+    (set! desc (col/field! desc "methods" meths))
+    (set! desc (col/field! desc "sigs" sigs))
+    (reg/root! ns name (col/field! desc "method-map" keys))
+    (v/put-b! (ty/protocol (v/string (v/qualified ns name))) (vec/from (v/view names)))
+    (when (= name "IOFactory") (reg/root! ns "default-streams-impl" defaults)) (do)))
+(defn install! [] (-> void)
+  (gc/root! (stdin)) (gc/root! (system-in)) (gc/root! (system-out)) (gc/root! (system-err))
+  (store! (system-in) (io/fd-stream v/BYTE-IN 0))
+  (store! (system-out) (txt/construct "PrintStream" [(io/fd-stream v/BYTE-OUT 1) v/TRUE]))
+  (store! (system-err) (txt/construct "PrintStream" [(io/fd-stream v/BYTE-OUT 2) v/TRUE]))
+  (store! (stdin) (acquire! "reader" (load (system-in)) 0))
+  (bind/core! "spit slurp __stdin-read-line __stdin-read-chunk __stdin-ready? __dir? __list-dir __file?" (fnptr-of op))
+  (bind/install! "clojure.java.io" "file as-file as-url as-relative-path delete-file make-parents resource copy reader writer input-stream output-stream make-reader make-writer make-input-stream make-output-stream" (bind/address (fnptr-of op)))
+  (protocol! "IOFactory" "make-reader make-writer make-input-stream make-output-stream")
+  (protocol! "Coercions" "as-file as-url")
+  (let [arglists (col/list-of [(vec/from [(v/symbol "" "x") (v/symbol "" "&") (v/symbol "" "opts")])])]
+    (for [nm (split "reader writer input-stream output-stream" " ")]
+      (let [var (reg/declare! "clojure.java.io" nm)]
+        (v/set-meta! var (col/field! (v/meta var) "arglists" arglists)))))
+  (do))
