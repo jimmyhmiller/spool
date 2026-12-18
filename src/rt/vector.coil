@@ -24,8 +24,15 @@
 (defn entry [(key u64) (val u64)] (-> u64)
   (let [arr (v/slots 2)] (v/put! arr 0 key) (v/put! arr 1 val) (v/make v/ENTRY 2 arr 0 0 0)))
 (defn vector? [(x u64)] (-> bool) (or (v/is? x v/VECTOR) (v/is? x v/ENTRY)))
-(defn nth [(x u64) (i i64)] (-> u64)
-  (let [(mut s) (p/cast i64 (v/b x)) (mut n) (v/a x)]
+;;; The c field of a view points to a flattened [offset, owning vector].
+;;; The other two fields still give direct access to the shared trie.
+(defn offset [(x u64)] (-> i64) (if (= 0 (v/c x)) 0 (v/length (v/c x))))
+(defn owner [(x u64)] (-> u64) (if (= 0 (v/c x)) x (v/a (v/c x))))
+(defn view [(x u64) (start i64) (n i64)] (-> u64)
+  (if (= n 0) (empty)
+    (v/make v/VECTOR n (v/a x) (v/b x) (v/make v/BOX (+ start (offset x)) (owner x) 0 0 0) 0)))
+(defn nth [(x u64) (idx i64)] (-> u64)
+  (let [i (+ (offset x) idx) (mut s) (p/cast i64 (v/b x)) (mut n) (v/a x)]
     (while (> s 0) (set! n (v/at n (& 31 (>> i s)))) (set! s (- s 5)))
     (v/at n (& 31 i))))
 (defn get-or [(x u64) (i i64) (d u64)] (-> u64)
@@ -42,8 +49,11 @@
     dest))
 (defn assoc [(x u64) (i i64) (val u64)] (-> u64)
   (let [n (v/length x)]
-    (if (or (< i 0) (> i n)) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
-        (let [len (if (= i n) (+ n 1) n) s (shift-for len)
+    (cond (or (< i 0) (> i n)) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
+          (!= 0 (v/c x))
+          (let [off (offset x) updated (assoc (owner x) (+ i off) val)]
+            (v/set-meta! (view updated off (if (= n i) (+ n 1) n)) (v/meta x)))
+          :else (let [len (if (= i n) (+ n 1) n) s (shift-for len)
               root (if (> s (p/cast i64 (v/b x)))
                         (let [r (v/slots 1)] (v/put! r 0 (v/a x)) r) (v/a x))]
           (v/set-meta!
@@ -57,8 +67,10 @@
     dest))
 (defn pop [(x u64)] (-> u64)
   (let [n (- (v/length x) 1)]
-    (if (< n 0) (v/error! "java.lang.IllegalStateException" "Can't pop empty vector")
-        (let [s (shift-for n)
+    (cond (< n 0) (v/error! "java.lang.IllegalStateException" "Can't pop empty vector")
+          (= n 0) (if (= 0 (v/meta x)) (empty) (v/with-meta (empty) (v/meta x)))
+          (!= 0 (v/c x)) (v/set-meta! (view x 0 n) (v/meta x))
+          :else (let [s (shift-for n)
               r (cond (= n 0) 0 (< s (p/cast i64 (v/b x))) (v/at (v/a x) 0)
                       :else (shrink (v/a x) n s))]
           (v/set-meta! (v/make v/VECTOR n r (p/cast u64 s) 0 0) (v/meta x))))))

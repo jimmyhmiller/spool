@@ -146,6 +146,16 @@
       (let [dest (v/slots (* 2 (v/length m)))]
         (if (= 0 (v/c m)) (flatten! (v/a m) 0 dest 0) (tree/flatten! (v/a m) dest 0 (v/is? m v/SET)))
         dest)))
+(defn array-map [(xs (slice u64))] (-> u64)
+  (block :out
+    (when (!= 0 (& 1 (len xs))) (return-from :out (v/illegal! "No value supplied for key")))
+    (when (= (len xs) 0) (return-from :out (map-new)))
+    (let [pairs (v/slots (len xs)) (mut n) 0]
+      (for [i (range 0 (/ (len xs) 2))]
+        (let [k (get xs (* 2 i)) x (get xs (+ 1 (* 2 i))) at (pair-index pairs 0 n k)]
+          (if (>= at 0) (v/put! pairs (+ 1 at) x)
+              (do (v/put! pairs (* n 2) k) (v/put! pairs (+ 1 (* n 2)) x) (set! n (+ n 1))))))
+      (v/make v/MAP n pairs 0 0 0))))
 (defn from-pairs [(xs (slice u64)) (check bool)] (-> u64)
   (block :done
     (when (!= 0 (& 1 (len xs))) (return-from :done (v/illegal! "Map literal must contain an even number of forms")))
@@ -177,7 +187,7 @@
     (for [i (range 0 (len xs))] (set! ret (cons (get xs (- (- (len xs) i) 1)) ret))) ret))
 (defn seq? [(x u64)] (-> bool)
   (let [t (v/tag x)]
-    (or (= t v/CHUNK) (= t v/QUEUE-SEQ) (= t v/TREE-SEQ) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE)
+    (or (= t v/REAL-RANGE) (= t v/CYCLE) (= t v/NODE-SEQ) (= t v/CHUNK) (= t v/QUEUE-SEQ) (= t v/TREE-SEQ) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE)
         (and (= t v/OBJECT) (v/implements? x "clojure.lang.ISeq")))))
 (defn sequential? [(x u64)] (-> bool) (if (v/is? x v/OBJECT) (v/implements? x "clojure.lang.Sequential")
       (or (vec/vector? x) (seq? x) (v/is? x v/QUEUE))))
@@ -232,14 +242,30 @@
           r))))
 (defn indexed [(x u64) (i i64)] (-> u64)
   (if (>= i (v/length x)) 0 (v/make v/SEQ (- (v/length x) i) x (p/cast u64 i) 0 0)))
+;;; A map sequence holds the unfinished part of a single HAMT path.
+;;; Each frame points at its next pair and the next sibling of its parent.
+;;; Advancing creates only the new part of the path, so two consumers may
+;;; advance independently. Array maps need only the initial flat frame.
+(defn node-seq [(remaining i64) (mode u64) (trie u64) (frames u64)] (-> u64)
+  (block :out
+    (let [(mut stack) frames]
+      (while (!= 0 stack)
+        (let [n (v/length stack) pairs (v/a stack) k (v/at pairs 0) x (v/at pairs 1)
+              depth (v/b stack) more (if (= 1 n) (v/c stack)
+                 (v/make v/BOX (- n 1) (+ pairs 16) depth (v/c stack) 0))]
+          (if (= k v/ABSENT)
+            (let [next (+ depth 5) size (if (>= next 32) (cast i64 (v/at x 0)) (rank (v/at x 0)))]
+              (set! stack (v/make v/BOX size (+ x 8) next more 0)))
+            (return-from :out
+              (v/make v/NODE-SEQ remaining
+                (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)) more mode trie)))))
+      0)))
 (defn dict-seq [(m u64) (mode i64)] (-> u64)
-  (let [n (v/length m)]
-    (cond (= n 0) 0 (!= 0 (v/c m)) (tree/walk (v/a m) mode true)
-        :else (let [flat (pairs m) buf (v/buffer n)]
-          (for [i (range 0 n)]
-            (let [k (v/at flat (* i 2)) x (v/at flat (+ 1 (* i 2)))]
-              (v/append! buf (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)))))
-          (indexed buf 0)))))
+  (let [n (v/length m) trie (v/b m) root (v/a m)]
+    (cond (= n 0) 0 (!= 0 (v/c m)) (tree/walk root mode true)
+          :else (node-seq n (cast u64 mode) trie
+            (if (= trie 0) (v/make v/BOX n root 0 0 0)
+                (v/make v/BOX (rank (v/at root 0)) (+ root 8) 0 0 0))))))
 ; A queue is a front sequence and an append-only rear vector. Rotate the
 ; rear into the front by taking its sequence when the front runs out.
 (defn enqueue [(q u64) (x u64)] (-> u64)
@@ -252,12 +278,23 @@
         (v/set-meta!
           (if (= s 0) (v/make v/QUEUE (- (v/length q) 1) (seq (v/b q)) (vec/empty) 0 0)
               (v/make v/QUEUE (- (v/length q) 1) s (v/b q) 0 0)) (v/meta q)))))
+(defn endless? [(s u64)] (-> bool)
+  (or (v/is? s v/ITERATE) (v/is? s v/CYCLE) (and (v/is? s v/ITER) (= 0 (v/length s)))))
+;;; rest can return a pending cell. The first request for its contents
+;;; computes and caches the element, dropping the previous reference.
+(defn realize-step! [(s u64)] (-> u64)
+  (if (!= (v/a s) v/ABSENT) s
+    (let [cycle (v/is? s v/CYCLE) next (if cycle (next-of (v/b s)) 0) current (if (= 0 next) (v/c s) next)
+          value (if cycle (first-of current) (inv/one (v/b s) (v/d s)))]
+      (if (= value v/FAIL) v/FAIL
+          (do (if cycle (v/put-b! s current) (v/put-d! s 0)) (v/put-a! s value) s)))))
 (defn seq [(x u64)] (-> u64)
   (let [(mut val) x]
     (while (v/is? val v/LAZY) (set! val (delay! val)))
     (let [t (v/tag val)]
       (cond
         (or (= val v/FAIL) (= val 0)) val
+        (or (= t v/ITERATE) (= t v/CYCLE)) (realize-step! val)
         (= t v/QUEUE) (if (= 0 (v/length val)) 0 (v/make v/QUEUE-SEQ (v/length val) (first-of (v/a val)) val 0 0))
         (= t v/LIST) (if (= 0 (v/length val)) 0 val)
         (or (seq? val) (= t v/CHUNK)) val
@@ -284,13 +321,20 @@
                   (v/is? x v/STR) (v/character (p/cast i64 (.value (rune-at (v/string x) i))))
                   :else (v/item x i)))
           (v/a s)))))
-(defn first [(x u64)] (-> u64) (first-of (seq x)))
+(defn first [(x u64)] (-> u64)
+  (cond (and (dict? x) (!= 0 (v/c x)))
+        (let [(mut t) (v/a x)]
+          (while (and (!= 0 t) (!= 0 (v/b t))) (set! t (v/b t)))
+          (tree/entry t (if (v/is? x v/SET) 1 0)))
+        (vec/vector? x) (vec/get-or x 0 0)
+        :else (first-of (seq x))))
 (defn tail-of [(s u64)] (-> u64)
   (let [t (v/tag s)]
     (cond (or (= s 0) (= s v/FAIL)) s
           (= t v/OBJECT)
           (let [m (v/object-method s "more")] (if (= 0 m) (inv/one (v/object-method s "next") s) (inv/one m s)))
           (= t v/QUEUE-SEQ) (seq (dequeue (v/b s)))
+          (= t v/NODE-SEQ) (node-seq (- (v/length s) 1) (v/c s) (v/d s) (v/b s))
           (= t v/TREE-SEQ) (tree/next s)
           (and (= t v/SEQ) (= (v/c s) v/TRUE))
           (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (+ (v/b s) 1) v/TRUE 0))
@@ -303,6 +347,15 @@
           (let [buf (v/c s) i (+ 1 (p/cast i64 (v/d s)))]
             (if (>= i (v/length buf)) (v/b s)
               (v/make v/CHUNK (- (v/length buf) i) (v/item buf i) (v/b s) buf (p/cast u64 i))))
+          (= t v/CYCLE)
+          (if (!= (v/d s) 0) (v/d s)
+              (let [tail (v/make v/CYCLE -1 v/ABSENT (v/b s) (v/c s) 0)] (v/put-d! s tail) tail))
+          (= t v/REAL-RANGE)
+          (let [value (num/binary num/PLUS num/PROMOTE (v/a s) (v/b s))]
+            (cond (= value v/FAIL) value
+                  (if (= (v/d s) v/TRUE) (< (num/cmp value (v/c s)) 0) (> (num/cmp value (v/c s)) 0))
+                  (v/make v/REAL-RANGE -1 value (v/b s) (v/c s) (v/d s))
+                  :else 0))
           (= t v/RANGE)
           (if (= (v/length s) 1) 0
               (let [val (v/integer (p/iadd (v/number (v/a s)) (v/number (v/b s))))]
@@ -310,10 +363,8 @@
           (and (= t v/ITER) (> (v/length s) 0))
           (if (= (v/length s) 1) 0 (v/make v/ITER (- (v/length s) 1) (v/a s) 0 0 0))
           (= t v/ITERATE)
-          (if (= (v/c s) 0)
-              (let [v (inv/one (v/b s) (v/a s))]
-                (if (= v v/FAIL) v (let [r (v/two v/ITERATE v (v/b s))] (v/put-c! s r) r)))
-              (v/c s))
+          (if (!= (v/c s) 0) (v/c s)
+              (let [tail (v/make v/ITERATE -1 v/ABSENT (v/b s) 0 (v/a s))] (v/put-c! s tail) tail))
           :else (v/b s))))
 (defn next-of [(s u64)] (-> u64)
   (if (and (v/is? s v/OBJECT) (!= 0 (v/object-method s "next"))) (inv/one (v/object-method s "next") s) (seq (tail-of s))))
@@ -327,7 +378,8 @@
     (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))
     (let [r (inv/one (v/object-method x "size") x)] (if (v/is? r v/LONG) (v/number r) -1))
     (or (v/is? x v/RECORD) (v/is? x v/TRANSIENT)) (count (if (v/is? x v/RECORD) (v/b x) (v/a x)))
-    (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/ITER)
+    (and (v/is? x v/ITER) (> (v/length x) 0)) (v/length x)
+    (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/REAL-RANGE)
         (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR)))
     (let [(mut n) 0 (mut s) (seq x)]
       (while (and (!= s 0) (!= s v/FAIL)) (set! n (+ n 1)) (set! s (next-of s))) (if (= s v/FAIL) -2 n))
