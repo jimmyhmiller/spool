@@ -1,6 +1,7 @@
 ;;; Native host type information. The data is a snapshot of Jolt's public
 ;;; class graph and method descriptors, with no host procedures or addresses.
 (module clj.signatures)
+(import "coil.string" :use [format!])
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.registry" :as reg)
@@ -100,11 +101,25 @@
                   (not (narrower? (v/c best) ps)) (set! tie true)
                   :else (do)))))
       (if tie v/TRUE best))))
-(defn overload [(sig u64) (method String)] (-> u64)
+(defn reflection [(cl String) (method String) (classes u64)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder)]
+      (for [i (range 0 (col/count classes))]
+        (let [c (v/string (col/nth classes i 0))]
+          (unless (or (utf/starts? c "[") (>= (utf/search c "." 0 false) 0)) (return-from :done 0))))
+      (format! (mut b) "{}/{} reflect {}" cl method (col/count classes))
+      (v/lookup (load (entries)) (as-str b)))))
+(defn overload [(sig u64) (method String) (classes u64)] (-> u64)
   (let [(mut s) (utf/builder) args (v/c sig)]
     (push-str! (mut s) (v/string (v/a sig))) (push! (mut s) 47) (push-str! (mut s) method)
     (for [i (range 0 (v/length args))] (push! (mut s) 32) (push-str! (mut s) (v/string (vec/nth args i))))
-    (v/lookup (load (entries)) (as-str s))))
+    (let [plain (v/lookup (load (entries)) (as-str s)) (mut special) false]
+      (for [i (range 0 (v/length args))]
+        (when (and (= "float" (v/string (vec/nth args i))) (= "double" (v/string (col/nth classes i 0))))
+          (unless special (push-str! (mut s) " d2f") (set! special true))
+          (format! (mut s) "{}" i)))
+      (let [entry (if special (v/lookup (load (entries)) (as-str s)) 0)]
+        (if (= 0 entry) plain entry)))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
         cls (v/string x) nm (v/string y)]
@@ -120,8 +135,8 @@
       (let [ret (= op "method-return-class") params (= op "method-param-classes")
             static (cond ret (v/truth? z) params (v/truth? w) :else (= op "method-overload-entry"))
             args (if ret w z) sig (pick cls nm static args)]
-        (cond (= 0 sig) 0 (= v/TRUE sig) (if params v/TRUE 0)
-              ret (v/d sig) params (v/c sig) :else (overload sig nm))))))
+        (cond (= 0 sig) (if (= op "method-overload-entry") (reflection cls nm args) 0) (= v/TRUE sig) (if params v/TRUE 0)
+              ret (v/d sig) params (v/c sig) :else (overload sig nm args))))))
 (defn table! [(cell (ptr u64)) (items u64)] (-> void)
   (gc/root! cell) (store! cell (v/table))
   (for [i (range 0 (v/length items))]

@@ -1,0 +1,62 @@
+;;; clojure.math has a double and a checked-long API, independent of
+;;; overload selection for java.lang.Math and StrictMath.
+(module clj.clj-math)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.value" :as v)
+(import "clj.numeric" :as num)
+(import "clj.host-math" :as jm)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.registry" :as reg)
+(import "clj.unbox" :as ub)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+
+(defn java-name [(s String)] (-> u64)
+  (let [(mut b) (utf/builder) (mut upper) false]
+    (for [c s]
+      (if (= c 45) (set! upper true)
+          (do (push! (mut b) (if upper (- c 32) c)) (set! upper false))))
+    (v/finish! (mut b))))
+(defn math-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (v/string (v/c self)) xs (slice::new argv n) a (arg xs 0) b (arg xs 1)]
+    (cond (!= n (jm/arity op)) (v/arity! n (opname self))
+          (= n 0) (jm/call op "" xs)
+          (or (= op "floorMod") (= op "floorDiv") (utf/ends? op "Exact"))
+          (let [x (ub/integer a false) y (if (or (= 1 n) (= x v/FAIL)) (v/small 0) (ub/integer b false))]
+            (if (or (= x v/FAIL) (= y v/FAIL)) v/FAIL (jm/whole op (v/number x) (v/number y) 0 false)))
+          (or (= a 0) (and (= n 2) (= b 0))) (ub/npe! "Cannot unbox null")
+          (or (not (num/number? a)) (and (= n 2) (not (num/number? b)))) (v/type-error! "Expected number")
+          :else (jm/real-op op (num/real a) (if (= 2 n) (num/real b) 0.0) 0.0 false))))
+(defn tagged [(x u64) (tag String)] (-> u64)
+  (if (= tag "") x (v/set-meta! x (col/field! (col/map-new) "tag" (v/symbol "" tag)))))
+(defn install! [(names String) (params String) (type String) (ret String)] (-> void)
+  (for [s (split names " ")]
+    (let [op (if (= s "IEEE-remainder") (v/intern "IEEEremainder") (java-name s))
+          var (reg/root! "clojure.math" s (bind/builtin (bind/address (fnptr-of math-op)) s op))
+          args (v/buffer 2)]
+      (for [arg (split params " ")]
+        (unless (= arg "")
+          (v/append! args (tagged (v/symbol "" arg) (if (= arg "scaleFactor") "" type)))))
+      (let [ar (tagged (vec/from-buffer args) ret)]
+        (v/set-meta! var (col/field! (v/meta var) "arglists" (col/list-of [ar])))))))
+(defn init! [] (-> void)
+  (reg/root! "clojure.math" "PI" (jm/call "PI" "" []))
+  (reg/root! "clojure.math" "E" (jm/call "E" "" []))
+  (install! "sqrt cbrt exp log log10 sin cos tan asin acos atan floor ceil rint" "a" "double" "double")
+  (install! "cosh sinh tanh log1p expm1" "x" "double" "double")
+  (install! "signum next-down next-up ulp" "d" "double" "double")
+  (install! "scalb" "d scaleFactor" "double" "double")
+  (install! "get-exponent" "d" "double" "")
+  (install! "round" "a" "double" "long")
+  (install! "to-degrees" "r" "double" "double")
+  (install! "to-radians" "deg" "double" "double")
+  (install! "random" "" "" "double")
+  (install! "atan2" "y x" "double" "double")
+  (install! "pow" "a b" "double" "double")
+  (install! "hypot" "x y" "double" "double")
+  (install! "IEEE-remainder" "dividend divisor" "double" "double")
+  (install! "next-after" "start direction" "double" "double")
+  (install! "copy-sign" "magnitude sign" "double" "double")
+  (install! "add-exact subtract-exact multiply-exact floor-div floor-mod" "x y" "long" "long")
+  (install! "increment-exact decrement-exact negate-exact" "a" "long" "long"))

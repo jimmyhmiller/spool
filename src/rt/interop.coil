@@ -1,4 +1,6 @@
 (module clj.interop)
+(import "clj.clj-math" :as cm)
+(import "clj.boxed" :as boxed)
 (import "clj.nio-buffer" :as nb)
 (import "clj.characters" :as ch)
 (import "clj.unbox" :as ub)
@@ -41,7 +43,7 @@
 (import "coil.math" :as math)
 (import "clj.value" :as v)
 (import "clj.java-string" :as js)
-(import "clj.digits" :as dg)
+(import "clj.integral" :as ints)
 (import "clj.uuid" :as uuid)
 (import "clj.refs" :as refs)
 (import "clj.bind" :as bind :use [opname arg])
@@ -74,6 +76,10 @@
       (= (ty/bare name) "File") (files/file xs)
       (= (ty/bare name) "URI") (uri/make-uri xs)
       (= (ty/bare name) "URL") (uri/make-url xs)
+      (or (= (ty/bare name) "Double") (= (ty/bare name) "Float"))
+      (boxed/floating "valueOf" "constructor" (= (ty/bare name) "Float") xs)
+      (!= 0 (ints/width (ty/bare name))) (ints/static (ty/bare name) "valueOf" "constructor" xs)
+      (= (ty/bare name) "Boolean") (boxed/boolean-op "valueOf" xs)
       (= (ty/bare name) "String") (if (v/is? x v/STRING-BUILDER) (pr/captured x) (cs/new-string xs))
       (= (ty/bare name) "UUID")
       (if (and (v/is? x v/LONG) (v/is? y v/LONG))
@@ -131,6 +137,9 @@
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
         buf (nb/static cl member xs)
+        scalar (cond (= cl "Boolean") (boxed/boolean-op member xs)
+                     (or (= cl "Float") (= cl "Double")) (boxed/floating member entry (= cl "Float") xs)
+                     :else (ints/static cl member entry xs))
         system (if (= cl "System") (sys/op member xs) v/ABSENT)
         enum (enums/static name member xs) lists (jl/static cl member xs) streams (pipeline/static cl member xs)]
     (cond
@@ -139,6 +148,7 @@
       (!= v/ABSENT date) date
       (!= v/ABSENT system) system
       (!= v/ABSENT buf) buf
+      (!= v/ABSENT scalar) scalar
       (!= v/ABSENT enum) enum
       (!= lists v/ABSENT) lists
       (or (= cl "Files") (= cl "PosixFilePermissions") (= cl "FileTime") (and (= cl "URLConnection") (= member "guessContentTypeFromName")))
@@ -183,11 +193,6 @@
       (cond (input/is-chars? x) (cs/from-array x (input/num y 0) (input/num (arg xs 2) (v/length x)) 0)
             (or (= member "copyValueOf") (= entry "valueOf([C)")) (ub/npe! "null character array")
             (= x 0) (v/intern "null") :else (pr/string x))
-      (and (or (= cl "Integer") (= cl "Long"))
-           (or (= member "toHexString") (= member "toBinaryString") (= member "toOctalString")))
-      (if (not (v/is? x v/LONG)) (v/type-error! "Expected integer")
-          (dg/unsigned (& (p/cast u64 (v/number x)) (if (= cl "Integer") 0xffffffff 0xffffffffffffffff))
-                       (cond (= member "toHexString") 16 (= member "toBinaryString") 2 :else 8) 0))
       (and (= cl "String") (= member "format"))
       (if (v/is? y v/ARRAY) (fmt/format-args x (slice::new (v/raw (v/a y)) (v/length y)) "," ".")
           (fmt/format-args x (subslice xs 1 (len xs)) "," "."))
@@ -196,17 +201,9 @@
       (and (= cl "System") (= member "currentTimeMillis"))
       (let [t (time/SystemTime::now)] (v/integer (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
       (and (= cl "System") (= member "gc")) (do (gc/collect!) 0)
-      (and (= cl "Boolean") (= member "TRUE")) v/TRUE
-      (and (= cl "Boolean") (= member "FALSE")) v/FALSE
-      (and (or (= cl "Long") (= cl "Integer")) (= member "toString"))
-      (if (v/is? x v/LONG) (num/radix-text x (if (v/is? y v/LONG) (v/number y) 10)) (v/type-error! "Expected integer"))
       (or (= cl "Math") (= cl "StrictMath"))
       (let [r (jm/call member entry xs)]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown Math method " member) r))
-      (or (and (= cl "Long") (= member "parseLong")) (and (= cl "Integer") (= member "parseInt")))
-      (let [val (num/parse-int (v/string x) (if (v/is? y v/LONG) (v/number y) 10) false)]
-        (if (and (v/is? val v/LONG) (or (= cl "Long") (and (<= -2147483648 (v/number val)) (<= (v/number val) 2147483647))))
-          val (v/error! "java.lang.NumberFormatException" (v/string x))))
       (and (= cl "Character") (!= member "TYPE"))
       (let [r (ch/static member xs)] (if (= r v/ABSENT) (bind/unimplemented! "Character." member) r))
       (and (= cl "Compiler") (= member "munge")) (strings/munge (v/string x))
@@ -221,10 +218,6 @@
       (and (= cl "Murmur3") (= member "hashOrdered"))
       (v/small (p/cast i64 (p/cast i32 (col/hasheq x))))
       (and (= cl "String") (= member "join")) (inv/two (reg/core "str-join") y x)
-      (and (= cl "Long") (= member "MAX_VALUE")) (v/integer 9223372036854775807)
-      (and (= cl "Long") (= member "MIN_VALUE")) (v/integer -9223372036854775808)
-      (and (= cl "Integer") (= member "MAX_VALUE")) (v/small 2147483647)
-      (and (= cl "Integer") (= member "MIN_VALUE")) (v/small -2147483648)
       (= member "EMPTY") (empty-field cl)
       (= member "TYPE") (ty/named (cond (= cl "Long") "long" (= cl "Integer") "int"
                                       (= cl "Double") "double" (= cl "Float") "float"
@@ -235,6 +228,7 @@
   (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
         date (cond (or (= t v/MATCHER) (= t v/REGEX)) (rx/member x nm args)
                    (= t v/ERROR) (err/member x nm args)
+                   (num/number? x) (boxed/member x nm y)
                    (or (= t v/STR) (= t v/STRING-BUILDER)) (js/member x nm args)
                    (= t v/FILE-TIME) (nos/time-member x nm y)
                    (= t v/ENUM) (enums/member x nm args)
@@ -335,7 +329,7 @@
                        (= v/FAIL (inv/zero fn)) v/FAIL :else 0))
               :else (member x "close" [])))))
 (defn init! [] (-> void)
-  (js/init!) (nb/init!)
+  (js/init!) (nb/init!) (cm/init!)
   (bind/core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (maps/init!) (jl/init!) (obj/init!) (sys/init!) (enums/init!)
   (cs/init!) (paths/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))

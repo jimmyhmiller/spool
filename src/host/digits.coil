@@ -131,3 +131,51 @@
       (push-str! (mut b) (sub s 0 n)) (repeat! (mut b) 48 (- p n))
       (push! (mut b) 112) (format! (mut b) "{}" exp)
       (v/finish! (mut b)))))
+
+;;; Java prints a decimal point and at least two significant digits for
+;;; scientific notation. Use Coil's shortest round trip for the input width.
+;;; At the bottom of the subnormal range, a single decimal digit can
+;;; round-trip without being the closest two-digit decimal.
+(defn render-real! [(out (mut StringBuilder)) (value f64) (fl bool)] (-> void)
+  (let [neg (!= 0 (>> (v/bits value) 63)) f (if neg (- 0.0 value) value)
+        (mut buf) (utf/builder) (mut digits) (zeroed (array u8 32))
+        (mut n) 0 (mut e) 0 (mut dot) false]
+    (when neg (push! (mut out) 45))
+    (if fl (format! (mut buf) "{:?}" (cast f32 f)) (format! (mut buf) "{:?}" f))
+    (let [s (v/string (v/finish! (mut buf))) (mut i) 0]
+      (while (and (< i (len s)) (!= 69 (get s i)) (!= 101 (get s i)))
+        (let [c (get s i)]
+          (cond (= c 46) (set! dot true)
+                (and (= n 0) (= c 48)) (when dot (set! e (- e 1)))
+                :else (do (set! (mut digits) n c) (set! n (+ 1 n)) (unless dot (set! e (+ 1 e))))))
+        (set! i (+ i 1)))
+      (when (< i (len s))
+        (set! i (+ 1 i))
+        (let [negative (= 45 (get s i)) (mut exp) 0]
+          (when (or negative (= 43 (get s i))) (set! i (+ i 1)))
+          (while (< i (len s))
+            (set! exp (+ (* 10 exp) (- (p/cast i64 (get s i)) 48))) (set! i (+ i 1)))
+          (set! e (+ e (if negative (- 0 exp) exp))))))
+    (while (and (> n 1) (= 48 (get digits (- n 1)))) (set! n (- n 1)))
+    (when (and (= n 1) (< e (if fl -41 -320)))
+      (let [q (if fl (* (cast f64 (jm/float-bits f)) 1.401298464324817)
+                     (* (cast f64 (v/bits f)) 4.940656458412465))
+            (mut scaled) (* 10.0 q)]
+        (set! e (if fl -44 -323))
+        (while (>= scaled 100.0) (set! scaled (/ scaled 10.0)) (set! e (+ e 1)))
+        (let [t (cast i64 (+ 0.5 scaled))]
+          (if (= t 100) (do (set! (mut digits) 0 49) (set! e (+ e 1)))
+            (do (set! (mut digits) 0 (p/cast u8 (+ 48 (/ t 10))))
+                (set! (mut digits) 1 (p/cast u8 (+ 48 (% t 10)))) (set! n 2))))))
+    (cond (= n 0) (push-str! (mut out) "0.0")
+          (or (< e -2) (> e 7))
+          (do (push! (mut out) (get digits 0)) (push! (mut out) 46)
+              (if (= n 1) (push! (mut out) 48) (for [j (range 1 n)] (push! (mut out) (get digits j))))
+              (push! (mut out) 69) (format! (mut out) "{}" (- e 1)))
+          (<= e 0)
+          (do (push-str! (mut out) "0.") (repeat! (mut out) 48 (- 0 e))
+              (for [j (range 0 n)] (push! (mut out) (get digits j))))
+          :else
+          (do (for [j (range 0 e)] (push! (mut out) (if (< j n) (get digits j) 48)))
+              (push! (mut out) 46)
+              (if (<= n e) (push! (mut out) 48) (for [j (range e n)] (push! (mut out) (get digits j))))))))

@@ -68,6 +68,12 @@
   (let [(mut x) (cast f32 f)] (load (p/cast (ptr u32) (mut x)))))
 (defn binary32 [(bits u32)] (-> f64)
   (let [(mut x) bits] (cast f64 (load (p/cast (ptr f32) (mut x))))))
+;;; The hardware conversion to double quiets signaling NaNs. Retain the
+;;; original binary32 payload until the Java value is explicitly widened.
+(defn from-bits [(bits u32)] (-> u64)
+  (v/two v/FLOAT (v/bits (binary32 bits)) (p/cast u64 bits)))
+(defn raw-bits [(x u64)] (-> u32)
+  (if (and (v/is? x v/FLOAT) (!= 0 (v/b x))) (p/cast u32 (v/b x)) (float-bits (num/real x))))
 (defn single [(f f64)] (-> f64) (cast f64 (cast f32 f)))
 (defn floating [(x f64) (fl bool)] (-> u64)
   (if fl (v/one v/FLOAT (v/bits (single x))) (v/floating x)))
@@ -137,6 +143,7 @@
         (for [arg xs]
           (when (not (num/number? arg)) (return-from :done (no-match op n)))
           (when (not (v/is? arg v/LONG)) (set! integers false)))
+        (when (and integers (= op "round")) (return-from :done (no-match op n)))
         (when integers
           (let [r (whole op (v/number x) (if (= 0 y) 0 (v/number y)) (if (= 0 z) 0 (v/number z)) (utf/ends? entry "(int)"))]
             (when (!= r v/ABSENT) (return-from :done r))))
@@ -146,3 +153,25 @@
                               (= op "nextUp") (= op "nextDown") (= op "nextAfter") (= op "ulp") (= op "scalb")
                               (and (v/is? y v/FLOAT) (or (= op "min") (= op "max") (= op "copySign") (= op "fma") (= op "clamp"))))))]
           (real-op op (num/real x) (if (= 0 y) 0.0 (num/real y)) (if (= 0 z) 0.0 (num/real z)) fl))))))
+
+(extern strtof :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f32))
+(defn parse [(text String) (fl bool)] (-> u64)
+  (block :done
+    (let [(mut start) 0 (mut end) (len text)]
+      (while (and (< start end) (<= (get text start) 32)) (set! start (+ start 1)))
+      (while (and (< start end) (<= (get text (- end 1)) 32)) (set! end (- end 1)))
+      (when (= start end) (return-from :done 0))
+      (let [sign (get text start) base (if (or (= sign 43) (= sign 45)) (+ start 1) start)
+            s (sub text base end) suffix (get text (- end 1))]
+        (when (= s "NaN") (return-from :done (floating (nan) fl)))
+        (when (= s "Infinity") (return-from :done (floating (if (= sign 45) (- 0.0 (infinity)) (infinity)) fl)))
+        (when (or (= suffix 100) (= suffix 68) (= suffix 102) (= suffix 70)) (set! end (- end 1)))
+        (when (or (<= end base) (and (!= (get text base) 46) (or (< (get text base) 48) (> (get text base) 57))))
+          (return-from :done 0))
+        (when (or (utf/starts? s "0x") (utf/starts? s "0X"))
+          (when (and (< (utf/search s "p" 0 false) 0) (< (utf/search s "P" 0 false) 0)) (return-from :done 0)))
+        (let [raw (sub text start end)]
+          (if (not fl) (num/parse-real raw)
+              (let [txt (v/text raw) ptr (p/cast (ptr i8) (data (v/string txt)))
+                    (mut next) ptr x (strtof ptr (mut next))]
+                (if (= (p/cast u64 next) (+ (p/cast u64 ptr) (p/cast u64 (len raw)))) (floating (cast f64 x) true) 0))))))))

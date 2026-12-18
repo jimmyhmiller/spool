@@ -1,0 +1,166 @@
+;;; java.lang integral wrapper methods. Parsers accumulate the magnitude
+;;; in an unsigned word, checking before each multiply, so both LONG_MIN
+;;; and the full unsigned long range are exact.
+(module clj.integral)
+(import "clj.system" :as sys)
+(import "clj.value" :as v)
+(import "clj.unicode" :as uc)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "clj.print" :as pr)
+(import "clj.digits" :as dg)
+(import "clj.boxed" :use [format-error! number-error!])
+(import "clj.unbox" :as ub)
+(import "clj.bind" :use [arg])
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+
+(defn width [(class String)] (-> i64)
+  (cond (= class "Integer") 32 (= class "Long") 64 (= class "Short") 16 (= class "Byte") 8 :else 0))
+(defn top [(width i64)] (-> u64) (<< (: 1 u64) (p/cast u64 (- width 1))))
+(defn mask [(width i64)] (-> u64) (| (top width) (- (top width) 1)))
+(defn signed [(x u64) (width i64)] (-> i64)
+  (cond (= width 64) (p/cast i64 x) (= width 32) (p/cast i64 (p/cast i32 x))
+        (= width 16) (p/cast i64 (p/cast i16 x)) :else (p/cast i64 (p/cast i8 x))))
+(defn parse-error! [(s String) (base i64) (index i64) (range bool)] (-> u64)
+  (if range
+      (let [(mut b) (utf/builder)] (format! (mut b) "Error at index {} in: \"{}\"" index s)
+        (format-error! (v/string (v/finish! (mut b)))))
+      (number-error! s base)))
+(defn parse [(raw String) (radix i64) (bits i64) (unsigned bool) (decode bool) (ranged bool)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder) (mut base) radix size (len raw)
+          neg (and (> size 0) (= (get raw 0) 45)) sign (or neg (and (> size 0) (= (get raw 0) 43)))
+          (mut start) (if sign 1 0)]
+      (when (and neg unsigned)
+        (format! (mut b) "Illegal leading minus sign on unsigned string {}." raw)
+        (return-from :done (format-error! (v/string (v/finish! (mut b))))))
+      (when (or (< base 2) (> base 36))
+        (format! (mut b) "radix {} {}" base (if (< base 2) "less than Character.MIN_RADIX" "greater than Character.MAX_RADIX"))
+        (return-from :done (format-error! (v/string (v/finish! (mut b))))))
+      (when (= size 0) (return-from :done (if decode (format-error! "Zero length string") (number-error! raw base))))
+      (when decode
+        (let [s (sub raw start size)]
+          (cond (or (utf/starts? s "0x") (utf/starts? s "0X")) (do (set! base 16) (set! start (+ 2 start)))
+                (utf/starts? s "#") (do (set! base 16) (set! start (+ 1 start)))
+                (and (utf/starts? s "0") (> (len s) 1)) (do (set! base 8) (set! start (+ 1 start)))
+                :else (do)))
+        (when (and (< start size) (or (= 45 (get raw start)) (= 43 (get raw start))))
+          (return-from :done (format-error! "Sign character in wrong position"))))
+      (let [body (sub raw start size) width (max 32 bits)
+            limit (cond unsigned (mask width) neg (top width) :else (- (top width) 1))
+            radix (p/cast u64 base) quo (/ limit radix) rem (% limit radix)
+            (mut magnitude) (: 0 u64) (mut i) start]
+        (when (= 0 (len body)) (return-from :done (parse-error! raw base start ranged)))
+        (for [r (runes body)]
+          (let [cp (p/cast i64 (.value r)) digit (if (< cp 128) (num/digit (p/cast u8 cp)) (uc/property cp 8))
+                d (p/cast u64 digit) invalid (or (< digit 0) (>= digit base) (> cp 65535))]
+            (when (or invalid (> magnitude quo) (and (= magnitude quo) (> d rem)))
+              (cond (and invalid unsigned (= bits 64) (> size 12) (= i (- size 1)))
+                    (do (format! (mut b) "Bad digit at end of {}" raw)
+                        (return-from :done (format-error! (v/string (v/finish! (mut b))))))
+                    (and unsigned (not invalid))
+                    (do (format! (mut b) "String value {} exceeds range of unsigned {}." raw (if (= bits 64) "long" "int"))
+                        (return-from :done (format-error! (v/string (v/finish! (mut b))))))
+                    :else (return-from :done (parse-error! (if decode body raw) base i ranged))))
+            (set! magnitude (+ (* magnitude radix) d)) (set! i (+ i 1))))
+        (let [result (signed (if neg (p/isub (: 0 u64) magnitude) magnitude) width)]
+          (when (and (< bits 32) (!= result (signed (p/cast u64 result) bits)))
+            (if decode (format! (mut b) "Value {} out of range from input {}" result raw)
+                       (format! (mut b) "Value out of range. Value:\"{}\" Radix:{}" raw base))
+            (return-from :done (format-error! (v/string (v/finish! (mut b))))))
+          (v/integer result))))))
+(defn parse-args [(bits i64) (op String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) n (len xs) ranged (= n 4) decode (= op "decode")
+        unsigned (utf/starts? op "parseUnsigned")
+        radix (if (= n 1) (v/small 10) (ub/integer (arg xs (- n 1)) true))]
+    (cond (= radix v/FAIL) v/FAIL
+          (= x 0) (if (or ranged decode) (ub/npe! "null") (format-error! "Cannot parse null string"))
+          (and (not ranged) (not (v/is? x v/STR))) (v/type-error! "Expected String")
+          ranged
+          (let [start (ub/integer (arg xs 1) true) end (ub/integer (arg xs 2) true) text (pr/string x)]
+            (cond (or (= start v/FAIL) (= end v/FAIL) (= text v/FAIL)) v/FAIL
+                  (or (< (v/number start) 0) (< (v/number end) (v/number start))
+                      (> (v/number end) (utf/units (v/string text))))
+                  (v/raise! (v/two v/ERROR (v/intern "java.lang.IndexOutOfBoundsException") 0))
+                  :else (let [s (utf/subs (v/string text) (v/number start) (v/number end))]
+                          (parse (v/string s) (v/number radix) bits unsigned false true))))
+          :else (parse (v/string x) (v/number radix) bits unsigned decode false))))
+(defn count-zeros [(x u64) (width i64) (leading bool)] (-> i64)
+  (let [(mut i) 0 (mut mask) (if leading (top width) 1)]
+    (while (and (< i width) (= 0 (& x mask)))
+      (set! mask (if leading (>> mask 1) (<< mask 1))) (set! i (+ 1 i))) i))
+(defn reverse [(x u64) (width i64) (unit u64)] (-> u64)
+  (let [(mut r) (: 0 u64) (mut a) x low (- (<< (: 1 u64) unit) 1)]
+    (for [i (range 0 (/ width (p/cast i64 unit)))]
+      (set! r (| (<< r unit) (& a low))) (set! a (>> a unit))) r))
+(defn select [(x u64) (bits u64) (expand bool)] (-> u64)
+  (let [(mut r) (: 0 u64) (mut bit) (: 1 u64) (mut m) bits]
+    (while (!= 0 m)
+      (let [lo (& m (p/isub (: 0 u64) m))]
+        (unless (= 0 (& x (if expand bit lo))) (set! r (| r (if expand lo bit))))
+        (set! m (& m (- m 1))) (set! bit (<< bit 1)))) r))
+(defn bit-op [(op String) (width i64) (a u64) (b u64)] (-> u64)
+  (block :done
+    (let [r (cond
+              (= op "bitCount")
+              (let [(mut n) 0 (mut k) a]
+                (while (!= 0 k) (set! n (+ n 1)) (set! k (& k (- k 1))))
+                (return-from :done (v/small n)))
+              (= op "numberOfLeadingZeros") (return-from :done (v/small (count-zeros a width true)))
+              (= op "numberOfTrailingZeros") (return-from :done (v/small (count-zeros a width false)))
+              (= op "highestOneBit") (if (= a 0) 0 (>> (top width) (p/cast u64 (count-zeros a width true))))
+              (= op "lowestOneBit") (& a (p/isub (: 0 u64) a))
+              (= op "reverse") (reverse a width 1)
+              (= op "reverseBytes") (reverse a width 8)
+              (or (= op "compress") (= op "expand")) (select a b (= op "expand"))
+              (or (= op "rotateLeft") (= op "rotateRight"))
+              (let [size (p/cast u64 width) n (& (if (= op "rotateLeft") b (p/isub (: 0 u64) b)) (- size 1))]
+                (if (= 0 n) a (| (<< a n) (>> a (- size n)))))
+              :else (return-from :done v/ABSENT))]
+      (v/integer (signed r width)))))
+(defn integer-op [(op String) (bits i64) (x i64) (y i64)] (-> u64)
+  (let [a (& (mask bits) (p/cast u64 x)) b (& (mask bits) (p/cast u64 y))
+        base (if (and (>= y 2) (<= y 36)) y 10)]
+    (cond (= op "toString") (num/radix-text (v/integer x) base)
+          (or (= op "toUnsignedString") (= op "toHexString") (= op "toOctalString") (= op "toBinaryString"))
+          (dg/unsigned a (cond (= op "toHexString") 16 (= op "toOctalString") 8 (= op "toBinaryString") 2
+                               :else (p/cast u64 base)) 0)
+          (= op "hashCode") (if (= bits 64) (v/small (p/cast i64 (p/cast i32 (^ a (>> a 32))))) (v/small x))
+          (= op "sum") (v/integer (signed (p/iadd a b) bits))
+          (= op "signum") (v/small (cond (< x 0) -1 (> x 0) 1 :else 0))
+          (= op "compare") (v/small (cond (< bits 32) (- x y) (< x y) -1 (= x y) 0 :else 1))
+          (= op "compareUnsigned") (v/small (cond (< bits 32) (- (p/cast i64 a) (p/cast i64 b)) (< a b) -1 (= a b) 0 :else 1))
+          (= op "max") (v/integer (max x y)) (= op "min") (v/integer (min x y))
+          (or (= op "toUnsignedLong") (= op "toUnsignedInt")) (v/integer (p/cast i64 a))
+          (or (= op "divideUnsigned") (= op "remainderUnsigned"))
+          (if (= 0 b) (num/arithmetic! "/ by zero")
+            (v/integer (signed (if (= op "divideUnsigned") (/ a b) (% a b)) bits)))
+          :else (bit-op op bits a b))))
+(defn static [(cl String) (op String) (entry String) (xs (slice u64))] (-> u64)
+  (let [n (len xs) bits (width cl) x (arg xs 0) y (arg xs 1)]
+    (cond (= 0 bits) v/ABSENT
+          (= op "MAX_VALUE") (v/integer (p/cast i64 (- (top bits) 1)))
+          (= op "MIN_VALUE") (v/integer (signed (top bits) bits))
+          (= op "SIZE") (v/small bits) (= op "BYTES") (v/small (/ bits 8))
+          (= n 0) v/ABSENT
+          (or (= op "getInteger") (= op "getLong"))
+          (cond (and (!= 0 x) (not (v/is? x v/STR))) (v/type-error! "Expected string")
+                (and (!= 0 y) (not (v/is? y v/LONG))) (ub/no-match! op n)
+                :else (let [raw (sys/property x 0)]
+                  (if (= raw 0) y
+                      (let [r (parse (v/string raw) 10 bits false true false)]
+                        (if (= r v/FAIL) (do (v/take-error!) y) r)))))
+          (or (utf/starts? op "parse") (= op "decode")
+              (and (= op "valueOf") (or (v/is? x v/STR) (= 0 x) (= n 2)))) (parse-args bits op xs)
+          (and (= op "valueOf") (= entry "valueOf(reflect)") (!= bits 64)) (ub/no-match! op n)
+          :else
+          (let [a (ub/integer x (!= bits 64))
+                b (if (or (= 1 n) (= a v/FAIL)) (v/small 0)
+                      (ub/integer y (or (!= bits 64) (utf/starts? op "rotate") (utf/ends? op "String"))))]
+            (cond (or (= a v/FAIL) (= b v/FAIL)) v/FAIL
+                  (and (< bits 32) (!= (v/number a) (signed (p/cast u64 (v/number a)) bits)))
+                  (v/illegal! "Value out of range")
+                  (= op "valueOf") a
+                  :else (integer-op op bits (v/number a) (v/number b)))))))
