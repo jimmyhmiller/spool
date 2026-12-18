@@ -21,9 +21,13 @@
 (extern ucal_getMillis :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> f64))
 (extern ucal_get :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i32))
 (extern ucal_set :cc (cc/NativeCc::C) [(ptr i8) i32 i32] (-> void))
+(extern ucal_add :cc (cc/NativeCc::C) [(ptr i8) i32 i32 (ptr i32)] (-> void))
+(extern ucal_roll :cc (cc/NativeCc::C) [(ptr i8) i32 i32 (ptr i32)] (-> void))
 (extern ucal_clear :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 (extern udat_open :cc (cc/NativeCc::C) [i32 i32 (ptr i8) (ptr u16) i32 (ptr u16) i32 (ptr i32)] (-> (ptr i8)))
 (extern udat_format :cc (cc/NativeCc::C) [(ptr i8) f64 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+(extern udat_parse :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32) (ptr i32)] (-> f64))
+(extern udat_setLenient :cc (cc/NativeCc::C) [(ptr i8) i8] (-> void))
 (extern udat_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 
 (defn now [] (-> i64)
@@ -62,6 +66,36 @@
 (defn set!field [(x u64) (field i64) (value i64)] (-> void)
   (when (= 0 (v/b x)) (v/put-b! x (v/buffer 12)))
   (v/append! (v/b x) (p/cast u64 field)) (v/append! (v/b x) (p/cast u64 value)))
+(defn adjust! [(x u64) (field i64) (amount i64) (roll bool)] (-> u64)
+  (cond (= amount 0) 0
+        (or (< field 0) (> field 14)) (v/illegal! "Invalid calendar field")
+        :else
+        (let [cal (open (v/a x) (get-ms x)) (mut status) (: 0 i32)]
+          (if roll (ucal_roll cal (p/cast i32 field) (p/cast i32 amount) (mut status))
+                   (ucal_add cal (p/cast i32 field) (p/cast i32 amount) (mut status)))
+          (if (> status 0) (do (ucal_close cal) (v/illegal! "Invalid calendar adjustment"))
+              (do (v/set-length! x (time-from cal)) 0)))))
+; Jolt's ROOT date symbols use the abbreviated month and weekday names
+; for both widths. Quoted pattern text is literal.
+(defn sdf-pattern [(fmt String)] (-> u64)
+  (let [(mut out) (utf/builder) (mut quoted) false (mut i) 0]
+    (while (< i (len fmt))
+      (let [c (get fmt i)]
+        (if (and (not quoted) (or (= c 77) (= c 69) (= c 76)))
+          (let [start i]
+            (while (and (< i (len fmt)) (= c (get fmt i))) (set! i (+ 1 i)))
+            (push-str! (mut out) (sub fmt start (min i (+ start 3)))))
+          (do (when (= c 39) (set! quoted (not quoted))) (push! (mut out) c) (set! i (+ 1 i))))))
+    (if quoted (v/illegal! "Unterminated quote") (v/finish! (mut out)))))
+(defn parse-sdf [(fmt String) (z u64) (input String) (lenient bool) (pos (ptr i32))] (-> u64)
+  (let [zone (zone-id z) (mut status) (: 0 i32)
+        h (udat_open -2 -2 c"en_US" (utf/encode zone) (p/cast i32 (utf/units zone))
+                     (utf/encode fmt) (p/cast i32 (utf/units fmt)) (mut status))]
+    (if (> status 0) (v/illegal! "Invalid date pattern")
+        (do (udat_setLenient h (if lenient 1 0))
+            (let [ms (udat_parse h (utf/encode input) (p/cast i32 (utf/units input)) pos (mut status))]
+              (udat_close h)
+              (if (or (> status 0) (<= (load pos) 0)) 0 (stamp (cast i64 ms) "java.util.Date")))))))
 (defn icu-pattern [(ms i64) (z u64) (fmt String)] (-> u64)
   (let [zone (zone-id z) (mut status) (: 0 i32)
         h (udat_open -2 -2 c"en_US" (utf/encode zone) (p/cast i32 (utf/units zone))

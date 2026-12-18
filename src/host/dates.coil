@@ -1,5 +1,6 @@
 (module clj.dates)
 (import "clj.calendar" :as cal)
+(import "clj.throwable" :as err)
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.types" :as ty)
@@ -18,19 +19,40 @@
         (or (= n 3) (= n 5) (= n 6))
         (do (for [i (range 0 n)] (cal/set!field x (get fields i) (v/number (get args i)))) 0)
         :else (v/illegal! "Wrong number of calendar fields")))))
+(defn old-date [(name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) ts (= name "java.sql.Timestamp")
+          c (v/make v/CALENDAR 0 (load (cal/default-zone)) 0 0 0) fields [1 2 5 11 12 13]]
+      (unless (or (and ts (= n 7)) (and (not ts) (or (= n 3) (= n 5) (= n 6))))
+        (return-from :done (v/illegal! "Unknown date constructor")))
+      (for [i (range 0 n)]
+        (let [item (get args i)]
+          (unless (v/is? item v/LONG) (return-from :done (v/type-error! "Expected date field")))
+          (when (< i 6) (cal/set!field c (get fields i) (+ (if (= 0 i) 1900 0) (p/cast i64 (p/cast i32 (v/number item))))))))
+      (let [ns (if ts (v/number (get args 6)) 0)]
+        (if (or (< ns 0) (> ns 999999999)) (v/illegal! "nanos > 999999999 or < 0")
+            (let [d (cal/stamp (+ (cal/get-ms c) (/ ns 1000000)) name)]
+              (when ts (v/put-c! d (v/small ns))) d))))))
+(defn apply-pattern! [(f u64) (pattern u64)] (-> u64)
+  (if (not (v/is? pattern v/STR)) (v/type-error! "Expected date pattern")
+      (let [fmt (cal/sdf-pattern (v/string pattern))]
+        (if (= v/FAIL fmt) fmt (do (v/put-a! f pattern) (v/put-c! f fmt) 0)))))
 (defn make [(name String) (args (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg args 0) n (len args)]
     (cond
       (or (= cl "Date") (= cl "Timestamp") (= name "java.sql.Time"))
-      (cond (and (= n 1) (not (v/is? x v/LONG))) (v/type-error! "Expected milliseconds")
-            (> n 1) (v/illegal! "Unknown date constructor")
-            :else (cal/stamp (if (= n 0) (cal/now) (v/number x))
-                             (cond (= cl "Timestamp") "java.sql.Timestamp" (= name "java.sql.Date") name
-                                   (= name "java.sql.Time") name :else "java.util.Date")))
+      (let [kind (cond (= cl "Timestamp") "java.sql.Timestamp" (= name "java.sql.Date") name
+                       (= name "java.sql.Time") name :else "java.util.Date")]
+        (cond (> n 1) (old-date kind args)
+              (= n 0) (cal/stamp (cal/now) kind)
+              (or (v/is? x v/LONG) (v/is? x v/INSTANT)) (cal/stamp (cal/get-ms x) kind)
+              :else (v/type-error! "Expected milliseconds")))
       (= cl "GregorianCalendar")
       (let [c (v/make v/CALENDAR (cal/now) (if (v/is? x v/ZONE) x (load (cal/default-zone))) 0 (if (< n 3) v/TRUE 0) 0)]
         (if (and (>= n 3) (= v/FAIL (set-fields! c args))) v/FAIL c))
-      (= cl "SimpleDateFormat") (v/two v/DATEFMT (if (= 0 n) (v/intern "M/d/yy, h:mm a") x) (load (cal/default-zone)))
+      (= cl "SimpleDateFormat")
+      (let [obj (v/make v/DATEFMT 0 0 (load (cal/default-zone)) 0 v/TRUE)]
+        (if (= v/FAIL (apply-pattern! obj (if (= 0 n) (v/intern "M/d/yy, h:mm a") x))) v/FAIL obj))
       :else v/ABSENT)))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [y (arg args 0)]
@@ -62,13 +84,28 @@
       (cond (= nm "setTimeZone") (do (v/put-b! x y) 0)
             (= nm "getTimeZone") (v/b x)
             (= nm "toPattern") (v/a x)
+            (= nm "applyPattern") (apply-pattern! x y)
+            (= nm "setLenient") (do (v/put-d! x (v/boolean (v/truth? y))) 0)
+            (= nm "isLenient") (v/d x)
+            (= nm "parse")
+            (if (not (v/is? y v/STR)) (v/type-error! "Expected a date string")
+              (let [(mut pos) (: 0 i32)
+                    result (cal/parse-sdf (v/string (v/a x)) (v/b x) (v/string y) (v/truth? (v/d x)) (mut pos))]
+                (if (= result 0)
+                    (let [msg (v/join (v/string (v/join "Unparseable date: \"" (v/string y))) "\"")]
+                      (v/raise! (err/parse-exception msg (v/small (p/cast i64 pos))))) result)))
             (= nm "format") (if (or (v/is? y v/LONG) (v/is? y v/INSTANT))
-                               (cal/pattern (cal/get-ms y) (v/b x) (v/string (v/a x))) (v/illegal! "Expected a date"))
+                               (cal/pattern (cal/get-ms y) (v/b x) (v/string (v/c x))) (v/illegal! "Expected a date"))
             :else v/ABSENT)
       (= t v/CALENDAR)
       (cond (= nm "setTimeZone") (do (v/put-a! x y) 0)
             (= nm "getTimeZone") (v/a x)
             (= nm "set") (set-fields! x args)
+            (and (or (= nm "add") (= nm "roll")) (v/is? y v/LONG))
+            (let [by (arg args 1)]
+              (cond (v/is? by v/LONG) (cal/adjust! x (v/number y) (v/number by) (= nm "roll"))
+                    (and (= nm "roll") (v/is? by v/BOOL)) (cal/adjust! x (v/number y) (if (= by v/TRUE) 1 -1) true)
+                    :else (v/type-error! "Expected calendar increment")))
             (= nm "clear") (do (v/put-b! x (v/buffer 2)) (v/put-c! x 0) 0)
             (and (= nm "get") (v/is? y v/LONG)) (v/integer (cal/part (cal/get-ms x) (v/a x) (v/number y)))
             (= nm "getTimeInMillis") (v/integer (cal/get-ms x))

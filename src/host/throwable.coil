@@ -2,6 +2,7 @@
 ;;; delegate share one exception state. Returned arrays are defensive copies.
 (module clj.throwable)
 (import "clj.value" :as v)
+(import "clj.arrays" :as ar)
 (import "clj.frames" :as frames)
 (import "clj.utf" :as utf)
 (import "clj.objects" :as obj)
@@ -18,7 +19,53 @@
 (defn base [(x u64)] (-> u64) (if (v/is? x v/ERROR) x (v/base x)))
 (defn error? [(x u64)] (-> bool) (v/is? (base x) v/ERROR))
 (defn state [(x u64)] (-> u64) (.meta (v/obj (base x))))
+; Exception-specific fields stay in the private Throwable state so they
+; never appear in ex-data, getCause, or metadata.
+(defn parse-exception [(msg u64) (offset u64)] (-> u64)
+  (let [ex (v/two v/ERROR (v/intern "java.text.ParseException") msg)]
+    (v/put-c! (state ex) offset) ex))
+(defn sql-class? [(name String)] (-> bool)
+  (and (utf/starts? name "java.sql.") (ty/isa? (ty/named name) "java.sql.SQLException")))
+(defn sql-exception [(name String) (args (slice u64))] (-> u64)
+  (let [n (len args) last (if (> n 0) (arg args (- n 1)) 0)
+        batch (= name "java.sql.BatchUpdateException")
+        rooted (or (error? last) (and (= last 0) (or (> n (if batch 4 3))
+                     (and batch (> n 1) (v/is? (arg args (- n 2)) v/ARRAY)))))
+        cause (if rooted last 0)
+        m (- n (if rooted 1 0))
+        counts (if (and batch (> m 0)) (arg args (- m 1)) 0)
+        k (if (and batch (> m 0)) (- m 1) m)
+        msg (cond (> k 0) (arg args 0) (!= cause 0) (pr/string cause) :else 0)
+        id (if (> k 1) (arg args 1) 0)
+        code (if (> k 2) (arg args 2) (v/small 0))]
+    (cond (= msg v/FAIL) v/FAIL
+          (and (!= counts 0) (not (and (v/is? counts v/ARRAY)
+                 (or (= "[I" (v/string (v/b counts))) (= "[J" (v/string (v/b counts)))))))
+          (v/type-error! "Expected int[] or long[] for update counts")
+          (or (> k 3) (not (v/is? code v/LONG)) (and (!= id 0) (not (v/is? id v/STR)))
+              (and (!= msg 0) (not (v/is? msg v/STR)))) (v/illegal! "Invalid SQLException arguments")
+          :else (let [e (v/make v/ERROR (if rooted CAUSE-SET 0) (v/intern name) msg 0 cause)]
+                  (v/put-c! (state e) (v/make v/BOX 0 id code (if (= counts 0) 0 (ar/clone counts)) 0)) e))))
+(defn update-counts [(counts u64) (large bool)] (-> u64)
+  (if (= counts 0) 0
+      (let [out (ar/allocate (v/intern (if large "[J" "[I")) (v/length counts) 0)]
+        (for [i (range 0 (v/length counts))] (v/put-item! out i (v/item counts i)))
+        out)))
+(defn set-next! [(e u64) (next u64)] (-> u64)
+  (cond (= next 0) 0
+        (not (and (error? next) (sql-class? (v/string (v/a (base next)))))) (v/type-error! "Expected SQLException")
+        :else (block :done
+                (let [(mut cur) e (mut fast) e]
+                  (while (!= 0 (v/d (v/c (state cur))))
+                    (set! cur (v/d (v/c (state cur))))
+                    (for [i (range 0 2)] (when (!= 0 fast) (set! fast (v/d (v/c (state fast))))))
+                    (when (= fast cur) (return-from :done (v/illegal! "Circular SQLException chain"))))
+                  (v/put-d! (v/c (state cur)) next) 0))))
 (defn construct [(name String) (args (slice u64))] (-> u64)
+  (cond (= name "java.text.ParseException") (parse-exception (arg args 0) (arg args 1))
+        (sql-class? name) (sql-exception name args)
+        :else (ordinary name args)))
+(defn ordinary [(name String) (args (slice u64))] (-> u64)
   (let [a (arg args 0) b (arg args 1) long (= 4 (len args))
         cause-only (and (= (len args) 1) (error? a))
         msg (if cause-only (pr/string a) a) cause (if cause-only a b)
@@ -113,6 +160,16 @@
           (or (= name "getMessage") (= name "getLocalizedMessage")) (v/b x)
           (= name "getCause") (v/d x)
           (= name "getData") (v/c x)
+          (and (= name "getErrorOffset") (= "java.text.ParseException" (v/string (v/a x)))) (v/c (state x))
+          (and (v/is? (v/c (state x)) v/BOX) (sql-class? (v/string (v/a x)))
+               (or (= name "getSQLState") (= name "getErrorCode") (= name "getNextException")
+                   (= name "setNextException") (= name "getUpdateCounts") (= name "getLargeUpdateCounts")))
+          (let [fields (v/c (state x))]
+            (cond (= name "getSQLState") (v/a fields) (= name "getErrorCode") (v/b fields)
+                  (= name "getNextException") (v/d fields) (= name "setNextException") (set-next! x a)
+                  (= "java.sql.BatchUpdateException" (v/string (v/a x)))
+                  (update-counts (v/c fields) (= name "getLargeUpdateCounts"))
+                  :else v/ABSENT))
           (= name "initCause")
           (cond (and (!= a 0) (not (error? a))) (reflect-error! a "java.lang.Throwable")
                 (or (!= 0 (v/d x)) (!= 0 (& CAUSE-SET (v/length x))))
