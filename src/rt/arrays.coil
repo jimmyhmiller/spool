@@ -1,4 +1,6 @@
 (module clj.arrays)
+(import "clj.heap" :as gc)
+(import "coil.libc" :as c)
 (import "clj.throwable" :as err)
 (import "clj.numeric" :as number)
 (import "clj.big" :as big)
@@ -68,9 +70,20 @@
                       :else (v/type-error! "Invalid array element descriptor")))))
 (defn allocate [(kind u64) (size i64) (init u64)] (-> u64)
   (if (or (< size 0) (> size 2147483647)) (v/error! "java.lang.NegativeArraySizeException" (v/string (number/radix-text (v/integer size) 10)))
-    (let [slots (v/slots size)]
-      (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
-      (v/make v/ARRAY size slots kind 0 0))))
+    (if (= "[B" (v/string kind))
+      (let [ptr (gc/bytes! (+ size 1))]
+        (when (and (!= init 0) (!= init (v/small 0)))
+          (c/memset ptr (p/cast i32 (v/number init)) (cast isize size)))
+        (v/make v/ARRAY size (p/cast u64 ptr) kind v/TRUE 0))
+      (let [slots (v/slots size)]
+        (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
+        (v/make v/ARRAY size slots kind 0 0)))))
+(defn clone [(x u64)] (-> u64)
+  (let [n (v/length x)]
+    (if (v/packed? x)
+      (let [y (allocate (v/b x) n 0)]
+        (c/memcpy (p/cast (ptr i8) (v/a y)) (p/cast (ptr i8) (v/a x)) (cast isize n)) y)
+      (v/make v/ARRAY n (v/duplicate (v/a x) n n) (v/b x) 0 0))))
 (defn create [(kind u64) (xs (slice u64))] (-> u64)
   (let [size (arg xs 0)]
     (cond (not (v/is? size v/LONG)) (v/type-error! "Array size must be an integer")
@@ -91,7 +104,7 @@
         (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Array index out of bounds")
         (= val v/ABSENT) (v/item x (v/number idx))
         :else (let [y (element (v/string (v/b x)) val)]
-                (when (!= v/FAIL y) (v/put! (v/a x) (v/number idx) y)) y)))
+                (when (!= v/FAIL y) (v/put-item! x (v/number idx) y)) y)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
@@ -101,7 +114,7 @@
       (= name "make-array") (if (< n 2) (v/arity! n name) (create (descriptor x) (subslice xs 1 n)))
       (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (v/type-error! "Expected array"))
       (= name "aclone") (if (v/is? x v/ARRAY)
-                        (v/make v/ARRAY (v/length x) (v/duplicate (v/a x) (v/length x) (v/length x)) (v/b x) 0 0)
+                        (clone x)
                         (v/type-error! "Expected array"))
       (or (= name "aget") (and (>= (len name) 4) (= (sub name 0 4) "aset")))
       (let [get? (= name "aget") end (if get? n (- n 1)) (mut arr) x]
@@ -124,7 +137,7 @@
               (when (= s v/FAIL) (return-from :done s))
               (let [item (element (v/string kind) (col/first-of s))]
                 (when (= item v/FAIL) (return-from :done item))
-                (v/put! (v/a arr) i item))
+                (v/put-item! arr i item))
               (set! i (+ i 1)) (set! s (col/next-of s))))
           arr)))))
 (defn init! [] (-> void)
