@@ -1,0 +1,129 @@
+;;; Atomic primitives and arrays. Native runtime access is serialized
+;;; between safepoints, stronger than opaque or acquire/release. A callback
+;;; may yield, so its result is installed only if the observed value still
+;;; matches. Primitive comparison is by value, reference CAS by identity.
+(module clj.atomics)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.unbox" :as ub)
+(import "clj.objects" :as obj)
+(import "clj.throwable" :as err)
+(import "clj.threads" :as th)
+(import "clj.print" :as pr)
+(import "clj.numeric" :as num)
+(import "clj.numbers" :as nums)
+(import "clj.arrays" :as ar)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(const INT 1)
+(const LONG 2)
+(const BOOL 3)
+(const REF 4)
+(defn coerce [(kind i64) (x u64)] (-> u64)
+  (cond (= kind REF) x
+        (= kind BOOL) (cond (or (= x v/TRUE) (= x v/FALSE)) x (= x 0) (th/exception! "java.lang.NullPointerException")
+                            :else (err/cast-error! x "java.lang.Boolean"))
+        :else (ub/integer x (= kind INT))))
+(defn same? [(kind i64) (a u64) (b u64)] (-> bool)
+  (if (<= kind LONG) (= (v/number a) (v/number b)) (= a b)))
+(defn update! [(slot (ptr u64)) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
+  (block :done
+    (let [acc (or (= nm "accumulateAndGet") (= nm "getAndAccumulate"))
+          op (if acc b a) value (if acc (coerce kind a) 0)
+          method (cond (= kind LONG) "applyAsLong" (= kind INT) "applyAsInt" :else "apply")]
+      (when (= value v/FAIL) (return-from :done v/FAIL))
+      (when (= op 0) (return-from :done (th/exception! "java.lang.NullPointerException")))
+      (while true
+        (let [old (load slot) r (if acc (obj/invoke op method [old value]) (obj/invoke op method [old]))]
+          (when (= v/FAIL r) (return-from :done r))
+          (let [val (coerce kind r)]
+            (when (= v/FAIL val) (return-from :done val))
+            (when (same? kind old (load slot))
+              (store! slot val) (return-from :done (if (utf/starts? nm "getAnd") old val))))))
+      0)))
+(defn one! [(slot (ptr u64)) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
+  (let [old (load slot)]
+    (cond (or (= nm "get") (= nm "getAcquire") (= nm "getPlain") (= nm "getOpaque")) old
+          (or (= nm "set") (= nm "lazySet") (= nm "setRelease") (= nm "setOpaque") (= nm "setPlain") (= nm "getAndSet"))
+          (let [val (coerce kind a)]
+            (if (= val v/FAIL) val (do (store! slot val) (if (= nm "getAndSet") old 0))))
+          (or (= nm "compareAndSet") (utf/starts? nm "weakCompareAndSet") (utf/starts? nm "compareAndExchange"))
+          (let [expected (coerce kind a) val (coerce kind b)]
+            (if (or (= expected v/FAIL) (= val v/FAIL)) v/FAIL
+              (let [matched (same? kind expected old)]
+                (when matched (store! slot val))
+                (if (utf/starts? nm "compareAndExchange") old (v/boolean matched)))))
+          (or (= nm "getAndAdd") (= nm "addAndGet") (= nm "incrementAndGet") (= nm "getAndIncrement")
+              (= nm "decrementAndGet") (= nm "getAndDecrement"))
+          (let [delta (cond (or (= nm "getAndAdd") (= nm "addAndGet")) (coerce kind a)
+                            (or (= nm "getAndDecrement") (= nm "decrementAndGet")) (v/small -1) :else (v/small 1))]
+            (if (= delta v/FAIL) delta
+              (let [sum (num/binary num/PLUS num/WRAP old delta)
+                    val (if (= kind INT) (v/small (p/cast i64 (p/cast i32 (v/number sum)))) sum)]
+                (store! slot val) (if (utf/starts? nm "getAnd") old val))))
+          (or (= nm "updateAndGet") (= nm "getAndUpdate") (= nm "accumulateAndGet") (= nm "getAndAccumulate"))
+          (update! slot kind nm a b)
+          (= nm "intValue") (nums/casts "unchecked-int" old)
+          (= nm "longValue") old
+          (= nm "byteValue") (nums/casts "unchecked-byte" old)
+          (= nm "shortValue") (nums/casts "unchecked-short" old)
+          (= nm "doubleValue") (nums/casts "double" old)
+          (= nm "floatValue") (nums/casts "float" old)
+          :else (bind/unimplemented! "Unknown atomic operation " nm))))
+(defn text [(s u64) (array bool)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder)]
+      (when array (push! (mut b) 91))
+      (for [i (range 0 (v/length s))]
+        (when (> i 0) (push-str! (mut b) ", "))
+        (let [x (v/item s i) v (if (= x 0) (v/intern "null") (pr/string x))]
+          (when (= v/FAIL v) (return-from :done v/FAIL))
+          (push-str! (mut b) (v/string v))))
+      (when array (push! (mut b) 93)) (v/finish! (mut b)))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) s (v/d x) nm (opname self) kind (v/number (v/b s))
+        array (= v/TRUE (v/c s)) offset (if array 2 1)]
+    (cond (= nm "toString") (text s array)
+          (= nm "length") (v/small (v/length s))
+          :else
+          (let [k (if array (ub/integer (arg args 1) true) (v/small 0))]
+            (cond (= k v/FAIL) k
+                  (or (< (v/number k) 0) (>= (v/number k) (v/length s)))
+                  (let [(mut b) (utf/builder)]
+                    (format! (mut b) "Index {} out of bounds for length {}" (v/number k) (v/length s))
+                    (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
+                  :else (one! (index (v/raw (v/a s)) (v/number k)) kind nm (arg args offset) (arg args (+ offset 1))))))))
+(defn make [(cl String) (kind i64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [array (utf/ends? cl "Array") a (arg args 0) copy (and array (v/is? a v/ARRAY))
+          k (cond copy (v/small (v/length a)) array (ub/integer a true) :else (v/small 1))]
+      (when (= k v/FAIL) (return-from :done k))
+      (when (< (v/number k) 0) (return-from :done (v/error! "java.lang.NegativeArraySizeException" (v/string (pr/string k)))))
+      (when (and copy (!= kind REF) (!= (v/string (v/b a)) (if (= kind INT) "[I" "[J")))
+        (return-from :done (err/cast-error! a (if (= kind INT) "[I" "[J"))))
+      (let [size (v/number k) slots (v/slots size) s (v/make v/BOX size slots (v/small kind) (v/boolean array) 0)
+            val (cond (and (not array) (!= 0 (len args))) (coerce kind a)
+                      (= kind REF) 0 (= kind BOOL) v/FALSE :else (v/small 0))]
+        (when (= val v/FAIL) (return-from :done val))
+        (for [i (range 0 size)] (v/put! slots i (if copy (v/item a i) val)))
+        (let [basic (v/join "get getPlain getAcquire getOpaque set lazySet setPlain setRelease setOpaque getAndSet compareAndSet weakCompareAndSet weakCompareAndSetPlain weakCompareAndSetVolatile weakCompareAndSetAcquire weakCompareAndSetRelease compareAndExchange compareAndExchangeAcquire compareAndExchangeRelease toString"
+                          (if array " length" ""))
+              updates (if (= kind BOOL) basic (v/join (v/string basic) " updateAndGet getAndUpdate accumulateAndGet getAndAccumulate"))
+              add (if (> kind LONG) updates (v/join (v/string updates) " incrementAndGet getAndIncrement decrementAndGet getAndDecrement getAndAdd addAndGet"))
+              number (and (not array) (<= kind LONG))
+              methods (if number (v/join (v/string add) " intValue longValue doubleValue floatValue byteValue shortValue") add)
+              x (obj/make (v/string (v/join "java.util.concurrent.atomic." cl)) s (v/string methods) (bind/address (fnptr-of method)))]
+          (when number (v/set-length! x v/JNUMBER)) x)))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (cond (or (= cl "AtomicInteger") (= cl "AtomicIntegerArray")) (make cl INT args)
+        (or (= cl "AtomicLong") (= cl "AtomicLongArray")) (make cl LONG args)
+        (= cl "AtomicBoolean") (make cl BOOL args)
+        (or (= cl "AtomicReference") (= cl "AtomicReferenceArray")) (make cl REF args)
+        :else v/ABSENT))
+(defn init! [] (-> void)
+  (for [cl (split "AtomicLong AtomicInteger AtomicBoolean AtomicReference AtomicLongArray AtomicIntegerArray AtomicReferenceArray" " ")]
+    (obj/parents! (v/string (v/join "java.util.concurrent.atomic." cl))
+      (if (or (= cl "AtomicLong") (= cl "AtomicInteger")) "java.lang.Number java.io.Serializable" "java.io.Serializable"))))

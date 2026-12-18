@@ -1,5 +1,6 @@
 (module clj.print)
 (import "clj.digits" :as dg)
+(import "clj.hashcode" :as hc)
 (import "clj.hash" :as h)
 (import "clj.streams" :as io)
 (import "clj.calendar" :as cal)
@@ -95,10 +96,10 @@
           :else (dg/render-real! (mut buf) f (v/is? x v/FLOAT)))))
 (defn limit [(name String)] (-> i64)
   (let [v (reg/core name)] (if (v/is? v v/LONG) (v/number v) -1)))
-(defstruct Style [(readable bool) (meta bool) (level i64) (length i64)])
+(defstruct Style [(readable bool) (meta bool) (level i64) (length i64) (active u64)])
 (defn style [(readable bool)] (-> Style)
   (Style :readable readable :meta (and readable (v/truth? (reg/core "*print-meta*")))
-         :level (limit "*print-level*") :length (limit "*print-length*")))
+         :level (limit "*print-level*") :length (limit "*print-length*") :active 0))
 (defn tag [(x u64)] (-> u64)
   (let [t (v/tag x)]
     (cond (= 0 x) 0 (ty/instance? x) (v/a x)
@@ -131,6 +132,67 @@
             (return-from :done v/FAIL)))
         (set! i (+ 1 i)) (set! s (col/next-of s)))
       (push! (mut out) (p/cast u8 end)) 0)))
+(defn reference? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= t v/ATOM) (= t v/AGENT) (= t v/REF) (= t v/DELAY) (= t v/VOLATILE) (= t v/REDUCED)
+        (and (= t v/OBJECT) (!= 0 (ty/method x "deref")) (ty/isa? (v/a x) "clojure.lang.IDeref")))))
+(defn status [(x u64)] (-> u64)
+  (let [pending (or (v/is? x v/DELAY) (!= 0 (ty/method x "isRealized")))
+        ready (if pending (inv/one (reg/core "realized?") x) v/TRUE)
+        item (if (= ready v/TRUE) (inv/one (reg/core "deref") x) 0)
+        state (cond (= ready v/FALSE) (v/kw "pending") (= item v/FAIL) (v/kw "failed") :else (v/kw "ready"))]
+    (if (= ready v/FAIL) v/FAIL
+      (col/from-pairs [(v/kw "status") state (v/kw "val") (if (= item v/FAIL) (v/take-error!) item)] false))))
+(defn object-text [(x u64)] (-> u64)
+  (let [t (v/tag x) method (ty/method x "toString")]
+    (cond (!= 0 method) (inv/one method x)
+          (or (= t v/FILE) (= t v/PATH) (= t v/FILE-TIME) (= t v/URI) (= t v/URL) (= t v/CHARSET)) (v/a x)
+          (and (= t v/BYTE-OUT) (= (v/length x) io/MEMORY)) (io/member x "toString" [])
+          (or (= t v/STRING-BUILDER) (and (= t v/WRITER) (= 0 (v/length x)))) (captured x)
+          :else
+          (let [hash-method (ty/method x "hashCode")
+                hash (cond (!= 0 hash-method) (inv/one hash-method x)
+                           (= t v/RECORD) (hc/value x) :else (v/small (p/cast i64 (h/identity x))))
+                (mut b) (utf/builder)]
+            (if (= hash v/FAIL) hash
+              (do (format! (mut b) "{}@{:x}" (ty/cls-name (ty/of x)) (p/cast u32 (v/number hash))) (v/finish! (mut b))))))))
+(defn emit-object! [(out (mut StringBuilder)) (x u64) (style Style) (depth i64) (str? bool)] (-> u64)
+  (block :done
+    (when str?
+      (let [text (object-text x)]
+        (when (= text v/FAIL) (return-from :done v/FAIL))
+        (push-str! (mut out) (v/string text)) (return-from :done 0)))
+    (let [name (ty/cls-name (ty/of x)) readable (.readable style)]
+      (push-str! (mut out) "#object[")
+      (if (and readable (v/is? x v/ARRAY)) (escape! (mut out) name) (push-str! (mut out) name))
+      (format! (mut out) " 0x{:x} " (h/identity x))
+      (if (reference? x)
+          (if (and (>= (.level style) 0) (>= depth (.level style))) (push! (mut out) 35)
+            (let [(mut active) (.active style) (mut nested) style]
+              ;; Restrict cycle detection to this path. Sharing a reference
+              ;; between two siblings is legal, and print-level can cut a cycle.
+              (when (< (.level style) 0)
+                (while (!= active 0)
+                  (when (= x (v/a active))
+                    (return-from :done (v/raise! (v/two v/ERROR (v/intern "java.lang.StackOverflowError") 0))))
+                  (set! active (v/b active))))
+              (set! (.active nested) (v/two v/BOX x (.active style)))
+              (let [d (status x)]
+                (when (or (= d v/FAIL) (= v/FAIL (emit-coll! (mut out) d nested depth))) (return-from :done v/FAIL)))))
+          (let [text (object-text x)]
+            (when (= text v/FAIL) (return-from :done v/FAIL))
+            (if readable (escape! (mut out) (v/string text)) (push-str! (mut out) (v/string text)))))
+      (push! (mut out) 93) 0)))
+(defn java-map! [(x u64)] (-> u64)
+  (block :done
+    (let [entries (inv/one (ty/method x "entrySet") x) (mut m) (col/map-new)]
+      (when (= entries v/FAIL) (return-from :done v/FAIL))
+      (let [(mut s) (col/seq entries)]
+        (while (!= 0 s)
+          (when (= s v/FAIL) (return-from :done v/FAIL))
+          (let [e (col/first-of s) k (inv/one (reg/core "key") e) val (inv/one (reg/core "val") e)]
+            (when (or (= k v/FAIL) (= val v/FAIL)) (return-from :done v/FAIL))
+            (set! m (col/assoc m k val)) (set! s (col/next-of s)))) m))))
 (defn emit! [(out (mut StringBuilder)) (x u64) (style Style) (depth i64) (str? bool) (allow-custom bool)] (-> u64)
   (block :done
     (when (= x v/FAIL) (return-from :done v/FAIL))
@@ -143,7 +205,9 @@
               (push-str! (mut out) (v/string (captured w))) (return-from :done 0)))))
       (when (and (.meta style) (not str?) (!= 0 (v/meta x)) (!= t v/VAR))
         (push! (mut out) 94)
-        (when (= v/FAIL (emit! (mut out) (v/meta x) style (+ 1 depth) false true)) (return-from :done v/FAIL))
+        (let [md (v/meta x) tag (col/field-of md "tag")
+              printed (if (and (= 1 (v/length md)) (!= tag 0)) tag md)]
+          (when (= v/FAIL (emit! (mut out) printed style depth false true)) (return-from :done v/FAIL)))
         (push! (mut out) 32))
       (cond
         (= x 0) (unless str? (push-str! (mut out) "nil"))
@@ -164,16 +228,11 @@
         (= t v/CONDITIONAL)
         (do (push-str! (mut out) (if (v/truth? (v/b x)) "#?@" "#?"))
             (return-from :done (emit! (mut out) (v/a x) style depth false true)))
-        (and (= t v/BYTE-OUT) (= io/MEMORY (v/length x)) str?)
-        (push-str! (mut out) (v/string (io/member x "toString" [])))
         (= t v/ENUM)
         (if str? (push-str! (mut out) (v/string (v/a x)))
             (do (format! (mut out) "#object[{} 0x{:x} " (ty/cls-name (v/b x)) (h/identity x))
                 (if read (escape! (mut out) (v/string (v/a x))) (push-str! (mut out) (v/string (v/a x))))
                 (push! (mut out) 93)))
-        (or (= t v/FILE-TIME) (= t v/PATH) (= t v/FILE) (= t v/URI) (= t v/URL))
-        (push-str! (mut out) (v/string (v/a x)))
-        (= t v/CHARSET) (push-str! (mut out) (v/string (v/a x)))
         (= t v/UUID)
         (if str? (push-str! (mut out) (v/string (v/a x)))
             (do (push-str! (mut out) "#uuid ") (escape! (mut out) (v/string (v/a x)))))
@@ -188,17 +247,18 @@
                           (when (!= (v/b x) 0) (push-str! (mut out) ": ") (push-str! (mut out) (v/string (v/b x))))
                           (when (and (v/is? (v/c x) v/MAP) (= (v/string (v/a x)) "clojure.lang.ExceptionInfo"))
                             (push! (mut out) 32) (push-str! (mut out) (text (v/c x)))))
+        (and str? (= t v/RECORD)) (return-from :done (emit-object! (mut out) x style depth true))
         (or (col/sequential? x) (col/dict? x) (= t v/RECORD)
             (and (not str?) (or (col/java-dict? x) (v/flavor? x v/JLIST) (v/flavor? x v/JCOLLECTION))))
         (return-from :done (emit-coll! (mut out) x style depth))
-        (or (= t v/STRING-BUILDER) (and (= t v/WRITER) (= 0 (v/length x))))
-        (push-str! (mut out) (v/string (captured x)))
-        (and (= t v/ARRAY) str?) (format! (mut out) "{}@{:x}" (v/string (v/b x)) (h/identity x))
         (= t v/UNBOUND-VAR) (format! (mut out) "Unbound: #'{}" (v/string (v/d (v/a x))))
-        (and (ty/instance? x) (!= (ty/method x "toString") 0))
-        (let [r (inv/one (ty/method x "toString") x)]
-          (when (= r v/FAIL) (return-from :done r)) (push-str! (mut out) (v/string r)))
-        (and str? (= t v/OBJECT)) (format! (mut out) "{}@{:x}" (ty/cls-name (ty/of x)) (h/identity x))
+        (v/flavor? x v/JNUMBER) (format! (mut out) "{}" (v/number (v/item (v/d x) 0)))
+        (and (not str?) (= t v/OBJECT) (!= 0 (ty/method x "entrySet")) (ty/isa? (ty/of x) "java.util.Map"))
+        (let [m (java-map! x)] (return-from :done (if (= m v/FAIL) m (emit-coll! (mut out) m style depth))))
+        (or (= t v/OBJECT) (= t v/ARRAY) (= t v/READER) (= t v/WRITER) (= t v/STRING-BUILDER)
+            (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/FILE) (= t v/PATH) (= t v/FILE-TIME)
+            (= t v/URI) (= t v/URL) (= t v/CHARSET) (reference? x))
+        (return-from :done (emit-object! (mut out) x style depth str?))
         :else (format! (mut out) "#object[{} 0x{:x}]" (ty/cls-name (ty/of x)) x))
       0)))
 (defn render [(x u64) (readable bool) (str? bool) (methods bool)] (-> u64)
