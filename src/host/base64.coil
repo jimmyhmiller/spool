@@ -1,0 +1,195 @@
+;;; Common array, ByteBuffer and streaming Base64 codecs. Each decoder
+;;; reads one quantum at a time, keeping at most two extra bytes.
+(module clj.base64)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.digits" :as digits)
+(import "clj.input" :as input)
+(import "clj.streams" :as io)
+(import "clj.nio-buffer" :as nb)
+(import "clj.compression" :as filter)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+(defstruct Codec [(separator u64) (line i64) (encode bool) (url bool) (mime bool) (pad bool)])
+(defstruct State [(config (ptr Codec)) (bits i64) (pos i64) (left i64) (column i64) (end bool)])
+(defn config [(x u64)] (-> (ptr Codec)) (p/cast (ptr Codec) (v/d x)))
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn create [(encode bool) (url bool) (mime bool) (pad bool) (line i64) (sep u64)] (-> u64)
+  (let [c (p/cast (ptr Codec) (gc/allocate (sizeof Codec) false))]
+    (set! (.encode c) encode) (set! (.url c) url) (set! (.mime c) mime) (set! (.pad c) pad)
+    (set! (.line c) line) (set! (.separator c) sep)
+    (obj/make (if encode "java.util.Base64$Encoder" "java.util.Base64$Decoder") (p/cast u64 c)
+              (if encode "encode encodeToString withoutPadding wrap" "decode wrap") (bind/address (fnptr-of op)))))
+(defn defaults [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [] (-> void)
+  (gc/root! (defaults)) (store! (defaults) (v/table))
+  (for [name (split "getEncoder getUrlEncoder getMimeEncoder getDecoder getUrlDecoder getMimeDecoder" " ")]
+    (let [mime (utf/starts? name "getMime")]
+      (v/add! (load (defaults)) (v/intern name)
+              (create (utf/ends? name "Encoder") (utf/starts? name "getUrl") mime true
+                      (if mime 76 0) (if mime (bs/raw-string "\r\n") 0)))))
+  (obj/parents! "java.util.Base64$DecInputStream" "java.io.InputStream java.io.Closeable java.lang.AutoCloseable")
+  (obj/parents! "java.util.Base64$EncOutputStream" "java.io.FilterOutputStream java.io.OutputStream java.io.Closeable java.lang.AutoCloseable java.io.Flushable"))
+(defn digit [(c i64) (url bool)] (-> i64)
+  (cond (and (>= c 65) (<= c 90)) (- c 65)
+        (and (>= c 97) (<= c 122)) (- c 71)
+        (and (>= c 48) (<= c 57)) (+ 4 c)
+        (= c (if url 45 43)) 62 (= c (if url 95 47)) 63
+        (= c 61) -2 :else -1))
+(defn static [(name String) (args (slice u64))] (-> u64)
+  (block :done
+    (when (and (= name "getMimeEncoder") (= 2 (len args)))
+      (let [length (ub/integer (arg args 0) true) arr (arg args 1)]
+        (when (= length v/FAIL) (return-from :done v/FAIL))
+        (when (= 0 arr) (return-from :done (ub/npe! "lineSeparator")))
+        (unless (bs/array? arr) (return-from :done (err/cast-error! arr "[B")))
+        (let [line (& (v/number length) -4) sep (bs/unpack arr)]
+          (for [i (range 0 (v/length sep))]
+            (let [ch (cast i64 (bs/at sep i))]
+              (when (!= -1 (digit ch false))
+                (return-from :done (v/illegal! (v/string (v/join "Illegal base64 line separator character 0x"
+                         (v/string (digits/unsigned (cast u64 ch) 16 1)))))))))
+          (return-from :done (if (<= line 0) (v/lookup (load (defaults)) "getEncoder")
+                                 (create true false true true line sep))))))
+    (let [o (v/lookup (load (defaults)) name)] (if (or (= o 0) (> (len args) 0)) v/ABSENT o))))
+(defn quartet! [(s (ptr State)) (b u64)] (-> void)
+  (let [c (.config s) alphabet (if (.url c) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        used (.left s) bits (<< (.bits s) (* 8 (- 3 used)))]
+    (when (and (> (.line c) 0) (= (.column s) (.line c)))
+      (bs/extend! b (.separator c)) (set! (.column s) 0))
+    (for [i (range 0 4)]
+      (if (<= i used) (bs/push! b (get alphabet (& 63 (>> bits (* 6 (- 3 i))))))
+          (when (.pad c) (bs/push! b 61))))
+    (set! (.column s) (+ 4 (.column s))) (set! (.bits s) 0) (set! (.left s) 0)))
+(defn encode! [(s (ptr State)) (src u64) (off i64) (n i64) (final bool)] (-> u64)
+  (let [out (bs/buffer (+ 8 (* 4 (/ n 3))))]
+    (for [i (range 0 n)]
+      (set! (.bits s) (| (<< (.bits s) 8) (cast i64 (bs/at src (+ off i)))))
+      (set! (.left s) (+ 1 (.left s)))
+      (when (= (.left s) 3) (quartet! s out)))
+    (when (and final (> (.left s) 0)) (quartet! s out))
+    out))
+(defn raw! [(s (ptr State)) (src u64)] (-> i64)
+  (if (v/is? src v/BYTES)
+      (let [i (.pos s)]
+        (if (= i (v/length src)) -1 (do (set! (.pos s) (+ 1 i)) (cast i64 (bs/at src i)))))
+      (io/read-one! src)))
+(defn invalid! [(stream bool) (msg String)] (-> i64)
+  (if stream (input/err! msg) (v/illegal! msg)) io/ERR)
+(defn group! [(s (ptr State)) (src u64)] (-> i64)
+  (block :done
+    (let [c (.config s) stream (not (v/is? src v/BYTES)) (mut count) 0 (mut bits) 0]
+      (when (.end s) (return-from :done -1))
+      (while (and (< count 4) (not (.end s)))
+        (let [ch (raw! s src) value (digit ch (.url c))]
+          (cond (= ch io/ERR) (return-from :done io/ERR)
+                (= ch -1)
+                (do (set! (.end s) true)
+                    (when (= count 0) (return-from :done -1))
+                    (when (= count 1) (return-from :done (invalid! stream
+                      (if stream "Base64 stream has one un-decoded dangling byte."
+                          "Last unit does not have enough valid bits")))))
+                (= value -2)
+                (do (when (or (< count 2) (and (= count 2) (!= 61 (raw! s src))))
+                      (let [(mut b) (utf/builder)]
+                        (format! (mut b) "Illegal base64 ending sequence:{}" (- 24 (* 6 count)))
+                        (return-from :done (invalid! stream (if stream (v/string (v/finish! (mut b)))
+                                                              "Input byte array has wrong 4-byte ending unit")))))
+                    (set! (.end s) true))
+                (>= value 0) (do (set! bits (| (<< bits 6) value)) (set! count (+ 1 count)))
+                (not (.mime c))
+                (let [hex (digits/unsigned (cast u64 ch) 16 1)]
+                  (return-from :done (invalid! stream (v/string (v/join
+                     (if stream "Illegal base64 character 0x" "Illegal base64 character ") (v/string hex))))))
+                :else (do))))
+      (set! (.left s) (- count 1))
+      (set! (.bits s) (>> bits (* 2 (- 4 count))))
+      (.left s))))
+(defn decode! [(s (ptr State)) (src u64) (dest u64) (off i64) (n i64)] (-> i64)
+  (block :done
+    (let [(mut done) 0]
+      (while (< done n)
+        (when (= (.left s) 0)
+          (let [k (group! s src)]
+            (when (= k io/ERR) (return-from :done k))
+            (when (< k 0) (return-from :done (if (= 0 done) -1 done)))))
+        (set! (.left s) (- (.left s) 1))
+        (bs/put! dest (+ off done) (p/cast u8 (>> (.bits s) (* 8 (.left s)))))
+        (set! done (+ done 1)))
+      done)))
+(defn convert [(c (ptr Codec)) (src u64)] (-> u64)
+  (block :done
+    (let [(mut st) (p/zeroed State) s (p/cast (ptr State) (mut st)) n (v/length src)]
+      (set! (.config s) c)
+      (when (.encode c) (return-from :done (encode! s src 0 n true)))
+      (let [out (bs/buffer n) k (decode! s src out 0 n)]
+        (when (= k io/ERR) (return-from :done v/FAIL))
+        (while (< (.pos s) n)
+          (let [i (.pos s) ch (raw! s src)]
+            (when (or (not (.mime c)) (>= (digit ch (.url c)) 0))
+              (let [(mut b) (utf/builder)]
+                (format! (mut b) "Input byte array has incorrect ending byte at {}" i)
+                (return-from :done (v/illegal! (v/string (v/finish! (mut b)))))))))
+        (when (> k 0) (v/set-length! out k)) out))))
+(defn stream-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) name (arg args 1) src (v/c x) s (state x)
+        b (arg args 2) off (v/number (arg args 3)) count (v/number (arg args 4))]
+    (cond (= name (v/kw "close"))
+          (do (set! (.closed (io/state x)) true)
+              (let [status (if (and (.encode (.config s)) (> (.left s) 0)) (io/put! src (encode! s 0 0 0 true)) 0)
+                    error (if (= status v/FAIL) (v/take-error!) 0) r (io/close! src)]
+                (if (= 0 error) r (v/raise! error))))
+          (= name (v/kw "flush")) (io/flush! src)
+          (= name (v/kw "write"))
+          (let [out (encode! s b off count false)] (if (= (v/length out) 0) 0 (io/put! src out)))
+          (= name (v/kw "read")) (let [k (decode! s src b off count)] (if (= k io/ERR) v/FAIL (v/small k)))
+          (= name (v/kw "available")) (let [k (io/available src)] (if (= k io/ERR) v/FAIL (v/small k)))
+          :else (bind/unimplemented! "Unknown Base64 stream operation " (v/string name)))))
+(defn wrap [(c (ptr Codec)) (src u64)] (-> u64)
+  (let [s (p/cast (ptr State) (gc/allocate (sizeof State) false)) enc (.encode c)]
+    (set! (.config s) c)
+    (if (not (if enc (io/out? src) (io/in? src))) (err/cast-error! src (if enc "java.io.OutputStream" "java.io.InputStream"))
+      (io/transform (if enc v/BYTE-OUT v/BYTE-IN) (if enc "java.util.Base64$EncOutputStream" "java.util.Base64$DecInputStream")
+                    src (bind/builtin (bind/address (fnptr-of stream-op)) "base64" 0) (p/cast u64 s)))))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (if (and (.closed (io/state x)) (or (= name "read") (= name "write") (= name "available")))
+      (input/err! "Stream is closed") (io/member x name args)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [args (slice::new argv n) x (arg args 0) name (opname self) src (arg args 1) dest (arg args 2)
+          c (config x) string (= name "encodeToString") buffer (nb/byte? src)]
+      (when (= name "withoutPadding")
+        (return-from :done (if (.pad c) (create true (.url c) (.mime c) false (.line c) (.separator c)) x)))
+      (when (or (< n 2) (> n 3) (and (= n 3) (or string (= name "wrap"))))
+        (return-from :done (js/bad-call! x name (- n 1))))
+      (when (or (= 0 src) (and (= n 3) (= 0 dest))) (return-from :done (filter/null!)))
+      (when (= name "wrap") (return-from :done (wrap c src)))
+      (when (and (= n 3) (not (bs/array? dest))) (return-from :done (err/cast-error! dest "[B")))
+      (let [b (cond (bs/array? src) (bs/unpack src)
+                    (and (not (.encode c)) (= n 2) (v/is? src v/STR)) (cs/encode src (cs/named "ISO-8859-1" false) false)
+                    (and (= n 2) buffer (not string))
+                    (let [s (nb/state src) a (.storage s) i (+ (.pos s) (.base s)) n (nb/remaining src)]
+                      (if (.direct s) (bs/from-memory (index (bs/ptr-of a) i) n) (bs/from-array a i n)))
+                    :else (err/cast-error! src "[B"))]
+        (when (= b v/FAIL) (return-from :done b))
+        (let [out (convert c b)]
+          (when (= out v/FAIL) (return-from :done out))
+          (let [k (v/length out)]
+            (cond string (v/text (bs/string out))
+                  buffer (do (nb/advance! src (nb/remaining src)) (nb/wrap nb/BYTE (bs/to-array out) 0 k))
+                  (= n 2) (bs/to-array out)
+                  (< (v/length dest) k) (v/illegal! (if (.encode c)
+                     "Output byte array is too small for encoding all input bytes"
+                     "Output byte array is too small for decoding all input bytes"))
+                  :else (do (bs/copy! out 0 dest 0 k) (v/small k)))))))))

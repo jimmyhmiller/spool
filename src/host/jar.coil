@@ -1,0 +1,209 @@
+;;; Unsigned JAR streams, manifests and multi-release lookup. Physical
+;;; ZIP names stay intact for getInputStream, copies and raw iteration.
+(module clj.jar)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.hash" :as hash)
+(import "clj.collections" :as col)
+(import "clj.charset" :as cs)
+(import "clj.streams" :as io)
+(import "clj.pipeline" :as pipeline)
+(import "clj.compression" :as filter)
+(import "clj.zip-input" :as zi)
+(import "clj.zip-output" :as zo)
+(import "clj.zip-entry" :as ze)
+(import "clj.zip-file" :as zf)
+(import "clj.manifest" :as man)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
+(defn init! [] (-> void)
+  (obj/parents! "java.util.jar.JarFile$JarFileEntry" "java.util.jar.JarEntry java.util.zip.ZipEntry java.lang.Cloneable"))
+(defn entry-named? [(e u64) (s String)] (-> bool)
+  (and (!= e 0) (!= e v/FAIL) (= s (v/string (utf/change-case (v/string (.name (ze/state e))) true)))))
+(defn signed? [(name String)] (-> bool)
+  (and (utf/starts? name "META-INF/") (or (utf/ends? name ".RSA") (utf/ends? name ".DSA") (utf/ends? name ".EC"))))
+(defn signature-error! [] (-> u64)
+  (v/error! "java.lang.UnsupportedOperationException" "Signed JAR verification is not supported"))
+(defn maybe-manifest! [(x u64) (e u64)] (-> u64)
+  (if (not (entry-named? e "META-INF/MANIFEST.MF")) e
+    (let [s (zi/state x) m (man/create 0)]
+      (if (= v/FAIL (man/read! m x)) v/FAIL
+        (do (set! (.manifest s) m) (zi/next! x))))))
+(defn input! [(args (slice u64))] (-> u64)
+  (block :done
+    (let [a (arg args 0) b (arg args 1) n (len args)]
+      (when (or (< n 1) (> n 2) (and (= n 2) (not (filter/bool? b))))
+        (return-from :done (filter/bad-ctor! "java.util.jar.JarInputStream")))
+      (when (= a 0) (return-from :done (ub/npe! "in is null")))
+      (unless (io/in? a) (return-from :done (err/cast-error! a "java.io.InputStream")))
+      (let [x (zi/create a (cs/resolve 0) true)]
+        (when (= x v/FAIL) (return-from :done v/FAIL))
+        (let [s (zi/state x) e (zi/next! x) first (maybe-manifest! x (if (entry-named? e "META-INF/") (zi/next! x) e))]
+          (when (= first v/FAIL) (return-from :done v/FAIL))
+          (set! (.verify s) (!= b v/FALSE)) (set! (.entry s) 0) (set! (.first s) first)
+          x)))))
+(defn next! [(x u64)] (-> u64)
+  (let [s (zi/state x) first (!= (.first s) 0) entry (zi/next! x)
+        e (if (.after-index s) (maybe-manifest! x entry) entry)]
+    (set! (.after-index s) (and first (entry-named? e "META-INF/INDEX.LIST")))
+    (if (or (= e 0) (= e v/FAIL)) e
+        (let [z (ze/state e)]
+          (if (and (.verify s) (signed? (v/string (utf/change-case (v/string (.name z)) true))))
+              (signature-error!)
+              (do (set! (.attrs z) (man/section (.manifest s) (.name z))) e))))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (if (or (= nm "getManifest") (= nm "getNextEntry") (= nm "getNextJarEntry"))
+      (cond (!= 0 (len args)) (js/bad-call! x nm (len args))
+            (= nm "getManifest") (.manifest (zi/state x))
+            :else (next! x))
+      (zi/member x nm args)))
+(defn output! [(args (slice u64))] (-> u64)
+  (block :done
+    (let [a (arg args 0) m (arg args 1) n (len args)]
+      (when (or (< n 1) (> n 2)) (return-from :done (filter/bad-ctor! "java.util.jar.JarOutputStream")))
+      (when (= 0 a) (return-from :done (filter/null!)))
+      (unless (io/out? a) (return-from :done (err/cast-error! a "java.io.OutputStream")))
+      (when (and (= n 2) (= m 0)) (return-from :done (ub/npe! "man")))
+      (when (and (!= m 0) (not (man/manifest? m))) (return-from :done (err/cast-error! m "java.util.jar.Manifest")))
+      (let [x (zo/create a (cs/resolve 0) true)]
+        (when (or (= v/FAIL x) (= m 0)) (return-from :done x))
+        (if (or (= v/FAIL (zo/put-entry! x (ze/create (v/text "META-INF/MANIFEST.MF") false)))
+                (= v/FAIL (man/write! m x)) (= v/FAIL (zo/close-entry! x))) v/FAIL x)))))
+(defn version-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) nm (opname self) d (v/d x)]
+    (cond (= nm "feature") (v/small (v/length d))
+          (= nm "toString") (v/a d)
+          (= nm "hashCode") (v/small (cast i64 (p/cast i32 (hash/java (v/string (v/a d))))))
+          :else (let [y (arg (slice::new argv n) 1)]
+                  (v/boolean (and (v/is? y v/OBJECT) (= (v/a x) (v/a y)) (col/equal? (v/a d) (v/a (v/d y)))))))))
+(defn decimal [(s String)] (-> i64)
+  (block :done
+    (let [(mut k) 0]
+      (when (= 0 (len s)) (return-from :done -1))
+      (for [ch s]
+        (when (or (< ch 48) (> ch 57)) (return-from :done -1))
+        (set! k (+ (* k 10) (- (cast i64 ch) 48)))
+        (when (> k 2147483647) (return-from :done -1)))
+      k)))
+(defn version [(s String)] (-> u64)
+  (block :done
+    (let [(mut feature) -1]
+      (for [part (split s ".")]
+        (let [i (decimal part)]
+          (when (< i 0) (return-from :done (v/illegal! (v/string (v/join "invalid runtime version: " s)))))
+          (when (= feature -1) (set! feature i))))
+      (if (< feature 1) (v/illegal! (v/string (v/join "invalid runtime version: " s)))
+          (obj/make "java.lang.Runtime$Version" (v/make v/BOX feature (v/text s) 0 0 0)
+                    "feature toString equals equiv hashCode" (bind/address (fnptr-of version-op)))))))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (cond (or (and (= cl "Runtime") (= nm "version")) (and (= cl "JarFile") (= nm "runtimeVersion"))) (version "21")
+        (and (= cl "Runtime$Version") (= nm "parse"))
+        (let [a (arg xs 0)]
+          (cond (= a 0) (filter/null!) (not (v/is? a v/STR)) (err/cast-error! a "java.lang.String")
+                :else (version (v/string a))))
+        (and (= cl "JarFile") (= nm "baseVersion")) (version "8")
+        :else v/ABSENT))
+;;; Only inspect variants actually present. A large requested feature
+;;; number must not turn each lookup into a linear scan over version numbers.
+(defn register! [(s (ptr zf/Archive)) (entry u64)] (-> void)
+  (let [e (ze/state entry) nm (v/string (.name e)) feature (v/length (v/d (.version s)))]
+    (when (and (> feature 8) (utf/starts? nm "META-INF/versions/"))
+      (let [(mut i) 18]
+        (while (and (< i (len nm)) (!= 47 (get nm i))) (set! i (+ i 1)))
+        (when (< (+ i 1) (len nm))
+          (let [k (decimal (sub nm 18 i)) part (sub nm (+ i 1) (len nm))]
+            (when (and (>= k 8) (<= k feature) (not (utf/starts? part "META-INF/")))
+              (let [old (v/lookup (.variants s) part) logical (v/text part)]
+                (set! (.logical e) logical)
+                (when (or (= old 0) (> k (v/length old)))
+                  (v/add! (.variants s) logical (v/make v/BOX k entry 0 0 0)))))))))))
+(defn load-manifest! [(file u64)] (-> u64)
+  (block :done
+    (let [s (zf/state file)]
+      (when (= (.manifest s) v/ABSENT) (return-from :done 0))
+      (when (!= (.manifest s) 0) (return-from :done (.manifest s)))
+      (for [e (v/view (.entries s))]
+        (when (entry-named? e "META-INF/MANIFEST.MF")
+          (let [in (zf/stream file e) m (man/create 0)]
+            (when (= in v/FAIL) (return-from :done v/FAIL))
+            (let [r (man/read! m in)]
+              (io/close! in)
+              (when (= r v/FAIL) (return-from :done r)))
+            (let [mr (man/value (man/main m) "Multi-Release")]
+              (set! (.multi s) (and (!= mr 0) (= (v/string (utf/change-case (v/string mr) false)) "true"))))
+            (set! (.manifest s) m)
+            (when (.multi s)
+              (set! (.variants s) (v/table))
+              (for [item (v/view (.entries s))] (register! s item)))
+            (return-from :done m))))
+      (set! (.manifest s) v/ABSENT) 0)))
+(defn present [(s (ptr zf/Archive)) (entry u64) (logical u64)] (-> u64)
+  (let [x (ze/copy entry true true) e (ze/state x) cl (ty/named "java.util.jar.JarFile$JarFileEntry")]
+    (v/put-b! cl (v/b (v/a x))) (v/put-a! x cl)
+    (set! (.logical e) logical)
+    (when (!= (.manifest s) v/ABSENT)
+      (set! (.attrs e) (man/section (.manifest s) logical)))
+    x))
+(defn selected [(s (ptr zf/Archive)) (name u64)] (-> u64)
+  (let [key (v/string name) variant (v/lookup (.variants s) key)]
+    (if (!= 0 variant) (present s (v/a variant) name)
+        (let [e (zf/lookup s key true)]
+          (if (= 0 e) 0 (present s e (.name (ze/state e))))))))
+(defn pull :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [cursor (v/c self) seen (v/b cursor) s (zf/state (v/a cursor)) items (.entries s)]
+      (when (zf/closed? s) (return-from :done (zf/closed!)))
+      (while (< (v/length cursor) (v/length items))
+        (let [e (v/item items (v/length cursor)) z (ze/state e) real (.name z)]
+          (v/set-length! cursor (+ 1 (v/length cursor)))
+          (when (= seen 0) (return-from :done (present s e real)))
+          (let [key (if (utf/starts? (v/string real) "META-INF/versions/") (.logical z) real)]
+            (when (and (!= key 0) (= 0 (v/lookup seen (v/string key))))
+              (v/add! seen key v/TRUE)
+              (let [entry (selected s key)]
+                (when (!= entry 0) (return-from :done entry)))))))
+      v/END)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) s (zf/state x) nm (opname self) a (arg xs 1)
+        get (or (= nm "getEntry") (= nm "getJarEntry"))]
+    (cond (!= n (if get 2 1)) (js/bad-call! x nm (- n 1))
+          (zf/closed? s) (zf/closed!)
+          (= v/FAIL (load-manifest! x)) v/FAIL
+          (= nm "getManifest") (if (= (.manifest s) v/ABSENT) 0 (.manifest s))
+          (= nm "isMultiRelease") (v/boolean (.multi s))
+          (= nm "getVersion") (if (.multi s) (.version s) (version "8"))
+          get (cond (= a 0) (ub/npe! (if (.multi s) "Cannot invoke \"String.startsWith(String)\" because \"name\" is null" "name"))
+                    (not (v/is? a v/STR)) (err/cast-error! a "java.lang.String")
+                    :else (selected s a))
+          :else (let [seen (if (and (= nm "versionedStream") (.multi s)) (v/table) 0)
+                      source (bind/builtin (bind/address (fnptr-of pull)) "jar-next" (v/two v/BOX x seen))]
+                  (if (= nm "entries") (obj/enumeration "java.util.Enumeration" source) (pipeline/source source 0))))))
+(defn file! [(args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) a (arg args 0) b (arg args 1) feature (if (= n 4) (arg args 3) (version "8"))]
+      (when (or (< n 1) (> n 4) (and (> n 1) (not (filter/bool? b)))
+                (and (> n 2) (not (v/is? a v/FILE))))
+        (return-from :done (filter/bad-ctor! "java.util.jar.JarFile")))
+      (when (= feature 0) (return-from :done (ub/npe! "version")))
+      (unless (man/named? feature "java.lang.Runtime$Version")
+        (return-from :done (err/cast-error! feature "java.lang.Runtime$Version")))
+      (let [mode (if (>= n 3) (ub/integer (arg args 2) true) (v/small 1))]
+        (when (= mode v/FAIL) (return-from :done v/FAIL))
+        (let [x (zf/open! a (v/number mode) (cs/resolve 0) true)]
+          (when (= x v/FAIL) (return-from :done x))
+          (let [s (zf/state x)]
+            (when (!= b v/FALSE)
+              (for [e (v/view (.entries s))]
+                (when (signed? (v/string (utf/change-case (v/string (.name (ze/state e))) true)))
+                  (io/close! (.file s)) (return-from :done (signature-error!)))))
+            (set! (.version s) (if (< (v/length (v/d feature)) 8) (version "8") feature))
+            (when (= 0 (ty/method x "getManifest"))
+              (obj/methods! (v/a x) "getManifest getEntry getJarEntry isMultiRelease getVersion entries stream versionedStream"
+                            (bind/address (fnptr-of op)))) x))))))
