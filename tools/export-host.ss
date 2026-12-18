@@ -13,6 +13,19 @@
 (encode (rows jvm-class-parents))
 (encode (rows class-hint-table))
 (encode (rows method-overload-entries))
+;; Capture visibility, abstract/final/enum bits, and all JDK interfaces
+;; (including interfaces that have no registered host method).
+(define class-modifiers (make-hashtable string-hash string=?))
+(for-each
+  (lambda (tbl)
+    (for-each (lambda (k) (hashtable-set! class-modifiers k (jch-modifiers k))) (keys tbl)))
+  (list jvm-class-parents jch-interface-set jdk-public-interfaces jch-final-set
+        jch-abstract-set jch-enum-set jch-visibility-tbl))
+(encode (rows class-modifiers))
+(encode (apply jolt-vector
+  (map (lambda (k)
+         (jolt-vector k (bitwise-and #x3f (procedure-arity-mask (hashtable-ref class-ctors-tbl k #f)))))
+       (keys class-ctors-tbl))))
 (define sig-count 0)
 (for-each
  (lambda (name)

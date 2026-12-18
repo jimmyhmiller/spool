@@ -14,6 +14,8 @@
 (import "coil.slice" :use [subslice])
 
 (defn classes [] (-> (ptr u64)) (p/alloc-static u64))
+(defn flags [] (-> (ptr u64)) (p/alloc-static u64))
+(defn direct [] (-> (ptr u64)) (p/alloc-static u64))
 (defn protocols [] (-> (ptr u64)) (p/alloc-static u64))
 (defn method-vars [] (-> (ptr u64)) (p/alloc-static u64))
 (defn bare [(name String)] (-> String)
@@ -31,6 +33,13 @@
   (or (= nm "boolean") (= nm "byte") (= nm "short") (= nm "char") (= nm "int")
       (= nm "long") (= nm "float") (= nm "double") (= nm "void")))
 (defn cls-name [(cl u64)] (-> String) (if (= cl 0) "nil" (v/string (v/a cl))))
+(defn modifiers [(cl u64)] (-> i64)
+  (let [nm (cls-name cl) mod (v/lookup (load (flags)) nm)]
+    (cond (!= 0 mod) (v/number mod)
+          (or (primitive? nm) (and (> (len nm) 0) (= 91 (get nm 0)))) 1041
+          (!= 0 (v/d cl)) 17
+          :else 1)))
+(defn interface? [(cl u64)] (-> bool) (!= 0 (& 512 (modifiers cl))))
 (defn local [(name String)] (-> u64)
   (v/lookup (load (classes)) (v/string (local-name (reg/active) name))))
 (defn resolve [(ns String) (name String)] (-> u64)
@@ -82,6 +91,12 @@
       (= t v/TREE-SEQ) (if (= (v/c x) 1) "clojure.lang.APersistentMap$KeySeq" "clojure.lang.PersistentTreeMap$Seq")
       (= t v/MULTI) "clojure.lang.MultiFn"
       (or (= t v/FN) (= t v/BUILTIN)) "clojure.lang.AFunction"
+      (= t v/TRANSIENT)
+      (let [a (v/a x)]
+        (cond (v/is? a v/SET) "clojure.lang.PersistentHashSet$TransientHashSet"
+              (v/is? a v/VECTOR) "clojure.lang.PersistentVector$TransientVector"
+              (!= 0 (v/b a)) "clojure.lang.PersistentHashMap$TransientHashMap"
+              :else "clojure.lang.PersistentArrayMap$TransientArrayMap"))
       (= t v/ARRAY) (v/string (v/b x))
       :else "java.lang.Object")))
 (defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/is? x v/OBJECT)))
@@ -141,8 +156,6 @@
         (let [(mut fields) (col/map-new)]
           (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (typed-value cl i (get xs i)))))
           (v/two (if (= 1 (v/length cl)) v/RECORD v/OBJECT) cl fields)))))
-(defn ctor :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (create (v/c self) (slice::new argv n)))
 (defn as-class [(x u64)] (-> u64)
   (cond (v/is? x v/CLASS) x
         (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS)) (v/c x)
@@ -180,6 +193,17 @@
       (v/add! supers (v/intern "clojure.lang.ISeq") v/TRUE))
     (when (= name "clojure.lang.IPersistentVector")
       (v/add! supers (v/intern "clojure.lang.Sequential") v/TRUE))))
+(defn bases! [(cl u64) (names u64)] (-> void)
+  (v/add! (load (direct)) (v/a cl) names)
+  (for [i (range 0 (v/length names))]
+    (implement! cl (vec/nth names i))))
+(defn add-interface! [(cl u64) (name u64)] (-> void)
+  (let [s (v/string name) direct-map (load (direct)) old (v/lookup direct-map (cls-name cl))
+        p (resolve (reg/active) s) full (if (= p 0) name (v/a p))]
+    (when (= 0 (v/lookup (v/c cl) (v/string full)))
+      (v/add! direct-map (v/a cl) (vec/conj (if (= old 0) (vec/empty) old) full)))
+    (implement! cl full)
+    (when (!= full name) (implement! cl name))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
         s (v/string x) t (v/string y)]
@@ -209,7 +233,7 @@
             :else (bind/wrong-type! "Expected java.lang.Class" x))
       (= name "jrec-method?") (v/boolean (!= (method x t) 0))
       (= name "callable-host?") (v/boolean (or (v/is? x v/BUILTIN) (v/is? x v/MULTI) (v/is? x v/FN)))
-      (= name "deftype-ctor-class") (if (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS)) (v/c x) 0)
+      (= name "deftype-ctor-class") (if (and (v/is? x v/CLASS) (!= (v/d x) 0)) x 0)
       (= name "deftype-value-tag") (if (instance? x) (v/a (v/a x)) 0)
       (= name "record-value-tag") (if (v/is? x v/RECORD) (v/a (v/a x)) 0)
       (= name "instance-check")
@@ -220,10 +244,13 @@
       (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
       (= name "make-deftype-ctor")
       (let [cl (new-class! (local-name (reg/active) s) y)]
+        (bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "clojure.lang.IType")]))
         (v/set-meta! cl (col/field! (col/field! (col/map-new) "field-tags" z) "mutable" w))
-        (bind/builtin (bind/address (fnptr-of ctor)) s cl))
+        cl)
       (= name "register-record-type!")
-      (let [cl (local s)] (if (= cl 0) (v/illegal! "Unknown record type") (do (v/set-length! cl 1) 0)))
+      (let [cl (local s)] (if (= cl 0) (v/illegal! "Unknown record type") (do (v/set-length! cl 1)
+         (for [name ["clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap" "java.util.Map" "java.io.Serializable"]]
+           (add-interface! cl (v/intern name))) 0)))
       (= name "make-protocol")
       (let [m (col/assoc (col/map-new) (v/keyword "jolt" "type") (v/keyword "jolt" "protocol"))
             m1 (col/field! (col/field! m "name" (v/symbol "" s)) "methods" y)
@@ -245,7 +272,7 @@
       (or (= name "register-inline-method") (= name "register-inline-protocol!"))
       (let [cl (local s)]
         (if (= cl 0) (v/illegal! (v/string (v/join "Unknown type " s)))
-          (do (implement! cl y)
+          (do (add-interface! cl y)
               (when (= name "register-inline-method") (v/add! (v/b cl) z w)) 0)))
       (= name "register-method")
       (let [ext (v/a (protocol t)) impl (v/lookup ext s)
@@ -259,7 +286,9 @@
         (if (= v/FAIL (col/append-all! buf w)) v/FAIL (inv/apply (dispatch s t z 0) (v/view buf))))
       (= name "reify-site-shape")
       (let [ps (col/nth x 1 0) key (col/nth x 2 0) cl (new-class! key (vec/empty))]
-        (for [i (range 0 (col/count ps))] (implement! cl (col/nth ps i 0)))
+        (bases! cl (vec/from [(v/intern "java.lang.Object")]))
+        (for [i (range 0 (col/count ps))] (add-interface! cl (col/nth ps i 0)))
+        (add-interface! cl (v/intern "clojure.lang.IObj"))
         (v/two v/BOX cl (col/nth x 0 0)))
       (= name "make-reified-at")
       (let [methods (v/table)]
