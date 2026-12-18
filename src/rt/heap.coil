@@ -37,11 +37,12 @@
 ;;; the first page. Slots beyond issued have never been initialized.
 (defstruct Page [(first i64) (stride i64) (issued i64)])
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
+(defstruct Weak [(slot u64) (owner u64) (notify u64)])
 (defstruct Heap
   [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (bins (ptr u64)) (fresh (ptr u64))
    (image-pages i64) (image-bytes i64) (remembered (ArrayList u64))
    (limit i64) (bytes i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
-   (weak (ArrayList u64)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
+   (weak (ArrayList Weak)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
 (defn boundary [] (-> (ptr u64)) (p/alloc-static u64))
@@ -59,7 +60,7 @@
     (set! (.fresh s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
     (set! (.remembered s) (ArrayList::new [u64] (malloc-allocator)))
-    (set! (.weak s) (ArrayList::new [u64] (malloc-allocator)))
+    (set! (.weak s) (ArrayList::new [Weak] (malloc-allocator)))
     (set! (.guards s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.reclaimed s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
@@ -207,23 +208,30 @@
 ; A weak reference is an atomic (untraced) word. The weak list itself
 ; lives outside the managed heap. After finalization roots are traced
 ; and before sweeping, discard dead slots and clear unmarked targets.
-(defn weak! [(key u64)] (-> u64)
+; These callbacks only link already live objects. They run under
+; the mutator lock during collection and must not allocate or invoke user code.
+(defn watch-weak! [(key u64) (owner u64) (notify u64)] (-> u64)
   (let [ref (allocate 8 true)]
     (store! (p/cast (ptr u64) ref) key)
-    (push! (mut (.weak (state))) ref) ref))
+    (push! (mut (.weak (state))) (Weak :slot ref :owner owner :notify notify)) ref))
+(defn weak! [(key u64)] (-> u64) (watch-weak! key 0 0))
 (defn weak-value [(slot u64)] (-> u64) (load (p/cast (ptr u64) slot)))
 (defn recorded? [(addr u64)] (-> bool)
   (!= 0 (& MARK (load (p/cast (ptr u64) (- addr 8))))))
 (defn clear-weak! [(s (ptr Heap))] (-> void)
   (let [(mut kept) 0]
     (for [i (range 0 (len (.weak s)))]
-      (let [slot (get (.weak s) i)]
-        (when (recorded? slot)
+      (let [entry (get (.weak s) i) slot (.slot entry)]
+        (when (and (recorded? slot) (or (= 0 (.owner entry)) (recorded? (.owner entry))))
           (let [key (weak-value slot)]
             (when (!= key 0)
               (if (and (= 0 (& key 7)) (>= key (.base s)) (< key (base s (.pages s))) (not (recorded? key)))
-                (store! (p/cast (ptr u64) slot) 0)
-                (do (set! (mut (.weak s)) kept slot) (set! kept (+ 1 kept)))))))))
+                (do
+                  (store! (p/cast (ptr u64) slot) 0)
+                  (when (and (!= 0 (.notify entry)) (recorded? (.owner entry)))
+                    (let [notify (p/cast (fnptr (cc/NativeCc::C) [u64] void) (p/cast (ptr i8) (.notify entry)))]
+                      (notify (.owner entry)))))
+                (do (set! (mut (.weak s)) kept entry) (set! kept (+ 1 kept)))))))))
     (while (> (len (.weak s)) kept) (pop! (mut (.weak s))))))
 (defn cycles [] (-> i64) (.cycles (state)))
 (defn collect! [] (-> void)

@@ -1,0 +1,20 @@
+(import '[java.lang.ref ReferenceQueue WeakReference SoftReference])
+(def q (ReferenceQueue.))
+(def strong (Object.))
+(def kept (WeakReference. strong q))
+(def candidates (mapv (fn [_] (WeakReference. (Object.) q)) (range 256)))
+(System/gc)
+(let [rs (doall (take-while some? (repeatedly #(.poll q))))]
+  ;; A conservative collection can keep objects alive in spills.
+  (assert (pos? (count rs)))
+  (assert (= (count rs) (count (set rs))))
+  (assert (every? #(and (.refersTo % nil) (not (.isEnqueued %))) rs))
+  (assert (identical? strong (.get kept)))
+  (assert (= 256 (count candidates))))
+(let [r (SoftReference. :retained q)]
+  (assert (.enqueue r))
+  (assert (not (.enqueue r)))
+  (assert (.isEnqueued r))
+  (assert (identical? r (.remove q 10)))
+  (assert (not (.enqueue r))))
+(println "References OK")
