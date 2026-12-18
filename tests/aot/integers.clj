@@ -7,3 +7,7 @@
           (polynomial 4) (polynomial 2147483648)
           (try (polynomial 5000000000) (catch ArithmeticException _ :overflow))
           (recursion 20)])
+
+;; clojure.math/random has a tagged, zero-argument signature.
+(assert (nil? (meta [])))
+(assert (identical? [] []))
