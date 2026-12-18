@@ -1,6 +1,7 @@
 ;;; Buffers share storage, never cursor state. The offset is in bytes for
 ;;; byte-backed views, in elements for arrays and live CharSequences.
 (module clj.nio-buffer)
+(import "coil.libc" :as c)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -98,6 +99,9 @@
         (when (= k CHAR)
           (obj/parents! name "java.lang.CharSequence java.lang.Appendable java.lang.Readable")
           (obj/methods! cl "length isEmpty charAt subSequence append read" fn))
+        (when (and direct (= k BYTE))
+          (obj/parents! name "java.nio.MappedByteBuffer")
+          (obj/methods! cl "load isLoaded force" fn))
         (when (= k BYTE)
           (obj/methods! cl "getShort putShort getChar putChar getInt putInt getLong putLong getFloat putFloat getDouble putDouble asShortBuffer asCharBuffer asIntBuffer asLongBuffer asFloatBuffer asDoubleBuffer alignmentOffset alignedSlice" fn)))
       (v/make v/OBJECT v/JBUFFER cl (col/map-new) 0 ptr))))
@@ -345,6 +349,7 @@
                              :else (do (set! (.le s) (!= a (order false))) x))
       (= name "slice") (if (= n 1) (view x (.pos s) (remaining x) k) (view x (index-of a) (index-of b) k))
       (or (= name "duplicate") (= name "asReadOnlyBuffer")) (duplicate x (= name "asReadOnlyBuffer"))
+      (or (= name "load") (= name "isLoaded") (= name "force")) (mapped x name args)
       (= name "alignmentOffset") (alignment x (index-of a) (index-of b) false)
       (= name "alignedSlice") (alignment x (.pos s) (index-of a) true)
       (= name "toString") (text x)
@@ -353,3 +358,45 @@
       (= k CHAR) (char-method x name args)
       (utf/starts? name "as") (view x (.pos s) (remaining x) (kind (sub name 2 (len name))))
       :else (scalar x (kind (sub name 3 (len name))) (utf/starts? name "put") args))))
+
+;;; The byte store, not an individual view, owns a file mapping. The
+;;; descriptor may be closed immediately after map returns.
+(extern getpagesize :cc (cc/NativeCc::C) [] (-> i32))
+(extern munmap :cc (cc/NativeCc::C) [(ptr i8) i64] (-> i32))
+(extern msync :cc (cc/NativeCc::C) [(ptr i8) i64 i32] (-> i32))
+(extern mincore :cc (cc/NativeCc::C) [(ptr i8) i64 (ptr u8)] (-> i32))
+(extern madvise :cc (cc/NativeCc::C) [(ptr i8) i64 i32] (-> i32))
+(defn unmap! :cc (cc/NativeCc::C) [(store u64)] (-> void)
+  (when (!= 0 (v/c store))
+    (munmap (p/cast (ptr i8) (v/c store)) (p/cast i64 (v/d store))) (v/put-c! store 0)))
+(defn map-file! [(fd i32) (position i64) (size i64) (readonly bool) (private bool)] (-> u64)
+  (let [delta (% position (p/cast i64 (getpagesize))) len (+ delta size)
+        base (if (= size 0) (p/cast (ptr i8) 0)
+                 (c/mmap (p/cast (ptr i8) 0) len (if readonly 1 3) (if private 2 1) fd (- position delta)))]
+    (if (= -1 (p/cast i64 base)) (v/error! "java.io.IOException" "Map failed")
+      (let [b (if (= size 0) (bs/buffer 0) (v/make v/BYTES size (p/cast u64 (index base delta))
+                (p/cast u64 size) (p/cast u64 base) (p/cast u64 len)))]
+        (when (> size 0) (gc/on-free! b (fnptr-of unmap!)))
+        (create b 0 size 0 size -1 BYTE true true readonly false false)))))
+(defn mapped [(x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [s (state x) b (.storage s) offset (if (= 0 (len args)) 0 (index-of (arg args 0)))
+          n (if (= 0 (len args)) (.capacity s) (index-of (arg args 1)))
+          page (p/cast i64 (getpagesize))]
+      (unless (bs/valid? (.capacity s) offset n) (return-from :done (bs/bounds!)))
+      (when (or (= 0 (v/c b)) (= 0 n)) (return-from :done (if (= name "isLoaded") v/TRUE x)))
+      (let [start (+ (p/cast i64 (v/a b)) (+ offset (.base s))) delta (% start page)
+            ptr (p/cast (ptr i8) (- start delta)) size (+ n delta)
+            pages (/ (+ size (- page 1)) page)]
+        (cond (= name "force")
+              (if (< (msync ptr size 0x10) 0) (v/error! "java.io.UncheckedIOException" "Force failed") x)
+              (= name "load")
+              (let [(mut checksum) (: 0 i8)]
+                (madvise ptr size 3)
+                (for [i (range 0 pages)] (set! checksum (^ checksum (load (index ptr (* i page))))))
+                (store! (load-check) checksum) x)
+              :else (let [out (p/cast (ptr u8) (gc/bytes! pages))]
+                (unless (= 0 (mincore ptr size out)) (return-from :done v/FALSE))
+                (for [i (range 0 pages)]
+                  (when (= 0 (& (load (index out i)) 1)) (return-from :done v/FALSE))) v/TRUE))))))
+(defn load-check [] (-> (ptr i8)) (p/alloc-static i8))
