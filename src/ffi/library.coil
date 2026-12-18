@@ -1,0 +1,111 @@
+;;; Libraries loaded into the local scope are searched in declaration order
+;;; before falling back to the process's global symbols.
+(module clj.ffi-library)
+(import "clj.ffi-memory" :as mem)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.print" :as pr)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.string" :use [format! StringBuilder])
+(extern dlopen :cc (cc/NativeCc::C) [(ptr i8) i32] (-> (ptr i8)))
+(extern dlerror :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(defn handles [] (-> (ptr u64)) (p/alloc-static u64))
+(defn failures [] (-> (ptr u64)) (p/alloc-static u64))
+(defn exports [] (-> (ptr u64)) (p/alloc-static u64))
+(defn name! [(s u64) (what String)] (-> u64)
+  (cond (= s 0) (v/illegal! (v/string (v/join "jolt.ffi: " (v/string (v/join what " must be a string, got nil")))))
+        (v/is? s v/STR) s :else (pr/string s)))
+(defn cstr [(s u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string s))))
+(defn find [(path u64)] (-> u64)
+  (block :done
+    (for [e (v/view (load (handles)))]
+      (when (= (v/string (v/a e)) (v/string path)) (return-from :done (v/b e)))) 0))
+(defn load! [(path u64)] (-> u64)
+  (if (!= 0 (find path)) v/TRUE
+    (let [ptr (dlopen (cstr path) 6) addr (p/cast u64 ptr)]
+      (if (= addr 0)
+          (let [message (p/cast u64 (dlerror))]
+            (when (and (!= 0 message) (= 0 (c/access (cstr path) 0)))
+              (store! (failures) (col/assoc (load (failures)) path (mem/cstring message 0)))) v/FALSE)
+          (do (v/append! (load (handles)) (v/two v/BOX path addr))
+              (store! (failures) (col/dissoc (load (failures)) path))
+              (mem/unsigned addr))))))
+(defn symbol [(handle u64) (name u64)] (-> u64)
+  (p/cast u64 (c/dlsym (mem/ptr handle) (cstr name))))
+(defn resolve [(name u64) (global bool)] (-> u64)
+  (block :done
+    (for [e (v/view (load (handles)))]
+      (let [a (symbol (v/b e) name)] (when (!= a 0) (return-from :done a))))
+    (if global (symbol (p/cast u64 (: -2 i64)) name) 0)))
+(defn definitions [(name u64)] (-> u64)
+  (let [(mut seen) (col/map-new) (mut result) (vec/empty)]
+    (for [e (v/view (load (handles)))]
+      (let [a (symbol (v/b e) name) k (mem/unsigned a)]
+        (when (and (!= 0 a) (= 0 (col/lookup seen k 0)))
+          (set! seen (col/assoc seen k v/TRUE))
+          (set! result (vec/conj result (v/a e)))))) result))
+(defn candidates [(name u64)] (-> u64)
+  (let [s (v/string (v/join (v/string name) ".dylib"))]
+    (vec/from [(v/join "lib" s) (v/text s)])))
+(defn note [(paths u64)] (-> u64)
+  (let [b (col/collect paths) (mut msg) (utf/builder) (mut found) false]
+    (if (= b v/FAIL) v/FAIL
+      (do (for [path (v/view b)]
+            (let [reason (col/lookup (load (failures)) path 0)]
+              (when (!= 0 reason)
+                (when found (push-str! (mut msg) "; "))
+                (format! (mut msg) "{}: {}" (v/string path) (v/string reason))
+                (set! found true))))
+          (if found (v/finish! (mut msg)) 0)))))
+(defn choose! [(spec u64)] (-> u64)
+  (block :done
+    (when (= 0 spec) (return-from :done 0))
+    (let [xs (if (v/is? spec v/MAP) (col/lookup spec (v/kw "darwin") (col/field-of spec "mac")) spec)]
+      (when (= 0 xs) (return-from :done (mem/info! "jolt.ffi/load-library: no :darwin entry in the per-OS spec" spec)))
+      (let [paths (if (col/sequential? xs) (col/collect xs) (col/collect (vec/from [xs])))
+            (mut msg) (utf/builder) (mut i) 0]
+        (when (= v/FAIL paths) (return-from :done v/FAIL))
+        (push-str! (mut msg) "jolt.ffi/load-library: cannot load ")
+        (when (> (v/length paths) 1) (push-str! (mut msg) "any of "))
+        (for [name (v/view paths)]
+          (let [path (name! name "library name")]
+            (when (= v/FAIL path) (return-from :done path))
+            (when (!= v/FALSE (load! path)) (return-from :done (col/field! (col/map-new) "path" path)))
+            (when (> i 0) (push-str! (mut msg) ", "))
+            (set! i (+ i 1))
+            (push-str! (mut msg) (v/string path))))
+        (let [extra (note (vec/from-buffer paths))]
+          (when (!= 0 extra) (format! (mut msg) " — {}" (v/string extra))))
+        (mem/invalid! (v/string (v/finish! (mut msg))) "candidates" (vec/from-buffer paths))))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) args (slice::new argv n) x (arg args 0) y (arg args 1)]
+    (cond (= nm "load-library") (choose! x)
+          (= nm "load-failure-note") (note x)
+          :else
+          (let [scoped (and (= nm "find-symbol") (= n 2)) name (name! (if scoped y x) nm)]
+            (cond (= name v/FAIL) v/FAIL
+                  (= nm "load-native") (load! name)
+                  (= nm "loaded?") (v/boolean (!= v/FALSE (load! name)))
+                  (= nm "system-library-candidates") (col/list-of (v/view (col/collect (candidates name))))
+                  (= nm "load-system-library") (choose! (candidates name))
+                  (= nm "defining-libraries") (definitions name)
+                  (= nm "register-export")
+                  (if (mem/intptr? y) (do (store! (exports) (col/assoc (load (exports)) name y)) y) (v/illegal! "Expected callback address"))
+                  :else
+                  (let [global (= nm "find-symbol")
+                        a (if (and scoped (!= 0 x))
+                            (let [h (find (col/field-of x "path"))] (if (= 0 h) (mem/invalid! "jolt.ffi: library is not loaded" "library" x) (symbol h name)))
+                            (resolve name global))]
+                    (cond (= a v/FAIL) v/FAIL (!= a 0) (mem/unsigned a) global 0 :else v/FALSE)))))))
+(defn init! [] (-> void)
+  (gc/root! (handles)) (gc/root! (failures)) (gc/root! (exports))
+  (store! (handles) (v/buffer 8)) (store! (failures) (col/map-new)) (store! (exports) (col/map-new))
+  (bind/install! "jolt.ffi"
+    "load-library load-system-library system-library-candidates loaded? load-native load-failure-note find-symbol dlsym-native defining-libraries register-export"
+    (bind/address (fnptr-of op))))

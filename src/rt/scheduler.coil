@@ -35,8 +35,8 @@
 ;;; A kill unwinds through finally arms, bypassing application catch arms.
 (defstruct Slice
   [(process u64) (pause (fnptr (cc/NativeCc::C) [i64] void)) (until i64)
-   (pending u64) (unwind u64) (masked bool) (kill bool)])
-(defstruct Thread [(fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
+   (pinned i64) (pending u64) (unwind u64) (masked bool) (kill bool)])
+(defstruct Thread [(call u64) (lent u64) (fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
 (defstruct Runtime
   [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (epoch u64) (live bool)])
 (defn runtime [] (-> (ptr Runtime)) (p/alloc-static Runtime))
@@ -44,6 +44,11 @@
 (defn current [] (-> (ptr Thread)) (p/cast (ptr Thread) (load (local))))
 (defn fiber [] (-> u64) (.fiber (current)))
 (defn active [] (-> (ptr Slice)) (p/cast (ptr Slice) (fiber)))
+(defn pinned? [] (-> bool) (and (!= 0 (fiber)) (> (.pinned (active)) 0)))
+(defn pin! [] (-> void)
+  (when (!= 0 (fiber)) (set! (.pinned (active)) (+ (.pinned (active)) 1))))
+(defn unpin! [] (-> void)
+  (when (!= 0 (fiber)) (set! (.pinned (active)) (- (.pinned (active)) 1))))
 (defn interrupted? [] (-> bool)
   (and (!= 0 (fiber)) (not (.masked (active))) (!= 0 (.pending (active)))))
 (defn take-interrupt! [] (-> u64)
@@ -124,15 +129,19 @@
 ;;; Only untraced I/O buffers and operating-system resources may be
 ;;; changed from the blocking callback. No Clojure operations or allocation.
 (defn block! [(f (fnptr (cc/NativeCc::C) [u64] i64)) (arg u64)] (-> i64)
-  (if (not (multiple?)) (f arg)
-    (let [t (current) (mut regs) (zeroed (array u64 64))
+  (if (not (multiple?)) (f arg) (outside! f arg)))
+;;; A library can create its own thread and enter a callback at any time,
+;;; including while its caller is the only registered Clojure thread.
+(defn outside! [(f (fnptr (cc/NativeCc::C) [u64] i64)) (arg u64)] (-> i64)
+  (activate!)
+  (let [t (current) (mut regs) (zeroed (array u64 64))
           start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
       (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected blocking jump"))
       (set! (.low t) start)
       (check! (pthread_mutex_unlock (mutex)))
       (let [r (f arg)]
         (check! (pthread_mutex_lock (mutex)))
-        (set! (.low t) 0) r))))
+        (set! (.low t) 0) r)))
 (defn yield-now :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
   (sched_yield) 0)
 (defn yield! [] (-> void)
@@ -143,7 +152,7 @@
       (set! (.ticks r) (+ (.ticks r) 1))
       (when (= 0 (& (.ticks r) 127))
         (when (>= (.ticks r) 1024) (set! (.ticks r) 0) (block! (fnptr-of yield-now) 0))
-        (when (and (!= 0 (fiber)) (expired? (.until (active)))) (pause! YIELD))))))
+        (when (and (!= 0 (fiber)) (not (pinned?)) (expired? (.until (active)))) (pause! YIELD))))))
 (defn launch! [(x u64) (worker (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i32)
   (activate!)
   (let [t (register! x) (mut attr) (zeroed (array u64 8)) ptr (p/cast (ptr i8) (mut attr))]
@@ -158,7 +167,9 @@
   (store! (initializer) (p/cast u64 (p/cast (ptr i8) f))))
 (defn arrive! [(ctx (ptr i8))] (-> u64)
   (check! (pthread_mutex_lock (mutex)))
-  (enter! (p/cast (ptr Thread) ctx))
+  (initialize! (p/cast (ptr Thread) ctx)))
+(defn initialize! [(t (ptr Thread))] (-> u64)
+  (enter! t)
   (when (!= 0 (load (initializer)))
     (let [f (p/cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (load (initializer))))] (f)))
   (owner))

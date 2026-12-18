@@ -34,7 +34,8 @@
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Heap
   [(base u64) (table (ptr Page)) (pages i64) (bins (ptr u64))
-   (limit i64) (bytes i64) (total i64) (cycles i64) (deferred i64)
+   (limit i64) (bytes i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
+   (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
 (defn state [] (-> (ptr Heap)) (p/alloc-static Heap))
@@ -49,6 +50,8 @@
     (set! (.base s) (memory (* PAGE PAGES)))
     (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
     (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
+    (set! (.guards s) (ArrayList::new [u64] (malloc-allocator)))
+    (set! (.reclaimed s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
     (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
     (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
@@ -87,7 +90,7 @@
     (let [(mut node) (.head (sched/runtime))]
       (while (!= 0 node)
         (let [t (p/cast (ptr sched/Thread) node) (mut local) (.locals t)]
-          (mark! s (.owner t))
+          (mark! s (.owner t)) (mark! s (.call t)) (mark! s (.lent t))
           (when (!= 0 (.fiber t))
             (mark! s (.fiber t)) (scan! s (.outer-low t) (.outer-high t)))
           (while (!= 0 local)
@@ -119,7 +122,9 @@
                   (if (= (& flags 3) 3)
                       (do (store! h (p/isub flags MARK))
                           (set! used (+ 1 used)) (set! live (+ live stride)))
-                      (add-free! head h))))
+                      (do (when (!= 0 (& flags USED))
+                            (set! (.freed s) (+ (.freed s) (cast i64 (>> flags 4)))))
+                          (add-free! head h)))))
               (when (= used 0)
                 (store! head before)
                 (for [j (range i (+ i n))] (set! (.stride (index (.table s) j)) 0)))
@@ -139,10 +144,7 @@
         (if (= 0 (& MARK header)) (let [f (.release obj)] (f (.object obj)))
             (do (set! (mut (.cleanup s)) retained obj) (set! retained (+ retained 1))))))
     (while (> (len (.cleanup s)) retained) (pop! (mut (.cleanup s))))))
-(defn collect! [] (-> void)
-  (let [s (state)]
-    (when (= 0 (.deferred s))
-      (shade-roots! s)
+(defn trace! [(s (ptr Heap))] (-> void)
       (let [(mut i) 0]
         (while (< i (len (.gray s)))
           (let [h (get (.gray s) i) bits (load (p/cast (ptr u64) h)) n (>> bits 4)]
@@ -150,7 +152,34 @@
                 (scan! s (+ h 8) (+ h n))
                 (let [r (p/cast (ptr Range) (+ h 8))] (scan! s (.low r) (.high r)))))
           (set! i (+ i 1))))
-      (clear! (mut (.gray s)))
+      (clear! (mut (.gray s))))
+;;; Automatic foreign arenas must keep their state and any cleanup
+;;; closures alive until ordinary application code can drain them.
+(defn guard! [(obj u64)] (-> void) (push! (mut (.guards (state))) obj))
+(defn reclaimed! [] (-> u64)
+  (let [s (state)]
+    (if (= 0 (len (.reclaimed s))) 0
+        (let [x (get (.reclaimed s) (- (len (.reclaimed s)) 1))] (pop! (mut (.reclaimed s))) x))))
+(defn rescue! [(s (ptr Heap))] (-> void)
+  (let [(mut kept) 0]
+    (for [i (range 0 (len (.guards s)))]
+      (let [x (get (.guards s) i)]
+        (if (= 0 (& MARK (load (p/cast (ptr u64) (- x 8)))))
+            (push! (mut (.reclaimed s)) x)
+            (do (set! (mut (.guards s)) kept x) (set! kept (+ 1 kept))))))
+    (while (> (len (.guards s)) kept) (pop! (mut (.guards s))))
+    (for [x (.reclaimed s)] (mark! s x))
+    (trace! s)))
+(defn collect! [] (-> void)
+  (let [s (state)]
+    (when (and (> (.foreign s) 0) (= 0 (.delayed s))) (set! (.delayed s) (sched/now)))
+    ; Active native code gets a chance to return first. If allocation
+    ; cannot wait, all of its roots are also published at the call site.
+    (when (and (= 0 (.deferred s)) (or (= 0 (.foreign s)) (> (.bytes s) (+ (.limit s) 536870912))))
+      (set! (.delayed s) 0)
+      (shade-roots! s)
+      (trace! s)
+      (rescue! s)
       (release-unmarked! s)
       (sweep! s))))
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)

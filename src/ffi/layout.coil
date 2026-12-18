@@ -1,0 +1,78 @@
+;;; Darwin LP64 layout of the analyzer's foreign descriptors. Array
+;;; positions share a single path, stride and element descriptor.
+(module clj.ffi-layout)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.ffi-memory" :as mem)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "coil.primitive" :as p)
+(defstruct Shape
+  [(size i64) (align i64) (type u64) (descriptor u64) (items u64) (offsets u64) (count i64)])
+(defstruct Index [(offsets u64) (types u64) (strides u64) (counts u64)])
+(defn key [(s String)] (-> u64) (v/keyword "jolt.ffi" s))
+(defn align [(n i64) (unit i64)] (-> i64)
+  (let [r (% n unit)] (if (= 0 r) n (+ n (- unit r)))))
+(defn shape [(raw u64)] (-> (ptr Shape)) (p/cast (ptr Shape) raw))
+(defn layout [(type u64)] (-> u64)
+  (block :done
+    (let [raw (gc/allocate (sizeof Shape) false) s (shape raw) kind (mem/kind type)
+          tag (if (= kind mem/STRUCT) (col/field-of type "ffi-kind") 0)]
+      (set! (.type s) type)
+      (cond
+        (!= kind mem/STRUCT)
+        (do (when (= 0 (mem/width kind)) (return-from :done (mem/bad-type! type)))
+            (set! (.size s) (mem/width kind)) (set! (.align s) (.size s))
+            (set! (.descriptor s) (v/kw (v/string type))))
+        (= tag (v/kw "by-value")) (return-from :done (layout (col/field-of type "type")))
+        (= tag (v/kw "array"))
+        (let [item (layout (col/field-of type "type")) count (col/field-of type "count")]
+          (when (= item v/FAIL) (return-from :done v/FAIL))
+          (let [child (shape item) n (mem/number count)]
+            (when (or (< n 1) (> n (/ 9223372036854775807 (.size child))))
+              (return-from :done (mem/invalid! "Invalid array extent" "count" count)))
+            (set! (.count s) n) (set! (.items s) item)
+            (set! (.align s) (.align child)) (set! (.size s) (* n (.size child)))
+            (set! (.descriptor s) (vec/from [tag (.descriptor child) count]))))
+        :else
+        (let [fields (col/field-of type "fields") n (col/count fields)
+              union (= tag (v/kw "union")) desc (v/buffer n)]
+          (set! (.items s) (v/slots n)) (set! (.offsets s) (v/slots n)) (set! (.count s) n)
+          (set! (.align s) 1)
+          (for [i (range 0 n)]
+            (let [fld (vec/nth fields i) item (layout (col/field-of fld "type"))]
+              (when (= v/FAIL item) (return-from :done item))
+              (let [child (shape item) off (if union 0 (align (.size s) (.align child)))
+                    name (v/kw (v/string (col/field-of fld "name")))]
+                (when (> (.size child) (- 9223372036854775807 off))
+                  (return-from :done (mem/invalid! "Layout exceeds address space" "layout" type)))
+                (v/put! (.items s) i item) (v/put! (.offsets s) i (cast u64 off))
+                (set! (.align s) (max (.align s) (.align child)))
+                (set! (.size s) (max (.size s) (+ off (.size child))))
+                (v/append! desc (vec/from [name (.descriptor child)])))))
+          (set! (.size s) (align (.size s) (.align s)))
+          (set! (.descriptor s) (vec/from [tag (vec/from-buffer desc)]))))
+      raw)))
+(defn record! [(s (ptr Shape)) (idx (ptr Index)) (path u64) (offset i64)] (-> void)
+  (let [d (.descriptor s)]
+    (when (> (v/length path) 0) (set! (.offsets idx) (col/assoc (.offsets idx) path (v/integer offset))))
+    (cond
+      (v/is? d v/KEY) (set! (.types idx) (col/assoc (.types idx) path d))
+      (= (vec/nth d 0) (v/kw "array"))
+      (let [child (shape (.items s))]
+        (set! (.counts idx) (col/assoc (.counts idx) path (v/integer (.count s))))
+        (set! (.strides idx) (col/assoc (.strides idx) path (v/integer (.size child))))
+        (record! child idx (vec/conj path (key "index")) offset))
+      :else
+      (for [i (range 0 (.count s))]
+        (let [k (vec/nth (vec/nth (vec/nth d 1) i) 0)]
+          (record! (shape (v/at (.items s) i)) idx (vec/conj path k) (+ offset (cast i64 (v/at (.offsets s) i)))))))))
+(defn compile [(type u64)] (-> u64)
+  (let [raw (layout type)]
+    (if (= v/FAIL raw) raw
+      (let [e (col/map-new) s (shape raw) (mut idx) (Index :offsets e :types e :strides e :counts e)]
+        (record! s (mut idx) (vec/empty) 0)
+        (col/from-pairs [(key "layout") v/TRUE (v/kw "descriptor") (.descriptor s)
+                         (v/kw "size") (v/integer (.size s)) (v/kw "alignment") (v/integer (.align s))
+                         (key "offsets") (.offsets idx) (key "array-counts") (.counts idx)
+                         (key "array-strides") (.strides idx) (key "types") (.types idx)] false)))))

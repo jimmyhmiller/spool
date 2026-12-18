@@ -21,7 +21,7 @@ clean:
 
 build/corpus: $(sources) tests/corpus.coil
 	@mkdir -p build
-	coil build tests/corpus.coil --release $(OPT) -licucore -lz -o $@
+	coil build tests/corpus.coil --release $(OPT) -licucore -lz -lffi -o $@
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
 corpus: build/corpus

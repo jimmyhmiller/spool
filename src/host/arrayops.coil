@@ -18,6 +18,43 @@
 (import "coil.math" :use [min max])
 (import "coil.string" :use [format!])
 (import "coil.cc" :as cc)
+;;; Packed arrays may be sorted in place. The primitive comparators have
+;;; no callbacks, allocations or safepoints. Float.compare orders -0.0 before
+;;; +0.0 and all NaNs after positive infinity.
+(extern qsort :cc (cc/NativeCc::C) [(ptr i8) isize isize (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i8)] i32)] (-> void))
+(defn compare-i8 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr i8) a)) y (load (p/cast (ptr i8) b))]
+    (cond (< x y) -1 (> x y) 1 :else 0)))
+(defn compare-i16 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr i16) a)) y (load (p/cast (ptr i16) b))]
+    (cond (< x y) -1 (> x y) 1 :else 0)))
+(defn compare-i32 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr i32) a)) y (load (p/cast (ptr i32) b))]
+    (cond (< x y) -1 (> x y) 1 :else 0)))
+(defn compare-i64 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr i64) a)) y (load (p/cast (ptr i64) b))]
+    (cond (< x y) -1 (> x y) 1 :else 0)))
+(defn compare-f32 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr f32) a)) y (load (p/cast (ptr f32) b))]
+    (cond (< x y) -1 (> x y) 1
+          (!= x x) (if (!= y y) 0 1) (!= y y) -1
+          :else (let [u (load (p/cast (ptr i32) a)) v (load (p/cast (ptr i32) b))]
+                  (cond (< u v) -1 (> u v) 1 :else 0)))))
+(defn compare-f64 :cc (cc/NativeCc::C) [(a (ptr i8)) (b (ptr i8))] (-> i32)
+  (let [x (load (p/cast (ptr f64) a)) y (load (p/cast (ptr f64) b))]
+    (cond (< x y) -1 (> x y) 1
+          (!= x x) (if (!= y y) 0 1) (!= y y) -1
+          :else (let [u (load (p/cast (ptr i64) a)) v (load (p/cast (ptr i64) b))]
+                  (cond (< u v) -1 (> u v) 1 :else 0)))))
+(defn sort-packed! [(x u64) (start i64) (n i64)] (-> u64)
+  (let [k (v/c x) w (v/stride k) addr (index (p/cast (ptr i8) (v/a x)) (* start w))
+        compare (cond (= k v/A-BYTE) (fnptr-of compare-i8)
+                      (= k v/A-SHORT) (fnptr-of compare-i16)
+                      (= k v/A-INT) (fnptr-of compare-i32)
+                      (= k v/A-LONG) (fnptr-of compare-i64)
+                      (= k v/A-FLOAT) (fnptr-of compare-f32)
+                      :else (fnptr-of compare-f64))]
+    (when (> n 1) (qsort addr (cast isize n) (cast isize w) compare)) 0))
 (defn kind [(x u64)] (-> String)
   (let [d (v/string (v/b x))] (if (> (len d) 2) "object array" (ar/component d))))
 (defn null! [(right bool)] (-> u64)
@@ -55,10 +92,11 @@
                     (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
         (> (+ i n) (v/length x)) (copy-range-error! x "last source" (+ i n))
         (> (+ j n) (v/length y)) (copy-range-error! y "last destination" (+ j n))
-        (v/packed? x)
-        (do (c/memmove (index (p/cast (ptr i8) (v/a y)) j)
-                       (index (p/cast (ptr i8) (v/a x)) i) (cast isize n)) 0)
-        (and (!= (v/b x) (v/b y)) (!= "[Ljava.lang.Object;" (v/string (v/b y))))
+        (and (v/packed? x) (= (v/c x) (v/c y)))
+        (let [w (v/stride (v/c x))]
+          (c/memmove (index (p/cast (ptr i8) (v/a y)) (* j w))
+                     (index (p/cast (ptr i8) (v/a x)) (* i w)) (cast isize (* n w))) 0)
+        (or (!= (v/c x) (v/c y)) (and (!= (v/b x) (v/b y)) (!= "[Ljava.lang.Object;" (v/string (v/b y)))))
         (do (for [k (range 0 n)]
               (let [a (ar/element (v/string (v/b y)) (v/item x (+ i k)))]
                 (when (= a v/FAIL) (return-from :done a))
@@ -148,6 +186,7 @@
         (cond (= v/FAIL (range! x start end false)) v/FAIL
               (= op "fill") (let [val (ar/element (v/string (v/b x)) item)]
                               (if (= v/FAIL val) val (do (for [i (range start end)] (v/put-item! x i val)) 0)))
+              (v/packed? x) (sort-packed! x start (- end start))
               :else (let [n (- end start) buf (v/buffer n)
                           cmp (bind/builtin (bind/address (fnptr-of comparator)) "compare" (v/two v/BOX (v/b x) item))]
                       (v/block-copy! (v/a buf) 0 (v/a x) start n) (v/set-length! buf n)

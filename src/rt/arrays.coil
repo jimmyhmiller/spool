@@ -51,38 +51,56 @@
              (or (= desc (v/string (v/b x)))
                  (and (= desc "[Ljava.lang.Object;") (> (len (v/string (v/b x))) 2)))) x
         :else (err/cast-error! x desc)))
+(defn integral [(x u64) (long bool)] (-> i64)
+  (if (not (number/float? x)) (narrow x)
+    (let [f (v/as-float x)]
+      (cond (!= f f) 0
+            (and (not long) (>= f 2147483647.0)) 2147483647
+            (and (not long) (<= f -2147483648.0)) -2147483648
+            (>= f 9223372036854775808.0) 9223372036854775807
+            (<= f -9223372036854775808.0) -9223372036854775808
+            :else (cast i64 f)))))
 (defn element [(desc String) (x u64)] (-> u64)
   (cond (> (len desc) 2)
         (cond (or (= desc "[Ljava.lang.Object;") (= x 0) (ty/isa? (ty/of x) (component desc))) x
               :else (v/error! "java.lang.ArrayStoreException" (ty/cls-name (ty/of x))))
         (= desc "[Z") (if (v/is? x v/BOOL) x (v/type-error! "Expected boolean"))
         (and (= desc "[C") (v/is? x v/CHAR)) x
+        (v/is? x v/CHAR) (element desc (v/small (v/code x)))
+        ; Jolt widens integer arrays to boxed storage when given a
+        ; nonnumeric value. These arrays already have value slots.
+        (and (or (= desc "[I") (= desc "[S") (= desc "[J")) (not (number/number? x))) x
         (= x 0) (v/error! "java.lang.NullPointerException" "Cannot unbox nil")
         (not (number/number? x)) (v/type-error! "Expected a number")
         (= desc "[D") (if (v/is? x v/DOUBLE) x (v/floating (number/real x)))
         (= desc "[F") (if (v/is? x v/FLOAT) x (v/one v/FLOAT (v/bits (cast f64 (cast f32 (number/real x))))))
-        :else (let [n (narrow x)]
+        :else (let [n (integral x (= desc "[J"))]
                 (cond (= desc "[B") (v/small (p/cast i64 (p/cast i8 n)))
                       (= desc "[I") (v/small (p/cast i64 (p/cast i32 n)))
                       (= desc "[J") (v/integer n)
                       (= desc "[S") (v/small (p/cast i64 (p/cast i16 n)))
                       (= desc "[C") (v/character (& n 65535))
                       :else (v/type-error! "Invalid array element descriptor")))))
+(defn storage-code [(desc String)] (-> u64)
+  (cond (= desc "[B") v/A-BYTE (= desc "[S") v/A-SHORT (= desc "[I") v/A-INT
+        (= desc "[J") v/A-LONG (= desc "[F") v/A-FLOAT (= desc "[D") v/A-DOUBLE :else 0))
 (defn allocate [(kind u64) (size i64) (init u64)] (-> u64)
   (if (or (< size 0) (> size 2147483647)) (v/error! "java.lang.NegativeArraySizeException" (v/string (number/radix-text (v/integer size) 10)))
-    (if (= "[B" (v/string kind))
-      (let [ptr (gc/bytes! (+ size 1))]
-        (when (and (!= init 0) (!= init (v/small 0)))
-          (c/memset ptr (p/cast i32 (v/number init)) (cast isize size)))
-        (v/make v/ARRAY size (p/cast u64 ptr) kind v/TRUE 0))
-      (let [slots (v/slots size)]
-        (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
-        (v/make v/ARRAY size slots kind 0 0)))))
+    (let [k (storage-code (v/string kind))]
+      (if (= 0 k)
+        (let [slots (v/slots size)]
+          (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
+          (v/make v/ARRAY size slots kind 0 0))
+        (let [ptr (gc/bytes! (+ 1 (* size (v/stride k)))) x (v/make v/ARRAY size (p/cast u64 ptr) kind k 0)]
+          (unless (or (= init 0) (= init (v/small 0)) (and (number/float? init) (= 0 (v/a init))))
+            (if (= k v/A-BYTE) (do (c/memset ptr (p/cast i32 (v/number init)) (cast isize size)) (do))
+                (for [i (range 0 size)] (v/put-item! x i init))))
+          x)))))
 (defn clone [(x u64)] (-> u64)
   (let [n (v/length x)]
     (if (v/packed? x)
       (let [y (allocate (v/b x) n 0)]
-        (c/memcpy (p/cast (ptr i8) (v/a y)) (p/cast (ptr i8) (v/a x)) (cast isize n)) y)
+        (c/memcpy (p/cast (ptr i8) (v/a y)) (p/cast (ptr i8) (v/a x)) (cast isize (* n (v/stride (v/c x))))) y)
       (v/make v/ARRAY n (v/duplicate (v/a x) n n) (v/b x) 0 0))))
 (defn create [(kind u64) (xs (slice u64))] (-> u64)
   (let [size (arg xs 0)]
@@ -110,7 +128,7 @@
     (cond
       (!= "" (hint name)) (check (hint name) x)
       (= name "bytes?") (v/boolean (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
-      (= name "array-value?") (v/boolean (v/is? x v/ARRAY))
+      (or (= name "array-value?") (= name "array?")) (v/boolean (v/is? x v/ARRAY))
       (= name "make-array") (if (< n 2) (v/arity! n name) (create (descriptor x) (subslice xs 1 n)))
       (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (v/type-error! "Expected array"))
       (= name "aclone") (if (v/is? x v/ARRAY)
@@ -141,5 +159,5 @@
               (set! i (+ i 1)) (set! s (col/next-of s))))
           arr)))))
 (defn init! [] (-> void)
-  (bind/core! "bytes? bytes longs doubles ints floats chars booleans shorts objects make-array to-array object-array into-array boolean-array byte-array int-array char-array long-array short-array float-array double-array aget aset aset-int aset-double aset-long aset-byte aset-boolean aset-char aset-float aset-short aclone alength" (fnptr-of op))
+  (bind/core! "array? bytes? bytes longs doubles ints floats chars booleans shorts objects make-array to-array object-array into-array boolean-array byte-array int-array char-array long-array short-array float-array double-array aget aset aset-int aset-double aset-long aset-byte aset-boolean aset-char aset-float aset-short aclone alength" (fnptr-of op))
   (bind/host! "array-value?" (fnptr-of op)))
