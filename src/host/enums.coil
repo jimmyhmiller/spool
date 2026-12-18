@@ -1,0 +1,123 @@
+;;; Enum constant identity is shared between field access, reflection,
+;;; values() and valueOf. Every public values array gets a private copy.
+(module clj.enums)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.heap" :as gc)
+(import "clj.hash" :as h)
+(import "clj.utf" :as utf)
+(import "clj.bind" :use [arg])
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(defn registry [] (-> (ptr u64)) (p/alloc-static u64))
+(defn define! [(fqn String) (names String)] (-> void)
+  (let [cl (ty/named fqn) buf (v/buffer 8) constants (v/table) info (v/two v/BOX buf constants)]
+    (for [nm (split names " ")]
+      (let [name (v/intern nm) e (v/make v/ENUM (v/length buf) name cl 0 0)]
+        (v/append! buf e) (v/add! constants name e)))
+    (v/add! (load (registry)) (v/intern fqn) info)
+    (v/add! (load (registry)) (v/intern (ty/bare fqn)) info)
+    (for [nm (split "java.lang.Enum java.lang.Comparable java.io.Serializable java.lang.constant.Constable java.lang.Object" " ")]
+      (v/add! (v/c cl) (v/intern nm) v/TRUE))))
+(defn init! [] (-> void)
+  (gc/root! (registry)) (store! (registry) (v/table))
+  (ty/install-classes! "java.lang" "Enum Thread$State" true)
+  (define! "java.util.concurrent.TimeUnit" "NANOSECONDS MICROSECONDS MILLISECONDS SECONDS MINUTES HOURS DAYS")
+  (define! "java.util.concurrent.Future$State" "RUNNING SUCCESS FAILED CANCELLED")
+  (define! "java.lang.Thread$State" "NEW RUNNABLE BLOCKED WAITING TIMED_WAITING TERMINATED")
+  (define! "java.text.Normalizer$Form" "NFD NFC NFKD NFKC")
+  (define! "java.math.RoundingMode" "UP DOWN CEILING FLOOR HALF_UP HALF_DOWN HALF_EVEN UNNECESSARY")
+  (define! "java.nio.file.StandardOpenOption" "READ WRITE APPEND TRUNCATE_EXISTING CREATE CREATE_NEW DELETE_ON_CLOSE SPARSE SYNC DSYNC")
+  (define! "java.nio.file.StandardCopyOption" "REPLACE_EXISTING COPY_ATTRIBUTES ATOMIC_MOVE")
+  (define! "java.nio.file.LinkOption" "NOFOLLOW_LINKS")
+  (define! "java.nio.file.FileVisitOption" "FOLLOW_LINKS")
+  (define! "java.nio.file.FileVisitResult" "CONTINUE TERMINATE SKIP_SUBTREE SKIP_SIBLINGS")
+  (define! "java.nio.file.attribute.PosixFilePermission" "OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_WRITE GROUP_EXECUTE OTHERS_READ OTHERS_WRITE OTHERS_EXECUTE")
+  (define! "java.nio.file.attribute.AclEntryFlag" "FILE_INHERIT DIRECTORY_INHERIT NO_PROPAGATE_INHERIT INHERIT_ONLY")
+  (define! "java.nio.file.attribute.AclEntryType" "ALLOW DENY AUDIT ALARM")
+  (define! "java.nio.file.attribute.AclEntryPermission" "READ_DATA WRITE_DATA APPEND_DATA READ_NAMED_ATTRS WRITE_NAMED_ATTRS EXECUTE DELETE_CHILD READ_ATTRIBUTES WRITE_ATTRIBUTES DELETE READ_ACL WRITE_ACL WRITE_OWNER SYNCHRONIZE")
+  (define! "java.nio.file.AccessMode" "READ WRITE EXECUTE")
+  (define! "java.net.StandardProtocolFamily" "INET INET6 UNIX")
+  (define! "java.lang.ProcessBuilder$Redirect$Type" "PIPE INHERIT READ WRITE APPEND")
+  (define! "java.util.Comparators$NaturalOrderComparator" "INSTANCE"))
+(defn info [(name String)] (-> u64) (v/lookup (load (registry)) name))
+(defn constant [(name String) (key String)] (-> u64)
+  (let [row (info name)] (if (= 0 row) 0 (v/lookup (v/b row) key))))
+(defn name [(x u64)] (-> String) (if (v/is? x v/ENUM) (v/string (v/a x)) ""))
+(defn at [(cl String) (ordinal i64)] (-> u64)
+  (let [row (info cl)]
+    (if (or (= row 0) (< ordinal 0) (>= ordinal (v/length (v/a row)))) 0 (v/item (v/a row) ordinal))))
+(defn class-of [(row u64)] (-> u64) (v/b (v/item (v/a row) 0)))
+(defn values [(row u64)] (-> u64)
+  (if (= row 0) 0
+      (let [buf (v/a row) n (v/length buf) a (v/slots n) (mut b) (utf/builder)]
+        (for [i (range 0 n)] (v/put! a i (v/item buf i)))
+        (format! (mut b) "[L{};" (ty/cls-name (class-of row)))
+        (v/make v/ARRAY n a (v/finish! (mut b)) 0 0))))
+(defn lookup [(row u64) (key u64)] (-> u64)
+  (cond
+    (= key 0) (v/error! "java.lang.NullPointerException" "Name is null")
+    (not (v/is? key v/STR)) (v/type-error! "Expected String")
+    :else (let [x (v/lookup (v/b row) (v/string key))]
+            (if (!= x 0) x
+                (let [(mut msg) (utf/builder) (mut first) true]
+                  (for [piece (split (ty/cls-name (class-of row)) "$")]
+                    (format! (mut msg) "{}{}" (if first "No enum constant " ".") piece) (set! first false))
+                  (format! (mut msg) ".{}" (v/string key))
+                  (v/illegal! (v/string (v/finish! (mut msg)))))))))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [row (info cl) x (arg args 0)]
+    (cond
+      (and (= nm "valueOf") (or (= (ty/bare cl) "Enum") (and (!= 0 row) (= (len args) 2))))
+      (cond (= x 0) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
+            (not (v/is? x v/CLASS)) (v/type-error! "Expected Class")
+            :else (let [r (info (ty/cls-name x))]
+                    (if (= 0 r) (v/illegal! (v/string (v/join (ty/cls-name x) " is not an enum class")))
+                        (lookup r (arg args 1)))))
+      (= row 0) v/ABSENT
+      (= nm "values") (values row)
+      (and (= nm "valueOf") (= "RoundingMode" (ty/bare cl)) (v/is? x v/LONG))
+      (let [a (at cl (v/number x))] (if (= 0 a) (v/illegal! "argument out of range") a))
+      (= nm "valueOf") (lookup row x)
+      :else (let [k (if (= (ty/bare cl) "AclEntryPermission")
+                        (cond (= nm "LIST_DIRECTORY") "READ_DATA" (= nm "ADD_FILE") "WRITE_DATA"
+                              (= nm "ADD_SUBDIRECTORY") "APPEND_DATA" :else nm) nm)
+                  c (v/lookup (v/b row) k)]
+              (if (= c 0) v/ABSENT c)))))
+(defn reflect [(cl u64) (nm String)] (-> u64)
+  (let [s (ty/cls-name cl) row (info s)]
+    (cond (= nm "isEnum") (v/boolean (!= row 0))
+          (= nm "getEnumConstants") (values row)
+          (= row 0) v/ABSENT
+          (= nm "getModifiers") (v/small (block :m (for [ch s] (when (= ch 36) (return-from :m 16409))) 16401))
+          (= nm "getSuperclass") (ty/named "java.lang.Enum")
+          :else v/ABSENT)))
+(defn nanos [(unit i64)] (-> i64)
+  (cond (= unit 0) 1 (= unit 1) 1000 (= unit 2) 1000000 (= unit 3) 1000000000
+        (= unit 4) 60000000000 (= unit 5) 3600000000000 :else 86400000000000))
+(defn convert [(x i64) (from i64) (to i64)] (-> i64)
+  (let [a (nanos from) b (nanos to)]
+    (if (<= a b) (/ x (/ b a))
+        (let [factor (/ a b) maxval (/ 9223372036854775807 factor)]
+          (cond (> x maxval) 9223372036854775807 (< x (- 0 maxval)) -9223372036854775808 :else (* x factor))))))
+(defn time-unit [(u u64) (nm String) (args (slice u64))] (-> u64)
+  (let [x (arg args 0) y (arg args 1) src (v/length u)
+        d (cond (= nm "toNanos") 0 (= nm "toMicros") 1 (= nm "toMillis") 2 (= nm "toSeconds") 3
+                (= nm "toMinutes") 4 (= nm "toHours") 5 (= nm "toDays") 6 :else -1)]
+    (cond (and (>= d 0) (v/is? x v/LONG)) (v/integer (convert (v/number x) src d))
+          (and (= nm "convert") (v/is? x v/LONG) (v/is? y v/ENUM))
+          (v/integer (convert (v/number x) (v/length y) src))
+          :else v/ABSENT)))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [y (arg args 0)]
+    (cond (or (= nm "name") (= nm "toString")) (v/a x)
+          (= nm "ordinal") (v/small (v/length x))
+          (= nm "hashCode") (v/small (p/cast i64 (h/identity x)))
+          (= nm "getDeclaringClass") (v/b x)
+          (= nm "compareTo")
+          (cond (= 0 y) (v/error! "java.lang.NullPointerException" "Cannot invoke \"Object.getClass()\" because \"other\" is null")
+                (and (v/is? y v/ENUM) (= (v/b x) (v/b y))) (v/small (- (v/length x) (v/length y)))
+                :else (v/type-error! "Incompatible enumeration type"))
+          (= (ty/cls-name (v/b x)) "java.util.concurrent.TimeUnit") (time-unit x nm args)
+          :else v/ABSENT)))

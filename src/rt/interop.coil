@@ -1,4 +1,6 @@
 (module clj.interop)
+(import "clj.objects" :as obj)
+(import "clj.enums" :as enums)
 (import "clj.system" :as sys)
 (import "clj.java-io" :as jio)
 (import "clj.files" :as files)
@@ -107,10 +109,12 @@
           :else (v/error! "java.lang.ClassNotFoundException" s))))
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
-        system (if (= cl "System") (sys/op member xs) v/ABSENT)]
+        system (if (= cl "System") (sys/op member xs) v/ABSENT)
+        enum (enums/static name member xs)]
     (cond
       (!= v/ABSENT date) date
       (!= v/ABSENT system) system
+      (!= v/ABSENT enum) enum
       (or (and (= cl "Long") (= member "getLong")) (and (= cl "Integer") (= member "getInteger"))
           (and (= cl "Boolean") (= member "getBoolean"))) (sys/number cl x y)
       (and (= cl "URI") (= member "create")) (uri/create-uri x)
@@ -190,7 +194,9 @@
       :else (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member))))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
-        date (cond (= t v/FILE) (files/file-member x nm args)
+        date (cond (= t v/ENUM) (enums/member x nm args)
+                   (= t v/CLASS) (enums/reflect x nm)
+                   (= t v/FILE) (files/file-member x nm args)
                    (= t v/PATH) (files/path-member x nm args)
                    (= t v/FILE-SYSTEM) (files/filesystem nm args)
                    (and (= t v/PATH-MATCHER) (= nm "matches")) (files/matches x y)
@@ -221,6 +227,7 @@
       (and (= t v/REGEX) (= nm "pattern")) (v/a x)
       (and (= t v/STRING-BUILDER) (or (= nm "append") (= nm "write")))
       (pr/append! x (pr/string (if (and (= nm "write") (v/is? y v/LONG)) (v/character (v/number y)) y)))
+      (and (= nm "iterator") (col/seqable? x)) (obj/iterator x)
       (= nm "toString") (pr/string x)
       (and (= t v/STR) (= nm "getBytes")) (bs/to-array (cs/encode x y false))
       (and (= t v/STR) (= nm "toCharArray"))
@@ -272,7 +279,7 @@
       (= op (v/kw "host-call")) (member x (v/string (col/field-of desc "method")) (subslice xs 1 n))
       (= op (v/kw "set-field"))
       (let [key (v/kw (v/string (col/field-of desc "field"))) val (arg xs 1)]
-        (if (ty/instance? x) (do (v/put-b! x (col/assoc (v/b x) key val)) val) (v/illegal! "No mutable field")))
+        (ty/field! x key -1 val))
       :else (v/illegal! "Invalid host operation"))))
 (defn coerce :cc (cc/NativeCc::C) [(what u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (v/string what) kind (arr/hint name)]
@@ -280,7 +287,7 @@
 (defn close-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (!= n 1) (v/arity! n "__close") (member (load argv) "close" [])))
 (defn init! [] (-> void)
-  (bind/core! "__close" (fnptr-of close-op)) (sys/init!)
+  (bind/core! "__close" (fnptr-of close-op)) (obj/init!) (sys/init!) (enums/init!)
   (cs/init!) (paths/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
   (bind/host! "static-member" (fnptr-of static-member))

@@ -3,6 +3,7 @@
 ;;; branch is either [key value] or [ABSENT child]. A collision node contains
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
+(import "coil.cc" :as cc)
 (import "clj.tree" :as tree)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
@@ -176,8 +177,29 @@
   (let [t (v/tag x)]
     (or (= t v/CHUNK) (= t v/QUEUE-SEQ) (= t v/TREE-SEQ) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE))))
 (defn sequential? [(x u64)] (-> bool) (or (vec/vector? x) (seq? x) (v/is? x v/QUEUE)))
+(defn iter-tail :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [it (v/c self) has (v/object-method it "hasNext") next (v/object-method it "next") items (v/buffer 32)]
+      (for [i (range 0 32)]
+        (let [more (inv/one has it)]
+          (when (= v/FAIL more) (return-from :done v/FAIL))
+          (unless (v/truth? more) (break))
+          (let [r (inv/one next it)]
+            (when (= v/FAIL r) (return-from :done r))
+            (v/append! items r))))
+      (if (= 0 (v/length items)) 0 (v/make v/CHUNK (v/length items) (v/item items 0) (v/one v/LAZY self) items 0)))))
+(defn iterator-seq [(it u64)] (-> u64)
+  (let [has (v/object-method it "hasNext")]
+    (if (= 0 has) (seq it)
+        (let [r (inv/one has it)]
+          (cond (= r v/FAIL) r (not (v/truth? r)) 0
+                :else (v/one v/LAZY (v/make v/BUILTIN 0 (p/cast u64 (p/cast (ptr i8) (fnptr-of iter-tail)))
+                                            (v/intern "iterator-seq") it 0)))))))
+(defn iterable? [(x u64)] (-> bool)
+  (and (v/is? x v/OBJECT)
+       (or (!= 0 (v/object-method x "seq")) (!= 0 (v/object-method x "iterator")))))
 (defn seqable? [(x u64)] (-> bool)
-  (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
+  (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY) (iterable? x)))
 (defn delay! [(x u64)] (-> u64)
   (cond
     (= (v/length x) 2) (v/b x)
@@ -224,6 +246,9 @@
         (or (seq? val) (= t v/CHUNK)) val
         (or (vec/vector? val) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
         (= t v/RECORD) (dict-seq (v/b val) 0)
+        (and (= t v/OBJECT) (!= 0 (v/object-method val "seq"))) (seq (inv/one (v/object-method val "seq") val))
+        (and (= t v/OBJECT) (!= 0 (v/object-method val "iterator")))
+        (seq (iterator-seq (inv/one (v/object-method val "iterator") val)))
         (= t v/MAP) (dict-seq val 0)
         (= t v/SET) (dict-seq val 1)
         :else (v/illegal! "Don't know how to create ISeq from value")))))
@@ -270,7 +295,7 @@
   (cond (= x 0) 0
     (v/is? x v/STR) (utf/units (v/string x))
     (or (v/is? x v/RECORD) (v/is? x v/TRANSIENT)) (count (if (v/is? x v/RECORD) (v/b x) (v/a x)))
-    (or (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/ITER)
+    (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/ITER)
         (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR)))
     (let [(mut n) 0 (mut s) (seq x)]
       (while (and (!= s 0) (!= s v/FAIL)) (set! n (+ n 1)) (set! s (next-of s))) n)
@@ -320,6 +345,7 @@
     (cond (= key (v/kw "val")) (v/a x) (= key (v/kw "validator")) (v/b x)
           (= key (v/kw "watches")) (v/c x) :else d)
     (v/is? x v/RECORD) (lookup (v/b x) key d)
+    (!= 0 (v/object-method x "valAt")) (inv/three (v/object-method x "valAt") x key d)
     (and (v/is? key v/LONG) (or (vec/vector? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
     (nth x (v/number key) d)
     :else d))
@@ -377,6 +403,8 @@
   (if (= x y) true
       (let [tx (v/tag x) ty (v/tag y)]
         (cond (and (sequential? x) (sequential? y)) (seq-equal? x y)
+              (and (= tx v/OBJECT) (!= 0 (v/object-method x "equiv")))
+              (= v/TRUE (inv/two (v/object-method x "equiv") x y))
               (num/number? x) (num/equal? x y)
               (!= tx ty) false
               (= tx v/LONG) (= (v/number x) (v/number y))

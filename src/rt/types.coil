@@ -1,6 +1,7 @@
 ;;; Class identity is separate from its name. Redefining a type installs a
 ;;; fresh descriptor. Existing instances keep their fields and method table.
 (module clj.types)
+(import "clj.numeric" :as num)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
 (import "clj.value" :as v)
@@ -47,6 +48,8 @@
       (= t v/RATIO) "clojure.lang.Ratio" (= t v/DECIMAL) "java.math.BigDecimal"
       (= t v/STR) "java.lang.String" (= t v/KEY) "clojure.lang.Keyword"
       (= t v/SYM) "clojure.lang.Symbol" (= t v/CLASS) "java.lang.Class"
+      (= t v/ENUM) (cls-name (v/b x))
+      (= t v/FILE-TIME) "java.nio.file.attribute.FileTime"
       (= t v/FILE) "java.io.File" (= t v/PATH) "java.nio.file.Path"
       (= t v/URL) "java.net.URL" (= t v/URI) "java.net.URI"
       (= t v/FILE-SYSTEM) "java.nio.file.FileSystem" (= t v/PATH-MATCHER) "java.nio.file.PathMatcher"
@@ -85,9 +88,7 @@
 (defn of [(x u64)] (-> u64)
   (cond (= x 0) 0 (instance? x) (v/a x) :else (named (builtin-name x))))
 (defn method [(x u64) (nm String)] (-> u64)
-  (if (instance? x)
-    (let [own (v/lookup (v/c x) nm)]
-      (if (!= own 0) own (v/lookup (v/b (v/a x)) nm))) 0))
+  (v/object-method x nm))
 (defn call [(x u64) (f u64) (args (slice u64))] (-> u64)
   (let [b (v/buffer (+ 1 (len args)))]
     (v/append! b x) (for [a args] (v/append! b a)) (inv/apply f (v/view b))))
@@ -118,11 +119,27 @@
                        (suffix? nm "Set") (suffix? nm "Map") (= nm "PersistentVector"))
       (= pn "IDeref") (or (= nm "Delay") (= nm "Atom") (= nm "Volatile") (= nm "Var") (= nm "Reduced"))
       :else false)))
+(defn field-index [(cl u64) (key u64) (hint i64)] (-> i64)
+  (block :found
+    (let [ks (v/d cl) n (col/count ks)]
+      (when (and (>= hint 0) (< hint n) (= key (vec/nth ks hint))) (return-from :found hint))
+      (for [i (range 0 n)] (when (= key (vec/nth ks i)) (return-from :found i))) -1)))
+(defn typed-value [(cl u64) (i i64) (x u64)] (-> u64)
+  (let [tags (col/field-of (v/meta cl) "field-tags")]
+    (if (and (num/number? x) (= "double" (v/string (col/nth tags i 0)))) (v/floating (num/real x)) x)))
+(defn field! [(x u64) (key u64) (hint i64) (val u64)] (-> u64)
+  (cond (not (instance? x)) (v/type-error! "Expected deftype receiver")
+        :else (let [cl (v/a x) i (field-index cl key hint)]
+                (cond (< i 0) (v/illegal! (v/string (v/join "No such field: " (v/string key))))
+                      (= val v/ABSENT) (col/lookup (v/b x) key 0)
+                      (not (v/truth? (col/nth (col/field-of (v/meta cl) "mutable") i 0)))
+                      (v/illegal! (v/string (v/join "Cannot set immutable field: " (v/string key))))
+                      :else (let [z (typed-value cl i val)] (v/put-b! x (col/assoc (v/b x) key z)) z)))))
 (defn create [(cl u64) (xs (slice u64))] (-> u64)
   (let [ks (v/d cl) n (col/count ks)]
     (if (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
         (let [(mut fields) (col/map-new)]
-          (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (get xs i))))
+          (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (typed-value cl i (get xs i)))))
           (v/two (if (= 1 (v/length cl)) v/RECORD v/OBJECT) cl fields)))))
 (defn ctor :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (create (v/c self) (slice::new argv n)))
@@ -155,6 +172,8 @@
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
         s (v/string x) t (v/string y)]
     (cond
+      (or (= name "__deftype-slot") (= name "__deftype-mutable-slot") (= name "__deftype-slot-set!"))
+      (field! x y (if (v/is? z v/LONG) (v/number z) -1) (if (= name "__deftype-slot-set!") (arg xs 4) v/ABSENT))
       (= name "__import")
       (let [aliases (v/d (load (reg/current))) (mut result) (: 0 u64)]
         (for [spec xs]
@@ -261,5 +280,5 @@
   (install-classes! "java.util.regex" "Pattern Matcher" false)
   (install-classes! "java.sql" "Timestamp" false)
   (install-classes! "clojure.lang" "IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
-  (bind/core! "__catch-broad? class type __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
+  (bind/core! "__deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? class type __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
   (bind/host! "class-arg jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class jolt-class-for reify-site-shape type-satisfies? class-isa? class-object? class-value? retired-class?" (fnptr-of op)))

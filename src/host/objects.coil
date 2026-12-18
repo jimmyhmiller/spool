@@ -1,0 +1,65 @@
+;;; Native implementations use the same method tables as reify and
+;;; deftype. The payload belongs to the implementing module.
+(module clj.objects)
+(import "clj.types" :as ty)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn methods! [(cl u64) (names String) (fn u64)] (-> void)
+  (for [nm (split names " ")]
+    (v/add! (v/b cl) (v/intern nm) (bind/builtin fn nm 0))))
+(defn make [(name String) (payload u64) (names String) (fn u64)] (-> u64)
+  (let [cl (ty/named name)]
+    (when (= (v/length (v/b cl)) 0) (methods! cl names fn))
+    (v/make v/OBJECT 0 cl (col/map-new) 0 payload)))
+(defn parents! [(name String) (parents String)] (-> void)
+  (let [cl (ty/named name)]
+    (for [nm (split parents " ")] (v/add! (v/c cl) (v/intern nm) v/TRUE))))
+(defn invoke [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [f (ty/method x nm)]
+    (if (!= 0 f) (ty/call x f xs) (inv/apply x xs))))
+(defn unsupported! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.UnsupportedOperationException") 0)))
+(defn state! [(s String)] (-> u64) (v/error! "java.lang.IllegalStateException" s))
+(defn exhausted! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.util.NoSuchElementException") 0)))
+(defn peek! [(it u64)] (-> u64)
+  (let [state (v/d it) cache (v/b state)]
+    (if (!= cache v/ABSENT) cache
+        (let [r (inv/zero (v/a state))]
+          (when (!= r v/FAIL) (v/put-b! state r)) r))))
+(defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) it (arg xs 0) state (v/d it)]
+    (cond (= nm "remove") (unsupported!)
+          (= nm "asIterator") (cursor (bind/builtin (bind/address (fnptr-of pull-iter)) "remaining" it))
+          (= nm "forEachRemaining")
+          (block :done
+            (while true
+              (let [r (peek! it)]
+                (when (= r v/FAIL) (return-from :done v/FAIL))
+                (when (= r v/END) (return-from :done 0))
+                (v/put-b! state v/ABSENT)
+                (when (= v/FAIL (invoke (arg xs 1) "accept" [r])) (return-from :done v/FAIL)))) 0)
+          :else (let [r (peek! it)]
+                  (cond (= r v/FAIL) r
+                        (or (= nm "hasNext") (= nm "hasMoreElements")) (v/boolean (!= r v/END))
+                        (= r v/END) (exhausted!)
+                        :else (do (v/put-b! state v/ABSENT) r))))))
+(defn cursor [(pull u64)] (-> u64)
+  (make "java.util.Iterator" (v/two v/BOX pull v/ABSENT) "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op))))
+(defn enumeration [(name String) (pull u64)] (-> u64)
+  (make name (v/two v/BOX pull v/ABSENT) "hasMoreElements nextElement asIterator" (bind/address (fnptr-of iter-op))))
+(defn pull-iter :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [it (v/c self) r (peek! it)] (v/put-b! (v/d it) v/ABSENT) r))
+(defn pull-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (col/seq (v/c self))]
+    (cond (= 0 s) v/END (= v/FAIL s) v/FAIL
+          :else (let [x (col/first-of s)] (v/put-c! self (col/tail-of s)) x))))
+(defn source [(x u64)] (-> u64) (bind/builtin (bind/address (fnptr-of pull-seq)) "pull" x))
+(defn iterator [(x u64)] (-> u64) (cursor (source x)))
+(defn to-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "iterator-seq") (col/iterator-seq (load argv))))
+(defn init! [] (-> void)
+  (bind/core! "iterator-seq" (fnptr-of to-seq)))
