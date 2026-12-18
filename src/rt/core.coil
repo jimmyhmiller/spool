@@ -188,11 +188,25 @@
     (let [end (- (len args) 1) tail (get args end)
           target (if (v/is? f v/VAR) (reg/read-var f) f)
           ar (if (v/is? target v/FN) (v/c (v/b target)) 0)]
-      (if (= 0 ar)
+      (cond
+        (and (= 0 ar) (v/is? target v/FN))
+        ; AFn.applyToHelper only dispatches up through invoke's 20
+        ; positional arguments. Never drain an unbounded excess tail.
+        (let [buf (v/buffer 20) (mut s) (col/seq tail)]
+          (for [i (range 0 (min end 20))] (v/append! buf (get args i)))
+          (while (and (!= 0 s) (< (v/length buf) 20))
+            (when (= s v/FAIL) (return-from :done v/FAIL))
+            (v/append! buf (col/first-of s)) (set! s (col/next-of s)))
+          (cond (= s v/FAIL) v/FAIL
+                (or (> end 20) (!= 0 s))
+                (v/error! "clojure.lang.ArityException"
+                    (v/string (v/join "Wrong number of args (> 20) passed to: " (v/string (v/d target)))))
+                :else (inv/apply target (v/view buf))))
+        (= 0 ar)
         (let [buf (v/buffer (+ end 4))]
           (for [i (range 0 end)] (v/append! buf (get args i)))
           (if (= v/FAIL (col/append-all! buf tail)) v/FAIL (inv/apply f (v/view buf))))
-        (let [fixed (v/number ar) buf (v/buffer (+ fixed 2)) (mut s) tail]
+        :else (let [fixed (v/number ar) buf (v/buffer (+ fixed 2)) (mut s) tail]
           (for [i (range 0 (min fixed end))] (v/append! buf (get args i)))
           (when (> end fixed)
             (for [i (range 0 (- end fixed))]

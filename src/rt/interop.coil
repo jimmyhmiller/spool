@@ -232,6 +232,34 @@
             (when (= val v/FAIL) (return-from :done val))
             (v/append! converted val)))
         (jm/call name (v/string entry) (v/view converted))))))
+(defn reflective-call [(target u64) (method u64) (args u64) (is-static bool)] (-> u64)
+  (cond (not (v/is? method v/STR)) (v/type-error! "Expected method name")
+        (and (!= 0 args) (or (not (v/is? args v/ARRAY)) (v/packed? args))) (v/type-error! "Expected Object[]")
+        is-static
+        (let [cl (if (v/is? target v/CLASS) (ty/cls-name target) (v/string target))]
+          (if (= 0 args) (static-entry cl (v/string method) "(reflect)" [])
+              (static-entry cl (v/string method) "(reflect)" (v/view args))))
+        :else
+        ; Unbox into a private call frame. Reflection must not mutate
+        ; the caller's Object[] when choosing a primitive overload.
+        (let [n (if (= 0 args) 0 (v/length args)) call (v/slots (+ n 1))]
+          (v/put! call 0 target)
+          (for [i (range 0 n)] (v/put! call (+ 1 i) (v/item args i)))
+          (reflect-member method (+ n 1) (v/raw call)))))
+(defn subsumes [(a u64) (b u64)] (-> u64)
+  (block :done
+    (let [xs (col/collect a) ys (col/collect b) (mut better) v/FALSE]
+      (when (or (= xs v/FAIL) (= ys v/FAIL)) (return-from :done v/FAIL))
+      (when (!= (v/length xs) (v/length ys)) (return-from :done v/FALSE))
+      (for [i (range 0 (v/length xs))]
+        (let [x (v/item xs i) y (v/item ys i)]
+          (unless (and (v/is? x v/CLASS) (v/is? y v/CLASS)) (return-from :done (v/type-error! "Expected Class")))
+          (unless (= x y)
+            (when (or (ty/primitive? (ty/cls-name x))
+                      (not (or (ty/primitive? (ty/cls-name y)) (ty/isa? x (ty/cls-name y)))))
+              (return-from :done v/FALSE))
+            (set! better v/TRUE))))
+      better)))
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
         nav-static (nav/static cl member xs)
@@ -258,6 +286,9 @@
       (or (and (= cl "Keyword") (or (= member "intern") (= member "find")))
           (and (= cl "Symbol") (or (= member "intern") (= member "create"))))
       (crt/intern-name cl member xs)
+      (and (= cl "Reflector") (or (= member "invokeInstanceMethod") (= member "invokeStaticMethod")))
+      (reflective-call x y (arg xs 2) (= member "invokeStaticMethod"))
+      (and (= cl "Compiler") (= member "subsumes")) (subsumes x y)
       (and (= cl "Compiler") (= member "eval")) (inv/one (reg/core "eval") x)
       (and (= cl "LockingTransaction") (= member "isRunning")) (v/boolean (!= 0 (load (refs/txn))))
       (= cl "Var") (vars/static member xs)
