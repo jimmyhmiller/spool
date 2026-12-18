@@ -1,0 +1,63 @@
+#!/bin/sh
+# Link immutable literal streams into __const, and position independent
+# functions into the executable text section. The only assembly glue is the
+# process ABI: argc and argv arrive in x0, x1. Pass the section table in x2.
+set -eu
+target=$1
+mode=$2
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+dir=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure.XXXXXXXX")
+trap 'rm -rf "$dir"' EXIT
+ln -s "$root/bootstrap/host.ir" "$dir/host"
+if [ "$mode" != stage0 ]; then
+  ln -s "$root/build/kernel.data" "$dir/kernel.data"
+  ln -s "$root/build/kernel.code" "$dir/kernel.code"
+else
+  touch "$dir/kernel.data" "$dir/kernel.code"
+fi
+if [ "$mode" = app ]; then
+  ln -s "$3.data" "$dir/app.data"
+  ln -s "$3.code" "$dir/app.code"
+else
+  touch "$dir/app.data" "$dir/app.code"
+fi
+cat >"$dir/image.s" <<'ASM'
+.text
+.p2align 4
+.globl _main
+_main:
+  adrp x2, Lsections@PAGE
+  add x2, x2, Lsections@PAGEOFF
+  b _coil_clojure_main
+.p2align 4
+Lkernel_text:
+.incbin "kernel.code"
+Lkernel_text_end:
+.p2align 4
+Lapp_text:
+.incbin "app.code"
+Lapp_text_end:
+
+.section __TEXT,__const
+.p2align 4
+Lhost:
+.incbin "host"
+Lhost_end:
+Lkernel_data:
+.incbin "kernel.data"
+Lkernel_data_end:
+Lapp_data:
+.incbin "app.data"
+Lapp_data_end:
+
+.section __DATA_CONST,__const
+.p2align 3
+Lsections:
+.quad Lhost, Lhost_end-Lhost
+.quad Lkernel_data, Lkernel_data_end-Lkernel_data
+.quad Lkernel_text, Lkernel_text_end-Lkernel_text
+.quad Lapp_data, Lapp_data_end-Lapp_data
+.quad Lapp_text, Lapp_text_end-Lapp_text
+ASM
+(cd "$dir" && /usr/bin/clang -c image.s -o image.o)
+/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" -licucore -o "$target"

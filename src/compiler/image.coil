@@ -1,0 +1,157 @@
+;;; Relocatable native images consist of executable code and a typed literal
+;;; stream. An entry refers to its instruction offset and length. Literal
+;;; pools contain nested procedures, interned names and Var identities, never
+;;; pointers into the compiler's heap. Slot zero is the runtime import table.
+(module clj.image)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.numeric" :as num)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.wire" :as wire)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :use [malloc-allocator])
+
+(defstruct Output [(stream (ArrayList u8)) (code (ArrayList u8)) (names u64) (bad u64)])
+(defn create [] (-> Output)
+  (Output :stream (ArrayList::new [u8] (malloc-allocator)) :code (ArrayList::new [u8] (malloc-allocator))
+          :names (v/table) :bad 0))
+(defn byte! [(w (ptr Output)) (n u64)] (-> void) (push! (mut (.stream w)) (p/cast u8 n)) (do))
+(defn unsigned! [(w (ptr Output)) (n u64)] (-> void)
+  (let [(mut x) n]
+    (while (>= x 128) (byte! w (| 128 (& x 127))) (set! x (>> x 7)))
+    (byte! w x)))
+(defn size! [(w (ptr Output)) (n i64)] (-> void) (unsigned! w (p/cast u64 n)))
+(defn word! [(w (ptr Output)) (x u64)] (-> void)
+  (for [i (range 0 8)] (byte! w (>> x (p/cast u64 (* i 8))))))
+(defn bytes! [(w (ptr Output)) (s String)] (-> void)
+  (extend! (mut (.stream w)) (data s) (len s)) (do))
+(defn text! [(w (ptr Output)) (x u64)] (-> void)
+  (let [s (v/string x) db (.names w) id (v/lookup db s)]
+    (unsigned! w id)
+    (when (= id 0)
+      (size! w (len s)) (bytes! w s)
+      (v/add! db (if (v/is? x v/STR) x (v/text s)) (p/cast u64 (+ 1 (v/length db)))))))
+(defn invalid! [(w (ptr Output)) (x u64)] (-> void)
+  (when (= (.bad w) 0)
+    (set! (.bad w) (v/join "Cannot embed value of class " (ty/cls-name (ty/of x))))))
+(defn function! [(w (ptr Output)) (f u64)] (-> void)
+  (let [pool (v/b f) n (v/length f)]
+    (when (!= 0 (v/c f)) (invalid! w f))
+    (while (!= 0 (& (len (.code w)) 15)) (push! (mut (.code w)) 0))
+    (byte! w 16) (size! w (len (.code w))) (size! w n)
+    (extend! (mut (.code w)) (p/cast (ptr u8) (v/a f)) n)
+    (text! w (v/d f))
+    (unsigned! w (v/c pool)) (unsigned! w (v/d pool))
+    (size! w (- (v/length pool) 1))
+    (for [i (range 1 (v/length pool))] (value! w (v/item pool i)))))
+(defn value! [(w (ptr Output)) (x u64)] (-> void)
+  (let [t (v/tag x) md (v/meta x)]
+    (when (and (!= md 0) (!= t v/VAR) (!= t v/CLASS) (!= t v/NS))
+      (byte! w 13) (value! w md))
+    (cond
+      (= x 0) (byte! w 0) (= x v/FALSE) (byte! w 1) (= x v/TRUE) (byte! w 2)
+      (= t v/LONG)
+      (let [n (v/number x)]
+        (byte! w 3) (unsigned! w (^ (<< (p/cast u64 n) 1) (p/cast u64 (>> n 63)))))
+      (= t v/DOUBLE) (do (byte! w 4) (word! w (v/a x)))
+      (= t v/STR) (do (byte! w 5) (text! w x))
+      (or (= t v/KEY) (= t v/SYM))
+      (do (byte! w (if (= t v/KEY) 6 7)) (text! w (v/b x)) (text! w (v/c x)))
+      (= t v/CHAR) (do (byte! w 8) (size! w (v/code x)))
+      (= t v/VECTOR)
+      (do (byte! w 9) (size! w (v/length x))
+          (for [i (range 0 (v/length x))] (value! w (vec/nth x i))))
+      (col/dict? x)
+      (let [ps (col/pairs x)]
+        (when (!= 0 (v/c x)) (invalid! w x))
+        (byte! w (if (= t v/MAP) 10 11)) (size! w (v/length x))
+        (for [i (range 0 (v/length x))]
+          (value! w (v/at ps (* 2 i)))
+          (when (= t v/MAP) (value! w (v/at ps (+ 1 (* 2 i)))))))
+      (col/seq? x)
+      (let [items (col/collect x)]
+        (if (= v/FAIL items) (invalid! w x)
+            (do (byte! w 12) (size! w (v/length items))
+                (for [item (v/view items)] (value! w item)))))
+      (= t v/BIGINT) (do (byte! w 14) (text! w (num/radix-text x 10)))
+      (= t v/REGEX) (do (byte! w 15) (text! w (v/a x)))
+      (= t v/FN) (function! w x)
+      (= t v/VAR) (do (byte! w 17) (text! w (v/a (v/a (v/b x)))) (text! w (v/a (v/c x))))
+      (= t v/CLASS) (do (byte! w 18) (text! w (v/a x)))
+      (= t v/BOX) (byte! w 19)
+      (= t v/DECIMAL) (do (byte! w 20) (word! w (p/cast u64 (v/length x))) (value! w (v/a x)))
+      (= t v/RATIO) (do (byte! w 21) (value! w (v/a x)) (value! w (v/b x)))
+      (= t v/FLOAT) (do (byte! w 22) (word! w (v/a x)))
+      (= t v/NS) (do (byte! w 23) (text! w (v/a (v/a x))))
+      (= t v/ENTRY) (do (byte! w 24) (value! w (vec/nth x 0)) (value! w (vec/nth x 1)))
+      :else (invalid! w x))))
+(defn save! [(path String) (data (slice u8))] (-> u64)
+  (match (fs/write-file-bytes (malloc-allocator) path data)
+    (Ok [n] (if (= n (len data)) 0 (v/error! "java.io.IOException" "Short image write")))
+    (Err [_] (v/error! "java.io.IOException" path))))
+(defn finish! [(w (ptr Output)) (prefix String)] (-> u64)
+  (let [result (cond (!= (.bad w) 0) (v/illegal! (v/string (.bad w)))
+                     (= v/FAIL (save! (v/string (v/join prefix ".code")) (slice (.code w)))) v/FAIL
+                     :else (save! (v/string (v/join prefix ".data")) (slice (.stream w))))]
+    (free! (mut (.code w))) (free! (mut (.stream w))) result))
+(defn kernel! [(entries u64) (prefix String)] (-> u64)
+  (let [(mut out) (create)]
+    (bytes! (mut out) "CLK01")
+    (size! (mut out) (/ (v/length entries) 2))
+    (for [i (range 0 (/ (v/length entries) 2))]
+      (text! (mut out) (v/item entries (* i 2)))
+      (function! (mut out) (v/item entries (+ 1 (* i 2)))))
+    (finish! (mut out) prefix)))
+(defn functions [] (-> (ptr i64)) (p/alloc-static i64))
+(defn kernel [(data (slice u8)) (code (slice u8))] (-> u64)
+  (let [(mut input) (wire/input data)]
+    (set! (.code input) code)
+    (unless (= "CLK01" (cast String (wire/take! (mut input) 5))) (panic "bad kernel magic"))
+    (let [n (wire/size! (mut input)) entries (v/buffer (* 2 n))]
+      (for [i (range 0 n)]
+        (v/append! entries (wire/text! (mut input)))
+        (v/append! entries (wire/value! (mut input))))
+      (unless (= 0 (wire/remaining (mut input))) (panic "unexpected end of kernel"))
+      (store! (functions) (.functions input))
+      entries)))
+
+;;; One unit is a sequence of compiled top-level forms. Requiring an embedded
+;;; namespace still evaluates its initializers in source order at load time.
+(defn units [] (-> (ptr u64)) (p/alloc-static u64))
+(defn active [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn recording [] (-> (ptr bool)) (p/alloc-static bool))
+(defn init! [] (-> void)
+  (gc/root! (units)) (gc/root! (active))
+  (store! (units) (v/table)))
+(defn unit [(name String)] (-> u64)
+  (if (load (recording)) 0 (v/lookup (load (units)) name)))
+(defn new-unit! [(name u64) (path u64)] (-> u64)
+  (let [key (v/text (v/string name)) unit (v/make v/BOX 0 key path (v/buffer 32) 0)]
+    (v/add! (load (units)) key unit)))
+(defn app! [(entry u64) (prefix String)] (-> u64)
+  (let [(mut w) (create) all (reg/each (load (units)))]
+    (bytes! (mut w) "CLA01")
+    (text! (mut w) entry) (size! (mut w) (v/length all))
+    (for [unit (v/view all)]
+      (text! (mut w) (v/a unit)) (text! (mut w) (v/b unit))
+      (size! (mut w) (v/length (v/c unit)))
+      (for [f (v/view (v/c unit))]
+        (function! (mut w) f)))
+    (finish! (mut w) prefix)))
+(defn load-app! [(data (slice u8)) (code (slice u8))] (-> u64)
+  (let [(mut input) (wire/input data)]
+    (set! (.code input) code)
+    (unless (= "CLA01" (cast String (wire/take! (mut input) 5))) (panic "invalid application image"))
+    (let [entry (wire/text! (mut input)) n (wire/size! (mut input))]
+      (for [i (range 0 n)]
+        (let [name (wire/text! (mut input)) path (wire/text! (mut input)) unit (new-unit! name path)
+              count (wire/size! (mut input))]
+          (for [j (range 0 count)]
+            (v/append! (v/c unit) (wire/value! (mut input))))))
+      (unless (= 0 (wire/remaining (mut input))) (panic "trailing application data"))
+      (store! (functions) (+ (load (functions)) (.functions input))) entry)))

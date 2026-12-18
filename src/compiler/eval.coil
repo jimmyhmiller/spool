@@ -1,4 +1,5 @@
 (module clj.eval)
+(import "clj.image" :as im)
 (import "clj.forms" :as forms)
 (import "clj.reader" :as rdr)
 (import "clj.lower" :as lower)
@@ -13,12 +14,27 @@
 (import "coil.fs" :as fs)
 (import "coil.cc" :as cc)
 (defn trace [] (-> (ptr bool)) (p/alloc-static bool))
+; Compile-time effects establish names, imports, macros and metadata.
+; Ordinary top-level calls (including the script body) are emitted only.
+(defn compile-effect? [(ir u64)] (-> bool)
+  (let [op (col/field-of ir "op") fn (col/field-of ir "fn") name (v/string (col/field-of fn "name"))]
+    (or (= op (v/kw "def")) (= op (v/kw "defmacro"))
+        (and (= op (v/kw "invoke"))
+             (or (= name "require") (= name "use") (= name "in-ns") (= name "alias")
+                 (= name "refer") (= name "refer-clojure") (= name "__import") (= name "load")
+                 (= name "import") (= name "alter-meta!") (= name "create-ns") (= name "ns-unmap")
+                 (= name "derive") (= name "defmethod-setup") (= name "extend") (= name "extend!"))))))
 (defn single! [(form u64)] (-> u64)
   (block :end
     (let [ir (forms/analyze form)]
       (when (= ir v/FAIL) (return-from :end v/FAIL))
       (when (load (trace)) (eprintln "{}" (pr/text ir)))
-      (let [f (lower/compile! ir)] (if (= v/FAIL f) f (inv/zero f))))))
+      (let [f (lower/compile! ir) unit (load (im/active))]
+        (when (= v/FAIL f) (return-from :end f))
+        (when (!= 0 unit)
+          (v/append! (v/c unit) f)
+          (unless (compile-effect? ir) (return-from :end 0)))
+        (inv/zero f)))))
 ;;; A top-level do is a sequence of compilation units. A macro, namespace
 ;;; declaration or protocol in an earlier unit is visible to later ones.
 (defn form! [(form u64)] (-> u64)
@@ -49,6 +65,21 @@
   (match (fs/read-file (gc/byte-allocator) path)
     (Ok [b] (v/text (cast String b)))
     (Err [_] (v/error! "java.io.FileNotFoundException" path))))
+(defn execute! [(unit u64)] (-> u64)
+  (block :done
+    (let [(mut answer) (: 0 u64)]
+      (for [f (v/view (v/c unit))]
+        (set! answer (inv/zero f))
+        (when (= answer v/FAIL) (return-from :done v/FAIL))) answer)))
+(defn unit! [(name u64) (path u64) (loaded u64)] (-> u64)
+  (let [vr (reg/find-var "clojure.core" "*file*") old (load (im/active))]
+    (if (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) vr path))) v/FAIL
+        (do
+          (when (load (im/recording)) (store! (im/active) (im/new-unit! name path)))
+          (let [result (if (!= 0 loaded) (execute! loaded)
+                           (let [s (slurp (v/string path))]
+                             (if (= s v/FAIL) s (source! (v/string s) path false))))]
+            (store! (im/active) old) (reg/pop-frame!) result)))))
 (defn file! [(path u64)] (-> u64)
   (let [input (slurp (v/string path))]
     (if (= input v/FAIL) input
@@ -68,6 +99,7 @@
                           (if (= 0 ns) (v/illegal! (v/string (v/join "No namespace: " (v/string x)))) ns))
       :else (panic "unknown evaluator operation {}" name))))
 (defn init! [] (-> void)
+  (im/init!)
   (rdr/init!)
   (forms/init!)
   (bind/core! "eval load-string load-file slurp in-ns ns-name the-ns" (fnptr-of op)))

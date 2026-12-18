@@ -1,0 +1,68 @@
+;;; Project compilation. The assembler and system linker put Coil's PIC
+;;; functions in __TEXT. No source files are needed to load a compiled unit.
+(module clj.build)
+(import "clj.value" :as v)
+(import "clj.image" :as im)
+(import "clj.namespace" :as ns)
+(import "clj.eval" :as ev)
+(import "clj.registry" :as reg)
+(import "coil.primitive" :as p)
+(import "coil.args" :as args)
+(import "coil.libc" :as libc)
+(import "coil.alloc" :as alloc)
+(import "coil.time" :as time)
+(import "coil.subprocess" :as process)
+(import "coil.cancellation" :as cancellation)
+
+(defn cstr [(x u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string x))))
+(defn link! [(name String) (prefix String)] (-> u64)
+  (let [grace (match (time/Duration::millis 100) (Ok [x] x) (Err [_] (panic "invalid duration")))
+        cmd (v/string (ns/home "tools/link-image")) argv [name "app" prefix]
+        settings (process/RunOptions::new cmd argv "" 1048576 1048576 (None) (p/cast (ptr cancellation/Cancellation) 0) grace)
+        result (p/alloc-stack process/RunResult)]
+    (match (process/run (alloc/malloc-allocator) result settings)
+      (Err [_] (v/error! "java.io.IOException" (v/string (v/join "Could not start linker: " cmd))))
+      (Ok [_]
+        (let [ok (match (.status result)
+                    (process/ExitStatus::Exited [code] (= 0 code))
+                    (process/ExitStatus::Signaled [_] false))
+              message (v/text (cast String (.stderr result)))]
+          (process/RunResult::free (alloc/malloc-allocator) result)
+          (if ok 0 (v/error! "java.io.IOException" (v/string message))))))))
+(defn emit! [(name String) (entry u64)] (-> u64)
+  (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX")]
+    (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
+        (let [path (v/qualified (v/string dir) "app")
+              result (if (= v/FAIL (im/app! entry (v/string path))) v/FAIL (link! name (v/string path)))]
+          (libc/unlink (cstr (v/join (v/string path) ".code")))
+          (libc/unlink (cstr (v/join (v/string path) ".data")))
+          (libc/rmdir (cstr dir))
+          result))))
+(defn compile! [(entry String) (script String) (name String)] (-> u64)
+  (block :done
+    (let [key (v/text entry)]
+      (store! (im/recording) true)
+      (let [val (if (!= script "") (ev/unit! key (v/text script) 0)
+                    (ns/ensure-lib! (v/symbol "" entry) true))]
+        (store! (im/recording) false)
+        (when (= val v/FAIL) (return-from :done v/FAIL))
+        (when (and (= script "") (= v/UNBOUND (reg/value (reg/find-var entry "-main"))))
+          (return-from :done (v/illegal! (v/string (v/join "No -main in " entry)))))
+        (emit! name key)))))
+(defn build! [(start i64)] (-> u64)
+  (block :done
+    (let [(mut entry) "" (mut script) "" (mut output) "" (mut i) start]
+      (while (< i (args/count))
+        (let [arg (args/nth i)]
+          (set! i (+ i 1))
+          (cond
+            (or (= arg "-m") (= arg "--main")) (do (set! entry (args/nth i)) (set! i (+ i 1)))
+            (or (= arg "-o") (= arg "--output")) (do (set! output (args/nth i)) (set! i (+ i 1)))
+            (and (> (len arg) 0) (= 45 (get arg 0)))
+            (return-from :done (v/illegal! (v/string (v/join "Unknown build option: " arg))))
+            (= script "") (set! script arg)
+            :else (return-from :done (v/illegal! "Only one source file may be compiled as a script")))))
+      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) -o OUTPUT")
+            (and (!= script "") (= output script)) (v/illegal! "Output must differ from the source file")
+            (and (= script "") (= output "")) (compile! entry script entry)
+            :else (compile! entry script (if (= output "") "app" output))))))
