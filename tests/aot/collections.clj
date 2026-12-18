@@ -105,3 +105,16 @@
   (System/gc)
   (assert (= 100 (.get m key)))
   (assert (< (.size m) 200)))
+(let [b (java.util.BitSet.)]
+  (.set b 61 131)
+  (.clear b 64 128)
+  (.flip b 129)
+  (assert (= [61 62 63 128 130] (vec (.toArray (.stream b)))))
+  (assert (= b (java.util.BitSet/valueOf (.toByteArray b))))
+  (assert (= b (java.util.BitSet/valueOf (.toLongArray b))))
+  (assert (= "{0, 1, 2, 67}" (str (.get b 61 129))))
+  (assert (= 63 (.previousSetBit b 127)))
+  (assert (= 129 (.nextClearBit b 128))))
+(let [j (doto (java.util.StringJoiner. " / " "[" "]") (.add "é") (.add "雪"))]
+  (.merge j j)
+  (assert (= "[é / 雪 / é / 雪]" (str j))))

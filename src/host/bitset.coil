@@ -1,0 +1,201 @@
+;;; java.util.BitSet. The number of words in use is independent of the
+;;; allocation. A size passed to the constructor survives cloning until
+;;; growth makes the requested capacity obsolete.
+(module clj.bitset)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.objects" :as obj)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.arrays" :as ar)
+(import "clj.numeric" :as num)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.pipeline" :as pipe)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(import "coil.math" :use [min max])
+
+(defn width [(bits i64)] (-> i64) (>> (+ bits 63) 6))
+(defn storage [(cap i64)] (-> u64) (gc/allocate (* 8 cap) true))
+(defn capacity [(s u64)] (-> i64) (p/cast i64 (v/b s)))
+(defn word [(s u64) (i i64)] (-> u64)
+  (if (>= i (v/length s)) 0 (v/at (v/a s) i)))
+(defn write! [(s u64) (i i64) (value u64)] (-> void)
+  (store! (index (v/raw (v/a s)) i) value))
+(defn replace! [(s u64) (n i64)] (-> void)
+  (let [r (storage n)]
+    (when (> (v/length s) 0)
+      (c/memcpy (p/cast (ptr i8) r) (p/cast (ptr i8) (v/a s)) (p/cast isize (* 8 (v/length s)))))
+    (v/put-a! s r) (v/put-b! s (p/cast u64 n))))
+(defn grow! [(s u64) (n i64)] (-> void)
+  (when (> n (capacity s))
+    (replace! s (max n (* 2 (capacity s))))
+    (v/put-c! s v/FALSE))
+  (when (> n (v/length s)) (v/set-length! s n)))
+(defn trim! [(s u64)] (-> void)
+  (let [(mut n) (v/length s)]
+    (while (and (> n 0) (= (word s (- n 1)) 0)) (set! n (- n 1)))
+    (v/set-length! s n)))
+(defn length [(s u64)] (-> i64)
+  (let [n (v/length s)]
+    (if (= n 0) 0 (- (* n 64) (p/cast i64 (p/clz (word s (- n 1))))))))
+(defn all [] (-> u64) 0xffffffffffffffff)
+(defn low [(n i64)] (-> u64)
+  (if (= n 64) (all) (- (<< (: 1 u64) (p/cast u64 n)) 1)))
+(defn except [(x u64) (y u64)] (-> u64) (& x (^ y (all))))
+(defn modify! [(s u64) (lo i64) (hi i64) (clear bool) (flip bool)] (-> u64)
+  (when (< lo hi)
+    (let [start (>> lo 6) end (if clear (min (width hi) (v/length s)) (width hi))]
+      (unless clear (grow! s end))
+      (for [i (range start end)]
+        (let [a (* i 64) mask (except (low (min 64 (- hi a))) (low (max 0 (- lo a)))) x (word s i)]
+          (write! s i (cond clear (except x mask) flip (^ x mask) :else (| x mask)))))
+      (when (or clear flip) (trim! s))))
+  0)
+(defn subset [(s u64) (lo i64) (hi i64)] (-> u64)
+  (let [n (max 0 (- (min (length s) hi) lo)) len (width n)
+        result (make len true) out (v/d result) first (>> lo 6) k (p/cast u64 (& lo 63))]
+    (for [i (range 0 len)]
+      (let [j (+ first i) part (>> (word s j) k)
+            value (if (= k 0) part (| part (<< (word s (+ j 1)) (- 64 k))))]
+        (write! out i (& value (low (min 64 (- n (* i 64))))))))
+    (v/set-length! out len) (trim! out) result))
+(defn clone [(s u64)] (-> u64)
+  (let [sticky (= v/TRUE (v/c s))]
+    (when (and (not sticky) (> (capacity s) (v/length s))) (replace! s (v/length s)))
+    (let [result (make (capacity s) sticky) out (v/d result)]
+      (for [i (range 0 (v/length s))] (write! out i (word s i)))
+      (v/set-length! out (v/length s)) result)))
+(defn search [(s u64) (from i64) (prev bool) (clear bool)] (-> i64)
+  (block :done
+    (let [n (v/length s) first (>> from 6) (mut i) first mask (if clear (all) 0)]
+      (when (< from 0) (return-from :done -1))
+      (when (>= i n)
+        (when clear (return-from :done from))
+        (unless prev (return-from :done -1))
+        (set! i (- n 1)))
+      (while (and (>= i 0) (< i n))
+        (let [x (^ mask (word s i)) bit (& from 63)
+              match (cond (!= i first) x prev (& x (low (+ 1 bit))) :else (except x (low bit)))]
+          (when (!= 0 match)
+            (return-from :done (+ (* 64 i) (if prev (- 63 (p/cast i64 (p/clz match))) (p/cast i64 (p/ctz match))))))
+          (set! i (+ i (if prev -1 1)))))
+      (if (and clear (not prev)) (* n 64) -1))))
+(defn combine! [(s u64) (other u64) (op String)] (-> u64)
+  (block :done
+    (let [m (v/length other) n (v/length s) eq (or (= op "equiv") (= op "equals"))
+          both (= op "intersects") expand (or (= op "or") (= op "xor"))]
+      (when (and eq (!= m n)) (return-from :done v/FALSE))
+      (when expand (grow! s m))
+      (for [i (range 0 (cond (= op "and") n expand m :else (min n m)))]
+        (let [x (word s i) y (word other i)]
+          (cond eq (unless (= x y) (return-from :done v/FALSE))
+                both (unless (= (& x y) 0) (return-from :done v/TRUE))
+                :else (write! s i (cond (= op "or") (| x y) (= op "xor") (^ x y)
+                                        (= op "and") (& x y) :else (except x y))))))
+      (cond eq v/TRUE both v/FALSE :else (do (trim! s) 0)))))
+(defn hash-code [(s u64)] (-> u64)
+  (let [(mut h) (: 1234 u64)]
+    (for [i (range 0 (v/length s))]
+      (set! h (^ h (p/imul (word s i) (p/cast u64 (+ 1 i))))))
+    (v/small (p/cast i64 (p/cast i32 (^ h (>> h 32)))))))
+(defn count [(s u64)] (-> u64)
+  (let [(mut n) 0]
+    (for [i (range 0 (v/length s))]
+      (let [(mut x) (word s i)]
+        (while (!= x 0) (set! x (& x (- x 1))) (set! n (+ n 1)))))
+    (v/small n)))
+(defn array [(s u64) (bytes bool)] (-> u64)
+  (let [n (if bytes (>> (+ 7 (length s)) 3) (v/length s))
+        out (ar/allocate (v/intern (if bytes "[B" "[J")) n (v/small 0))]
+    (when (> n 0)
+      (c/memcpy (p/cast (ptr i8) (v/a out)) (p/cast (ptr i8) (v/a s))
+        (p/cast isize (if bytes n (* n 8)))))
+    out))
+(defn text [(s u64)] (-> u64)
+  (let [(mut b) (utf/builder) (mut i) (search s 0 false false) (mut first) true]
+    (push! (mut b) 123)
+    (while (>= i 0)
+      (unless first (push-str! (mut b) ", "))
+      (format! (mut b) "{}" i)
+      (set! first false) (set! i (search s (+ i 1) false false)))
+    (push! (mut b) 125)
+    (v/finish! (mut b))))
+(defn pull :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cursor (v/c f) i (search (v/a cursor) (v/length cursor) false false)]
+    (if (= -1 i) v/END (do (v/set-length! cursor (+ 1 i)) (v/small i)))))
+(defn invalid! [(msg String) (i i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}{}" msg i)
+    (v/error! (if (= msg "nbits < 0: ") "java.lang.NegativeArraySizeException" "java.lang.IndexOutOfBoundsException")
+              (v/string (v/finish! (mut b))))))
+(defn item! [(s u64) (op String) (n i64) (x u64) (y u64) (z u64)] (-> u64)
+  (block :done
+    (when (and (= op "clear") (= n 0)) (return-from :done (modify! s 0 (length s) true false)))
+    (when (or (< n 1) (> n (if (= op "set") 3 2))) (return-from :done (v/arity! n op)))
+    (let [single (or (= n 1) (and (= n 2) (= op "set") (or (= y v/TRUE) (= y v/FALSE))))
+          flag (if single y z)]
+      (unless (and (num/number? x) (or single (num/number? y)))
+        (return-from :done (v/type-error! "Expected integer index")))
+      (let [i (num/int-value x) j (if single (+ i 1) (num/int-value y))]
+        (cond (< i 0) (invalid! (if single "bitIndex < 0: " "fromIndex < 0: ") i)
+              (< j 0) (invalid! "toIndex < 0: " j)
+              (> i j) (let [(mut b) (utf/builder)]
+                        (format! (mut b) "fromIndex: {} > toIndex: {}" i j)
+                        (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
+              (= op "get") (if single
+                             (v/boolean (!= 0 (& (word s (>> i 6)) (<< (: 1 u64) (p/cast u64 (& i 63))))))
+                             (subset s i j))
+              :else (modify! s i j (or (= op "clear") (= flag v/FALSE)) (= op "flip")))))))
+(defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [self (load argv) s (v/d self) xs (slice::new argv n) x (arg xs 1) op (opname f)]
+    (cond (= op "length") (v/small (length s))
+          (= op "size") (v/small (* 64 (capacity s)))
+          (= op "isEmpty") (v/boolean (= 0 (v/length s)))
+          (= op "cardinality") (count s)
+          (= op "hashCode") (hash-code s)
+          (= op "clone") (clone s)
+          (= op "toString") (text s)
+          (= op "stream") (pipe/stage (bind/builtin (bind/address (fnptr-of pull)) "next" (v/one v/BOX s)) (v/buffer 1) 1)
+          (= op "toLongArray") (array s false)
+          (= op "toByteArray") (array s true)
+          (or (= op "set") (= op "clear") (= op "flip") (= op "get"))
+          (item! s op (- n 1) x (arg xs 2) (arg xs 3))
+          (or (utf/starts? op "next") (utf/starts? op "previous"))
+          (if (not (num/number? x)) (v/type-error! "Expected integer index")
+            (let [i (num/int-value x) prev (utf/starts? op "previous")]
+              (if (< i (if prev -1 0))
+                (invalid! (if prev "fromIndex < -1: " "fromIndex < 0: ") i)
+                (v/small (search s i prev (utf/ends? op "ClearBit"))))))
+          (and (v/is? x v/OBJECT) (= (v/a x) (v/a self))) (combine! s (v/d x) op)
+          (or (= op "equals") (= op "equiv")) v/FALSE
+          (= x 0) (ub/npe! "BitSet must not be null")
+          :else (err/cast-error! x "java.util.BitSet"))))
+(defn make [(cap i64) (sticky bool)] (-> u64)
+  (obj/make "java.util.BitSet" (v/make v/BOX 0 (storage cap) (p/cast u64 cap) (v/boolean sticky) 0)
+    "get set clear flip nextSetBit nextClearBit previousSetBit previousClearBit isEmpty length size cardinality and or xor andNot intersects equals equiv hashCode toString clone toLongArray toByteArray stream"
+    (bind/address (fnptr-of op))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0)]
+    (cond (!= cl "BitSet") v/ABSENT
+          (= 0 (len xs)) (make 1 false)
+          (not (num/number? x)) (v/type-error! "Expected bit count")
+          :else (let [n (num/int-value x)]
+                  (if (< n 0) (invalid! "nbits < 0: " n) (make (width n) true))))))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (block :done
+    (unless (and (= cl "BitSet") (= nm "valueOf")) (return-from :done v/ABSENT))
+    (let [x (arg xs 0)]
+      (unless (and (v/is? x v/ARRAY) (v/packed? x) (or (= (v/c x) v/A-BYTE) (= (v/c x) v/A-LONG)))
+        (return-from :done (v/illegal! "BitSet.valueOf takes a long[] or a byte[]")))
+      ;; The target ABI and both BitSet array encodings are little endian.
+      (let [(mut size) (* (v/length x) (v/stride (v/c x))) bytes (p/cast (ptr i8) (v/a x))]
+        (while (and (> size 0) (= 0 (load (index bytes (- size 1))))) (set! size (- size 1)))
+        (let [n (>> (+ size 7) 3) result (make n false) s (v/d result)]
+          (when (> size 0) (c/memcpy (p/cast (ptr i8) (v/a s)) bytes (p/cast isize size)))
+          (v/set-length! s n) result)))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.BitSet" "java.lang.Cloneable java.io.Serializable"))

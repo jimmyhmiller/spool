@@ -1,0 +1,54 @@
+;;; Prefix/suffix are separate from the accumulated elements so merge
+;;; can include another joiner's contents without its decorations.
+(module clj.joiner)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.collections" :as col)
+(import "clj.value" :as v)
+(import "clj.objects" :as obj)
+(import "clj.throwable" :as err)
+(import "clj.text-buffer" :as tb)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
+(defn chars [(x u64) (missing String)] (-> u64)
+  (cond (= 0 x) (if (= missing "") (v/intern "null") (v/error! "java.lang.NullPointerException" missing))
+        (v/is? x v/STR) x
+        (col/character-seq? x) (pr/string x)
+        :else (err/cast-error! x "java.lang.CharSequence")))
+(defn add! [(self u64) (text u64)] (-> u64)
+  (if (= text v/FAIL) v/FAIL
+    (let [s (v/d self) b (v/d s)]
+      (when (> (v/length s) 0) (tb/append! b (v/a s)))
+      (tb/append! b text)
+      (v/set-length! s (+ 1 (v/length s)))
+      self)))
+(defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [self (load argv) s (v/d self) op (opname f) y (arg (slice::new argv n) 1)
+        empty (and (= (v/length s) 0) (!= (v/meta s) 0))]
+    (cond (= op "setEmptyValue") (let [txt (chars y "The empty value must not be null")]
+                                    (if (= txt v/FAIL) txt (do (v/set-meta! s txt) self)))
+          (= op "add") (add! self (chars y ""))
+          (= op "merge")
+          (cond (= 0 y) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
+                (or (not (v/is? y v/OBJECT)) (!= (v/a y) (v/a self))) (err/cast-error! y "java.util.StringJoiner")
+                (= (v/length (v/d y)) 0) self
+                :else (add! self (tb/text (v/d (v/d y)))))
+          (= op "length")
+          (v/small (if empty (utf/units (v/string (v/meta s)))
+                     (+ (tb/size (v/d s)) (+ (utf/units (v/string (v/b s))) (utf/units (v/string (v/c s)))))))
+          empty (v/meta s)
+          :else (let [(mut b) (utf/builder)]
+                  (format! (mut b) "{}{}{}" (v/string (v/b s)) (v/string (tb/text (v/d s))) (v/string (v/c s)))
+                  (v/finish! (mut b))))))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (block :done
+    (unless (= name "StringJoiner") (return-from :done v/ABSENT))
+    (unless (or (= (len args) 1) (= (len args) 3)) (return-from :done (v/arity! (len args) name)))
+    (let [full (= (len args) 3)
+          prefix (if full (chars (arg args 1) "The prefix must not be null") (v/intern ""))
+          sep (chars (arg args 0) "The delimiter must not be null")
+          suffix (if full (chars (arg args 2) "The suffix must not be null") (v/intern ""))]
+      (if (or (= sep v/FAIL) (= prefix v/FAIL) (= suffix v/FAIL)) v/FAIL
+          (obj/make "java.util.StringJoiner" (v/make v/BOX 0 sep prefix suffix (tb/create false 32))
+                    "setEmptyValue add merge length toString" (bind/address (fnptr-of op)))))))
