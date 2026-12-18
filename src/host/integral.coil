@@ -2,6 +2,7 @@
 ;;; in an unsigned word, checking before each multiply, so both LONG_MIN
 ;;; and the full unsigned long range are exact.
 (module clj.integral)
+(import "clj.big" :as b :use [Big])
 (import "clj.system" :as sys)
 (import "clj.value" :as v)
 (import "clj.unicode" :as uc)
@@ -165,3 +166,73 @@
                   (v/illegal! "Value out of range")
                   (= op "valueOf") a
                   :else (integer-op op bits (v/number a) (v/number b)))))))
+
+;;; Like Jolt, BigInteger uses the ordinary exact integer representation,
+;;; narrowing to a machine integer whenever the result fits.
+(defn decode-bytes [(a u64) (sign i64) (signed bool) (off i64) (n i64)] (-> u64)
+  (block :done
+    (when (or (< off 0) (< n 0) (> off (- (v/length a) n)))
+      (return-from :done (v/error! "java.lang.IndexOutOfBoundsException" "Invalid magnitude range")))
+    (when (and signed (= n 0)) (return-from :done (format-error! "Zero length BigInteger")))
+    (when (or (< sign -1) (> sign 1)) (return-from :done (format-error! "Invalid signum value")))
+    (let [invert (and signed (!= 0 (& 128 (num/int-value (v/item a off)))))
+          (mut mag) (b/mag-new) (mut word) (: 0 u64)]
+      (for [i (range 0 n)]
+        (let [z (& 255 (num/int-value (v/item a (- (+ off n) (+ i 1)))))
+              byte (p/cast u64 (if invert (- 255 z) z))]
+          (set! word (| word (<< byte (p/cast u64 (* 8 (% i 8))))))
+          (when (or (= 7 (% i 8)) (= (+ 1 i) n))
+            (push! (mut mag) word) (set! word 0))))
+      (b/trim! (mut mag))
+      (when (and (= sign 0) (> (len mag) 0)) (return-from :done (format-error! "signum-magnitude mismatch")))
+      (let [value (Big :neg (and (> (len mag) 0) (or invert (< sign 0))) :mag mag)]
+        (num/integer (if invert (b/sub value (b/from-i64 1)) value) false)))))
+(defn integral-text [(x u64) (base i64)] (-> u64)
+  (block :done
+    (when (or (> base 36) (< base 2)) (return-from :done (format-error! "Radix out of range")))
+    (let [s (v/string x) (mut out) (utf/builder)]
+      (when (= (len s) 0) (return-from :done (format-error! "Zero length BigInteger")))
+      (unless (utf/ascii? x)
+        (for [r (runes s)]
+          (let [c (p/cast i64 (.value r)) d (if (< c 128) -1 (uc/property c 8))]
+            (utf/write! (mut out) (cond (or (< d 0) (>= d 36)) c (< d 10) (+ 48 d) :else (+ 87 d))))))
+      (let [r (num/parse-int (if (utf/ascii? x) s (v/string (v/finish! (mut out)))) base false)]
+        (if (= r 0) (number-error! s base) r)))))
+(defn big-integer [(args (slice u64))] (-> u64)
+  (let [x (arg args 0) y (arg args 1) n (len args) signed (v/is? x v/ARRAY)
+        a (if signed x y) i (if signed 1 2)]
+    (cond (= x 0) (ub/npe! "Cannot read null magnitude")
+          (and (v/is? x v/STR) (or (= n 1) (and (= n 2) (num/int? y))))
+          (integral-text x (if (= n 1) 10 (num/int-value y)))
+          (and (v/is? a v/ARRAY) (= (v/string (v/b a)) "[B") (or signed (num/int? x))
+               (or (= n i) (and (= n (+ i 2)) (num/int? (arg args i)) (num/int? (arg args (+ 1 i))))))
+          (decode-bytes a (if signed 1 (num/int-value x)) signed
+            (if (= n i) 0 (num/int-value (arg args i)))
+            (if (= n i) (v/length a) (num/int-value (arg args (+ 1 i)))))
+          :else (v/illegal! "No matching ctor found for class java.math.BigInteger"))))
+(defn shift [(a Big) (n i64)] (-> u64)
+  (cond (b/zero? a) (v/small 0)
+        (> n (- 2147483647 (b/bit-length (.mag a)))) (num/arithmetic! "BigInteger would overflow supported range")
+        (>= n 0) (num/integer (Big :neg (.neg a) :mag (b/shift-left (.mag a) n)) false)
+        :else
+        ;; Arithmetic right shift of -m is -1 - ((m - 1) >> k).
+        (let [one (b/from-i64 1) value (if (.neg a) (b/add a one) a)
+              shr (Big :neg false :mag (b/shift-right (.mag value) (- 0 n)))]
+          (num/integer (if (.neg a) (b/sub (b/negate shr) one) shr) false))))
+(defn extended [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [n (len args) y (arg args 0)]
+    (cond (and (= n 0) (v/is? x v/RATIO) (= name "numerator")) (v/a x)
+          (and (= n 0) (v/is? x v/RATIO) (= name "denominator")) (v/b x)
+          (not (num/int? x)) v/ABSENT
+          (and (= n 1) (= name "toString") (num/int? y))
+          (let [r (num/int-value y)] (num/radix-text x (if (and (>= r 2) (<= r 36)) r 10)))
+          (and (= n 1) (or (= name "shiftLeft") (= name "shiftRight")))
+          (if (not (num/int? y)) (v/type-error! "Expected integer shift distance")
+              (let [d (num/int-value y)] (shift (num/big x) (if (= name "shiftLeft") d (- 0 d)))))
+          (!= n 0) v/ABSENT
+          (= name "signum") (v/small (num/cmp x (v/small 0)))
+          (= name "negate") (num/integer (b/negate (num/big x)) false)
+          (= name "abs") (let [a (num/big x)] (if (.neg a) (num/integer (b/negate a) false) x))
+          (= name "bitLength") (let [a (num/big x) mag (if (.neg a) (b/add a (b/from-i64 1)) a)]
+                                 (v/small (b/bit-length (.mag mag))))
+          :else v/ABSENT)))

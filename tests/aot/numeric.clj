@@ -94,4 +94,8 @@
       stream (.tokens (java.util.Scanner. src))]
   (assert (= 2 (.count (.limit stream 2))))
   (assert (= 2 @reads)))
+(assert (= -256 (BigInteger. (byte-array [-1 0]))))
+(assert (= "ffffffffffffffff" (.toString (BigInteger. 1 (byte-array 8 -1)) 16)))
+(assert (= -26 (.shiftRight -203 3)))
+(assert (= 96 (.bitLength (.shiftLeft -2 95))))
 (println "Numeric OK")
