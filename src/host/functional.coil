@@ -1,0 +1,60 @@
+;;; Default methods of the java.util.function interfaces. An adapter
+;;; keeps the target interface, so another default call can compose it
+;;; without changing its argument count or primitive method name.
+(module clj.functional)
+(import "clj.objects" :as obj)
+(import "clj.collections" :as col)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+(defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
+(defn invoke :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) op (v/string (v/a s)) first (v/b s) second (v/c s)
+        args (subslice (slice::new argv n) 1 n) method (opname f)]
+    (cond (!= (len args) (v/length s)) (v/arity! (len args) method)
+          (= op "identity") (arg args 0)
+          (= op "isEqual") (v/boolean (col/equal? first (arg args 0)))
+          :else
+          (let [r (obj/invoke first method args)]
+            (cond (= r v/FAIL) v/FAIL
+                  (= op "negate") (v/boolean (not (v/truth? r)))
+                  (and (= op "and") (not (v/truth? r))) v/FALSE
+                  (and (= op "or") (v/truth? r)) v/TRUE
+                  (or (= op "or") (= op "and"))
+                  (let [v (obj/invoke second method args)] (if (= v v/FAIL) v (v/boolean (v/truth? v))))
+                  (= method "accept") (if (= v/FAIL (obj/invoke second method args)) v/FAIL 0)
+                  :else (obj/invoke second method [r]))))))
+(defn compose [(iface String) (method String) (arity i64) (op String) (x u64) (y u64)] (-> u64)
+  (let [full (v/string (v/join "java.util.function." iface)) name (v/string (v/join full "$$Lambda"))
+        state (v/make v/BOX arity (v/intern op) x y 0)]
+    (obj/parents! name full)
+    (obj/make name state method (bind/address (fnptr-of invoke)))))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (cond (and (or (= cl "Function") (= cl "UnaryOperator")) (= nm "identity"))
+        (compose cl "apply" 1 nm 0 0)
+        (and (= cl "Predicate") (= nm "isEqual")) (compose cl "test" 1 nm (arg args 0) 0)
+        (and (= cl "Predicate") (= nm "not"))
+        (if (= (arg args 0) 0) (npe!) (compose cl "test" 1 "negate" (arg args 0) 0))
+        :else v/ABSENT))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [predicate (or (= nm "and") (= nm "or") (= nm "negate")) before (= nm "compose")
+          y (arg args 0) cl (ty/of x)]
+      (unless (or predicate before (= nm "andThen")) (return-from :done v/ABSENT))
+      (for [iface ["Predicate" "BiPredicate" "IntPredicate" "LongPredicate" "DoublePredicate"
+                   "Function" "BiFunction" "IntUnaryOperator" "LongUnaryOperator" "DoubleUnaryOperator"
+                   "Consumer" "BiConsumer" "IntConsumer" "LongConsumer" "DoubleConsumer"]]
+        (when (and (= predicate (utf/ends? iface "Predicate"))
+                   (not (and before (or (utf/ends? iface "Consumer") (= iface "BiFunction"))))
+                   (ty/isa? cl (v/string (v/join "java.util.function." iface))))
+          (unless (= (len args) (if (= nm "negate") 0 1)) (return-from :done v/ABSENT))
+          (when (and (!= nm "negate") (= 0 y)) (return-from :done (npe!)))
+          (let [method (cond predicate "test" (utf/ends? iface "Consumer") "accept"
+                        (= iface "IntUnaryOperator") "applyAsInt" (= iface "LongUnaryOperator") "applyAsLong"
+                        (= iface "DoubleUnaryOperator") "applyAsDouble" :else "apply")
+                arity (if (utf/starts? iface "Bi") 2 1)]
+            (return-from :done (compose iface method arity nm (if before y x) (if before x y))))))
+      v/ABSENT)))

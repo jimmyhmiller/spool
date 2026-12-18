@@ -15,6 +15,8 @@
 (import "clj.joiner" :as joiner)
 (import "clj.bitset" :as bits)
 (import "clj.enum-collections" :as ec)
+(import "clj.functional" :as fi)
+(import "clj.jcollections" :as jc)
 (import "clj.pool" :as pool)
 (import "clj.queues" :as q)
 (import "clj.tasks" :as task)
@@ -39,6 +41,8 @@
 (import "clj.maps" :as maps)
 (import "clj.navigable" :as nav)
 (import "clj.lists" :as jl)
+(import "clj.order" :as ord)
+(import "clj.tree" :as tree)
 (import "clj.objects" :as obj)
 (import "clj.enums" :as enums)
 (import "clj.system" :as sys)
@@ -146,6 +150,7 @@
       (or (= (ty/bare name) "Double") (= (ty/bare name) "Float"))
       (boxed/floating "valueOf" "constructor" (= (ty/bare name) "Float") xs)
       (= (ty/bare name) "BigInteger") (ints/big-integer xs)
+      (= (ty/bare name) "SeqIterator") (obj/seq-iterator x)
       (= (ty/bare name) "MapEntry") (if (= (len xs) 2) (vec/entry x y) (v/arity! (len xs) "MapEntry"))
       (!= 0 (ints/width (ty/bare name))) (ints/static (ty/bare name) "valueOf" "constructor" xs)
       (= (ty/bare name) "Boolean") (boxed/boolean-op "valueOf" xs)
@@ -226,6 +231,8 @@
         rng-static (rng/static cl member xs)
         bits-static (bits/static cl member xs)
         ec-static (ec/static cl member xs)
+        fi-static (fi/static cl member xs)
+        jc-static (jc/static cl member xs)
         executor (pool/static cl member xs)
         thread (th/static cl member xs)
         zip (archives/static cl member xs)
@@ -244,6 +251,8 @@
       (!= v/ABSENT rng-static) rng-static
       (!= v/ABSENT bits-static) bits-static
       (!= v/ABSENT ec-static) ec-static
+      (!= v/ABSENT fi-static) fi-static
+      (!= v/ABSENT jc-static) jc-static
       (!= v/ABSENT executor) executor
       (and (= cl "Thread") (= member "holdsLock")) (monitor/holds? x)
       (!= v/ABSENT thread) thread
@@ -278,6 +287,7 @@
       (and (= cl "File") (= member "pathSeparatorChar")) (v/character 58)
       (and (or (= cl "Paths") (= cl "Path")) (or (= member "get") (= member "of"))) (files/get-path xs)
       (and (= cl "FileSystems") (= member "getDefault")) (load (paths/fs-cell))
+      (= cl "Objects") (ao/objects member entry xs)
       (= cl "Arrays") (ao/arrays member xs)
       (= cl "Array") (ao/reflect member xs)
       (and (= cl "System") (= member "in")) (load (jio/system-in))
@@ -353,6 +363,7 @@
       (and (= member "createWithCheck")
            (or (= cl "PersistentHashSet") (= cl "PersistentHashMap") (= cl "PersistentArrayMap")))
       (crt/checked xs (= cl "PersistentHashSet"))
+      (and (= cl "RT") (= member "iter")) (obj/seq-iterator x)
       (= cl "RT")
       (let [r (crt/static member xs)]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown RT method " member) r))
@@ -424,6 +435,8 @@
                          (if (and (!= r v/FAIL) (> (v/number r) 0)
                                   (= v/FAIL (nb/bulk y true [chars (v/small 0) r]))) v/FAIL r))))
                    (= t v/READER) (input/member x nm args)
+                   (and (= m 0) (= t v/OBJECT) (or (= nm "negate") (= nm "and") (= nm "or") (= nm "compose") (= nm "andThen")))
+                   (fi/member x nm args)
                    (= t v/UUID) (uuid/member x nm y)
                    (or (= t v/INSTANT) (and (>= t v/CALENDAR) (<= t v/DATEFMT))) (dates/member x nm args)
                    :else v/ABSENT)
@@ -433,7 +446,13 @@
                        (refs/method x nm args) v/ABSENT)]
     (cond
       (= 0 x) (v/error! "java.lang.NullPointerException" "Cannot invoke method on nil")
-      (!= 0 m) (ty/call x m args)
+      (!= 0 m)
+      (let [r (ty/call x m args)]
+        (if (and (or (= nm "hashCode") (= nm "hasheq")) (num/number? r))
+          (v/small (num/int-value r)) r))
+      (and (or (= t v/FN) (= t v/BUILTIN) (= t v/VAR)) (= nm "compare") (= (len args) 2))
+      (ord/function-compare x y (arg args 1))
+      (and (or (= t v/FN) (= t v/BUILTIN) (= t v/VAR)) (= nm "reversed")) (nav/reversed x)
       (and (= nm "invoke") (core/ifn? x)) (inv/apply x args)
       (and (= nm "applyTo") (= (len args) 1) (core/ifn? x))
       (let [xs (col/collect y)] (if (= xs v/FAIL) v/FAIL (inv/apply x (v/view xs))))
@@ -452,7 +471,7 @@
       (= nm "reduce")
       (if (and (or (= 1 (len args)) (= 2 (len args))) (core/builtin-reducible? x (= 2 (len args))))
         (core/reduce-values y (if (= 1 (len args)) v/ABSENT (arg args 1)) x)
-        (v/illegal! "No matching method reduce"))
+        (js/bad-call! x nm (len args)))
       (= nm "kvreduce")
       (if (and (= 2 (len args)) (or (vec/vector? x) (= t v/MAP) (= t v/RECORD)))
         (core/reduce-kv y (arg args 1) x) (v/illegal! "No matching method kvreduce"))
@@ -466,6 +485,33 @@
       (or (= nm "deref") (= nm "swap") (= nm "resetVals") (= nm "getQueueCount")) (v/illegal! "No matching reference method")
       (and (or (col/dict? x) (= t v/RECORD) (col/sequential? x)) (= 0 (len args)) (or (= nm "count") (= nm "size"))) (v/small (col/count x))
       (and (or (col/dict? x) (= t v/RECORD) (col/sequential? x)) (= 0 (len args)) (= nm "seq")) (col/seq x)
+      (or (and (= t v/SET) (= nm "valAt"))
+          (and (= t v/MAP) (or (= nm "contains") (= nm "toArray")))
+          (and (vec/vector? x) (or (= nm "first") (= nm "next")))
+          (and (= t v/LIST) (= nm "nth"))) (js/bad-call! x nm (len args))
+      (and (ord/sorted? x) (= nm "comparator"))
+      (let [f (v/b (v/c x))] (if (= f 0) (load (nav/clojure-default)) f))
+      (and (ord/sorted? x) (= nm "seq") (= (len args) 1))
+      (tree/walk (v/a x) (if (= t v/SET) 1 0) (v/truth? y))
+      (and (or (ord/sorted? x) (vec/vector? x)) (= nm "rseq")) (inv/one (reg/core "rseq") x)
+      (and (= t v/SET) (= nm "disjoin")) (col/dissoc x y)
+      (and (= t v/MAP) (= nm "entryAt")) (inv/two (reg/core "find") x y)
+      (and (= t v/SET) (= nm "contains")) (v/boolean (!= v/ABSENT (col/lookup x y v/ABSENT)))
+      (and (or (= t v/SET) (col/sequential? x)) (= nm "toArray"))
+      (let [dest (if (or (= 0 y) (v/is? y v/ARRAY)) y (obj/invoke y "apply" [(v/small 0)]))]
+        (cond (= dest v/FAIL) dest
+              (and (= 1 (len args)) (= dest 0)) (ub/npe! "Cannot read the array length because \"dest\" is null")
+              (and (!= 0 dest) (not (ao/ref-array? dest))) (js/bad-call! x nm (len args))
+              :else (let [buf (col/collect x)] (if (= buf v/FAIL) buf (jl/array buf dest)))))
+      (and (or (= t v/SET) (col/sequential? x)) (= nm "forEach"))
+      (if (= 0 y) (jl/npe!) (obj/invoke (obj/seq-iterator x) "forEachRemaining" [y]))
+      (and (col/sequential? x) (or (= nm "indexOf") (= nm "contains") (= nm "lastIndexOf")))
+      (let [b (col/collect x)]
+        (if (= b v/FAIL) b
+          (let [i (jl/find b y (= nm "lastIndexOf"))]
+            (if (= nm "contains") (v/boolean (>= i 0)) (v/small i)))))
+      (and (or (col/dict? x) (col/sequential? x)) (= nm "equiv")) (v/boolean (col/equal? x y))
+      (and (or (col/dict? x) (col/sequential? x)) (= nm "cons")) (inv/two (reg/core "conj") x y)
       (and (col/sequential? x) (or (= nm "nth") (= nm "get")))
       (if (= (len args) 2) (inv/three (reg/core "nth") x y (arg args 1)) (inv/two (reg/core "nth") x y))
       (and (col/sequential? x) (= nm "first")) (col/first-of (col/seq x))
@@ -566,7 +612,7 @@
                        (= v/FAIL (inv/zero fn)) v/FAIL :else 0))
               :else (member x "close" [])))))
 (defn init! [] (-> void)
-  (js/init!) (nb/init!) (channels/init!) (archives/init!) (th/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (pool/init!) (cf/init!) (ag/init!) (cm/init!)
+  (js/init!) (nb/init!) (channels/init!) (archives/init!) (th/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (pool/init!) (cf/init!) (ag/init!) (cm/init!)
   (bind/core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (enums/init!) (maps/init!) (jl/init!) (obj/init!) (sys/init!) (bd/init!)
   (cs/init!) (paths/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))

@@ -129,3 +129,20 @@
   (assert (= 4 (.get m a)))
   (assert (= [a b] (vec (java.util.EnumSet/range a b))))
   (assert (= 7 (count (java.util.EnumSet/allOf java.util.concurrent.TimeUnit)))))
+(let [c (java.util.Collections/nCopies 2000000000 :x)]
+  (assert (= 2000000000 (count c)))
+  (assert (= :x (.get c 1999999999)))
+  (assert (= [:x :x :x :x] (vec (.subList c 0 4)))))
+(let [^java.util.function.Predicate p even? ^java.util.function.Predicate q pos?
+      ^java.util.function.Function f inc ^java.util.function.Function g str]
+  (assert (= [true false] [(.test (.and p q) 2) (.test (.and p q) -2)]))
+  (assert (= "2" (.apply (.andThen f g) 1))))
+(let [a (into-array ["a" "b"]) b (object-array ["a" "b"])]
+  (assert (instance? (class b) a))
+  (assert (java.util.Arrays/deepEquals (object-array [a]) (object-array [b])))
+  (assert (= 1 (java.util.Arrays/binarySearch a "b")))
+  (assert (= -2 (java.util.Arrays/binarySearch (long-array [4 6]) 5)))
+  (assert (= [3 2 1] (sort (.reversed compare) [1 3 2]))))
+(let [a (object-array 2)]
+  (aset a 0 a)
+  (assert (= "[[...], null]" (java.util.Arrays/deepToString a))))

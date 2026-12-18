@@ -170,11 +170,28 @@
     (v/append! b x) (for [a args] (v/append! b a)) (inv/apply f (v/view b))))
 (defn suffix? [(name String) (tail String)] (-> bool)
   (and (>= (len name) (len tail)) (= tail (sub name (- (len name) (len tail)) (len name)))))
+(defn array-component [(kind String)] (-> String)
+  (cond (= kind "[B") "byte" (= kind "[I") "int" (= kind "[J") "long" (= kind "[S") "short"
+        (= kind "[Z") "boolean" (= kind "[D") "double" (= kind "[F") "float" (= kind "[C") "char"
+        (and (>= (len kind) 3) (= 76 (get kind 1))) (sub kind 2 (- (len kind) 1))
+        (> (len kind) 1) (sub kind 1 (len kind)) :else ""))
+; Object array subtyping is recursive. Primitive arrays are Objects,
+; but cannot substitute for Object[].
+(defn array-assignable? [(desc String) (actual String)] (-> bool)
+  (cond (= desc actual) true
+        (or (< (len desc) 2) (< (len actual) 2)) false
+        (or (!= (get desc 0) 91) (!= (get actual 0) 91)) false
+        (or (= 2 (len desc)) (= 2 (len actual))) false
+        (= (get desc 1) 91) (array-assignable? (array-component desc) (array-component actual))
+        (= (get actual 1) 91) (or (= desc "[Ljava.lang.Object;") (= desc "[Ljava.lang.Cloneable;") (= desc "[Ljava.io.Serializable;"))
+        :else (isa? (named (array-component actual)) (array-component desc))))
 (defn isa? [(cl u64) (parent String)] (-> bool)
   (let [name (cls-name cl) nm (bare name) pn (bare parent)]
     (cond
       (= 0 cl) (= parent "nil")
       (or (= name parent) (= nm parent) (= pn "Object")) true
+      (and (> (len name) 0) (= 91 (get name 0)))
+      (or (= parent "java.lang.Cloneable") (= parent "java.io.Serializable") (array-assignable? parent name))
       (!= 0 (v/lookup (v/c cl) parent)) true
       ; Use the class graph whenever both types have been declared.
       ; A suffix like Map does not imply an IPersistentMap implementation.
@@ -321,7 +338,10 @@
     (implement! cl (vec/nth names i))))
 (defn add-interface! [(cl u64) (name u64)] (-> void)
   (let [s (v/string name) direct-map (load (direct)) old (v/lookup direct-map (cls-name cl))
-        p (resolve (reg/active) s) full (if (= p 0) name (v/a p))]
+        p (resolve (reg/active) s) sym (v/named v/SYM s)
+        full (cond (!= (v/b sym) 0)
+                   (strings/munge (v/string (local-name (v/string (v/b sym)) (v/string (v/c sym)))))
+                   (= p 0) name :else (v/a p))]
     (when (= 0 (v/lookup (v/c cl) (v/string full)))
       (v/add! direct-map (v/a cl) (vec/conj (if (= old 0) (vec/empty) old) full)))
     (implement! cl full)

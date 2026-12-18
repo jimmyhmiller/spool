@@ -1,4 +1,6 @@
 (module clj.arrayops)
+(import "clj.objects" :as obj)
+(import "clj.unbox" :as ub)
 (import "clj.value" :as v)
 (import "clj.arrays" :as ar)
 (import "clj.bind" :as bind :use [arg])
@@ -174,21 +176,25 @@
     (cond
       (or (= op "compare") (= op "compareUnsigned") (= op "mismatch") (= op "equals")) (compare op xs)
       (and (!= x 0) (not (v/is? x v/ARRAY))) (v/illegal! "Expected array")
+      (= op "deepToString") (deep-str x 0)
+      (= op "deepEquals") (deep-equals x y)
+      (= op "deepHashCode") (deep-hash x)
       (= op "hashCode") (hash-code x)
       (= op "toString") (array-str x)
       (= x 0) (null! false)
-      (= op "copyOf") (copy-range x 0 (num y 0) z)
+      (or (= op "fill") (= op "binarySearch")) (typed-store! op xs)
+      (= op "copyOf") (if (v/is? y v/LONG) (copy-range x 0 (numeric/int-value y) z) (ub/no-match! op n))
+      (and (= op "copyOfRange") (not (indices? xs 1 3))) (ub/no-match! op n)
       (= op "copyOfRange")
-      (let [i (num y 0) end (num z 0)]
+      (let [i (numeric/int-value y) end (numeric/int-value z)]
         (if (> i end)
             (let [(mut b) (utf/builder)] (format! (mut b) "{} > {}" i end) (v/illegal! (v/string (v/finish! (mut b)))))
             (copy-range x i (- end i) (arg xs 3))))
-      (or (= op "fill") (= op "sort") (= op "parallelSort"))
-      (let [start (if (>= n 3) (num y 0) 0) end (if (>= n 3) (num z 0) (v/length x))
+      (and (>= n 3) (not (indices? xs 1 3))) (ub/no-match! op n)
+      (or (= op "sort") (= op "parallelSort"))
+      (let [start (if (>= n 3) (numeric/int-value y) 0) end (if (>= n 3) (numeric/int-value z) (v/length x))
             item (if (>= n 3) (arg xs 3) y)]
         (cond (= v/FAIL (range! x start end false)) v/FAIL
-              (= op "fill") (let [val (ar/element (v/string (v/b x)) item)]
-                              (if (= v/FAIL val) val (do (for [i (range start end)] (v/put-item! x i val)) 0)))
               (v/packed? x) (sort-packed! x start (- end start))
               :else (let [n (- end start) buf (v/buffer n)
                           cmp (bind/builtin (bind/address (fnptr-of comparator)) "compare" (v/two v/BOX (v/b x) item))]
@@ -207,3 +213,108 @@
           (utf/starts? op "get") (ar/read-write x y v/ABSENT)
           (utf/starts? op "set") (if (= v/FAIL (ar/read-write x y (arg xs 2))) v/FAIL 0)
           :else (bind/unimplemented! "Unknown Array method " op))))
+
+(defn ref-array? [(x u64)] (-> bool)
+  (and (v/is? x v/ARRAY) (> (len (v/string (v/b x))) 2)))
+(defn deep-equals [(a u64) (b u64)] (-> u64)
+  (block :done
+    (when (= a b) (return-from :done v/TRUE))
+    (unless (and (v/is? a v/ARRAY) (v/is? b v/ARRAY))
+      (return-from :done (v/boolean (col/equal? a b))))
+    (unless (= (v/length a) (v/length b)) (return-from :done v/FALSE))
+    (unless (and (ref-array? a) (ref-array? b))
+      (return-from :done (if (= (v/string (v/b a)) (v/string (v/b b))) (compare "equals" [a b]) v/FALSE)))
+    (for [i (range 0 (v/length a))]
+      (let [same (deep-equals (v/item a i) (v/item b i))]
+        (unless (= same v/TRUE) (return-from :done same))))
+    v/TRUE))
+(defn deep-hash [(x u64)] (-> u64)
+  (if (not (ref-array? x)) (hash-code x)
+    (let [(mut h) (: 1 u32)]
+      (for [i (range 0 (v/length x))]
+        (let [a (v/item x i)]
+          (set! h (hash/step h (if (v/is? a v/ARRAY) (p/cast u32 (v/number (deep-hash a))) (hc/hash a))))))
+      (v/small (p/cast i64 (p/cast i32 h))))))
+(defn deep-str [(x u64) (stack u64)] (-> u64)
+  (block :done
+    (unless (ref-array? x) (return-from :done (array-str x)))
+    (let [(mut s) stack]
+      (while (!= 0 s)
+        (when (= x (v/a s)) (return-from :done (v/intern "[...]")))
+        (set! s (v/b s))))
+    (let [(mut b) (utf/builder) path (v/two v/BOX x stack)]
+      (push! (mut b) 91)
+      (for [i (range 0 (v/length x))]
+        (when (> i 0) (push-str! (mut b) ", "))
+        (let [a (v/item x i) txt (cond (= a 0) (v/intern "null") (v/is? a v/ARRAY) (deep-str a path) :else (pr/string a))]
+          (when (= txt v/FAIL) (return-from :done v/FAIL))
+          (push-str! (mut b) (v/string txt))))
+      (push! (mut b) 93) (v/finish! (mut b)))))
+(defn binary-search [(x u64) (start i64) (end i64) (value u64) (f u64)] (-> u64)
+  (block :done
+    (when (= v/FAIL (range! x start end false)) (return-from :done v/FAIL))
+    (let [desc (v/string (v/b x)) (mut lo) start (mut hi) end]
+      (while (< lo hi)
+        (let [mid (>> (- (+ lo hi) 1) 1) r (element-cmp desc (v/item x mid) value false f)]
+          (when (= r v/FAIL) (return-from :done v/FAIL))
+          (let [d (numeric/int-value r)]
+            (cond (= d 0) (return-from :done (v/small mid))
+                  (< d 0) (set! lo (+ mid 1))
+                  :else (set! hi mid)))))
+      (v/small (- -1 lo)))))
+(defn indices? [(xs (slice u64)) (start i64) (end i64)] (-> bool)
+  (block :done
+    (for [i (range start end)]
+      (unless (v/is? (arg xs i) v/LONG) (return-from :done false))) true))
+(defn typed-store! [(op String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [n (len xs) x (arg xs 0) desc (v/string (v/b x)) search (= op "binarySearch")
+          prim (= (len desc) 2) cmp (and search (or (= n 3) (= n 5))) range (>= n 4)
+          value (arg xs (if range 3 1)) f (if cmp (arg xs (- n 1)) 0)
+          kind (ar/component desc)]
+      (when (or (not (or (= n 2) (= n 4) cmp)) (and range (not (indices? xs 1 3)))
+                (and prim (or cmp (and search (= desc "[Z"))
+                       (not (or (ub/accepts? kind value) (and (= desc "[D") (v/is? value v/FLOAT)))))))
+        (return-from :done (ub/no-match! op n)))
+      (let [a (if range (numeric/int-value (arg xs 1)) 0)
+            b (if range (numeric/int-value (arg xs 2)) (v/length x))
+            item (if prim (ub/reflect kind value) value)]
+        (when (= item v/FAIL) (return-from :done item))
+        (when search (return-from :done (binary-search x a b item f)))
+        (when (= v/FAIL (range! x a b false)) (return-from :done v/FAIL))
+        (when (< a b)
+          (let [val (ar/element desc item)]
+            (when (= val v/FAIL) (return-from :done val))
+            (for [i (range a b)] (v/put-item! x i val))))
+        0))))
+(defn required! [(msg u64)] (-> u64)
+  (if (= msg v/FAIL) msg (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") msg))))
+(defn objects [(op String) (entry String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) n (len xs)]
+    (cond (= op "deepEquals") (deep-equals x y)
+          (= op "equals") (v/boolean (col/equal? x y))
+          (= op "hashCode") (hc/value x)
+          (= op "hash")
+          (if (and (= n 1) (ref-array? x)) (hash-code x)
+              (let [(mut h) (: 1 u32)]
+                (for [a xs] (set! h (hash/step h (hc/hash a))))
+                (v/small (p/cast i64 (p/cast i32 h)))))
+          (= op "toString") (cond (!= x 0) (pr/string x) (= n 2) y :else (v/intern "null"))
+          (= op "isNull") (v/boolean (= x 0))
+          (= op "nonNull") (v/boolean (!= x 0))
+          (= op "requireNonNull") (if (!= x 0) x (required! (if (or (= 0 y) (v/is? y v/STR)) y (obj/invoke y "get" []))))
+          (= op "requireNonNullElse") (cond (!= x 0) x (!= y 0) y :else (required! (v/intern "defaultObj")))
+          (= op "requireNonNullElseGet")
+          (cond (!= x 0) x (= 0 y) (required! (v/intern "supplier"))
+                :else (let [v (obj/invoke y "get" [])] (if (= v 0) (required! (v/intern "supplier.get()")) v)))
+          (= op "compare") (cond (= x y) (v/small 0) (= 0 (arg xs 2)) (required! 0)
+                                 :else (obj/invoke (arg xs 2) "compare" [x y]))
+          (= op "checkIndex")
+          (if (not (indices? xs 0 2)) (ub/no-match! op n)
+            (let [wide (= entry "checkIndex(long)")
+                  i (if wide (v/number x) (numeric/int-value x)) size (if wide (v/number y) (numeric/int-value y))]
+              (if (and (>= i 0) (< i size)) (v/integer i)
+                (let [(mut b) (utf/builder)]
+                  (format! (mut b) "Index {} out of bounds for length {}" i size)
+                  (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b))))))))
+          :else (ub/no-match! op n))))

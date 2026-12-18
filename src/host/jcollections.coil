@@ -1,0 +1,66 @@
+;;; Collections factories, identity-preserving empties and in-place
+;;; algorithms over List methods so changes go through any backing view.
+(module clj.jcollections)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.objects" :as obj)
+(import "clj.order" :as ord)
+(import "clj.maps" :as maps)
+(import "clj.lists" :as jl)
+(import "clj.numeric" :as num)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [arg])
+(import "coil.primitive" :as p)
+(defn empty [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [] (-> void)
+  (gc/root! (empty))
+  (for [name ["java.util.Collections$SingletonList" "java.util.Collections$CopiesList" "java.util.Collections$EmptyList"]]
+    (obj/parents! name "java.util.List java.util.Collection java.lang.Iterable java.util.RandomAccess java.io.Serializable"))
+  (obj/parents! "java.util.Collections$EmptySet" "java.util.Set java.util.Collection java.lang.Iterable java.io.Serializable")
+  (obj/parents! "java.util.Collections$EmptyMap" "java.util.Map java.io.Serializable")
+  (obj/parents! "java.util.Collections$EmptyIterator" "java.util.Iterator")
+  (store! (empty) (v/make v/BOX 0 (jl/wrap "java.util.Collections$EmptyList" (v/buffer 1) jl/READONLY)
+       (maps/new "java.util.Collections$EmptySet" (| maps/READONLY maps/SET) 0)
+       (maps/new "java.util.Collections$EmptyMap" maps/READONLY 0)
+       (obj/make "java.util.Collections$EmptyIterator" (v/two v/BOX (obj/source 0) v/ABSENT)
+                 "hasNext next remove forEachRemaining" (clj-entry)))))
+(defn clj-entry [] (-> u64) (bind/address (fnptr-of obj/iter-op)))
+(defn reverse! [(x u64)] (-> u64)
+  (block :done
+    (let [n (col/count x)]
+      (when (< n 0) (return-from :done v/FAIL))
+      (for [i (range 0 (/ n 2))]
+        (let [a (v/small i) b (v/small (- n (+ 1 i))) left (obj/invoke x "get" [a])]
+          (when (= left v/FAIL) (return-from :done v/FAIL))
+          (let [right (obj/invoke x "set" [b left])]
+            (when (or (= right v/FAIL) (= v/FAIL (obj/invoke x "set" [a right])))
+              (return-from :done v/FAIL)))))
+      0)))
+(defn scan [(x u64) (item u64) (op String)] (-> u64)
+  (block :done
+    (let [(mut s) (col/seq x) (mut result) v/ABSENT (mut count) 0 freq (= op "frequency")]
+      (while (and (!= 0 s) (!= s v/FAIL))
+        (let [el (col/first-of s)]
+          (cond freq (when (col/equal? item el) (set! count (+ count 1)))
+                (= result v/ABSENT) (set! result el)
+                :else (let [c (ord/cmp item el result)]
+                        (when (= c v/FAIL) (return-from :done c))
+                        (when (if (= op "max") (> (v/number c) 0) (< (v/number c) 0))
+                          (set! result el)))))
+        (set! s (col/next-of s)))
+      (cond (= s v/FAIL) v/FAIL freq (v/small count) (= result v/ABSENT) (obj/exhausted!) :else result))))
+(defn static [(cl String) (op String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1)]
+    (cond (!= cl "Collections") v/ABSENT
+          (= op "emptyList") (v/a (load (empty)))
+          (= op "emptySet") (v/b (load (empty)))
+          (= op "emptyMap") (v/c (load (empty)))
+          (= op "emptyIterator") (v/d (load (empty)))
+          (= op "singletonList") (let [b (v/buffer 1)] (v/append! b x) (jl/wrap "java.util.Collections$SingletonList" b jl/READONLY))
+          (= op "nCopies") (if (num/number? x) (jl/copies (num/int-value x) y) (v/type-error! "Expected count"))
+          (or (= op "min") (= op "max") (= op "frequency")) (if (= 0 x) (jl/npe!) (scan x y op))
+          (or (= op "sort") (= op "reverse"))
+          (cond (= 0 x) (jl/npe!) (and (col/sequential? x) (not (v/is? x v/OBJECT)))
+                (if (= op "sort") (jl/persistent x op [y]) (if (< (col/count x) 2) 0 (obj/unsupported!)))
+                (= op "sort") (obj/invoke x "sort" [y]) :else (reverse! x))
+          :else v/ABSENT)))
