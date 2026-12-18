@@ -4,6 +4,7 @@
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
 (import "clj.scheduler" :as sched)
+(import "coil.libc" :as c)
 (import "coil.cc" :as cc)
 (import "clj.tree" :as tree)
 (import "clj.utf" :as utf)
@@ -20,9 +21,7 @@
 (defn set-new [] (-> u64) (v/singleton v/SET))
 (defn dict? [(x u64)] (-> bool) (or (v/is? x v/MAP) (v/is? x v/SET)))
 (defn rank [(bits u64)] (-> i64)
-  (let [(mut b) bits (mut i) 0]
-    (while (!= 0 b) (set! b (& b (- b 1))) (set! i (+ i 1)))
-    i))
+  (p/cast i64 (p/popcount bits)))
 (defn bit [(hash u32) (shift i64)] (-> u64)
   (<< (: 1 u64) (p/cast u64 (& (>> hash (p/cast u32 shift)) 31))))
 (defn key-eq? [(l u64) (r u64)] (-> bool)
@@ -70,40 +69,79 @@
     (v/block-copy! node 0 data 0 i)
     (v/block-copy! node i data (+ i 2) (- (- len i) 2))
     node))
-(defn trie-assoc [(node u64) (shift i64) (hash u32) (key u64) (val u64) (added (ptr bool))] (-> u64)
+; The two words preceding a trie node identify its edit token and
+; capacity. Persistent writes always copy. A transient copies a path
+; only on first touch and owns those copies exclusively. Once sealed,
+; no subsequent transient receives the same token. The GC accepts
+; interior pointers and therefore traces both prefix words.
+(defn new-node [(len i64) (token u64)] (-> u64)
+  (let [cap (cond (= token 0) len (<= len 5) 5 (<= len 13) 13 (<= len 29) 29
+                  (<= len 61) 61 (<= len 65) 65 :else (* 2 len))
+        raw (v/slots (+ cap 2))]
+    (v/put! raw 0 token) (v/put! raw 1 (p/cast u64 cap))
+    (+ raw 16)))
+(defn owned? [(ptr u64) (token u64)] (-> bool)
+  (and (!= token 0) (= (v/at (- ptr 16) 0) token)))
+(defn editable [(ptr u64) (len i64) (token u64)] (-> u64)
+  (if (owned? ptr token) ptr
+      (let [n (new-node len token)] (v/block-copy! n 0 ptr 0 len) n)))
+(defn move! [(ptr u64) (dst i64) (src i64) (n i64)] (-> void)
+  (when (> n 0)
+    (c/memmove (p/cast (ptr i8) (index (v/raw ptr) dst)) (p/cast (ptr i8) (index (v/raw ptr) src))
+               (p/cast isize (* n 8))) (do)))
+(defn grow-node [(node u64) (len i64) (at i64) (token u64)] (-> u64)
+  (if (and (owned? node token) (>= (v/at (- node 8) 0) (p/cast u64 (+ len 2))))
+    (do (move! node (+ 2 at) at (- len at)) node)
+    (let [n (new-node (+ 2 len) token)]
+      (v/block-copy! n 0 node 0 at)
+      (v/block-copy! n (+ 2 at) node at (- len at)) n)))
+(defn trie-write [(node u64) (shift i64) (hash u32) (key u64) (val u64) (added (ptr bool)) (token u64)] (-> u64)
   (cond
     (= 0 node)
-    (let [n (v/slots 3)]
+    (let [n (new-node 3 token)]
       (v/put! n 0 (if (>= shift 32) 1 (bit hash shift))) (v/put! n 1 key) (v/put! n 2 val)
       (store! added true) n)
     (>= shift 32)
     (let [count (p/cast i64 (v/at node 0)) len (+ 1 (* 2 count)) i (pair-index node 1 count key)]
       (if (< i 0)
-          (let [n (insert-pair node len len key val)]
+          (let [n (grow-node node len len token)]
+            (v/put! n len key) (v/put! n (+ 1 len) val)
             (store! added true) (v/put! n 0 (p/cast u64 (+ 1 count))) n)
-          (let [n (v/duplicate node len len)] (v/put! n (+ i 1) val) n)))
+          (if (= val (v/at node (+ i 1))) node
+            (let [n (editable node len token)] (v/put! n (+ i 1) val) n))))
     :else
     (let [b (bit hash shift) bits (v/at node 0)
           i (+ 1 (* 2 (rank (& bits (- b 1))))) len (+ 1 (* 2 (rank bits)))]
       (if (= 0 (& bits b))
-          (let [n (insert-pair node len i key val)]
+          (let [n (grow-node node len i token)]
+            (v/put! n i key) (v/put! n (+ 1 i) val)
             (store! added true) (v/put! n 0 (| bits b)) n)
-          (let [k (v/at node i) old (v/at node (+ i 1)) n (v/duplicate node len len)]
+          (let [k (v/at node i) old (v/at node (+ i 1))]
             (if (and (!= k v/ABSENT) (key-eq? key k))
-                (v/put! n (+ i 1) val)
+                (if (= old val) node
+                    (let [n (editable node len token)] (v/put! n (+ i 1) val) n))
                 (let [s (+ shift 5)
-                      sub (if (= k v/ABSENT) old (trie-assoc 0 s (hasheq k) k old added))
-                      child (trie-assoc sub s hash key val added)]
-                  (v/put! n i v/ABSENT) (v/put! n (+ i 1) child)))
-            n)))))
-(defn trie-remove [(node u64) (shift i64) (hash u32) (key u64)] (-> u64)
+                      sub (if (= k v/ABSENT) old (trie-write 0 s (hasheq k) k old added token))
+                      child (trie-write sub s hash key val added token)]
+                  (if (and (= k v/ABSENT) (= child old)) node
+                    (let [n (editable node len token)]
+                      (v/put! n i v/ABSENT) (v/put! n (+ i 1) child) n)))))))))
+(defn trie-assoc [(node u64) (shift i64) (hash u32) (key u64) (val u64) (added (ptr bool))] (-> u64)
+  (trie-write node shift hash key val added 0))
+(defn trie-remove [(node u64) (shift i64) (hash u32) (key u64) (token u64)] (-> u64)
   (let [bits (v/at node 0) leaf (>= shift 32) b (if leaf 0 (bit hash shift))
         count (if leaf (p/cast i64 bits) (rank bits)) len (+ 1 (* 2 count))
         i (if leaf (pair-index node 1 count key) (+ 1 (* 2 (rank (& bits (- b 1))))))
-        sub (if (= v/ABSENT (v/at node i)) (trie-remove (v/at node (+ i 1)) (+ shift 5) hash key) 0)]
-    (cond (!= 0 sub) (let [n (v/duplicate node len len)] (v/put! n (+ i 1) sub) n)
+        sub (if (= v/ABSENT (v/at node i)) (trie-remove (v/at node (+ i 1)) (+ shift 5) hash key token) 0)]
+    (cond (!= 0 sub) (let [n (editable node len token)] (v/put! n (+ i 1) sub) n)
           (= count 1) 0
-          :else (let [n (remove-pair node len i)]
+          :else (let [new-len (- len 2)
+                      n (if (owned? node token)
+                          (do (move! node i (+ i 2) (- new-len i))
+                              (v/put! node new-len 0) (v/put! node (+ new-len 1) 0) node)
+                          (let [n (new-node new-len token)]
+                            (v/block-copy! n 0 node 0 i)
+                            (v/block-copy! n i node (+ i 2) (- new-len i)) n))]
                   (v/put! n 0 (if leaf (- bits 1) (^ bits b))) n))))
 (defn changed [(m u64) (n i64) (root u64) (trie u64)] (-> u64)
   (v/set-meta! (v/make (v/tag m) n root trie (v/c m) 0) (v/meta m)))
@@ -132,7 +170,44 @@
           (let [i (pair-index data 0 count key)]
             (if (< i 0) m (changed m (- count 1) (remove-pair data (* 2 count) i) 0)))
           (= 0 (trie-index data hash key)) m
-          :else (changed m (- count 1) (trie-remove data 0 hash key) 1))))
+          :else (changed m (- count 1) (trie-remove data 0 hash key 0) 1))))
+(defn transient! [(x u64)] (-> u64)
+  (if (vec/vector? x)
+    (v/make v/TRANSIENT 0 x 0 (v/buffer 8) 0)
+    (let [m (v/clone x)]
+      (v/set-meta! m 0) (v/put-d! m 0)
+      (v/make v/TRANSIENT 0 m 0 (v/one v/BOX 0) 0))))
+(defn expired! [] (-> u64) (v/error! "java.lang.IllegalAccessError" "Transient used after persistent!"))
+(defn transient-size [(x u64)] (-> i64)
+  (if (!= 0 (v/b x)) (do (expired!) -2)
+      (+ (v/length (v/a x)) (if (vec/vector? (v/a x)) (v/length (v/c x)) 0))))
+(defn transient-get [(x u64) (i i64) (d u64)] (-> u64)
+  (cond (!= 0 (v/b x)) (expired!)
+        (< i 0) d
+        (< i (v/length (v/a x))) (vec/nth (v/a x) i)
+        :else (let [j (- i (v/length (v/a x)))]
+                (if (< j (v/length (v/c x))) (v/item (v/c x) j) d))))
+(defn edit-map! [(x u64) (key u64) (val u64)] (-> void)
+  (let [m (v/a x) deleting (= val v/ABSENT)]
+    (if (= 0 (v/b m))
+      (v/put-a! x (if deleting (dissoc m key) (assoc m key val)))
+      (let [root (v/a m) hash (hasheq key) token (v/c x)]
+        (if deleting
+          (when (!= 0 (trie-index root hash key))
+            (v/put-a! m (trie-remove root 0 hash key token))
+            (v/set-length! m (- (v/length m) 1)))
+          (let [(mut added) false new (trie-write root 0 hash key val (mut added) token)]
+            (when (!= root new) (v/put-a! m new))
+            (when added (v/set-length! m (+ 1 (v/length m))))))))))
+(defn persistent! [(x u64)] (-> u64)
+  (let [a (v/a x) buf (v/c x)]
+    (v/put-b! x v/TRUE) (v/put-c! x 0)
+    (if (not (vec/vector? a)) a
+      (let [base (if (= 0 (v/c a)) a (vec/into (vec/empty) a))
+            result (cond (= 0 (v/length buf)) (v/clone base)
+                         (= 0 (v/length base)) (vec/from-buffer buf)
+                         :else (vec/into base (vec/from-buffer buf)))]
+        (v/set-meta! result 0)))))
 (defn flatten! [(node u64) (shift i64) (dest u64) (at i64)] (-> i64)
   (let [n (if (>= shift 32) (p/cast i64 (v/at node 0)) (rank (v/at node 0))) (mut p) at]
     (for [i (range 0 n)]
@@ -377,7 +452,8 @@
     (character-seq? x) (char-length x)
     (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))
     (let [r (inv/one (v/object-method x "size") x)] (if (v/is? r v/LONG) (v/number r) -1))
-    (or (v/is? x v/RECORD) (v/is? x v/TRANSIENT)) (count (if (v/is? x v/RECORD) (v/b x) (v/a x)))
+    (v/is? x v/RECORD) (count (v/b x))
+    (v/is? x v/TRANSIENT) (transient-size x)
     (and (v/is? x v/ITER) (> (v/length x) 0)) (v/length x)
     (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/REAL-RANGE)
         (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR)))
@@ -399,6 +475,7 @@
   (cond (< i 0) d
         (= x 0) d
         (vec/vector? x) (vec/get-or x i d)
+        (and (v/is? x v/TRANSIENT) (vec/vector? (v/a x))) (transient-get x i d)
         (v/flavor? x v/JENTRY) (cond (= i 0) (v/a (v/d x)) (= i 1) (inv/one (v/object-method x "getValue") x) :else d)
         (or (v/is? x v/ARRAY) (v/is? x v/BUFFER)) (if (< i (v/length x)) (v/item x i) d)
         (v/is? x v/STR) (utf/at x i d)
@@ -418,7 +495,9 @@
 (defn get-key [(x u64) (key u64) (d u64)] (-> u64)
   (cond
     (dict? x) (lookup x key d)
-    (v/is? x v/TRANSIENT) (if (= 0 (v/b x)) (get-key (v/a x) key d) (v/error! "java.lang.IllegalAccessError" "Transient used after persistent!"))
+    (v/is? x v/TRANSIENT) (cond (!= 0 (v/b x)) (expired!)
+                             (and (vec/vector? (v/a x)) (v/is? key v/LONG)) (transient-get x (v/number key) d)
+                             :else (get-key (v/a x) key d))
     (and (v/is? key v/KEY) (= (v/string key) "jolt/type") (!= v/ABSENT (ref-kind x))) (ref-kind x)
     (and (v/is? x v/RECORD) (= (v/string key) "jolt/deftype")) (v/a (v/a x))
     (and (or (v/is? x v/LAZY) (v/is? x v/DELAY)) (= key (v/kw "realized"))) (v/boolean (>= (v/length x) 2))

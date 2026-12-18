@@ -24,3 +24,42 @@
     (assert (= 742 (nth xs 742))))
   (println "Collections OK"))
 (check)
+
+(defn check-transients []
+  (let [seed (into {} (map (fn [n] [n n])) (range 2500))
+        left (transient seed) right (transient seed)]
+    (dotimes [n 1000]
+      (assoc! left n (- n))
+      (dissoc! right n))
+    (assoc! left "Aa" :left "BB" :right)
+    (assert (= :left (left "Aa")))
+    (assert (= :right (left "BB")))
+    (dissoc! left "Aa")
+    (let [a (persistent! left) b (persistent! right)]
+      (System/gc)
+      (assert (= 2501 (count a)))
+      (assert (= 1500 (count b)))
+      (assert (= [nil :right] [(a "Aa") (a "BB")]))
+      (assert (= [999 -999 nil] [(seed 999) (a 999) (b 999)]))
+      (assert (= :expired (try (count left) (catch IllegalAccessError _ :expired))))
+      (assert (= (- 500) (get (persistent! (assoc! (transient a) 1 1000)) 500)))
+      (assert (= -1 (a 1)))))
+  (let [front (vec (range 49))
+        t (transient front)]
+    (dotimes [n 200] (conj! t (+ 49 n)))
+    (assoc! t 0 :a 248 :b)
+    (assert (= [:a 49 :b] [(nth t 0) (get t 49) (t 248)]))
+    (assert (= 248 (count (persistent! (pop! t)))))
+    (assert (= 0 (first front)))))
+(check-transients)
+(defn check-tree-boundaries []
+  (let [xs (vec (range 2200))]
+    (doseq [n [0 1 31 32 33 1023 1024 1025 2048 2199]]
+      (let [left (subvec xs n) right (subvec xs 0 n)
+            rotated (into left right)]
+        (assert (= 2200 (count rotated)))
+        (assert (= (reduce + xs) (reduce + rotated)))
+        (assert (= (vec (concat left right)) rotated))))
+    (assert (= 7/2 (reduce + [1 2 1/2])))
+    (assert (= 42 (with-redefs [+ (fn [_ _] 42)] (reduce + [1 2]))))))
+(check-tree-boundaries)

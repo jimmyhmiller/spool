@@ -74,3 +74,63 @@
               r (cond (= n 0) 0 (< s (p/cast i64 (v/b x))) (v/at (v/a x) 0)
                       :else (shrink (v/a x) n s))]
           (v/set-meta! (v/make v/VECTOR n r (p/cast u64 s) 0 0) (v/meta x))))))
+
+; Return the node at a given level of the path to an absolute index.
+(defn branch [(v u64) (i i64) (level i64)] (-> u64)
+  (let [(mut p) (v/a v) (mut shift) (p/cast i64 (v/b v))]
+    (while (> shift level)
+      (set! p (v/at p (& 31 (>> i shift))))
+      (set! shift (- shift 5))) p))
+(defn copy-leaves! [(src u64) (start i64) (out u64) (to i64) (n i64)] (-> void)
+  (let [(mut i) (+ start (offset src)) (mut pos) to end (+ i n)]
+    (while (< i end)
+      (let [at (& i 31) k (min (- end i) (- 32 at)) leaf (branch src i 0)]
+        (v/block-copy! out pos leaf at k)
+        (set! i (+ i k)) (set! pos (+ pos k))))))
+; Build the concatenation directly in radix order. Reuse each aligned
+; source subtree, copying at most two source spans in an unaligned leaf.
+; No intermediate vector or path per appended element is allocated.
+(defn joined [(left u64) (right u64) (start i64) (n i64) (shift i64)] (-> u64)
+  (block :done
+    (let [split (v/length left) gap (- split start) first (< start split)
+          x (if first left right) base (+ (offset x) (if first start (- start split)))
+          span (<< 32 shift)]
+      (when (and (or (not first) (>= gap n)) (= 0 (& base (- span 1)))
+                 (>= (p/cast i64 (v/b x)) shift)
+                 (or (= n span) (= (+ base n) (v/length (owner x)))))
+        (return-from :done (branch x base shift)))
+      (if (= shift 0)
+        (let [out (v/slots n) prefix (if first (min gap n) 0)]
+          (when (> prefix 0) (copy-leaves! left start out 0 prefix))
+          (when (< prefix n) (copy-leaves! right (- prefix gap) out prefix (- n prefix))) out)
+        (let [width (<< 1 shift) k (>> (+ n (- width 1)) shift) out (v/slots k)]
+          (for [j (range 0 k)]
+            (let [off (<< j shift)]
+              (v/put! out j (joined left right (+ start off) (min width (- n off)) (- shift 5)))))
+          out)))))
+(defn into [(left u64) (right u64)] (-> u64)
+  (if (= 0 (v/length right)) left
+    (let [n (+ (v/length left) (v/length right)) shift (shift-for n)
+          root (joined left right 0 n shift)
+          out (v/make v/VECTOR n root (p/cast u64 shift) 0 0)]
+      (v/set-meta! (if (= 0 (v/c left)) out (view out 0 n)) (v/meta left)))))
+
+; A checked, allocation-free reduction for ordinary integer leaves. If
+; a heterogeneous value or an overflow occurs, resume at that element
+; using the full numeric operation. The reducing function is always the
+; original +, so none of the successful additions can have side effects.
+(defn small-sum [(x u64) (init u64) (pos (ptr i64))] (-> u64)
+  (block :done
+    (let [start (offset x) (mut i) (+ start (load pos)) stop (+ start (v/length x))
+          (mut total) (v/number init)]
+      (while (< i stop)
+        (let [leaf (branch x i 0) last (min stop (+ (- i (& i 31)) 32))]
+          (while (< i last)
+            (let [v (v/at leaf (& i 31))]
+              (unless (v/small? v)
+                (store! pos (- i start)) (return-from :done (v/small total)))
+              (let [sum (+ total (v/number v))]
+                (when (or (< sum -4611686018427387904) (> sum 4611686018427387903))
+                  (store! pos (- i start)) (return-from :done (v/small total)))
+                (set! total sum) (set! i (+ i 1)))))))
+      (store! pos (v/length x)) (v/small total))))

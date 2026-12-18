@@ -2,6 +2,7 @@
 (import "clj.value" :as v)
 (import "clj.numeric" :as num)
 (import "clj.numbers" :as nums)
+(import "clj.throwable" :as err)
 (import "clj.utf" :as utf)
 (import "clj.print" :as pr)
 (import "clj.collections" :as col)
@@ -53,8 +54,8 @@
     (if (and (= 0 (v/length x)) (or (vec/vector? from) (col/dict? from) (v/is? from v/LIST)
                                    (v/is? from v/RANGE) (v/is? from v/SEQ)) (<= (col/count from) 8))
         (core/reduce-values (reg/core "conj") x from)
-        (let [buf (v/one v/TRANSIENT (vec/empty)) res (core/reduce-values fold buf from)]
-          (if (= v/FAIL res) res (inv/two finish x (v/a res)))))))
+        (let [buf (col/transient! (vec/empty)) res (core/reduce-values fold buf from)]
+          (if (= v/FAIL res) res (inv/two finish x (col/persistent! res)))))))
 (defn repeat-forever [(x u64)] (-> u64)
   (let [r (v/two v/ITER x 0)] (v/put-b! r r) r))
 (defn small-integer [(x u64)] (-> u64)
@@ -129,6 +130,89 @@
   (for [k ["keys" "vals"]]
     (reg/root! "clojure.core" k (bind/builtin (bind/address (fnptr-of projection)) k (reg/core k))))
   (reg/root! "clojure.core" "drop" (bind/builtin (bind/address (fnptr-of drop-op)) "drop" (reg/core "drop"))) (do))
+(defn editable? [(x u64)] (-> bool)
+  (or (and (v/is? x v/VECTOR) (= 0 (v/c x))) (and (col/dict? x) (= 0 (v/c x)))))
+(defn push! [(x u64) (v u64)] (-> u64)
+  (let [base (v/a x)]
+    (cond
+      (vec/vector? base) (do (v/append! (v/c x) v) x)
+      (v/is? base v/SET) (do (col/edit-map! x v v) x)
+      (vec/vector? v) (if (= 2 (v/length v)) (do (col/edit-map! x (vec/nth v 0) (vec/nth v 1)) x)
+                            (v/illegal! "Vector arg to map conj must be a pair"))
+      (v/flavor? v v/JENTRY)
+      (let [k (col/nth v 0 0) item (col/nth v 1 0)]
+        (if (= item v/FAIL) v/FAIL (do (col/edit-map! x k item) x)))
+      :else
+      (block :done
+        (let [(mut s) (col/seq v)]
+          (while (and (!= s 0) (!= s v/FAIL))
+            (let [e (col/first-of s)]
+              (unless (or (vec/vector? e) (col/map-entry? e)) (return-from :done (v/type-error! "Expected map entry")))
+              (when (= (push! x e) v/FAIL) (return-from :done v/FAIL)))
+            (set! s (col/next-of s)))
+          (if (= s v/FAIL) v/FAIL x))))))
+(defn put! [(x u64) (key u64) (item u64)] (-> u64)
+  (let [base (v/a x) buf (v/c x)]
+    (cond (v/is? base v/MAP) (do (col/edit-map! x key item) x)
+          (not (vec/vector? base)) (v/type-error! "Expected transient associative collection")
+          (not (v/is? key v/LONG)) (v/illegal! "Key must be integer")
+          :else
+          (let [i (v/number key) offset (- i (v/length base))]
+            (cond (or (< i 0) (> offset (v/length buf))) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
+                  (< offset 0) (do (v/put-a! x (vec/assoc base i item)) x)
+                  (= offset (v/length buf)) (do (v/append! buf item) x)
+                  :else (do (v/put! (v/a buf) offset item) x))))))
+(defn edit! [(op String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [x (arg xs 0) n (len xs)]
+      (cond
+        (= op "transient")
+        (cond (!= 1 n) (v/arity! n op)
+              (editable? x) (col/transient! x)
+              :else (err/cast-error! x "clojure.lang.IEditableCollection"))
+        (= op "transient-associative?") (v/boolean (and (v/is? x v/TRANSIENT) (core/associative? (v/a x))))
+        (and (= op "conj!") (= 0 n)) (col/transient! (vec/empty))
+        (and (= op "conj!") (= 1 n)) x
+        (not (v/is? x v/TRANSIENT)) (v/type-error! "Expected transient")
+        (!= 0 (v/b x)) (col/expired!)
+        (= op "persistent!") (if (= 1 n) (col/persistent! x) (v/arity! n op))
+        (= op "conj!")
+        (do (for [i (range 1 n)] (when (= v/FAIL (push! x (get xs i))) (return-from :done v/FAIL))) x)
+        (= op "assoc!")
+        (let [(mut i) 1]
+          (when (< n 3) (return-from :done (v/arity! n op)))
+          (while (< i n)
+            (when (= v/FAIL (put! x (get xs i) (arg xs (+ i 1)))) (return-from :done v/FAIL))
+            (set! i (+ 2 i))) x)
+        (= op "pop!")
+        (let [base (v/a x) buf (v/c x)]
+          (cond (!= 1 n) (v/arity! n op)
+                (not (vec/vector? base)) (v/type-error! "Expected transient vector")
+                (> (v/length buf) 0) (let [j (- (v/length buf) 1)]
+                                      (v/put! (v/a buf) j 0) (v/set-length! buf j) x)
+                :else (let [r (vec/pop base)] (if (= r v/FAIL) v/FAIL (do (v/put-a! x r) x)))))
+        (or (= op "disj!") (= op "dissoc!"))
+        (if (v/is? (v/a x) (if (= op "disj!") v/SET v/MAP))
+          (do (for [i (range 1 n)] (col/edit-map! x (get xs i) v/ABSENT)) x)
+          (v/type-error! "Wrong transient collection type"))
+        :else (panic "unknown transient operation {}" op)))))
+(defn finish-into! [(result u64) (x u64)] (-> u64)
+  (cond (= result v/FAIL) result
+        (not (v/is? result v/TRANSIENT)) (v/type-error! "Expected transient collection")
+        (!= 0 (v/b result)) (col/expired!)
+        :else (v/set-meta! (col/persistent! result) (v/meta x))))
+; Finalization is the reducing function's one-argument overload. A
+; transducer such as halt-when may finish early or replace the result.
+(defn into-step :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 0) (col/transient! (v/c self))
+        (= n 1) (finish-into! (load argv) (v/c self))
+        :else (edit! "conj!" (slice::new argv n))))
+(defn into! [(x u64) (xf u64) (src u64)] (-> u64)
+  (let [tx (col/transient! x)]
+    (if (= xf v/ABSENT) (finish-into! (core/reduce-values (reg/core "conj!") tx src) x)
+      (let [step (inv/one xf (bind/builtin (bind/address (fnptr-of into-step)) "into" x))
+            result (if (= step v/FAIL) v/FAIL (core/reduce-values step tx src))]
+        (if (= result v/FAIL) v/FAIL (inv/one step result))))))
 (defn rt-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
     (cond
@@ -142,6 +226,9 @@
                 (for [i (range start end)] (v/append! b (col/nth x i 0))) (vec/from-buffer b)))))
       (= op "into")
       (cond (= n 0) (vec/empty) (= n 1) x
+            (and (= n 2) (v/is? x v/VECTOR) (vec/vector? y)) (vec/into x y)
+            (and (= n 2) (editable? x)) (into! x v/ABSENT y)
+            (and (= n 3) (editable? x)) (into! x y z)
             (= n 2) (if (and (col/dict? x) (!= 0 (v/c x))) (into-sorted x y) (core/reduce-values (reg/core "conj") x y))
             (= n 3) (let [rf (inv/one y (reg/core "conj")) val (if (= rf v/FAIL) rf (core/reduce-values rf x z))]
                       (if (= val v/FAIL) val (inv/one rf val)))
@@ -165,16 +252,7 @@
       (= op "queue?") (v/boolean (v/is? x v/QUEUE))
       (= op "agent?") (v/boolean (v/is? x v/AGENT))
       (= op "transient?") (v/boolean (v/is? x v/TRANSIENT))
-      (= op "transient")
-      (if (or (vec/vector? x) (col/dict? x)) (v/one v/TRANSIENT x) (v/type-error! "Value is not editable"))
-      (= op "transient-associative?") (v/boolean (and (v/is? x v/TRANSIENT) (core/associative? (v/a x))))
-      (not (v/is? x v/TRANSIENT)) (v/type-error! "Expected transient")
-      (!= 0 (v/b x)) (v/error! "java.lang.IllegalAccessError" "Transient used after persistent!")
-      (= op "persistent!") (do (v/put-b! x v/TRUE) (if (= (v/a x) (vec/empty)) (v/clone (v/a x)) (v/a x)))
-      :else
-      (let [f (reg/core (sub op 0 (- (len op) 1))) args (v/buffer n)]
-        (v/append! args (v/a x)) (for [i (range 1 n)] (v/append! args (get xs i)))
-        (let [r (inv/apply f (v/view args))] (if (= v/FAIL r) r (do (v/put-a! x r) x)))))))
+      :else (edit! op xs))))
 (defn init! [] (-> void)
   (bind/core! "chunked-seq? chunk-buffer chunk-append chunk chunk-cons chunk-first chunk-rest chunk-next __chunk-vec __chunk-start __chunk-end __chunk-after __chunk-nth" (fnptr-of chunk-op))
   (bind/core! "into iterate repeat range cycle nthrest nthnext queue? agent? transient? transient persistent! conj! assoc! dissoc! pop! disj!" (fnptr-of rt-op))
