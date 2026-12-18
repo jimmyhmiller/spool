@@ -204,6 +204,21 @@
       (v/add! direct-map (v/a cl) (vec/conj (if (= old 0) (vec/empty) old) full)))
     (implement! cl full)
     (when (!= full name) (implement! cl name))))
+(defn checks [] (-> (ptr u64)) (p/alloc-static u64))
+(defn checking [] (-> (ptr i64)) (p/alloc-thread-local i64 0))
+(defn instance-check [(type u64) (obj u64)] (-> u64)
+  (let [cl (as-class type) c (of obj) s (if (= cl 0) (v/string type) (cls-name cl))
+        hooks (load (checks)) from (load (checking))]
+    (block :done
+      ;; A library predicate may itself call instance?. Continue after
+      ;; that predicate on a nested query rather than recursing forever.
+      (for [i (range from (v/length hooks))]
+        (store! (checking) (+ i 1))
+        (let [r (inv/two (v/item hooks i) (v/text s) obj)]
+          (store! (checking) from)
+          (when (!= 0 r) (return-from :done (if (= r v/FAIL) r (v/boolean (v/truth? r)))))))
+      (v/boolean (and (!= obj 0) (if (= 0 cl) (isa? c s)
+                                 (or (= c cl) (and (= 0 (v/d cl)) (isa? c s)))))))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
         s (v/string x) t (v/string y)]
@@ -236,9 +251,12 @@
       (= name "deftype-ctor-class") (if (and (v/is? x v/CLASS) (!= (v/d x) 0)) x 0)
       (= name "deftype-value-tag") (if (instance? x) (v/a (v/a x)) 0)
       (= name "record-value-tag") (if (v/is? x v/RECORD) (v/a (v/a x)) 0)
-      (= name "instance-check")
-      (let [cl (as-class x) c (of y)]
-        (v/boolean (and (!= y 0) (if (= 0 cl) (isa? c s) (or (= c cl) (and (= 0 (v/d cl)) (isa? c (cls-name cl))))))))
+      (= name "instance-check") (instance-check x y)
+      (= name "__register-instance-check!") (do (v/append! (load (checks)) x) 0)
+      (= name "register-class-supers!")
+      (let [cl (named s) parents (col/collect y)]
+        (if (= v/FAIL parents) v/FAIL
+            (do (bases! cl (vec/from (v/view parents))) 0)))
       (or (= name "class-object?") (= name "class-value?")) (v/boolean (v/is? x v/CLASS))
       (= name "retired-class?") (v/boolean (and (v/is? x v/CLASS) (!= x (v/lookup (load (classes)) (cls-name x)))))
       (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
@@ -312,6 +330,7 @@
       (reg/root! "clojure.core" (v/string full) cl)
       (when implicit (reg/root! "clojure.core" s cl)))))
 (defn init! [] (-> void)
+  (gc/root! (checks)) (store! (checks) (v/buffer 2))
   (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
   (store! (classes) (v/table)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
   (install-classes! "java.lang" "Object Class Long Short Double Byte Integer Boolean Float Character Void String StringBuilder StringBuffer CharSequence Number Comparable Iterable Runnable Thread Math System Runtime Throwable Error AssertionError Exception RuntimeException NullPointerException IndexOutOfBoundsException ArrayIndexOutOfBoundsException StringIndexOutOfBoundsException UnsupportedOperationException IllegalArgumentException ClassCastException IllegalStateException ArithmeticException NumberFormatException ClassNotFoundException StackOverflowError" true)
@@ -321,5 +340,5 @@
   (install-classes! "java.util.regex" "Pattern Matcher" false)
   (install-classes! "java.sql" "Timestamp" false)
   (install-classes! "clojure.lang" "IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
-  (bind/core! "__deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? class type __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
-  (bind/host! "class-arg jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class jolt-class-for reify-site-shape type-satisfies? class-isa? class-object? class-value? retired-class?" (fnptr-of op)))
+  (bind/core! "__register-instance-check! __deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? class type __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
+  (bind/host! "register-class-supers! class-arg jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class jolt-class-for reify-site-shape type-satisfies? class-isa? class-object? class-value? retired-class?" (fnptr-of op)))

@@ -51,25 +51,43 @@
       (and (> (len s) 1) (!= s "..") (or (utf/starts? s ".") (utf/ends? s ".")))))
 (defn macro? [(vr u64)] (-> bool)
   (and (v/is? vr v/VAR) (or (!= 0 (& (v/length vr) reg/MACRO)) (v/truth? (col/field-of (v/meta vr) "macro")))))
-(defn expand-one [(here String) (form u64) (env u64)] (-> u64)
+(defn interop [(here String) (form u64) (op u64)] (-> u64)
+  (if (or (not (v/is? op v/SYM)) (!= 0 (v/b op))) form
+    (let [s (v/string (v/c op)) n (len s)]
+      (cond (<= n 1) form
+            (utf/starts? s ".")
+            (let [args (col/next form) target (col/first args)
+                  cls? (and (v/is? target v/SYM) (= 0 (v/b target))
+                            (= (v/kw "class") (col/field-of (resolve-global here target) "kind")))
+                  tt (if cls? (v/with-meta (col/list-of [(core-symbol "identity") target])
+                                (col/field! (col/map-new) "tag" (v/symbol "" "Class"))) target)
+                  out (col/cons (v/symbol "" ".") (col/cons tt (col/cons (v/symbol "" (sub s 1 n)) (col/next args))))
+                  tag (col/field-of (v/meta form) "tag")]
+              (cond (= args 0) (v/illegal! "Malformed member expression, expecting (.member target ...)")
+                    (= tag 0) out :else (v/with-meta out (col/field! (col/map-new) "tag" tag))))
+            (utf/ends? s ".") (col/cons (v/symbol "" "new") (col/cons (v/symbol "" (sub s 0 (- n 1))) (col/next form)))
+            :else form))))
+(defn step [(here String) (form u64) (env u64) (public bool)] (-> u64)
   (block :done
     (unless (col/seq? form) (return-from :done form))
     (let [sym (col/first form) vr (reg/resolve here sym)]
       (when (= sym v/FAIL) (return-from :done v/FAIL))
-      (unless (macro? vr) (return-from :done form))
+      (unless (macro? vr) (return-from :done (if public (interop here form sym) form)))
       (let [args (v/buffer 8) md (v/meta form)
             arg (if (= 0 (col/field-of md "file")) form (v/with-meta form (col/dissoc md (v/kw "file"))))]
         (v/append! args arg)
         (v/append! args (if (= 0 env) (col/map-new) env))
         (when (= v/FAIL (col/append-all! args (col/next form))) (return-from :done v/FAIL))
         (let [result (inv/apply (reg/read-var vr) (v/view args)) pos (position form)]
-          (if (and (!= pos 0) (col/seq? result) (= 0 (position result)))
+          (if (and (not public) (!= pos 0) (col/seq? result) (= 0 (position result)))
               (v/with-meta result (merge pos (v/meta result))) result))))))
-(defn expand [(here String) (form u64)] (-> u64)
+(defn expand-one [(here String) (form u64) (env u64)] (-> u64) (step here form env false))
+(defn expand [(here String) (form u64)] (-> u64) (chain here form 0 false))
+(defn chain [(here String) (form u64) (env u64) (public bool)] (-> u64)
   (block :done
     (let [(mut current) form]
       (for [i (range 0 1000)]
-        (let [result (expand-one here current 0)]
+        (let [result (step here current env public)]
           (when (or (= current result) (= v/FAIL result)) (return-from :done result))
           (set! current result)))
       (v/error! "java.lang.StackOverflowError" "Too many successive macro expansions"))))
@@ -98,8 +116,8 @@
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
     (cond
       (= op "gensym") (generated (if (= n 0) "G__" (v/string x)) "")
-      (= op "macroexpand") (expand (reg/active) x)
-      (= op "macroexpand-1") (expand-one (reg/active) x 0)
+      (or (= op "macroexpand") (= op "__macroexpand-env")) (chain (reg/active) x (arg xs 1) true)
+      (= op "macroexpand-1") (step (reg/active) x 0 true)
       (= op "__sq1") (v/one v/NORMAL x)
       (= op "__sqmap") (col/from-pairs xs false)
       :else
@@ -207,7 +225,7 @@
 (defn init! [] (-> void)
   (reg/dynamic! "*allow-unresolved-vars*" v/FALSE)
   (let [vr (reg/root! "jolt.host" "*invoke-rewrite*" 0)] (v/set-length! vr reg/DYNAMIC))
-  (bind/core! "gensym macroexpand macroexpand-1 __sq1 __sqcat __sqvec __sqset __sqmap" (fnptr-of syntax))
+  (bind/core! "gensym macroexpand macroexpand-1 __macroexpand-env __sq1 __sqcat __sqvec __sqset __sqmap" (fnptr-of syntax))
   (bind/host! "form-sym? form-sym-name form-sym-ns form-sym-meta form-coll-meta form-list? form-vec? form-map? form-set? form-char? form-char-code form-literal? form-keyword? form-regex? form-regex-source form-tagged? form-tag-name form-inst? form-inst-value? form-inst-source form-inst-value-source form-uuid? form-uuid-value? form-uuid-source form-uuid-value-source form-ns-value? form-ns-value-name form-var-value? form-var-value-ns form-var-value-name form-class-value? form-class-value-name form-float-value? form-float-value-double form-bigdec? form-bigdec-value? form-bigdec-source form-bigdec-value-source form-elements form-vec-items form-set-items form-map-pairs form-position form-line form-special? form-macro? form-expand-1 form-syntax-quote-expand" (fnptr-of form-op))
   (bind/host! "emit-line-base name-frame-next! resolve-class-hint embed-plan protocol-key-of record-ctor-key ctx-for-ns compile-ns resolve-global resolvable-names host-intern! namespace-for ns-shaped-name? host-class-name? invoke-rewriter unchecked-math? allow-unresolved-vars? late-bind? late-bound-namespace? record-type? protocol-method-var? var-dynamic? var-root-callable? identity-hash" (fnptr-of contract)))
 (defn analyze [(form u64)] (-> u64)
