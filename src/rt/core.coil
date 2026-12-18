@@ -177,7 +177,9 @@
       (cond (= x 0) 0 (vec/vector? x) (vec/get-or x (- (v/length x) 1) 0)
             (or (v/is? x v/QUEUE) (v/is? x v/LIST)) (col/first x) :else (v/type-error! "Expected a stack"))
       (= op "pop") (cond (= x 0) 0 (v/is? x v/QUEUE) (col/dequeue x) (vec/vector? x) (vec/pop x)
-                         (and (v/is? x v/LIST) (!= 0 (v/length x))) (col/rest x)
+                         (and (v/is? x v/LIST) (!= 0 (v/length x)))
+                         (if (and (= 1 (v/length x)) (!= 0 (v/meta x)))
+                             (v/with-meta (col/empty-list) (v/meta x)) (col/rest x))
                          (not (v/is? x v/LIST)) (v/type-error! "Expected a stack")
                          :else (v/error! "java.lang.IllegalStateException" "Can't pop empty list"))
       :else (panic "unknown collection update {}" op))))
@@ -219,7 +221,7 @@
       (let [cnt (col/count x)] (cond (= cnt -2) v/FAIL (< cnt 0) (v/illegal! "count not supported") :else (v/small cnt)))
       (= op "vector") (vec/from xs)
       (and (= op "vec") (!= 0 (reducible-method x true))) (reduce-values (reg/core "conj") (vec/empty) x)
-      (= op "vec") (if (v/is? x v/VECTOR) x
+      (= op "vec") (if (v/is? x v/VECTOR) (if (= 0 (v/meta x)) x (v/with-meta x 0))
                        (let [buf (col/collect x)] (cond (= buf v/FAIL) buf (= 0 (v/length buf)) (v/clone (vec/empty)) :else (vec/from-buffer buf))))
       (= op "hash-map") (let [m (col/from-pairs xs false)] (if (or (= m v/FAIL) (!= 0 (v/b m))) m (col/as-trie m)))
       (= op "array-map") (col/array-map xs)
@@ -318,11 +320,16 @@
     (cond
       (= op "__numbering") (v/make v/BOX 0 (v/small 1) (v/small 1) v/FALSE v/FALSE)
       (= op "volatile!") (v/one v/VOLATILE x)
-      (= op "meta") (v/meta x)
+      (= op "meta")
+      (let [m (ty/method x "meta")] (if (= m 0) (v/meta x) (inv/one m x)))
       (= op "with-meta")
-      (if (or (not (v/ptr? x)) (= t v/STR) (= t v/KEY) (numeric? x) (= t v/VAR))
-          (v/type-error! "Value cannot carry metadata")
-          (v/with-meta x y))
+      (let [m (ty/method x "withMeta")]
+        (cond (!= 0 m) (inv/two m x y)
+              (or (not (v/ptr? x)) (= t v/STR) (= t v/KEY) (numeric? x) (= t v/VAR) (= t v/ENTRY))
+              (v/type-error! "Value cannot carry metadata")
+              (= y (v/meta x)) x
+              (and (= t v/LAZY) (= v/FAIL (col/seq x))) v/FAIL
+              :else (v/with-meta x y)))
       (= op "var-get") (if (= t v/VAR) (reg/read-var x) (v/type-error! "Expected Var"))
       (= op "var-set") (if (= t v/VAR) (reg/set-binding! x y) (v/type-error! "Expected Var"))
       (= op "push-binding1!") (reg/push-frame! (col/assoc (col/map-new) x y))
@@ -341,7 +348,11 @@
               :else (v/type-error! "Expected reference")))
       (= op "push-thread-bindings") (reg/push-frame! x)
       (= op "pop-thread-bindings") (reg/pop-frame!)
-      (= op "find-var") (if (= n 2) (reg/find-var (v/string x) (v/string y)) (reg/resolve (reg/active) x))
+      (= op "find-var")
+      (if (= n 2)
+          (let [vr (reg/find-var (v/string x) (v/string y))]
+            (if (or (= 0 vr) (= v/UNBOUND (v/a vr))) 0 vr))
+          (reg/resolve (reg/active) x))
       (= op "resolve") (reg/resolve (reg/active) x)
       (= op "create-ns") (reg/ensure-ns (v/string x))
       (= op "find-ns") (v/lookup (load (reg/namespaces)) (v/string x))
