@@ -1,0 +1,39 @@
+;;; Intrusive FIFO. A signal marks a particular waiter before waking the
+;;; scheduler. Rechecking this flag distinguishes a real notification from
+;;; a wakeup due to some unrelated change or a spurious pthread return.
+(module clj.waiters)
+(import "clj.value" :as v)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+
+;;; Queue a=head, b=tail. Waiters a=thread, b=previous, c=next, d=user data.
+(defn queue [] (-> u64) (v/one v/BOX 0))
+(defn add! [(q u64) (data u64)] (-> u64)
+  (let [prev (v/b q) w (v/make v/BOX 0 (th/current) prev 0 data)]
+    (if (= 0 prev) (v/put-a! q w) (v/put-c! prev w))
+    (v/put-b! q w) (v/set-length! q (+ (v/length q) 1)) w))
+(defn remove! [(q u64) (w u64)] (-> void)
+  (let [prev (v/b w) after (v/c w)]
+    (if (= 0 prev) (v/put-a! q after) (v/put-c! prev after))
+    (if (= 0 after) (v/put-b! q prev) (v/put-b! after prev))
+    (v/put-b! w 0) (v/put-c! w 0)
+    (v/set-length! q (- (v/length q) 1))))
+(defn notify! [(q u64) (all bool)] (-> void)
+  (block :done
+    (while (!= 0 (v/a q))
+      (let [w (v/a q)]
+        (remove! q w) (v/set-length! w 1)
+        (sched/signal!)
+        (unless all (return-from :done (do)))))))
+;;; 1 notified, 0 timeout, -1 interrupted. Caller must restore the lock
+;;; before throwing InterruptedException.
+(defn wait! [(q u64) (until i64) (interruptible bool)] (-> i64)
+  (let [w (add! q 0)]
+    (block :done
+      (while (= 0 (v/length w))
+        (when (and interruptible (th/check-interrupt!))
+          (remove! q w) (return-from :done -1))
+        (when (sched/expired? until)
+          (remove! q w) (return-from :done 0))
+        (th/await! until))
+      1)))

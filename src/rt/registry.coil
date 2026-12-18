@@ -62,6 +62,12 @@
     (let [ns (find-var "clojure.core" "*ns*") val (coll/lookup bindings ns 0)]
       (store! (stack) (v/make v/BOX 0 bindings (load (stack)) (if (v/is? val v/NS) (load (current)) 0) 0))
       (when (v/is? val v/NS) (store! (current) val)) v/NIL))))
+;;; A conveyed frame is a snapshot of another thread's bindings. It
+;;; participates in lookup but only a new local frame can take set!.
+(defn convey! [(bindings u64)] (-> void)
+  (let [ns (find-var "clojure.core" "*ns*") val (coll/lookup bindings ns 0)]
+    (store! (stack) (v/make v/BOX 1 bindings 0 0 0))
+    (store! (current) (if (v/is? val v/NS) val (v/a ns)))))
 (defn bindings [] (-> u64)
   (let [(mut node) (load (stack)) (mut out) (coll/map-new)]
     (while (!= 0 node)
@@ -90,8 +96,12 @@
         (if (= binding 0) (v/a var) (coll/lookup (v/a binding) var v/UNBOUND)))))
 (defn set-binding! [(var u64) (val u64)] (-> u64)
   (let [f (frame var)]
-    (if (= f 0) (v/error! "java.lang.IllegalStateException" "Can't change/establish root binding of Var with set")
-        (do (v/put-a! f (coll/assoc (v/a f) var val))
+    (cond (and (!= 0 (load (binding-hook))) (= v/FAIL (inv/execute (load (binding-hook)) var [val]))) v/FAIL
+          (= f 0) (v/error! "java.lang.IllegalStateException"
+             (v/string (v/join (v/string (v/join "Can't change/establish root binding of: " (v/string (v/c var)))) " with set")))
+          (= (v/length f) 1) (v/error! "java.lang.IllegalStateException" (v/string
+            (v/join (v/string (v/join "Can't set!: " (v/string (v/c var)))) " from non-binding thread")))
+          :else (do (v/put-a! f (coll/assoc (v/a f) var val))
             (when (and (v/is? val v/NS) (= var (find-var "clojure.core" "*ns*"))) (store! (current) val))
             val))))
 (defn read-var [(var u64)] (-> u64)

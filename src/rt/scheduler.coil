@@ -1,0 +1,136 @@
+;;; Native threads share one mutator lock. Waiting and blocking calls
+;;; publish a stable range of the native stack, including callee-save
+;;; registers, before dropping the lock. The collector can then walk every
+;;; stack without suspending other threads in the middle of an allocation.
+(module clj.scheduler)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+
+(extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+(extern _setjmp :cc (cc/NativeCc::C) [(ptr u8)] (-> i32))
+(extern calloc :cc (cc/NativeCc::C) [isize isize] (-> (ptr i8)))
+(extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern clock_gettime_nsec_np :cc (cc/NativeCc::C) [i32] (-> u64))
+(extern pthread_mutex_init :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_mutex_lock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_mutex_unlock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_cond_init :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_cond_broadcast :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_cond_wait :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_cond_timedwait_relative_np :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr i64)] (-> i32))
+(extern pthread_attr_init :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_attr_destroy :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_attr_setstacksize :cc (cc/NativeCc::C) [(ptr i8) isize] (-> i32))
+(extern pthread_attr_setdetachstate :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern pthread_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)) (ptr i8)] (-> i32))
+(extern sched_yield :cc (cc/NativeCc::C) [] (-> i32))
+
+;;; Registration records are outside the GC. A new thread's owner becomes
+;;; a strong root before pthread_create, even if it runs much later.
+(defstruct Local [(cell (ptr u64)) (next u64)])
+(defstruct Thread [(next u64) (owner u64) (locals u64) (low u64) (high u64) (handle u64)])
+(defstruct Runtime
+  [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (live bool)])
+(defn runtime [] (-> (ptr Runtime)) (p/alloc-static Runtime))
+(defn local [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn current [] (-> (ptr Thread)) (p/cast (ptr Thread) (load (local))))
+(defn owner [] (-> u64) (.owner (current)))
+(defn multiple? [] (-> bool) (> (.count (runtime)) 1))
+(defn mutex [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.mutex (runtime)))))
+(defn condition [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.condition (runtime)))))
+(defn check! [(rc i32)] (-> void) (when (!= rc 0) (panic "pthread error {}" rc)))
+(defn register! [(x u64)] (-> (ptr Thread))
+  (let [r (runtime) t (p/cast (ptr Thread) (calloc 1 (cast isize (sizeof Thread))))]
+    (when (= 0 (p/cast u64 t)) (panic "native thread registration failed"))
+    (set! (.next t) (.head r)) (set! (.head r) (p/cast u64 t)) (set! (.owner t) x)
+    (set! (.count r) (+ 1 (.count r))) t))
+(defn enter! [(t (ptr Thread))] (-> void)
+  (store! (local) (p/cast u64 t))
+  (set! (.high t) (pthread_get_stackaddr_np (pthread_self))))
+(defn root! [(cell (ptr u64))] (-> void)
+  (let [t (current) l (p/cast (ptr Local) (calloc 1 (cast isize (sizeof Local))))]
+    (when (= (p/cast u64 l) 0) (panic "thread local registration failed"))
+    (set! (.cell l) cell) (set! (.next l) (.locals t)) (set! (.locals t) (p/cast u64 l))))
+(defn unregister! [(t (ptr Thread))] (-> void)
+  (let [r (runtime) (mut prev) (p/cast (ptr u64) (mut (.head r)))]
+    (while (!= (load (index prev 0)) (p/cast u64 t))
+      (set! prev (p/cast (ptr u64) (mut (.next (p/cast (ptr Thread) (load (index prev 0))))))))
+    (store! (index prev 0) (.next t)) (set! (.count r) (- (.count r) 1))
+    (while (!= 0 (.locals t))
+      (let [slot (p/cast (ptr Local) (.locals t))]
+        (set! (.locals t) (.next slot))
+        (free (p/cast (ptr i8) slot))))
+    (free (p/cast (ptr i8) t))))
+(defn start! [] (-> void)
+  (check! (pthread_mutex_init (mutex) (p/cast (ptr i8) 0)))
+  (check! (pthread_cond_init (condition) (p/cast (ptr i8) 0)))
+  (enter! (register! 0)))
+;;; Stay single-threaded during bootstrap. In particular a corpus worker
+;;; forks from an unlocked image and starts its own scheduler on demand.
+(defn activate! [] (-> void)
+  (unless (.live (runtime))
+    (check! (pthread_mutex_lock (mutex))) (set! (.live (runtime)) true)))
+(defn now [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 6)))
+(const FOREVER 9223372036854775807)
+(defn deadline [(nanos i64)] (-> i64)
+  (let [t (now)] (cond (<= nanos 0) t (> nanos (- FOREVER t)) FOREVER :else (+ t nanos))))
+(defn ms [(millis i64)] (-> i64)
+  (cond (<= millis 0) (now) (> millis 9223372036854) FOREVER :else (deadline (* millis 1000000))))
+(defn expired? [(until i64)] (-> bool) (and (!= until FOREVER) (>= (now) until)))
+(defn signal! [] (-> void)
+  (when (> (.waiting (runtime)) 0) (check! (pthread_cond_broadcast (condition)))))
+(defn await! [(until i64)] (-> void)
+  (activate!)
+  (let [t (current) r (runtime) remaining (- until (now))]
+    (when (> remaining 0)
+      (let [(mut duration) [(/ remaining 1000000000) (% remaining 1000000000)]
+            (mut regs) (zeroed (array u64 64)) start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+        (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected thread jump"))
+        (set! (.low t) start) (set! (.waiting r) (+ 1 (.waiting r)))
+        (let [rc (if (= until FOREVER) (pthread_cond_wait (condition) (mutex))
+                     (pthread_cond_timedwait_relative_np (condition) (mutex) (p/cast (ptr i64) (mut duration))))]
+          (set! (.low t) 0) (set! (.waiting r) (- (.waiting r) 1))
+          (unless (or (= rc 60) (= rc 4)) (check! rc)))))))
+;;; Only untraced I/O buffers and operating-system resources may be
+;;; changed from the blocking callback. No Clojure operations or allocation.
+(defn block! [(f (fnptr (cc/NativeCc::C) [u64] i64)) (arg u64)] (-> i64)
+  (if (not (multiple?)) (f arg)
+    (let [t (current) (mut regs) (zeroed (array u64 64))
+          start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+      (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected blocking jump"))
+      (set! (.low t) start)
+      (check! (pthread_mutex_unlock (mutex)))
+      (let [r (f arg)]
+        (check! (pthread_mutex_lock (mutex)))
+        (set! (.low t) 0) r))))
+(defn yield-now :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
+  (sched_yield) 0)
+(defn yield! [] (-> void) (block! (fnptr-of yield-now) 0) (do))
+(defn poll! [] (-> void)
+  (let [r (runtime)]
+    (when (> (.count r) 1)
+      (set! (.ticks r) (+ (.ticks r) 1))
+      (when (>= (.ticks r) 1024) (set! (.ticks r) 0) (yield!)))))
+(defn launch! [(x u64) (worker (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i32)
+  (activate!)
+  (let [t (register! x) (mut attr) (zeroed (array u64 8)) ptr (p/cast (ptr i8) (mut attr))]
+    (check! (pthread_attr_init ptr))
+    (check! (pthread_attr_setstacksize ptr 8388608))
+    (check! (pthread_attr_setdetachstate ptr 2))
+    (let [rc (pthread_create (p/cast (ptr u64) (mut (.handle t))) ptr worker (p/cast (ptr i8) t))]
+      (check! (pthread_attr_destroy ptr))
+      (when (!= rc 0) (unregister! t)) rc)))
+(defn initializer [] (-> (ptr u64)) (p/alloc-static u64))
+(defn on-arrival! [(f (fnptr (cc/NativeCc::C) [] void))] (-> void)
+  (store! (initializer) (p/cast u64 (p/cast (ptr i8) f))))
+(defn arrive! [(ctx (ptr i8))] (-> u64)
+  (check! (pthread_mutex_lock (mutex)))
+  (enter! (p/cast (ptr Thread) ctx))
+  (when (!= 0 (load (initializer)))
+    (let [f (p/cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (load (initializer))))] (f)))
+  (owner))
+(defn leave! [] (-> void)
+  (unregister! (current)) (store! (local) 0)
+  (signal!) (check! (pthread_mutex_unlock (mutex))))

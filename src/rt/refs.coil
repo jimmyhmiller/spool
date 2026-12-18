@@ -4,6 +4,8 @@
 (module clj.refs)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
+(import "clj.enums" :as en)
+(import "clj.objects" :as obj)
 (import "clj.types" :as ty)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
@@ -62,6 +64,7 @@
     (if (= v/FAIL (validate-ref! x y)) v/FAIL (publish! x y))))
 (defn check-bindings :cc (cc/NativeCc::C) [(bindings u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
+    (when (= 1 n) (return-from :done (validate-ref! bindings (load argv))))
     (let [ps (col/pairs bindings)]
       (for [i (range 0 (v/length bindings))]
         (let [vr (v/at ps (* 2 i))]
@@ -95,6 +98,7 @@
 (defn method [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [y (arg args 0) z (arg args 1) t (v/tag x) n (len args)]
     (cond
+      (and (= t v/VAR) (= nm "set") (= n 1)) (reg/set-binding! x y)
       (or (= nm "deref") (and (= nm "get") (= 0 n)) (= nm "getAsBoolean")
           (= nm "getAsInt") (= nm "getAsLong") (= nm "getAsDouble"))
       (if (or (!= 0 n) (not (or (iref? x) (= t v/VOLATILE) (= t v/REDUCED) (= t v/DELAY))))
@@ -105,6 +109,7 @@
                   (= nm "getAsLong") (inv/one (reg/core "long") val)
                   (= nm "getAsDouble") (inv/one (reg/core "double") val)
                   :else val)))
+      (and (= t v/VOLATILE) (= nm "reset") (= n 1)) (do (v/put-a! x y) y)
       (or (= nm "swap") (= nm "swapVals") (= nm "reset") (= nm "resetVals") (= nm "compareAndSet"))
       (let [swap (or (= nm "swap") (= nm "swapVals"))
             op (cond (= nm "swap") "swap!" (= nm "reset") "reset!" (= nm "compareAndSet") "compare-and-set!"
@@ -265,6 +270,13 @@
 (defn deref [(x u64) (args (slice u64))] (-> u64)
   (let [t (v/tag x)]
     (cond
+      (and (ty/instance? x) (= 0 (ty/method x "deref")) (ty/isa? (ty/of x) "java.util.concurrent.Future"))
+      (if (= 0 (len args)) (obj/invoke x "get" [])
+        (let [res (obj/invoke x "get" [(get args 0) (en/at "TimeUnit" 2)])]
+          (if (and (= res v/FAIL) (= "java.util.concurrent.TimeoutException" (v/string (v/a (load (v/pending))))))
+              (do (v/take-error!) (get args 1)) res)))
+      (and (!= 0 (len args)) (not (ty/isa? (ty/of x) "clojure.lang.IBlockingDeref")))
+      (v/type-error! "Expected clojure.lang.IBlockingDeref")
       (= t v/VAR) (reg/read-var x)
       (= t v/REF) (read-ref x)
       (or (= t v/REDUCED) (= t v/ATOM) (= t v/VOLATILE) (= t v/AGENT)) (v/a x)

@@ -2,6 +2,7 @@
 ;;; native stack. An interior pointer into a live buffer keeps its owner alive.
 ;;; Page descriptors and the mark stack are outside the traced heap.
 (module clj.heap)
+(import "clj.scheduler" :as sched)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
@@ -37,6 +38,7 @@
     (p/cast u64 addr)))
 
 (defn start! [] (-> void)
+  (sched/start!)
   (let [s (state)]
     (set! (.base s) (memory (* PAGE PAGES)))
     (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
@@ -76,6 +78,15 @@
         addr (p/cast u64 (p/cast (ptr u64) (mut regs)))]
     (when (!= 0 (_setjmp (p/cast (ptr u8) addr))) (panic "unexpected GC jump"))
     (scan! s addr (pthread_get_stackaddr_np (pthread_self)))
+    (let [(mut node) (.head (sched/runtime))]
+      (while (!= 0 node)
+        (let [t (p/cast (ptr sched/Thread) node) (mut local) (.locals t)]
+          (mark! s (.owner t))
+          (while (!= 0 local)
+            (let [slot (p/cast (ptr sched/Local) local)]
+              (mark! s (load (.cell slot))) (set! local (.next slot))))
+          (when (!= 0 (.low t)) (scan! s (.low t) (.high t)))
+          (set! node (.next t)))))
     (for [root (.roots s)] (mark! s (load root)))))
 (defn bin [(size i64)] (-> i64)
   (let [(mut b) 0 (mut stride) 16]

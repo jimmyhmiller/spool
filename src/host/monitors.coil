@@ -1,0 +1,83 @@
+;;; Only owned and contended monitors retain a strong reference to the
+;;; object. Identity, not Clojure equality, determines lock sharing.
+(module clj.monitors)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.waiters" :as w)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defstruct Monitor
+  [(object u64) (owner u64) (depth i64) (entering i64) (waiting u64) (next u64)])
+(defn records [] (-> (ptr u64)) (p/alloc-static u64))
+(defn lookup [(x u64)] (-> (ptr u64))
+  (let [(mut link) (records)]
+    (block :done
+      (while (!= 0 (load (index link 0)))
+        (let [m (p/cast (ptr Monitor) (load (index link 0)))]
+          (when (= x (.object m)) (return-from :done link))
+          (set! link (p/cast (ptr u64) (mut (.next m))))))
+      link)))
+(defn holds? [(x u64)] (-> u64)
+  (if (= x 0) (th/exception! "java.lang.NullPointerException")
+    (let [m (load (lookup x))]
+      (v/boolean (and (!= m 0) (= (th/current) (.owner (p/cast (ptr Monitor) m))))))))
+(defn acquire! [(m (ptr Monitor)) (depth i64)] (-> void)
+  (set! (.entering m) (+ 1 (.entering m)))
+  (while (and (!= 0 (.owner m)) (!= (th/current) (.owner m)))
+    (th/wait! sched/FOREVER th/BLOCKED))
+  (set! (.entering m) (- (.entering m) 1))
+  (set! (.owner m) (th/current)) (set! (.depth m) (+ depth (.depth m))))
+(defn enter! [(x u64)] (-> u64)
+  (if (= x 0) (th/exception! "java.lang.NullPointerException")
+    (let [link (lookup x)]
+      (when (= 0 (load link))
+        (let [m (p/cast (ptr Monitor) (gc/allocate (cast i64 (sizeof Monitor)) false))]
+          (set! (.object m) x) (set! (.waiting m) (w/queue))
+          (store! link (p/cast u64 m))))
+      (acquire! (p/cast (ptr Monitor) (load link)) 1) 0)))
+(defn illegal! [] (-> u64)
+  (v/error! "java.lang.IllegalMonitorStateException" "current thread is not owner"))
+(defn release! [(m (ptr Monitor))] (-> void)
+  (set! (.depth m) 0) (set! (.owner m) 0)
+  (when (> (.entering m) 0) (sched/signal!)))
+(defn exit! [(x u64)] (-> u64)
+  (let [link (lookup x) addr (load link) m (p/cast (ptr Monitor) addr)]
+    (cond (= x 0) (th/exception! "java.lang.NullPointerException")
+          (or (= addr 0) (!= (th/current) (.owner m))) (illegal!)
+          (> (.depth m) 1) (do (set! (.depth m) (- (.depth m) 1)) 0)
+          :else (do (release! m)
+                    (when (and (= 0 (.entering m)) (= 0 (v/length (.waiting m))))
+                      (store! link (.next m))) 0))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [wait (= nm "wait") addr (load (lookup x)) m (p/cast (ptr Monitor) addr)]
+    (cond (= x 0) (th/exception! "java.lang.NullPointerException")
+          (> (len args) (if wait 2 0)) (v/illegal! "No matching method found")
+          (or (= addr 0) (!= (th/current) (.owner m))) (illegal!)
+          (not wait) (do (w/notify! (.waiting m) (= nm "notifyAll")) 0)
+          :else
+          (let [until (th/duration args true) depth (.depth m)]
+            (cond (< until 0) v/FAIL
+                  (th/check-interrupt!) (th/interrupted!)
+                  :else (do (release! m)
+                            ;; A notified waiter has been removed from its
+                            ;; queue, but still needs this very monitor.
+                            (set! (.entering m) (+ 1 (.entering m)))
+                            (let [result (w/wait! (.waiting m) until true)]
+                              (set! (.entering m) (- (.entering m) 1))
+                              (acquire! m depth)
+                              (if (< result 0) (th/interrupted!) 0))))))))
+(defn host :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) op (opname self)]
+    (cond (= op "monitor-exit") (exit! x)
+          (= op "monitor-enter") (enter! x)
+          (= v/FAIL (enter! x)) v/FAIL
+          :else (let [r (inv/zero (arg args 1))]
+                  (if (= v/FAIL (exit! x)) v/FAIL r)))))
+(defn init! [] (-> void)
+  (gc/root! (records))
+  (bind/host! "monitor-enter monitor-exit with-monitor" (fnptr-of host)))

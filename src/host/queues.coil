@@ -1,0 +1,229 @@
+;;; Linked queue with stable node identities for weakly consistent
+;;; iterators. Blocking operations drop the mutator lock. A synchronous
+;;; queue pairs waiting producers and consumers without storing elements.
+(module clj.queues)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.waiters" :as w)
+(import "clj.objects" :as obj)
+(import "clj.bridge" :as bridge)
+(import "clj.types" :as ty)
+(import "clj.lists" :as jl)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+(const UNBOUNDED 2147483647)
+(defstruct Queue
+  [(head u64) (tail u64) (producers u64) (consumers u64) (size i64) (capacity i64)
+   (delayed bool) (fair bool) (blocking bool)])
+(defn state [(x u64)] (-> (ptr Queue)) (p/cast (ptr Queue) (v/a (v/d x))))
+(defn size [(x u64)] (-> i64) (.size (state x)))
+(defn sync? [(x u64)] (-> bool) (= (.capacity (state x)) 0))
+(defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalArgumentException"))
+(defn npe! [] (-> u64) (th/exception! "java.lang.NullPointerException"))
+(defn start [(q (ptr Queue)) (rev bool)] (-> u64) (if rev (.tail q) (.head q)))
+(defn step [(node u64) (rev bool)] (-> u64) (if rev (v/b node) (v/c node)))
+;;; Clearing the item marks deletion. Keep the links usable for iterators
+;;; which already have a reference to this node.
+(defn unlink! [(q (ptr Queue)) (node u64)] (-> u64)
+  (let [prev (v/b node) next (v/c node) value (v/a node)]
+    (when (!= value 0)
+      (if (= 0 prev) (set! (.head q) next) (v/put-c! prev next))
+      (if (= 0 next) (set! (.tail q) prev) (v/put-b! next prev))
+      (v/put-a! node 0) (set! (.size q) (- (.size q) 1)) (sched/signal!))
+    value))
+(defn find [(q (ptr Queue)) (a u64) (rev bool)] (-> u64)
+  (let [(mut node) (start q rev)]
+    (block :done
+      (while (!= node 0)
+        (when (and (!= (v/a node) 0) (col/equal? (v/a node) a)) (return-from :done node))
+        (set! node (step node rev))) 0)))
+(defn remove! [(x u64) (a u64)] (-> bool)
+  (let [q (state x) node (find q a false)] (and (!= node 0) (!= 0 (unlink! q node)))))
+(defn peek [(x u64)] (-> u64)
+  (let [h (.head (state x))] (if (= h 0) 0 (v/a h))))
+(defn wake-at [(x u64) (until i64)] (-> i64)
+  (let [q (state x)]
+    (if (and (.delayed q) (!= 0 (.head q))) (min until (.due (task/state (peek x)))) until)))
+(defn pair! [(q (ptr Queue)) (write bool) (value u64)] (-> u64)
+  (let [other (if write (.consumers q) (.producers q)) node (if (.fair q) (v/a other) (v/b other))]
+    (if (= 0 node) 0
+      (do (w/remove! other node) (v/set-length! node 1) (sched/signal!)
+          (if write (do (v/put-d! node value) v/TRUE) (v/d node))))))
+(defn handoff! [(q (ptr Queue)) (write bool) (value u64) (until i64)] (-> u64)
+  (let [r (pair! q write value)]
+    (if (or (!= r 0) (= until 0)) r
+      (let [own (if write (.producers q) (.consumers q)) node (w/add! own value)]
+        (block :done
+          (while (= 0 (v/length node))
+            (when (th/check-interrupt!) (w/remove! own node) (return-from :done (th/interrupted!)))
+            (when (sched/expired? until) (w/remove! own node) (return-from :done 0))
+            (th/await! until))
+          (if write v/TRUE (v/d node)))))))
+(defn insert! [(q (ptr Queue)) (value u64) (front bool)] (-> u64)
+  (let [(mut prev) (if front (: 0 u64) (.tail q))]
+    (when (.delayed q)
+      (while (and (!= prev 0) (task/earlier? value (v/a prev))) (set! prev (v/b prev))))
+    (let [after (if (= 0 prev) (.head q) (v/c prev)) node (v/make v/BOX 0 value prev after 0)]
+      (if (= prev 0) (set! (.head q) node) (v/put-c! prev node))
+      (if (= after 0) (set! (.tail q) node) (v/put-b! after node))
+      (set! (.size q) (+ 1 (.size q))) (sched/signal!) v/TRUE)))
+(defn transfer! [(x u64) (write bool) (a u64) (back bool) (until i64)] (-> u64)
+  (let [q (state x)]
+    (block :done
+      (cond (< until 0) v/FAIL
+            (and write (= 0 a)) (npe!)
+            (and write (.delayed q) (not (task/scheduled? a))) (err/cast-error! a "java.util.concurrent.RunnableScheduledFuture")
+            (sync? x) (handoff! q write a until)
+            :else
+            (do (while true
+                  (when (and (!= until 0) (th/check-interrupt!)) (return-from :done (th/interrupted!)))
+                  (if write
+                      (when (< (.size q) (.capacity q)) (return-from :done (insert! q a back)))
+                      (when (and (> (.size q) 0)
+                                 (or (not (.delayed q)) (sched/expired? (.due (task/state (peek x))))))
+                        (return-from :done (unlink! q (start q back)))))
+                  (when (or (= until 0) (sched/expired? until)) (return-from :done 0))
+                  (th/await! (wake-at x until)))
+                0)))))
+(defn offer! [(x u64) (a u64)] (-> u64) (transfer! x true a false 0))
+(defn poll! [(x u64)] (-> u64) (transfer! x false 0 false 0))
+(defn snapshot [(x u64)] (-> u64)
+  (let [q (state x) rev (= v/TRUE (v/b (v/d x))) buf (v/buffer (.size q)) (mut node) (start q rev)]
+    (while (!= 0 node) (v/append! buf (v/a node)) (set! node (step node rev))) buf))
+(defn clear! [(x u64)] (-> void)
+  (let [q (state x)] (while (!= 0 (.head q)) (unlink! q (.head q)))))
+(defn advance! [(s u64) (node u64)] (-> void)
+  (let [(mut cursor) node]
+    (while (and (!= cursor 0) (= (v/a cursor) 0)) (set! cursor (step cursor (= (v/length s) 1))))
+    (v/put-b! s cursor) (v/put-c! s (if (= cursor 0) 0 (v/a cursor)))))
+(defn next! [(s u64)] (-> u64)
+  (let [node (v/b s) item (v/c s)]
+    (if (= 0 node) (obj/exhausted!)
+      (do (v/put-d! s node) (advance! s (step node (= (v/length s) 1))) item))))
+(defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) s (v/d (arg xs 0)) nm (opname self)]
+    (cond (= nm "next") (next! s)
+          (= nm "hasNext") (v/boolean (!= 0 (v/b s)))
+          (= nm "remove") (if (= 0 (v/d s)) (th/exception! "java.lang.IllegalStateException")
+                             (do (unlink! (state (v/a s)) (v/d s)) (v/put-d! s 0) 0))
+          :else (block :done
+                  (while (!= 0 (v/b s))
+                    (when (= v/FAIL (obj/invoke (arg xs 1) "accept" [(next! s)])) (return-from :done v/FAIL))) 0))))
+(defn iterator [(x u64) (rev bool)] (-> u64)
+  (let [s (v/make v/BOX (if rev 1 0) x 0 0 0) nm (v/join (ty/cls-name (v/a x)) (if rev "$DescendingItr" "$Itr"))]
+    (advance! s (start (state x) rev))
+    (obj/make (v/string nm) s "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op)))))
+(defn many! [(x u64) (nm String) (a u64) (rev bool)] (-> u64)
+  (let [q (state x) (mut changed) false]
+    (block :done
+      (when (= a 0) (return-from :done (npe!)))
+      (if (or (= nm "addAll") (= nm "containsAll"))
+          (let [add (= nm "addAll") b (col/collect a)]
+            (when (= v/FAIL b) (return-from :done b))
+            (when (and add (= a x)) (return-from :done (illegal!)))
+            (for [e (v/view b)]
+              (if add
+                (let [r (transfer! x true e rev 0)]
+                  (when (= r v/FAIL) (return-from :done v/FAIL))
+                  (when (= r 0) (return-from :done (obj/state! "Queue full")))
+                  (set! changed true))
+                (when (= 0 (find q e rev)) (return-from :done v/FALSE))))
+            (v/boolean (or (not add) changed)))
+          (let [(mut node) (start q rev) pred (= nm "removeIf") visit (= nm "forEach")
+                items (if (or pred visit) 0 (col/collect a))]
+            (when (= v/FAIL items) (return-from :done v/FAIL))
+            (while (!= node 0)
+              (let [e (v/a node)]
+                (when (!= 0 e)
+                  (let [r (cond pred (obj/invoke a "test" [e]) visit (obj/invoke a "accept" [e])
+                                :else (v/boolean (= (= nm "removeAll") (>= (jl/find items e false) 0))))]
+                    (when (= v/FAIL r) (return-from :done v/FAIL))
+                    (when (and (not visit) (v/truth? r) (!= 0 (unlink! q node))) (set! changed true))))
+                (set! node (step node rev))))
+            (if visit 0 (v/boolean changed)))))))
+(defn drain! [(x u64) (to u64) (limit i64)] (-> u64)
+  (block :done
+    (when (= to x) (return-from :done (illegal!)))
+    (when (= to 0) (return-from :done (npe!)))
+    (let [q (state x) (mut i) 0]
+      (while (and (< i limit) (> (.size q) 0) (or (not (.delayed q)) (sched/expired? (.due (task/state (peek x))))))
+        (let [node (.head q)]
+          (when (= v/FAIL (bridge/member to "add" [(v/a node)])) (return-from :done v/FAIL))
+          (unlink! q node) (set! i (+ 1 i))))
+      (v/small i))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) a (arg args 1) b (arg args 2) q (state x)
+        nm (opname self) rev (= v/TRUE (v/b (v/d x))) size (.size q)]
+    (cond (or (= nm "size") (= nm "count")) (v/small size)
+          (= nm "isEmpty") (v/boolean (= size 0))
+          (= nm "remainingCapacity") (v/small (- (.capacity q) size))
+          (= nm "seq") (col/seq (snapshot x))
+          (= nm "toArray") (jl/array (snapshot x) a)
+          (= nm "toString") (jl/text (jl/mutable (snapshot x)))
+          (= nm "clear") (do (clear! x) 0)
+          (= nm "drainTo") (if (= n 2) (drain! x a UNBOUNDED)
+                             (let [k (ub/integer b true)] (if (= k v/FAIL) k (drain! x a (v/number k)))))
+          (= nm "reversed") (let [z (v/clone x)]
+                              (v/put-d! z (v/two v/BOX (v/a (v/d x)) (v/boolean (not rev)))) z)
+          (or (= nm "iterator") (= nm "descendingIterator")) (iterator x (!= rev (= nm "descendingIterator")))
+          (or (= nm "contains") (and (= nm "remove") (= n 2)) (= nm "removeFirstOccurrence") (= nm "removeLastOccurrence"))
+          (let [node (find q a (!= rev (= nm "removeLastOccurrence")))]
+            (v/boolean (and (!= 0 node) (or (= nm "contains") (!= 0 (unlink! q node))))))
+          (or (= nm "addAll") (= nm "containsAll") (= nm "removeAll") (= nm "retainAll") (= nm "removeIf") (= nm "forEach"))
+          (many! x nm a rev)
+          (or (utf/starts? nm "peek") (= nm "element") (= nm "getFirst") (= nm "getLast"))
+          (let [node (start q (!= rev (or (= nm "peekLast") (= nm "getLast"))))]
+            (cond (!= 0 node) (v/a node) (utf/starts? nm "peek") 0 :else (obj/exhausted!)))
+          (or (utf/starts? nm "offer") (utf/starts? nm "put") (utf/starts? nm "add") (= nm "push"))
+          (let [put (utf/starts? nm "put") offer (utf/starts? nm "offer")
+                until (cond put sched/FOREVER (= n 4) (th/timeout b (arg args 3)) :else 0)
+                r (transfer! x true a (!= rev (or (= nm "push") (= nm "putFirst") (= nm "addFirst") (= nm "offerFirst"))) until)]
+            (cond (= v/FAIL r) r offer (v/boolean (!= 0 r)) (= r 0) (obj/state! "Queue full") (= nm "add") v/TRUE :else 0))
+          :else (let [until (cond (utf/starts? nm "take") sched/FOREVER (= n 3) (th/timeout a b) :else 0)
+                      r (transfer! x false 0 (!= rev (or (= nm "takeLast") (= nm "pollLast") (= nm "removeLast"))) until)]
+                  (if (and (= r 0) (not (utf/starts? nm "poll"))) (obj/exhausted!) r)))))
+(defn make [(cl String) (capacity i64) (fair bool)] (-> u64)
+  (let [q (p/cast (ptr Queue) (gc/allocate (sizeof Queue) false)) name (v/join "java.util.concurrent." cl)
+        deque (or (= cl "LinkedBlockingDeque") (= cl "ConcurrentLinkedDeque"))
+        blocking (not (utf/starts? cl "Concurrent"))
+        methods (v/join "seq size count isEmpty contains iterator toArray toString clear addAll containsAll removeAll retainAll removeIf forEach offer poll add remove element peek"
+                        (if blocking " put take remainingCapacity drainTo" ""))
+        x (obj/make (v/string name) (v/one v/BOX (p/cast u64 q))
+            (if deque (v/string (v/join (v/string methods) " addFirst addLast push pop offerFirst offerLast removeFirst removeLast removeFirstOccurrence removeLastOccurrence peekFirst peekLast pollFirst pollLast getFirst getLast descendingIterator reversed putFirst putLast takeFirst takeLast")) (v/string methods))
+            (bind/address (fnptr-of method)))]
+    (set! (.capacity q) capacity) (set! (.fair q) fair) (set! (.blocking q) blocking)
+    (set! (.delayed q) (= cl "ScheduledThreadPoolExecutor$DelayedWorkQueue"))
+    (when (= capacity 0) (set! (.producers q) (w/queue)) (set! (.consumers q) (w/queue)))
+    (v/set-length! x v/JCOLLECTION) x))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) n (len args) array (= cl "ArrayBlockingQueue") concurrent (or (= cl "ConcurrentLinkedQueue") (= cl "ConcurrentLinkedDeque"))]
+    (cond (= cl "SynchronousQueue") (make cl 0 (= a v/TRUE))
+          (or array concurrent (= cl "LinkedBlockingQueue") (= cl "LinkedBlockingDeque"))
+          (let [has-cap (or array (and (not concurrent) (v/is? a v/LONG)))
+                k (if has-cap (ub/integer a true) (v/small UNBOUNDED))
+                init (if array (arg args 2) a)]
+            (cond (= k v/FAIL) k (<= (v/number k) 0) (illegal!)
+                  :else (let [x (make cl (v/number k) (= v/TRUE (arg args 1)))]
+                          (if (or (= n 0) (and has-cap (< n 3))) x
+                            (let [r (many! x "addAll" init false)]
+                              (if (= r v/FAIL) r x))))))
+          :else v/ABSENT)))
+(defn init! [] (-> void)
+  (for [cl (split "ArrayBlockingQueue LinkedBlockingQueue SynchronousQueue LinkedBlockingDeque ScheduledThreadPoolExecutor$DelayedWorkQueue ConcurrentLinkedQueue ConcurrentLinkedDeque" " ")]
+    (let [name (v/string (v/join "java.util.concurrent." cl))]
+      (obj/parents! name "java.lang.Iterable java.util.Collection java.util.Queue java.util.AbstractQueue")
+      (when (not (utf/starts? cl "Concurrent")) (obj/parents! name "java.util.concurrent.BlockingQueue"))
+      (when (or (= cl "LinkedBlockingDeque") (= cl "ConcurrentLinkedDeque")) (obj/parents! name "java.util.Deque java.util.SequencedCollection"))
+      (obj/parents! (v/string (v/join name "$Itr")) "java.util.Iterator")
+      (obj/parents! (v/string (v/join name "$DescendingItr")) "java.util.Iterator"))))

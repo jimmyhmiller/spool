@@ -1,0 +1,360 @@
+;;; JVM-facing thread identities live longer than their native stacks.
+;;; Both platform and virtual thread APIs use native pthreads here. The
+;;; application thread is registered before code from the prelude runs.
+(module clj.threads)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.registry" :as reg)
+(import "clj.enums" :as en)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.unbox" :as ub)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.frames" :as frames)
+(import "clj.utf" :as utf)
+(import "clj.invoke" :as inv)
+(import "clj.collections" :as col)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
+(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i32) (ptr isize) (ptr i8) isize] (-> i32))
+(const NEW 0)
+(const RUNNING 1)
+(const BLOCKED 2)
+(const WAITING 3)
+(const TIMED 4)
+(const TERMINATED 5)
+(defstruct Thread
+  [(num i64) (name u64) (target u64) (group u64) (handler u64) (loader u64) (locals u64) (trace u64) (blocker u64)
+   (status i64) (priority i64) (daemon bool) (virtual bool) (interrupt bool) (managed bool) (permit bool)])
+(defn state [(x u64)] (-> (ptr Thread)) (p/cast (ptr Thread) (v/d x)))
+(defn current [] (-> u64) (sched/owner))
+(defn self [] (-> (ptr Thread)) (state (current)))
+(defn serial [] (-> (ptr i64)) (p/alloc-static i64))
+(defn sequence [] (-> (ptr i64)) (p/alloc-static i64))
+(defn default-handler [] (-> (ptr u64)) (p/alloc-static u64))
+(defn virtual-group [] (-> (ptr u64)) (p/alloc-static u64))
+(defn main-group [] (-> (ptr u64)) (p/alloc-static u64))
+(defn loader [] (-> (ptr u64)) (p/alloc-static u64))
+(defn next! [(counter (ptr i64))] (-> i64)
+  (let [n (load counter)] (store! counter (+ 1 n)) n))
+(defn label [(prefix String) (number i64)] (-> u64)
+  (let [(mut b) (utf/builder)] (format! (mut b) "{}{}" prefix number) (v/finish! (mut b))))
+(defn processors [] (-> i64)
+  (let [(mut cores) (: 0 i32) (mut size) (: 4 isize)]
+    (when (!= 0 (sysctlbyname c"hw.activecpu" (mut cores) (mut size) (p/cast (ptr i8) 0) 0))
+      (panic "cannot query processor count"))
+    (cast i64 cores)))
+(defn exception! [(name String)] (-> u64) (v/raise! (v/two v/ERROR (v/intern name) 0)))
+(defn illegal-state! [] (-> u64) (exception! "java.lang.IllegalThreadStateException"))
+(defn alive? [(x u64)] (-> bool)
+  (let [k (.status (state x))] (and (> k NEW) (< k TERMINATED))))
+(defn check-interrupt! [] (-> bool)
+  (let [t (self) yes (.interrupt t)] (set! (.interrupt t) false) yes))
+(defn interrupted! [] (-> u64) (exception! "java.lang.InterruptedException"))
+(defn interrupt! [(x u64)] (-> void)
+  (set! (.interrupt (state x)) true) (sched/signal!))
+(defn wait! [(until i64) (status i64)] (-> void)
+  (let [t (self) previous (.status t)]
+    (set! (.status t) status)
+    (sched/await! until)
+    (set! (.status t) previous)))
+(defn await! [(until i64)] (-> void) (wait! until (if (= until sched/FOREVER) WAITING TIMED)))
+(defn timeout [(n u64) (unit u64)] (-> i64)
+  (let [x (ub/integer n false)]
+    (cond (= v/FAIL x) -1
+          (= unit 0) (do (ub/npe! "unit") -1)
+          (not (and (v/is? unit v/ENUM) (= (ty/cls-name (v/b unit)) "java.util.concurrent.TimeUnit")))
+          (do (err/cast-error! unit "java.util.concurrent.TimeUnit") -1)
+          :else (sched/deadline (en/convert (v/number x) (v/length unit) 0)))))
+(defn duration [(args (slice u64)) (zero-forever bool)] (-> i64)
+  (block :done
+    (let [m (if (= 0 (len args)) (v/small 0) (ub/integer (arg args 0) false))]
+      (when (= v/FAIL m) (return-from :done -1))
+      (let [k (if (< (len args) 2) (v/small 0) (ub/integer (arg args 1) true))]
+        (when (= v/FAIL k) (return-from :done -1))
+        (let [ms (v/number m) ns (v/number k)]
+          (cond (< ms 0) (do (v/illegal! "timeout value is negative") -1)
+                (or (< ns 0) (> ns 999999)) (do (v/illegal! "nanosecond timeout value out of range") -1)
+                (and zero-forever (= ms 0) (= ns 0)) sched/FOREVER
+                (> ms 9223372036853) sched/FOREVER
+                :else (sched/deadline (+ (* ms 1000000) ns))))))))
+(defn sleep-until! [(until i64)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (when (check-interrupt!) (return-from :done (interrupted!)))
+    (if (sched/expired? until) (sched/yield!)
+      (while (not (sched/expired? until))
+        (await! until)
+        (when (check-interrupt!) (return-from :done (interrupted!))))) 0))
+(defn join! [(x u64) (until i64)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (while (and (alive? x) (not (sched/expired? until)))
+      (when (check-interrupt!) (return-from :done (interrupted!)))
+      (await! until)
+      (when (check-interrupt!) (return-from :done (interrupted!)))) 0))
+(defn parent? [(group u64) (sub u64)] (-> bool)
+  (block :done
+    (let [(mut g) sub]
+      (while (!= g 0)
+        (when (= g group) (return-from :done true))
+        (set! g (v/b (v/d g)))) false)))
+(defn group-count [(g u64)] (-> i64)
+  (let [children (v/c (v/d g)) (mut k) (v/length children)]
+    (for [c (v/view children)] (set! k (+ k (group-count c)))) k))
+(defn active [(group u64) (user bool)] (-> i64)
+  (let [(mut node) (.head (sched/runtime)) (mut count) 0]
+    (while (!= node 0)
+      (let [ctx (p/cast (ptr sched/Thread) node) x (.owner ctx) t (state x)]
+        (when (and (alive? x) (if user (and (not (.daemon t)) (not (.managed t)) (!= x (current)))
+                                               (parent? group (.group t))))
+          (set! count (+ count 1)))
+        (set! node (.next ctx)))) count))
+(defn finish! [] (-> void)
+  (while (> (active 0 true) 0) (await! sched/FOREVER)))
+(defn group-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) args (slice::new argv n) x (arg args 0) y (arg args 1) g (v/d x)]
+    (cond (= nm "getName") (v/a g)
+          (= nm "getParent") (v/b g)
+          (= nm "parentOf") (v/boolean (and (!= y 0) (ty/isa? (ty/of y) "java.lang.ThreadGroup") (parent? x y)))
+          (= nm "activeCount") (v/small (active x false))
+          (= nm "activeGroupCount") (v/small (group-count x))
+          (= nm "getMaxPriority") (v/small (v/length g))
+          (= nm "setMaxPriority")
+          (let [k (ub/integer y true)]
+            (if (= k v/FAIL) v/FAIL
+              (do (when (and (>= (v/number k) 1) (<= (v/number k) 10))
+                    (v/set-length! g (min (v/number k) (if (= 0 (v/b g)) 10 (v/length (v/d (v/b g))))))) 0)))
+          (= nm "uncaughtException") (report! y (arg args 2) (load (default-handler)))
+          :else (let [(mut b) (utf/builder)]
+                  (format! (mut b) "java.lang.ThreadGroup[name={},maxpri={}]" (v/string (v/a g)) (v/length g))
+                  (v/finish! (mut b))))))
+(defn group [(parent u64) (name u64)] (-> u64)
+  (let [d (v/make v/BOX (if (= 0 parent) 10 (v/length (v/d parent))) name parent (v/buffer 2) 0)
+        x (obj/make "java.lang.ThreadGroup" d "getName getParent parentOf activeCount activeGroupCount getMaxPriority setMaxPriority uncaughtException toString"
+                    (bind/address (fnptr-of group-op)))]
+    (when (!= 0 parent) (v/append! (v/c (v/d parent)) x)) x))
+(defn report! [(x u64) (ex u64) (handler u64)] (-> u64)
+  (if (and (!= 0 handler) (not (ty/isa? (ty/of handler) "java.lang.ThreadGroup")))
+      (obj/invoke handler "uncaughtException" [x ex])
+      (do (eprintln "Exception in thread \"{}\" {}" (v/string (.name (state x))) (v/string (pr/string ex))) 0)))
+(defn run! [(x u64)] (-> u64)
+  (let [t (state x) target (.target t)]
+    (if (and (!= target 0) (or (not (.virtual t)) (= (current) x))) (obj/invoke target "run" []) 0)))
+(defn worker :cc (cc/NativeCc::C) [(ctx (ptr i8))] (-> (ptr i8))
+  (let [x (sched/arrive! ctx) t (state x)]
+    (store! (reg/current) (v/a (reg/find-var "clojure.core" "*ns*")))
+    (when (= v/FAIL (obj/invoke x "run" []))
+      (let [error (v/take-error!)]
+        (when (= v/FAIL (report! x error (if (= 0 (.handler t)) (load (default-handler)) (.handler t))))
+          (v/take-error!))))
+    (set! (.status t) TERMINATED) (set! (.group t) 0)
+    (set! (.target t) 0) (set! (.handler t) 0) (set! (.locals t) 0)
+    (sched/leave!) (p/cast (ptr i8) 0)))
+(defn start! [(x u64)] (-> u64)
+  (let [t (state x)]
+    (if (!= NEW (.status t)) (illegal-state!)
+        (do (set! (.status t) RUNNING)
+            (if (= 0 (sched/launch! x (fnptr-of worker))) x
+                (do (set! (.status t) NEW) (v/error! "java.lang.OutOfMemoryError" "unable to create native thread")))))))
+(defn inherited [] (-> u64)
+  (block :done
+    (let [m (.locals (self)) ps (col/pairs m) (mut out) (col/map-new)]
+      (for [i (range 0 (v/length m))]
+        (let [k (v/at ps (* 2 i)) val (v/at ps (+ 1 (* 2 i)))]
+          (when (ty/isa? (ty/of k) "java.lang.InheritableThreadLocal")
+            (let [f (ty/method k "childValue") r (if (= f 0) val (inv/two f k val))]
+              (when (= r v/FAIL) (return-from :done v/FAIL))
+              (set! out (col/assoc out k r)))))) out)))
+(defn create [(target u64) (name u64) (group u64) (virtual bool) (inherit bool)] (-> u64)
+  (let [t (p/cast (ptr Thread) (gc/allocate (sizeof Thread) false))
+        parent (current) system (= parent 0) locals (if (or system (not inherit)) (col/map-new) (inherited))]
+    (set! (.locals t) locals) (set! (.num t) (+ 1 (next! (serial))))
+    (set! (.target t) target) (set! (.virtual t) virtual)
+    (set! (.group t) (cond virtual (load (virtual-group)) (!= 0 group) group :else (.group (self))))
+    (set! (.daemon t) (or virtual (and (not system) (.daemon (self)))))
+    (set! (.priority t) (if (or virtual system) 5 (min (.priority (self)) (v/length (v/d (.group t))))))
+    (set! (.loader t) (if (or system (not inherit)) (load (loader)) (.loader (self))))
+    (set! (.name t) (cond (!= name 0) name virtual (v/text "") :else (label "Thread-" (next! (sequence)))))
+    (if (= locals v/FAIL) v/FAIL
+        (obj/make (if virtual "java.lang.VirtualThread" "java.lang.Thread") (p/cast u64 t)
+          "start run join getId threadId getName setName isAlive isVirtual getState getThreadGroup getPriority setPriority isDaemon setDaemon interrupt isInterrupted getUncaughtExceptionHandler setUncaughtExceptionHandler getContextClassLoader setContextClassLoader getStackTrace toString"
+          (bind/address (fnptr-of thread-op))))))
+(defn stack-trace [(x u64)] (-> u64)
+  (if (= x (current)) (err/as-array (frames/capture))
+      (let [b (v/buffer 8) (mut node) (.head (sched/runtime))]
+        (while (!= 0 node)
+          (let [ctx (p/cast (ptr sched/Thread) node) (mut at) (.low ctx)]
+            ;; ARM64 frame records are aligned pairs of the caller FP and LR.
+            (when (and (= x (.owner ctx)) (!= at 0))
+              (set! at (& (+ at 15) 0xfffffffffffffff0))
+              (while (< (+ at 8) (.high ctx))
+                (let [fp (load (p/cast (ptr u64) at)) pc (load (p/cast (ptr u64) (+ at 8)))]
+                  (when (and (> fp at) (<= fp (.high ctx)) (= 0 (& fp 15)) (> pc 0))
+                    (let [f (frames/find-frame (- pc 1))] (when (!= 0 f) (v/append! b f)))))
+                (set! at (+ at 16))))
+            (set! node (.next ctx))))
+        (err/as-array b))))
+(defn set-priority! [(t (ptr Thread)) (a u64)] (-> u64)
+  (let [i (ub/integer a true)]
+    (cond (= i v/FAIL) v/FAIL
+          (or (< (v/number i) 1) (> (v/number i) 10)) (exception! "java.lang.IllegalArgumentException")
+          :else (do (when (and (not (.virtual t)) (!= (.group t) 0))
+                      (set! (.priority t) (min (v/length (v/d (.group t))) (v/number i)))) 0))))
+(defn thread-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname f) xs (slice::new argv n) x (arg xs 0) a (arg xs 1) t (state x)]
+    (cond (= nm "start") (if (= v/FAIL (start! x)) v/FAIL 0)
+          (= nm "run") (if (= v/FAIL (run! x)) v/FAIL 0)
+          (= nm "join") (join! x (duration (slice::new (index argv 1) (- n 1)) true))
+          (or (= nm "getId") (= nm "threadId")) (v/small (.num t))
+          (= nm "getName") (.name t)
+          (= nm "setName")
+          (cond (= 0 a) (ub/npe! "name cannot be null") (not (v/is? a v/STR)) (err/cast-error! a "java.lang.String")
+                :else (do (set! (.name t) a) 0))
+          (= nm "isDaemon") (v/boolean (.daemon t))
+          (= nm "setDaemon")
+          (cond (alive? x) (illegal-state!)
+                (and (.virtual t) (= a v/FALSE)) (v/illegal! "'false' not legal for virtual threads")
+                (not (or (= a v/TRUE) (= a v/FALSE))) (err/cast-error! a "java.lang.Boolean")
+                :else (do (set! (.daemon t) (= a v/TRUE)) 0))
+          (= nm "isAlive") (v/boolean (alive? x))
+          (= nm "isVirtual") (v/boolean (.virtual t))
+          (= nm "getThreadGroup") (.group t)
+          (= nm "getPriority") (v/small (.priority t))
+          (= nm "setPriority") (set-priority! t a)
+          (= nm "getState") (en/at "Thread$State" (.status t))
+          (= nm "interrupt") (do (interrupt! x) 0)
+          (= nm "isInterrupted") (v/boolean (.interrupt t))
+          (= nm "getUncaughtExceptionHandler") (if (= 0 (.handler t)) (.group t) (.handler t))
+          (= nm "setUncaughtExceptionHandler") (do (set! (.handler t) a) 0)
+          (= nm "getContextClassLoader") (.loader t)
+          (= nm "setContextClassLoader") (do (set! (.loader t) a) 0)
+          (= nm "getStackTrace") (stack-trace x)
+          :else (let [(mut b) (utf/builder)]
+                  (if (.virtual t)
+                      (format! (mut b) "VirtualThread[#{}{}]/{}" (.num t) (v/string (.name t)) (en/name (en/at "Thread$State" (.status t))))
+                      (format! (mut b) "Thread[#{},{},{},{}]" (.num t) (v/string (.name t)) (.priority t)
+                          (if (= 0 (.group t)) "" (v/string (v/a (v/d (.group t)))))))
+                  (v/finish! (mut b))))))
+(defn local-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname f) args (slice::new argv n) x (arg args 0) y (arg args 1) t (self) m (.locals t)]
+    (cond (= nm "set") (do (set! (.locals t) (col/assoc m x y)) 0)
+          (= nm "remove") (do (set! (.locals t) (col/dissoc m x)) 0)
+          (= nm "initialValue") (if (= 0 (v/d x)) 0 (obj/invoke (v/d x) "get" []))
+          (= nm "childValue") y
+          :else
+          (let [prev (col/lookup m x v/ABSENT)]
+            (if (!= prev v/ABSENT) prev
+                (let [r (obj/invoke x "initialValue" [])]
+                  (when (!= r v/FAIL) (set! (.locals t) (col/assoc (.locals t) x r))) r))))))
+(defn local [(cl String) (supplier u64)] (-> u64)
+  (obj/make cl supplier (if (= cl "java.lang.InheritableThreadLocal")
+                         "get set remove initialValue childValue" "get set remove initialValue")
+            (bind/address (fnptr-of local-op))))
+(defstruct Builder
+  [(prefix u64) (counter i64) (group u64) (daemon u64) (priority u64) (handler u64) (virtual bool) (inherit bool)])
+(defn builder! [(virtual bool) (factory bool)] (-> u64)
+  (let [b (p/cast (ptr Builder) (gc/allocate (sizeof Builder) false))]
+    (set! (.virtual b) virtual) (set! (.inherit b) true) (set! (.counter b) -1)
+    (obj/make (if factory (if virtual "java.lang.ThreadBuilders$VirtualThreadFactory" "java.lang.ThreadBuilders$PlatformThreadFactory")
+                          (if virtual "java.lang.ThreadBuilders$VirtualThreadBuilder" "java.lang.ThreadBuilders$PlatformThreadBuilder"))
+              (p/cast u64 b)
+              (cond factory "newThread" virtual "name inheritInheritableThreadLocals uncaughtExceptionHandler factory start unstarted"
+                    :else "name inheritInheritableThreadLocals uncaughtExceptionHandler factory start unstarted daemon priority group")
+              (bind/address (fnptr-of builder-op)))))
+(defn make-thread! [(b (ptr Builder)) (target u64)] (-> u64)
+  (block :done
+    (when (= target 0) (return-from :done (exception! "java.lang.NullPointerException")))
+    (let [name (if (< (.counter b) 0) (.prefix b)
+                   (label (v/string (.prefix b)) (next! (p/cast (ptr i64) (mut (.counter b))))))
+          x (create target name (.group b) (.virtual b) (.inherit b))]
+      (when (= v/FAIL x) (return-from :done v/FAIL))
+      (let [t (state x)]
+        (when (!= (.daemon b) 0) (set! (.daemon t) (= (.daemon b) v/TRUE)))
+        (set! (.handler t) (.handler b))
+        (if (and (!= (.priority b) 0) (= v/FAIL (set-priority! t (.priority b)))) v/FAIL x)))))
+(defn builder-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname f) args (slice::new argv n) x (arg args 0) a (arg args 1)
+        b (p/cast (ptr Builder) (v/d x))]
+    (cond (= nm "factory")
+          (let [fac (builder! (.virtual b) true)] (store! (p/cast (ptr Builder) (v/d fac)) (load b)) fac)
+          (= nm "name")
+          (let [k (if (= n 3) (ub/integer (arg args 2) false) (v/small -1))]
+            (cond (= k v/FAIL) v/FAIL (= a 0) (ub/npe! "name")
+                  (not (v/is? a v/STR)) (err/cast-error! a "java.lang.String")
+                  (and (= n 3) (< (v/number k) 0)) (v/illegal! "negative counter")
+                  :else (do (set! (.prefix b) a) (set! (.counter b) (v/number k)) x)))
+          (= nm "daemon") (do (set! (.daemon b) (if (= n 1) v/TRUE a)) x)
+          (= nm "priority") (do (set! (.priority b) a) x)
+          (= nm "group") (do (set! (.group b) a) x)
+          (= nm "inheritInheritableThreadLocals") (do (set! (.inherit b) (v/truth? a)) x)
+          (= nm "uncaughtExceptionHandler") (do (set! (.handler b) a) x)
+          :else (let [t (make-thread! b a)] (if (and (!= v/FAIL t) (= nm "start")) (start! t) t)))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) b (arg args 1) n (len args)]
+    (cond (= cl "Thread")
+          (let [g (or (and (!= 0 a) (ty/isa? (ty/of a) "java.lang.ThreadGroup")) (>= n 3))
+                first (if g b a) only-name (v/is? first v/STR)
+                name (if only-name first (arg args (if g 2 1)))]
+            (cond (and g (!= 0 a) (not (ty/isa? (ty/of a) "java.lang.ThreadGroup"))) (err/cast-error! a "java.lang.ThreadGroup")
+                  (and (!= 0 name) (not (v/is? name v/STR))) (err/cast-error! name "java.lang.String")
+                  :else (create (if only-name 0 first) name (if g a 0) false (not (= (arg args 4) v/FALSE)))))
+          (= cl "ThreadGroup")
+          (let [p (if (= n 1) (.group (self)) a)]
+            (cond (= p 0) (ub/npe! "parent")
+                  (not (ty/isa? (ty/of p) "java.lang.ThreadGroup")) (err/cast-error! p "java.lang.ThreadGroup")
+                  :else (group p (if (= n 1) a b))))
+          (= cl "ThreadLocal") (local "java.lang.ThreadLocal" 0)
+          (= cl "InheritableThreadLocal") (local "java.lang.InheritableThreadLocal" 0)
+          :else v/ABSENT)))
+(defn stack-traces [] (-> u64)
+  (let [(mut node) (.head (sched/runtime)) (mut m) (col/map-new)]
+    (while (!= node 0)
+      (let [ctx (p/cast (ptr sched/Thread) node) x (.owner ctx)]
+        (when (and (alive? x) (not (.virtual (state x))))
+          (set! m (col/assoc m x (stack-trace x))))
+        (set! node (.next ctx)))) m))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [x (arg args 0)]
+    (cond (and (= cl "ThreadLocal") (= nm "withInitial"))
+          (if (= x 0) (ub/npe! "supplier") (local "java.lang.ThreadLocal$SuppliedThreadLocal" x))
+          (!= cl "Thread") v/ABSENT
+          (= nm "currentThread") (current)
+          (= nm "getAllStackTraces") (stack-traces)
+          (= nm "activeCount") (v/small (active (.group (self)) false))
+          (= nm "yield") (do (sched/yield!) 0)
+          (= nm "onSpinWait") (do (sched/poll!) 0)
+          (= nm "sleep") (sleep-until! (duration args false))
+          (= nm "interrupted") (v/boolean (check-interrupt!))
+          (= nm "getDefaultUncaughtExceptionHandler") (load (default-handler))
+          (= nm "setDefaultUncaughtExceptionHandler") (do (store! (default-handler) x) 0)
+          (= nm "startVirtualThread")
+          (if (= x 0) (ub/npe! "task") (let [t (create x 0 0 true true)] (if (= t v/FAIL) t (start! t))))
+          (= nm "ofVirtual") (builder! true false)
+          (= nm "ofPlatform") (builder! false false)
+          (= nm "MIN_PRIORITY") (v/small 1) (= nm "NORM_PRIORITY") (v/small 5) (= nm "MAX_PRIORITY") (v/small 10)
+          :else v/ABSENT)))
+(defn make-local :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n)]
+    (local (if (v/truth? (arg xs 1)) "java.lang.InheritableThreadLocal" "java.lang.ThreadLocal") (arg xs 0))))
+(defn cpu :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64) (v/small (processors)))
+(defn init! [] (-> void)
+  (ty/install-classes! "java.lang" "ThreadLocal InheritableThreadLocal ThreadGroup InterruptedException IllegalThreadStateException IllegalMonitorStateException" true)
+  (obj/parents! "java.lang.VirtualThread" "java.lang.Thread java.lang.Runnable")
+  (obj/parents! "java.lang.ThreadLocal$SuppliedThreadLocal" "java.lang.ThreadLocal")
+  (obj/parents! "java.lang.ThreadBuilders$VirtualThreadFactory" "java.util.concurrent.ThreadFactory")
+  (obj/parents! "java.lang.ThreadBuilders$PlatformThreadFactory" "java.util.concurrent.ThreadFactory")
+  (gc/root! (default-handler)) (gc/root! (virtual-group)) (gc/root! (main-group)) (gc/root! (loader))
+  (store! (loader) (v/two v/OBJECT (ty/named "jdk.internal.loader.ClassLoaders$AppClassLoader") (col/map-new)))
+  (let [system (group 0 (v/text "system")) g (group system (v/text "main"))]
+    (store! (main-group) g) (store! (virtual-group) (group system (v/text "VirtualThreads")))
+    (let [x (create 0 (v/text "main") g false false)]
+      (set! (.owner (sched/current)) x) (set! (.status (state x)) RUNNING)))
+  (bind/host! "make-thread-local" (fnptr-of make-local))
+  (bind/host! "available-processors" (fnptr-of cpu)))

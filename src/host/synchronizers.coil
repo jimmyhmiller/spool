@@ -1,0 +1,142 @@
+;;; CountDownLatch, Semaphore, and reusable generations of CyclicBarrier.
+(module clj.synchronizers)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.waiters" :as w)
+(import "clj.objects" :as obj)
+(import "clj.unbox" :as ub)
+(import "clj.types" :as ty)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "clj.hash" :as h)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalArgumentException"))
+(defn text [(x u64) (label String) (count i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}@{:x}[{} = {}]" (ty/cls-name (v/a x)) (h/identity x) label count) (v/finish! (mut b))))
+(defn latch-wait! [(box u64) (until i64)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
+    (while (> (v/length box) 0)
+      (when (sched/expired? until) (return-from :done v/FALSE))
+      (th/await! until)
+      (when (th/check-interrupt!) (return-from :done (th/interrupted!))))
+    v/TRUE))
+(defn latch :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) nm (opname self) x (arg args 0) box (v/d x) count (v/length box)]
+    (cond (= nm "toString") (text x "Count" count)
+          (= nm "getCount") (v/small count)
+          (= nm "countDown") (do (when (> count 0) (v/set-length! box (- count 1)) (when (= count 1) (sched/signal!))) 0)
+          (= n 1) (if (= v/FAIL (latch-wait! box sched/FOREVER)) v/FAIL 0)
+          (= n 3) (latch-wait! box (th/timeout (arg args 1) (arg args 2)))
+          :else (ub/no-match! nm (- n 1)))))
+(defn acquire! [(s u64) (k i64) (until i64) (interruptible bool)] (-> u64)
+  (let [q (v/a s) fair (and (!= until 0) (= v/TRUE (v/b s))) (mut node) (: 0 u64)]
+    (block :done
+      (when (< until 0) (return-from :done v/FAIL))
+      (while true
+        (when (and interruptible (th/check-interrupt!))
+          (when (!= node 0) (w/remove! q node) (sched/signal!))
+          (return-from :done (th/interrupted!)))
+        (when (and (>= (v/length s) k) (or (not fair) (= node (v/a q))))
+          (v/set-length! s (- (v/length s) k))
+          (when (!= node 0) (w/remove! q node) (sched/signal!))
+          (return-from :done v/TRUE))
+        (when (or (= 0 until) (sched/expired? until))
+          (when (!= node 0) (w/remove! q node) (sched/signal!))
+          (return-from :done v/FALSE))
+        (when (= 0 node) (set! node (w/add! q 0)))
+        (th/await! until))
+      0)))
+(defn semaphore :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) nm (opname self) x (arg args 0) s (v/d x) permits (v/length s)]
+    (cond (= nm "toString") (text x "Permits" permits)
+          (= nm "isFair") (v/b s)
+          (= nm "getQueueLength") (v/small (v/length (v/a s)))
+          (= nm "hasQueuedThreads") (v/boolean (> (v/length (v/a s)) 0))
+          (= nm "availablePermits") (v/small permits)
+          (= nm "drainPermits") (do (v/set-length! s 0) (v/small permits))
+          :else
+          (let [k (if (or (= n 2) (= n 4)) (ub/integer (arg args 1) true) (v/small 1))]
+            (cond (= k v/FAIL) k (< (v/number k) 0) (illegal!)
+                  (= nm "release")
+                  (let [total (+ permits (v/number k))]
+                    (if (> total 2147483647) (v/error! "java.lang.Error" "Maximum permit count exceeded")
+                      (do (v/set-length! s total) (sched/signal!) 0)))
+                  (= nm "tryAcquire") (acquire! s (v/number k) (if (< n 3) 0 (th/timeout (arg args (- n 2)) (arg args (- n 1)))) (>= n 3))
+                  :else (if (= v/FAIL (acquire! s (v/number k) sched/FOREVER (= nm "acquire"))) v/FAIL 0))))))
+;;; All arrivals in one generation hold the same cell. Changing that
+;;; cell's status before installing the next generation keeps reset and
+;;; timeout outcomes visible even if the barrier is immediately reused.
+(defstruct Barrier [(parties i64) (remaining i64) (generation u64) (action u64) (owner u64)])
+(defn barrier-state [(x u64)] (-> (ptr Barrier)) (p/cast (ptr Barrier) (v/d x)))
+(defn broken! [] (-> u64) (th/exception! "java.util.concurrent.BrokenBarrierException"))
+(defn finish! [(b (ptr Barrier)) (break bool) (advance bool)] (-> void)
+  (v/put-a! (.generation b) (v/boolean break))
+  (when advance (set! (.generation b) (v/one v/BOX 0)))
+  (set! (.remaining b) (.parties b))
+  (sched/signal!))
+(defn wait-action! [(b (ptr Barrier))] (-> void)
+  (while (and (!= 0 (.owner b)) (!= (th/current) (.owner b)))
+    (th/await! sched/FOREVER)))
+(defn trip! [(b (ptr Barrier))] (-> u64)
+  (set! (.owner b) (th/current))
+  (let [r (if (= 0 (.action b)) 0 (obj/invoke (.action b) "run" []))]
+    (set! (.owner b) 0) (finish! b (= r v/FAIL) (!= r v/FAIL))
+    (if (= r v/FAIL) r (v/small 0))))
+(defn arrive! [(b (ptr Barrier)) (until i64)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (let [g (.generation b) index (- (.remaining b) 1)]
+      (when (= v/TRUE (v/a g)) (return-from :done (broken!)))
+      (when (th/check-interrupt!) (finish! b true false) (return-from :done (th/interrupted!)))
+      (set! (.remaining b) index)
+      (when (= 0 index) (return-from :done (trip! b)))
+      (while (= 0 (v/a g))
+        (when (th/check-interrupt!) (finish! b true false) (return-from :done (th/interrupted!)))
+        (when (sched/expired? until) (finish! b true false) (return-from :done (task/timeout!)))
+        (th/await! until)
+        ;; The action holds the barrier lock. It can finish successfully
+        ;; while the waiter is trying to return on timeout or interruption.
+        (wait-action! b))
+      (if (= v/TRUE (v/a g)) (broken!) (v/small index)))))
+(defn barrier :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) nm (opname self) x (arg xs 0) b (barrier-state x)]
+    (wait-action! b)
+    (cond (= nm "getParties") (v/small (.parties b))
+          (= nm "isBroken") (v/boolean (= v/TRUE (v/a (.generation b))))
+          (= nm "getNumberWaiting") (v/small (- (.parties b) (.remaining b)))
+          (= nm "reset") (do (finish! b true true) 0)
+          (= n 1) (arrive! b sched/FOREVER)
+          (= n 3) (arrive! b (th/timeout (arg xs 1) (arg xs 2)))
+          :else (ub/no-match! nm (- n 1)))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (if (not (or (= cl "CountDownLatch") (= cl "Semaphore") (= cl "CyclicBarrier"))) v/ABSENT
+    (let [k (ub/integer (arg args 0) true) action (arg args 1)]
+      (cond (= k v/FAIL) k
+            (= cl "CountDownLatch")
+            (if (< (v/number k) 0) (v/illegal! "count < 0")
+              (obj/make "java.util.concurrent.CountDownLatch" (v/make v/BOX (v/number k) 0 0 0 0)
+                "await countDown getCount toString" (bind/address (fnptr-of latch))))
+            (= cl "Semaphore")
+            (obj/make "java.util.concurrent.Semaphore" (v/make v/BOX (v/number k) (w/queue) (v/boolean (= action v/TRUE)) 0 0)
+              "acquire acquireUninterruptibly tryAcquire release availablePermits drainPermits isFair hasQueuedThreads getQueueLength toString"
+              (bind/address (fnptr-of semaphore)))
+            (<= (v/number k) 0) (illegal!)
+            (and (!= 0 action) (not (or (v/is? action v/FN) (v/is? action v/BUILTIN) (ty/isa? (ty/of action) "java.lang.Runnable"))))
+            (err/cast-error! action "java.lang.Runnable")
+            :else (let [b (p/cast (ptr Barrier) (gc/allocate (sizeof Barrier) false))]
+                    (set! (.parties b) (v/number k)) (set! (.remaining b) (v/number k))
+                    (set! (.generation b) (v/one v/BOX 0)) (set! (.action b) action)
+                    (obj/make "java.util.concurrent.CyclicBarrier" (p/cast u64 b) "getParties getNumberWaiting isBroken reset await"
+                              (bind/address (fnptr-of barrier))))))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.concurrent.Semaphore" "java.io.Serializable"))

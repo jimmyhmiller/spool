@@ -1,4 +1,12 @@
 (module clj.interop)
+(import "clj.synchronizers" :as sync)
+(import "clj.locks" :as locks)
+(import "clj.pool" :as pool)
+(import "clj.queues" :as q)
+(import "clj.tasks" :as task)
+(import "clj.monitors" :as monitor)
+(import "clj.threads" :as th)
+(import "clj.scheduler" :as sched)
 (import "clj.archives" :as archives)
 (import "clj.channels" :as channels)
 (import "clj.data-io" :as dio)
@@ -61,10 +69,21 @@
 
 (defn construct [(name String) (xs (slice u64))] (-> u64)
   (let [cl (ty/resolve (reg/active) name) x (arg xs 0) y (arg xs 1) date (dates/make name xs) reader (input/construct name xs) stream (io/construct (ty/bare name) xs)
+        sync-ctor (sync/construct (ty/bare name) xs)
+        locks-ctor (locks/construct (ty/bare name) xs)
+        executor (pool/construct (ty/bare name) xs)
+        queue (q/construct (ty/bare name) xs)
+        thread (th/construct (ty/bare name) xs)
         archive (archives/construct (ty/bare name) xs)
         text (textio/construct (ty/bare name) xs)
         list (jl/construct (ty/bare name) xs) map (maps/construct (ty/bare name) xs)]
     (cond
+      (!= v/ABSENT sync-ctor) sync-ctor
+      (!= v/ABSENT locks-ctor) locks-ctor
+      (!= v/ABSENT executor) executor
+      (!= v/ABSENT queue) queue
+      (= (ty/bare name) "FutureTask") (task/construct xs)
+      (!= v/ABSENT thread) thread
       (!= v/ABSENT archive) archive
       (!= v/ABSENT map) map
       (!= v/ABSENT list) list
@@ -118,6 +137,8 @@
           (if (= x v/FAIL) x (v/add! (load (empty-cache)) (v/intern cl) x))))))
 (defn static-value? [(name String) (member String)] (-> bool)
   (or (and (> (len member) 0) (>= (get member 0) 65) (<= (get member 0) 90))
+      (and (= (ty/bare name) "ForkJoinPool") (= member "defaultForkJoinWorkerThreadFactory"))
+      (and (= (ty/bare name) "Agent") (or (= member "pooledExecutor") (= member "soloExecutor")))
       (and (= (ty/bare name) "System") (or (= member "in") (= member "out") (= member "err")))))
 (defn call-static :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
   (let [pair (v/c f)] (static (v/string (v/a pair)) (v/string (v/b pair)) (slice::new args n))))
@@ -143,6 +164,9 @@
           :else (v/error! "java.lang.ClassNotFoundException" s))))
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
+        locks-static (locks/static cl member xs)
+        executor (pool/static cl member xs)
+        thread (th/static cl member xs)
         zip (archives/static cl member xs)
         buf (nb/static cl member xs)
         scalar (cond (= cl "Boolean") (boxed/boolean-op member xs)
@@ -151,6 +175,10 @@
         system (if (= cl "System") (sys/op member xs) v/ABSENT)
         enum (enums/static name member xs) lists (jl/static cl member xs) streams (pipeline/static cl member xs)]
     (cond
+      (!= v/ABSENT locks-static) locks-static
+      (!= v/ABSENT executor) executor
+      (and (= cl "Thread") (= member "holdsLock")) (monitor/holds? x)
+      (!= v/ABSENT thread) thread
       (!= v/ABSENT zip) zip
       (or (and (= cl "FileChannel") (= member "open")) (and (= cl "Files") (= member "newByteChannel")))
       (channels/open! x y (arg xs 2))
@@ -243,11 +271,15 @@
       :else (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member))))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
-        date (cond (or (= t v/MATCHER) (= t v/REGEX)) (rx/member x nm args)
+        date (cond (or (= nm "wait") (= nm "notify") (= nm "notifyAll")) (monitor/member x nm args)
+                   (or (= t v/MATCHER) (= t v/REGEX)) (rx/member x nm args)
                    (= t v/ERROR) (err/member x nm args)
                    (num/number? x) (boxed/member x nm y)
                    (or (= t v/STR) (= t v/STRING-BUILDER)) (js/member x nm args)
                    (= t v/FILE-TIME) (nos/time-member x nm y)
+                   (and (= t v/ENUM) (= nm "sleep") (= (ty/cls-name (v/b x)) "java.util.concurrent.TimeUnit"))
+                   (let [k (ub/integer y false)] (cond (= k v/FAIL) k (<= (v/number k) 0) 0
+                       :else (th/sleep-until! (sched/deadline (enums/convert (v/number k) (v/length x) 0)))))
                    (= t v/ENUM) (enums/member x nm args)
                    (= t v/CLASS) (reflect/member x nm args)
                    (= t v/FILE) (files/file-member x nm args)
@@ -297,6 +329,8 @@
       (and (= t v/ENTRY) (= nm "getValue")) (vec/nth x 1)
       (and (= nm "stream") (col/seqable? x)) (pipeline/from-seq x 0)
       (and (= nm "iterator") (col/seqable? x)) (obj/iterator x)
+      (and (or (= t v/FN) (= t v/BUILTIN)) (= 0 (len args)) (or (= nm "run") (= nm "call")))
+      (let [r (inv/zero x)] (if (or (= r v/FAIL) (= nm "call")) r 0))
       (= nm "toString") (pr/string x)
       (= nm "getClass") (ty/of x)
       (and (= nm "empty") (or (col/dict? x) (col/sequential? x))) (inv/one (reg/core "empty") x)
@@ -352,7 +386,7 @@
                        (= v/FAIL (inv/zero fn)) v/FAIL :else 0))
               :else (member x "close" [])))))
 (defn init! [] (-> void)
-  (js/init!) (nb/init!) (channels/init!) (archives/init!) (cm/init!)
+  (js/init!) (nb/init!) (channels/init!) (archives/init!) (th/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (pool/init!) (cm/init!)
   (bind/core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (maps/init!) (jl/init!) (obj/init!) (sys/init!) (enums/init!)
   (cs/init!) (paths/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))

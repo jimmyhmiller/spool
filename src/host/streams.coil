@@ -1,6 +1,7 @@
 ;;; Java byte streams. Bulk operations preserve the read boundaries of the
 ;;; upstream provider and drain only as far as the caller requested.
 (module clj.streams)
+(import "clj.scheduler" :as sched)
 (import "clj.objects" :as obj)
 (import "clj.paths" :as paths)
 (import "clj.value" :as v)
@@ -157,12 +158,23 @@
         :else
         (let [more (available (v/c x))]
           (if (< more 0) more (min 2147483647 (+ more (- (.limit s) (.pos s))))))))))
+(defstruct Transfer [(fd i32) (ptr (ptr i8)) (size isize) (write bool) (error i64)])
+(defn transfer-fd :cc (cc/NativeCc::C) [(data u64)] (-> i64)
+  (let [t (p/cast (ptr Transfer) data)
+        k (if (.write t) (c/write (.fd t) (.ptr t) (.size t)) (c/read (.fd t) (.ptr t) (.size t)))]
+    (when (< k 0) (set! (.error t) (os/errno)))
+    (p/cast i64 k)))
+(defn transfer-fd! [(fd i32) (b u64) (off i64) (n i64) (write bool)] (-> i64)
+  (let [(mut t) (Transfer :fd fd :ptr (p/cast (ptr i8) (index (bs/ptr-of b) off))
+                  :size (p/cast isize n) :write write :error 0)]
+    (block :done
+      (while true
+        (let [k (sched/block! (fnptr-of transfer-fd) (p/cast u64 (p/cast (ptr Transfer) (mut t))))]
+          (when (>= k 0) (return-from :done k))
+          (when (!= 4 (.error t))
+            (return-from :done (read-fail! (os/errno-message (.error t))))))) ERR)))
 (defn read-fd! [(fd i32) (b u64) (i i64) (len i64)] (-> i64)
-  (block :end
-    (while true
-      (let [n (p/cast i64 (c/read fd (p/cast (ptr i8) (index (bs/ptr-of b) i)) (p/cast isize len)))]
-        (cond (> n 0) (return-from :end n) (= n 0) (return-from :end -1)
-              (!= 4 (os/errno)) (do (io-err!) (return-from :end ERR)) :else (do)))) ERR))
+  (let [n (transfer-fd! fd b i len false)] (if (= n 0) -1 n)))
 (defn read-other! [(x u64) (b u64) (i i64) (len i64)] (-> i64)
   (let [f (ty/method x "read")]
     (if (= 0 f) (read-fail! "Expected InputStream")
@@ -252,9 +264,9 @@
   (block :done
     (let [(mut i) 0]
       (while (< i len)
-        (let [n (p/cast i64 (c/write fd (p/cast (ptr i8) (index (bs/ptr-of b) (+ off i))) (p/cast isize (- len i))))]
-          (cond (> n 0) (set! i (+ i n)) (and (< n 0) (= 4 (os/errno))) (do)
-                :else (return-from :done (io-err!))))) 0)))
+        (let [n (transfer-fd! fd b (+ off i) (- len i) true)]
+          (cond (> n 0) (set! i (+ i n)) (< n 0) (return-from :done v/FAIL)
+                :else (return-from :done (input/err! "Output stream made no progress"))))) 0)))
 (defn write! [(x u64) (src u64) (off i64) (n i64)] (-> u64)
   (block :done
     (when (or (= x v/FAIL) (= src v/FAIL)) (return-from :done v/FAIL))

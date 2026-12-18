@@ -1,0 +1,449 @@
+;;; Executor service. The queue contains the actual Runnable or Future
+;;; returned to the caller. Workers own their first job before they start.
+;;; New work first grows the pool to its core size, then fills the queue,
+;;; then grows to the maximum before invoking the rejection policy.
+(module clj.pool)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.queues" :as q)
+(import "clj.waiters" :as w)
+(import "clj.enums" :as en)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.lists" :as jl)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.java-string" :as js)
+(import "clj.utf" :as utf)
+(import "clj.hash" :as h)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
+
+(const LIVE 0)
+(const SHUTDOWN 1)
+(const STOP 2)
+(defstruct Pool
+  [(workers u64) (queue u64) (factory u64) (policy u64) (cancel u64)
+   (core i64) (maximum i64) (largest i64) (completed i64) (keep i64)
+   (active i64) (status i64) (serial i64) (sequence i64)
+   (per-task bool) (scheduled bool) (fork bool) (common bool) (managed bool)
+   (remove-cancel bool) (core-timeout bool) (keep-delayed bool) (keep-periodic bool)])
+(defn state [(x u64)] (-> (ptr Pool)) (p/cast (ptr Pool) (v/d x)))
+(defn count [(p (ptr Pool))] (-> i64) (v/length (.workers p)))
+(defn running? [(p (ptr Pool))] (-> bool) (= (.status p) LIVE))
+(defn terminated? [(p (ptr Pool))] (-> bool)
+  (and (not (running? p)) (= 0 (count p)) (= 0 (q/size (.queue p)))))
+(defn common [] (-> (ptr u64)) (p/alloc-static u64))
+(defn sends [] (-> (ptr u64)) (p/alloc-static u64))
+(defn offs [] (-> (ptr u64)) (p/alloc-static u64))
+(defn runtime [] (-> (ptr u64)) (p/alloc-static u64))
+(defn fork-factory [] (-> (ptr u64)) (p/alloc-static u64))
+(defn sequence [] (-> (ptr i64)) (p/alloc-static i64))
+(defn fork-sequence [] (-> (ptr i64)) (p/alloc-static i64))
+(defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalArgumentException"))
+(defn npe! [] (-> u64) (th/exception! "java.lang.NullPointerException"))
+(defn rejected! [] (-> u64) (th/exception! "java.util.concurrent.RejectedExecutionException"))
+(defn factory-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [f (load argv) s (v/d f) a (load (index argv 1))]
+    (if (= f (load (fork-factory)))
+        (let [p (state a) id (th/next! (p/cast (ptr i64) (mut (.sequence p))))
+              prefix (if (.common p) (v/text "ForkJoinPool.commonPool-worker-")
+                      (v/join (v/string (th/label "ForkJoinPool-" (.serial p))) "-worker-"))
+              x (th/create 0 (th/label (v/string prefix) (+ 1 id)) 0 false false)]
+          (when (!= x v/FAIL)
+            (set! (.daemon (th/state x)) true)
+            (let [cl (ty/named "java.util.concurrent.ForkJoinWorkerThread")]
+              (v/put-b! cl (v/b (v/a x))) (v/put-a! x cl))) x)
+        (let [id (v/length s) name (th/label (v/string (v/a s)) id)]
+          (v/set-length! s (+ id 1))
+          (let [x (th/create a name (v/b s) false true)]
+            (when (!= x v/FAIL) (set! (.daemon (th/state x)) false) (set! (.priority (th/state x)) 5)) x)))))
+(defn factory [(prefix u64)] (-> u64)
+  (let [name (if (= 0 prefix)
+               (v/join (v/string (th/label "pool-" (+ 1 (th/next! (sequence))))) "-thread-") prefix)]
+    (obj/make "java.util.concurrent.Executors$DefaultThreadFactory"
+      (v/make v/BOX (if (= prefix 0) 1 0) name (.group (th/self)) 0 0)
+      "newThread" (bind/address (fnptr-of factory-op)))))
+(defn cancel-hook :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [p (state (v/c self))]
+    (when (.remove-cancel p) (q/remove! (.queue p) (load argv))) 0))
+(defn runnable? [(f u64)] (-> bool)
+  (and (ty/instance? f) (!= 0 (ty/method f "run")) (= 0 (ty/method f "call"))))
+(defn repeat? [(p (ptr Pool)) (t (ptr task/Task))] (-> bool)
+  (or (running? p) (and (= (.status p) SHUTDOWN) (if (.periodic t) (.keep-periodic p) (.keep-delayed p)))))
+(defn next-job! [(p (ptr Pool))] (-> u64)
+  (let [jobs (.queue p) sync (q/sync? jobs) from (sched/now)]
+    (block :done
+      (while true
+        (when (or (> (count p) (.maximum p)) (= (.status p) STOP)
+                  (and (not (running? p)) (= (q/size jobs) 0)))
+          (return-from :done 0))
+        (th/check-interrupt!)
+        (let [item (q/poll! jobs)]
+          (when (!= item 0) (return-from :done item)))
+        (let [can-retire (and (or (.core-timeout p) (> (count p) (.core p)))
+                              (or (> (count p) 1) (= 0 (q/size jobs))))
+              until (if (and can-retire (< (.keep p) (- sched/FOREVER from))) (+ from (.keep p)) sched/FOREVER)]
+          (when (sched/expired? until) (return-from :done 0))
+          (if sync
+              (let [queue (.consumers (q/state jobs)) node (w/add! queue 0)]
+                (th/await! until)
+                (if (= 0 (v/length node)) (w/remove! queue node) (return-from :done (v/d node))))
+              (th/await! (q/wake-at jobs until)))))
+      0)))
+(defn run-worker! [(pool u64) (record u64)] (-> u64)
+  (let [p (state pool) (mut job) (v/d record)]
+    (block :done
+      (while true
+        (when (= 0 job) (set! job (next-job! p)))
+        (when (= 0 job) (return-from :done 0))
+        (when (!= (.status p) STOP) (th/check-interrupt!))
+        (v/put-d! record job) (set! (.active p) (+ 1 (.active p)))
+        (let [r (obj/invoke job "run" [])]
+          (set! (.active p) (- (.active p) 1)) (set! (.completed p) (+ 1 (.completed p)))
+          (v/put-d! record 0)
+          (when (= r v/FAIL) (return-from :done v/FAIL))
+          (when (and (.scheduled p) (task/scheduled? job) (not (task/done? job)))
+            (if (repeat? p (task/state job)) (q/offer! (.queue p) job) (task/cancel! job false)))
+          (when (.per-task p) (return-from :done 0))
+          (set! job 0)))
+      0)))
+(defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [box (v/c self) pool (v/a box) record (v/b box) p (state pool)
+        r (run-worker! pool record) error (if (= r v/FAIL) (v/take-error!) 0)]
+    (w/remove! (.workers p) record)
+    (sched/signal!)
+    ;; execute failures escape to the uncaught-exception handler. Replace
+    ;; this worker even if the application hasn't submitted its next job.
+    (when (and (!= 0 error) (not (.per-task p))
+               (or (and (running? p) (< (count p) (.core p))) (> (q/size (.queue p)) 0)))
+      (when (= v/FAIL (start! pool 0)) (v/take-error!)))
+    (if (= 0 error) 0 (v/raise! error))))
+(defn start! [(pool u64) (first u64)] (-> u64)
+  (let [p (state pool) record (w/add! (.workers p) first)
+        run (bind/builtin (bind/address (fnptr-of worker)) "pool-worker" (v/two v/BOX pool record))]
+    (v/put-a! record 0)
+    (let [t (obj/invoke (.factory p) "newThread" [(if (.fork p) pool run)])]
+      (cond (or (= 0 t) (= t v/FAIL)) (do (w/remove! (.workers p) record) (if (= 0 t) v/FALSE v/FAIL))
+            (not (ty/isa? (ty/of t) "java.lang.Thread"))
+            (do (w/remove! (.workers p) record) (err/cast-error! t "java.lang.Thread"))
+            :else
+            (do (when (.fork p) (set! (.target (th/state t)) run))
+                (v/put-a! record t) (set! (.managed (th/state t)) (.managed p))
+                (if (= v/FAIL (th/start! t))
+                    (do (w/remove! (.workers p) record) v/FAIL)
+                    (do (set! (.largest p) (max (.largest p) (count p))) v/TRUE)))))))
+(defn policy-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) h (arg args 0) r (arg args 1) pool (arg args 2)
+        p (state pool) name (ty/bare (ty/cls-name (v/a h)))]
+    (cond (= name "ThreadPoolExecutor$AbortPolicy") (rejected!)
+          (not (running? p)) 0
+          (= name "ThreadPoolExecutor$CallerRunsPolicy") (if (= v/FAIL (obj/invoke r "run" [])) v/FAIL 0)
+          (= name "ThreadPoolExecutor$DiscardOldestPolicy")
+          (if (= 0 (q/poll! (.queue p))) (rejected!) (execute! pool r))
+          :else 0)))
+(defn policy [(name String)] (-> u64)
+  (obj/make (v/string (v/join "java.util.concurrent." name)) 0 "rejectedExecution" (bind/address (fnptr-of policy-op))))
+(defn reject! [(pool u64) (r u64)] (-> u64)
+  (if (= v/FAIL (obj/invoke (.policy (state pool)) "rejectedExecution" [r pool])) v/FAIL 0))
+(defn execute! [(pool u64) (r u64)] (-> u64)
+  (let [p (state pool) queue (.queue p)]
+    (block :done
+      (when (= r 0) (return-from :done (npe!)))
+      (unless (running? p) (return-from :done (reject! pool r)))
+      (when (and (not (.scheduled p)) (or (.per-task p) (< (count p) (.core p))))
+        (let [s (start! pool r)]
+          (when (!= s v/FALSE) (return-from :done (if (= s v/FAIL) s 0)))))
+      (let [enqueued (q/offer! queue r)]
+        (cond (= enqueued v/FAIL) v/FAIL
+              (= enqueued v/TRUE)
+              (if (and (or (= (count p) 0) (and (.scheduled p) (< (count p) (.core p))))
+                       (= v/FAIL (start! pool 0))) v/FAIL 0)
+              (< (count p) (.maximum p))
+              (let [s (start! pool r)] (cond (= s v/FAIL) s (= s v/FALSE) (reject! pool r) :else 0))
+              :else (reject! pool r))))))
+(defn submit! [(pool u64) (f u64) (run bool) (result u64) (due i64) (period i64) (fixed bool)] (-> u64)
+  (let [p (state pool)]
+    (cond (= f 0) (npe!)
+          :else
+          (let [job (if (.scheduled p) (task/create "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask" f run result)
+                         (task/task f run result))
+                t (task/state job)]
+            (when (.scheduled p)
+              (set! (.due t) due) (set! (.period t) period) (set! (.periodic t) (> period 0))
+              (set! (.fixed t) fixed) (set! (.on-cancel t) (.cancel p))
+              (set! (.serial t) (th/next! (p/cast (ptr i64) (mut (.sequence p))))))
+            (if (= v/FAIL (execute! pool job)) v/FAIL job)))))
+(defn purge! [(p (ptr Pool)) (shutdown bool)] (-> void)
+  (let [queue (.queue p)]
+    (for [job (v/view (q/snapshot queue))]
+      (when (ty/isa? (ty/of job) "java.util.concurrent.Future")
+        (let [cancel (and shutdown (task/scheduled? job) (not (repeat? p (task/state job))))]
+          (when (or cancel (= v/TRUE (obj/invoke job "isCancelled" [])))
+            (q/remove! queue job)
+            (when cancel (task/cancel! job false))))))))
+(defn shutdown! [(pool u64) (now bool)] (-> u64)
+  (let [p (state pool) jobs (.queue p)]
+    (cond (.common p) (if now (jl/mutable (v/buffer 0)) 0)
+          now (let [dropped (q/snapshot jobs) (mut record) (v/a (.workers p))]
+                (set! (.status p) STOP) (q/clear! jobs)
+                (while (!= 0 record)
+                  (when (!= (v/a record) 0) (th/interrupt! (v/a record)))
+                  (set! record (v/c record)))
+                (sched/signal!) (jl/mutable dropped))
+          :else (do (when (running? p) (set! (.status p) SHUTDOWN))
+                    (when (.scheduled p) (purge! p true))
+                    (sched/signal!) 0))))
+(defn await! [(pool u64) (until i64) (closing bool)] (-> u64)
+  (let [p (state pool) (mut interrupted) false]
+    (block :done
+      (when (< until 0) (return-from :done v/FAIL))
+      (when closing
+        (when (.common p) (return-from :done 0))
+        (shutdown! pool false))
+      (while (not (terminated? p))
+        (when (th/check-interrupt!)
+          (unless closing (return-from :done (th/interrupted!)))
+          (set! interrupted true) (shutdown! pool true))
+        (when (sched/expired? until) (return-from :done v/FALSE))
+        (th/await! until))
+      (when interrupted (th/interrupt! (th/current)))
+      (if closing 0 v/TRUE))))
+(defn invoke-many! [(pool u64) (jobs u64) (calls u64) (any bool) (until i64)] (-> u64)
+  (block :done
+    (when (or (= calls v/FAIL) (< until 0)) (return-from :done v/FAIL))
+    (when (and any (= 0 (v/length calls))) (return-from :done (illegal!)))
+    (for [f (v/view calls)]
+      (let [job (submit! pool f false 0 (sched/now) 0 false)]
+        (when (= job v/FAIL) (return-from :done v/FAIL))
+        (v/append! jobs job)))
+    (while true
+      (let [(mut pending) false (mut winner) (: 0 u64) (mut last) (: 0 u64)]
+        (for [job (v/view jobs)]
+          (let [t (task/state job)]
+            (cond (not (task/done? job)) (set! pending true)
+                  (!= (.status t) task/SUCCESS) (set! last job)
+                  (or (= 0 winner) (< (.completion t) (.completion (task/state winner)))) (set! winner job))))
+        (when (and any (!= 0 winner)) (return-from :done (task/outcome winner)))
+        (unless pending (return-from :done (if any (task/outcome last) (jl/mutable jobs))))
+        (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
+        (when (sched/expired? until) (return-from :done (if any (task/timeout!) (jl/mutable jobs))))
+        (th/await! until)))
+    0))
+(defn bulk! [(pool u64) (a u64) (any bool) (until i64)] (-> u64)
+  (if (= 0 a) (npe!)
+    (let [jobs (v/buffer 8) result (invoke-many! pool jobs (col/collect a) any until)]
+      (for [job (v/view jobs)] (unless (task/done? job) (task/cancel! job true)))
+      result)))
+(defn nanos [(value u64) (unit u64)] (-> i64)
+  (let [k (ub/integer value false)]
+    (cond (= k v/FAIL) -1
+          (= unit 0) (do (npe!) -1)
+          (not (and (v/is? unit v/ENUM) (= (ty/cls-name (v/b unit)) "java.util.concurrent.TimeUnit")))
+          (do (err/cast-error! unit "java.util.concurrent.TimeUnit") -1)
+          (< (v/number k) 0) (do (illegal!) -1)
+          :else (en/convert (v/number k) (v/length unit) 0))))
+(defn prestart! [(pool u64) (n i64)] (-> u64)
+  (let [p (state pool) (mut created) 0]
+    (block :done
+      (while (and (< created n) (< (count p) (.core p)) (running? p))
+        (let [r (start! pool 0)]
+          (when (= v/FAIL r) (return-from :done r))
+          (when (= r v/FALSE) (return-from :done (v/small created)))
+          (set! created (+ 1 created))))
+      (v/small created))))
+(defn resized! [(pool u64) (a u64) (core bool)] (-> u64)
+  (let [p (state pool) old (.core p) k (ub/integer a true)]
+    (if (= k v/FAIL) k
+      (let [n (v/number k)]
+        (cond (if core (or (< n 0) (> n (.maximum p))) (or (< n 1) (< n old))) (illegal!)
+              :else (do (if core (set! (.core p) n) (set! (.maximum p) n))
+                        (sched/signal!)
+                        (if (and core (> n old) (= v/FAIL (prestart! pool (min (- n old) (q/size (.queue p)))))) v/FAIL 0)))))))
+(defn text [(pool u64)] (-> u64)
+  (let [p (state pool) (mut b) (utf/builder)]
+    (format! (mut b) "{}@{:x}[{}, pool size = {}, active threads = {}, queued tasks = {}, completed tasks = {}]"
+      (ty/cls-name (v/a pool)) (h/identity pool) (cond (running? p) "Running" (terminated? p) "Terminated" :else "Shutting down")
+      (count p) (.active p) (q/size (.queue p)) (.completed p)) (v/finish! (mut b))))
+(defn task-count [(p (ptr Pool))] (-> i64)
+  (let [(mut k) (+ (.completed p) (q/size (.queue p))) (mut r) (v/a (.workers p))]
+    (while (!= r 0)
+      (when (!= (v/d r) 0) (set! k (+ k 1)))
+      (set! r (v/c r))) k))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) pool (arg xs 0) p (state pool) a (arg xs 1) b (arg xs 2)
+        c (arg xs 3) d (arg xs 4) nm (opname self)]
+    (cond (= nm "execute")
+          (if (.scheduled p) (if (= v/FAIL (submit! pool a true 0 (sched/now) 0 false)) v/FAIL 0) (execute! pool a))
+          (= nm "submit") (submit! pool a (or (= n 3) (runnable? a)) b (sched/now) 0 false)
+          (or (= nm "invokeAll") (= nm "invokeAny"))
+          (bulk! pool a (= nm "invokeAny") (if (= n 2) sched/FOREVER (th/timeout b c)))
+          (= nm "shutdown") (shutdown! pool false)
+          (= nm "shutdownNow") (shutdown! pool true)
+          (= nm "close") (await! pool sched/FOREVER true)
+          (= nm "awaitTermination") (await! pool (th/timeout a b) false)
+          (= nm "isShutdown") (v/boolean (not (running? p)))
+          (= nm "isTerminated") (v/boolean (terminated? p))
+          (= nm "isTerminating") (v/boolean (and (not (running? p)) (not (terminated? p))))
+          (= nm "getQueue") (.queue p)
+          (= nm "getPoolSize") (v/small (count p))
+          (= nm "getLargestPoolSize") (v/small (.largest p))
+          (= nm "getActiveCount") (v/small (.active p))
+          (= nm "getCompletedTaskCount") (v/integer (.completed p))
+          (= nm "getTaskCount") (v/integer (task-count p))
+          (or (= nm "getParallelism") (= nm "getCorePoolSize")) (v/small (.core p))
+          (= nm "getMaximumPoolSize") (v/small (.maximum p))
+          (= nm "setMaximumPoolSize") (resized! pool a false)
+          (= nm "setCorePoolSize") (resized! pool a true)
+          (= nm "prestartCoreThread") (let [r (prestart! pool 1)] (if (= r v/FAIL) r (v/boolean (= r (v/small 1)))))
+          (= nm "prestartAllCoreThreads") (prestart! pool (.core p))
+          (= nm "getKeepAliveTime") (if (v/is? a v/ENUM) (v/integer (en/convert (.keep p) 0 (v/length a))) (npe!))
+          (= nm "setKeepAliveTime")
+          (let [k (nanos a b)]
+            (cond (< k 0) v/FAIL (and (= k 0) (.core-timeout p)) (illegal!)
+                  :else (do (set! (.keep p) k) (sched/signal!) 0)))
+          (= nm "allowsCoreThreadTimeOut") (v/boolean (.core-timeout p))
+          (= nm "allowCoreThreadTimeOut")
+          (if (and (= a v/TRUE) (= (.keep p) 0)) (illegal!) (do (set! (.core-timeout p) (= a v/TRUE)) (sched/signal!) 0))
+          (= nm "remove") (v/boolean (q/remove! (.queue p) a))
+          (= nm "purge") (do (purge! p false) 0)
+          (= nm "getThreadFactory") (.factory p)
+          (= nm "setThreadFactory") (if (= 0 a) (npe!) (do (set! (.factory p) a) 0))
+          (= nm "getRejectedExecutionHandler") (.policy p)
+          (= nm "setRejectedExecutionHandler") (if (= 0 a) (npe!) (do (set! (.policy p) a) 0))
+          (= nm "toString") (text pool)
+          (not (.scheduled p)) (js/bad-call! pool nm (- n 1))
+          (= nm "setRemoveOnCancelPolicy") (do (set! (.remove-cancel p) (= a v/TRUE)) 0)
+          (= nm "getRemoveOnCancelPolicy") (v/boolean (.remove-cancel p))
+          (= nm "setExecuteExistingDelayedTasksAfterShutdownPolicy")
+          (do (set! (.keep-delayed p) (= a v/TRUE)) (unless (running? p) (purge! p true)) 0)
+          (= nm "getExecuteExistingDelayedTasksAfterShutdownPolicy") (v/boolean (.keep-delayed p))
+          (= nm "setContinueExistingPeriodicTasksAfterShutdownPolicy")
+          (do (set! (.keep-periodic p) (= a v/TRUE)) (unless (running? p) (purge! p true)) 0)
+          (= nm "getContinueExistingPeriodicTasksAfterShutdownPolicy") (v/boolean (.keep-periodic p))
+          (= nm "schedule") (let [due (th/timeout b c)]
+                             (if (< due 0) v/FAIL (submit! pool a (runnable? a) 0 due 0 false)))
+          :else (let [due (th/timeout b d) period (nanos c d)]
+                  (cond (or (< due 0) (< period 0)) v/FAIL (= period 0) (illegal!)
+                        :else (submit! pool a true 0 due period (= nm "scheduleAtFixedRate")))))))
+(defn make [(cl String) (core i64) (maximum i64) (keep i64) (queue u64) (fac u64) (handler u64)] (-> u64)
+  (cond (or (< core 0) (<= maximum 0) (< maximum core)) (illegal!)
+        (or (= queue 0) (= fac 0) (= handler 0)) (npe!)
+        (not (ty/isa? (ty/of queue) "java.util.concurrent.BlockingQueue")) (err/cast-error! queue "java.util.concurrent.BlockingQueue")
+        :else
+        (let [p (p/cast (ptr Pool) (gc/allocate (sizeof Pool) false))
+              name (v/join "java.util.concurrent." cl) fork (= cl "ForkJoinPool")
+              per (= cl "ThreadPerTaskExecutor")
+              scheduled (or (= cl "ScheduledThreadPoolExecutor") (= cl "Executors$DelegatedScheduledExecutorService"))
+              x (obj/make (v/string name) (p/cast u64 p)
+                   "execute submit invokeAll invokeAny shutdown shutdownNow close awaitTermination isShutdown isTerminated isTerminating getQueue getPoolSize getLargestPoolSize getActiveCount getCompletedTaskCount getTaskCount getParallelism getCorePoolSize getMaximumPoolSize setMaximumPoolSize setCorePoolSize prestartCoreThread prestartAllCoreThreads getKeepAliveTime setKeepAliveTime allowsCoreThreadTimeOut allowCoreThreadTimeOut remove purge getThreadFactory setThreadFactory getRejectedExecutionHandler setRejectedExecutionHandler toString setRemoveOnCancelPolicy getRemoveOnCancelPolicy setExecuteExistingDelayedTasksAfterShutdownPolicy getExecuteExistingDelayedTasksAfterShutdownPolicy setContinueExistingPeriodicTasksAfterShutdownPolicy getContinueExistingPeriodicTasksAfterShutdownPolicy schedule scheduleAtFixedRate scheduleWithFixedDelay"
+                   (bind/address (fnptr-of method)))]
+          (set! (.queue p) queue) (set! (.workers p) (w/queue))
+          (set! (.core p) core) (set! (.maximum p) maximum) (set! (.keep p) keep)
+          (set! (.scheduled p) scheduled) (set! (.per-task p) per) (set! (.fork p) fork) (set! (.keep-delayed p) true)
+          (set! (.factory p) (if (= v/ABSENT fac) (factory 0) fac))
+          (set! (.policy p) (if (= v/ABSENT handler) (policy "ThreadPoolExecutor$AbortPolicy") handler))
+          (when fork (set! (.serial p) (+ 1 (th/next! (fork-sequence)))))
+          (when scheduled (set! (.cancel p) (bind/builtin (bind/address (fnptr-of cancel-hook)) "cancel-scheduled" x))) x)))
+(defn cached [(fac u64)] (-> u64)
+  (make "ThreadPoolExecutor" 0 q/UNBOUNDED 60000000000 (q/make "SynchronousQueue" 0 false) fac v/ABSENT))
+(defn fixed [(cl String) (size i64) (fac u64)] (-> u64)
+  (make cl size size 0 (q/make "LinkedBlockingQueue" q/UNBOUNDED false) fac v/ABSENT))
+(defn timed [(cl String) (size i64) (fac u64) (handler u64)] (-> u64)
+  (make cl size q/UNBOUNDED 10000000 (q/make "ScheduledThreadPoolExecutor$DelayedWorkQueue" q/UNBOUNDED false) fac handler))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [n (len args) a (arg args 0) b (arg args 1) c (arg args 2)]
+    (cond (= cl "ThreadPoolExecutor")
+          (let [k (ub/integer a true) m (ub/integer b true) keep (nanos c (arg args 3))
+                sixth (arg args 5) custom (and (= 6 n) (ty/isa? (ty/of sixth) "java.util.concurrent.RejectedExecutionHandler"))]
+            (if (or (= k v/FAIL) (= m v/FAIL) (< keep 0)) v/FAIL
+                (make cl (v/number k) (v/number m) keep (arg args 4)
+                  (if (or (< n 6) custom) v/ABSENT sixth)
+                  (cond custom sixth (> n 6) (arg args 6) :else v/ABSENT))))
+          (= cl "ScheduledThreadPoolExecutor")
+          (let [k (ub/integer a true) custom (and (= n 2) (ty/isa? (ty/of b) "java.util.concurrent.RejectedExecutionHandler"))]
+            (if (= k v/FAIL) k
+              (timed cl (v/number k) (if (or (= n 1) custom) v/ABSENT b) (cond custom b (> n 2) c :else v/ABSENT))))
+          (= cl "ForkJoinPool")
+          (let [k (if (= n 0) (v/small (th/processors)) (ub/integer a true))]
+            (if (= k v/FAIL) k (fixed cl (v/number k) (if (< n 2) (load (fork-factory)) b))))
+          (or (= cl "ThreadPoolExecutor$CallerRunsPolicy") (= cl "ThreadPoolExecutor$AbortPolicy")
+              (= cl "ThreadPoolExecutor$DiscardPolicy") (= cl "ThreadPoolExecutor$DiscardOldestPolicy")) (policy cl)
+          :else v/ABSENT)))
+(defn runtime-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) heap (gc/state) total (* gc/PAGE (.pages heap))]
+    (cond (= nm "availableProcessors") (v/small (th/processors))
+          (= nm "freeMemory") (v/integer (max 0 (- total (.bytes heap))))
+          (= nm "maxMemory") (v/integer (* gc/PAGE gc/PAGES))
+          (= nm "totalMemory") (v/integer total)
+          :else (do (gc/collect!) 0))))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) n (len args)]
+    (cond (and (= cl "Runtime") (= nm "getRuntime")) (load (runtime))
+          (= cl "ForkJoinPool")
+          (cond (= nm "commonPool") (load (common))
+                (= nm "getCommonPoolParallelism") (v/small (.core (state (load (common)))))
+                (= nm "defaultForkJoinWorkerThreadFactory") (load (fork-factory))
+                :else v/ABSENT)
+          (and (= cl "Agent") (= nm "pooledExecutor")) (load (sends))
+          (and (= cl "Agent") (= nm "soloExecutor")) (load (offs))
+          (!= cl "Executors") v/ABSENT
+          (= nm "defaultThreadFactory") (factory 0)
+          (= nm "newCachedThreadPool") (cached (if (= n 0) v/ABSENT a))
+          (= nm "newSingleThreadExecutor") (fixed "Executors$AutoShutdownDelegatedExecutorService" 1 (if (= n 0) v/ABSENT a))
+          (= nm "newSingleThreadScheduledExecutor") (timed "Executors$DelegatedScheduledExecutorService" 1 (if (= n 0) v/ABSENT a) v/ABSENT)
+          (or (= nm "newThreadPerTaskExecutor") (= nm "newVirtualThreadPerTaskExecutor"))
+          (make "ThreadPerTaskExecutor" 0 q/UNBOUNDED 0 (q/make "SynchronousQueue" 0 false)
+                (if (= nm "newThreadPerTaskExecutor") a (th/builder! true true)) v/ABSENT)
+          (= nm "newWorkStealingPool") (construct "ForkJoinPool" args)
+          (or (= nm "newFixedThreadPool") (= nm "newScheduledThreadPool"))
+          (let [k (ub/integer a true) fac (if (= n 1) v/ABSENT (arg args 1))]
+            (cond (= k v/FAIL) k
+                  (= nm "newFixedThreadPool") (fixed "ThreadPoolExecutor" (v/number k) fac)
+                  :else (timed "ScheduledThreadPoolExecutor" (v/number k) fac v/ABSENT)))
+          :else v/ABSENT)))
+(defn dispatch! [(pool u64) (run u64)] (-> u64)
+  (if (= 0 pool) (npe!) (obj/invoke pool "execute" [run])))
+(defn core :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (arg (slice::new argv n) 0)]
+    (cond (= nm "shutdown-agents")
+          (if (= v/FAIL (obj/invoke (load (sends)) "shutdown" [])) v/FAIL (obj/invoke (load (offs)) "shutdown" []))
+          (!= n 1) (v/arity! n nm)
+          (= nm "future-call")
+          (let [job (task/create "clojure.core$future_call$reify__0" x false 0)]
+            (if (= v/FAIL (dispatch! (load (offs)) (task/action job))) v/FAIL job))
+          (not (ty/isa? (ty/of x) "java.util.concurrent.ExecutorService")) (err/cast-error! x "java.util.concurrent.ExecutorService")
+          (= nm "set-agent-send-executor!") (do (store! (sends) x) 0)
+          :else (do (store! (offs) x) 0))))
+(defn install! [] (-> void)
+  (bind/core! "future-call shutdown-agents set-agent-send-executor! set-agent-send-off-executor!" (fnptr-of core)))
+(defn init! [] (-> void)
+  (gc/root! (runtime)) (gc/root! (sends)) (gc/root! (offs)) (gc/root! (common)) (gc/root! (fork-factory))
+  (obj/parents! "java.util.concurrent.Executors$DefaultThreadFactory" "java.util.concurrent.ThreadFactory")
+  (obj/parents! "java.util.concurrent.ForkJoinWorkerThread" "java.lang.Thread java.lang.Runnable")
+  (obj/parents! "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory" "java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory")
+  (for [kind (split "AbortPolicy CallerRunsPolicy DiscardPolicy DiscardOldestPolicy" " ")]
+    (obj/parents! (v/string (v/join "java.util.concurrent.ThreadPoolExecutor$" kind)) "java.util.concurrent.RejectedExecutionHandler"))
+  (for [cl (split "ThreadPoolExecutor ScheduledThreadPoolExecutor Executors$AutoShutdownDelegatedExecutorService Executors$DelegatedScheduledExecutorService ThreadPerTaskExecutor ForkJoinPool" " ")]
+    (let [name (v/string (v/join "java.util.concurrent." cl))]
+      (obj/parents! name "java.util.concurrent.Executor java.util.concurrent.ExecutorService java.lang.AutoCloseable")
+      (unless (= cl "ThreadPerTaskExecutor") (obj/parents! name "java.util.concurrent.AbstractExecutorService"))
+      (when (= cl "ScheduledThreadPoolExecutor") (obj/parents! name "java.util.concurrent.ThreadPoolExecutor"))
+      (when (or (= cl "ScheduledThreadPoolExecutor") (= cl "Executors$DelegatedScheduledExecutorService"))
+        (obj/parents! name "java.util.concurrent.ScheduledExecutorService"))))
+  (store! (runtime) (obj/make "java.lang.Runtime" 0 "availableProcessors totalMemory freeMemory maxMemory gc" (bind/address (fnptr-of runtime-op))))
+  (store! (fork-factory) (obj/make "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory" 0 "newThread" (bind/address (fnptr-of factory-op))))
+  (store! (common) (fixed "ForkJoinPool" (max 1 (- (th/processors) 1)) (load (fork-factory))))
+  (set! (.common (state (load (common)))) true)
+  (store! (sends) (fixed "ThreadPoolExecutor" (+ 2 (th/processors)) (factory (v/text "clojure-agent-send-pool-"))))
+  (store! (offs) (cached (factory (v/text "clojure-agent-send-off-pool-"))))
+  (set! (.managed (state (load (sends)))) true) (set! (.managed (state (load (offs)))) true)
+  (install!))
