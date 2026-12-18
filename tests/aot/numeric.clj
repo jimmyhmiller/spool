@@ -98,4 +98,13 @@
 (assert (= "ffffffffffffffff" (.toString (BigInteger. 1 (byte-array 8 -1)) 16)))
 (assert (= -26 (.shiftRight -203 3)))
 (assert (= 96 (.bitLength (.shiftLeft -2 95))))
+(let [r (java.util.SplittableRandom. -142857)
+      q (.split r)]
+  (assert (= [563448719 3755393752719311242 1003819158529083152
+              0.5900449217280446 -0.9231717493544518 722 42 false]
+             [(.nextInt r) (.nextLong q) (.nextLong q -8100000000000000000 7900000000000000000)
+              (.nextDouble r) (.nextDouble r -1.2 1.1) (.nextInt q 1000) (.nextInt q 256) (.nextBoolean r)])))
+(let [r (java.util.Random. -142857)]
+  (assert (= [55 -5336780775167901168 513541410]
+             [(.nextInt r 256) (.nextLong r) (.nextInt r 1073741825)])))
 (println "Numeric OK")

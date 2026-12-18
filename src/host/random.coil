@@ -1,0 +1,147 @@
+;;; Random advances a 48-bit LCG. SplittableRandom advances a full word
+;;; with an odd stride per stream. SecureRandom reads the OS CSPRNG.
+(module clj.random)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.objects" :as obj)
+(import "clj.numeric" :as num)
+(import "clj.numbers" :as nums)
+(import "clj.arrays" :as ar)
+(import "clj.host-math" :as jm)
+(import "clj.unbox" :as ub)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :as math)
+(const LCG 0)
+(const SPLIT 1)
+(const SECURE 2)
+(defn seed [(x u64)] (-> u64) (& 0xffffffffffff (^ 0x5deece66d x)))
+(defn random-word [] (-> u64)
+  (| (<< (p/cast u64 (nums/arc4random)) 32) (p/cast u64 (nums/arc4random))))
+(defn bits! [(s u64) (n u64)] (-> u64)
+  (let [x (& 0xffffffffffff (p/iadd 11 (p/imul 0x5deece66d (v/a s))))]
+    (v/put-a! s x) (>> x (- 48 n))))
+(defn step! [(s u64)] (-> u64)
+  (let [x (p/iadd (v/a s) (v/b s))] (v/put-a! s x) x))
+(defn xor-shift [(a u64) (bits u64)] (-> u64) (^ a (>> a bits)))
+(defn mix64 [(x u64)] (-> u64)
+  (let [a (p/imul (xor-shift x 30) 0xbf58476d1ce4e5b9)
+        b (p/imul (xor-shift a 27) 0x94d049bb133111eb)]
+    (xor-shift b 31)))
+(defn mix32 [(x u64)] (-> u64)
+  (let [a (p/imul (xor-shift x 33) 0x62a9d9ed799705f5)]
+    (>> (p/imul (xor-shift a 28) 0xcb24d0a5c88c35b3) 32)))
+(defn gamma [(x u64)] (-> u64)
+  (let [a (p/imul (xor-shift x 33) 0xff51afd7ed558ccd)
+        b (p/imul (xor-shift a 33) 0xc4ceb9fe1a85ec53)
+        g (| 1 (xor-shift b 33)) (mut n) 0 (mut k) (xor-shift g 1)]
+    (while (!= 0 k) (set! n (+ n 1)) (set! k (& k (- k 1))))
+    (if (< n 24) (^ g 0xaaaaaaaaaaaaaaaa) g)))
+(defn next32! [(s u64)] (-> u64)
+  (cond (= (v/length s) LCG) (bits! s 32)
+        (= (v/length s) SPLIT) (mix32 (step! s))
+        :else (p/cast u64 (nums/arc4random))))
+(defn next64! [(s u64)] (-> u64)
+  (cond (= (v/length s) SPLIT) (mix64 (step! s))
+        (= (v/length s) SECURE) (random-word)
+        :else (let [hi (bits! s 32) lo (p/cast i64 (p/cast i32 (bits! s 32)))]
+                (p/iadd (<< hi 32) (p/cast u64 lo)))))
+(defn next-real! [(s u64) (fl bool)] (-> f64)
+  (cond fl (/ (cast f64 (>> (next32! s) 8)) 16777216.0)
+        (= (v/length s) LCG)
+        (let [a (bits! s 26) b (bits! s 27)] (/ (cast f64 (| (<< a 27) b)) 9007199254740992.0))
+        :else (/ (cast f64 (>> (next64! s) 11)) 9007199254740992.0)))
+(defn bytes! [(s u64) (a u64)] (-> u64)
+  (cond (= 0 a) (ub/npe! "Cannot read the array length because \"bytes\" is null")
+        (not (and (v/is? a v/ARRAY) (= (v/string (v/b a)) "[B"))) (v/type-error! "Expected byte[]")
+        :else (let [(mut r) (: 0 u64) stride (if (= (v/length s) SPLIT) 8 4)]
+                (for [i (range 0 (v/length a))]
+                  (when (= (% i stride) 0) (set! r (if (= stride 8) (next64! s) (next32! s))))
+                  (v/put-item! a i (v/small (p/cast i64 (p/cast i8 r))))
+                  (set! r (>> r 8)))
+                0)))
+(defn signed [(x u64) (wide bool)] (-> i64)
+  (if wide (p/cast i64 x) (p/cast i64 (p/cast i32 x))))
+(defn draw! [(s u64) (wide bool)] (-> u64)
+  (if wide (next64! s) (next32! s)))
+(defn bounded! [(s u64) (wide bool) (lo i64) (hi i64) (single bool)] (-> u64)
+  (block :done
+    (when (>= lo hi) (return-from :done (v/illegal! (if single "bound must be positive" "bound must be greater than origin"))))
+    (let [width (p/isub (p/cast u64 hi) (p/cast u64 lo)) mask (- width 1)
+          maximum (if wide (: 0x7fffffffffffffff u64) (: 0x7fffffff u64)) (mut r) (draw! s wide)]
+      (cond (= 0 (& width mask))
+            (let [v (if (and (= LCG (v/length s)) (not wide) single)
+                       (>> (* width (>> r 1)) 31) (& r mask))]
+              (v/integer (p/iadd lo (p/cast i64 v))))
+            (> width maximum)
+            (do (while (or (< (signed r wide) lo) (>= (signed r wide) hi)) (set! r (draw! s wide)))
+                (v/integer (signed r wide)))
+            :else (let [limit (- maximum (% (+ maximum 1) width))]
+                    (while (> (>> r 1) limit) (set! r (draw! s wide)))
+                    (v/integer (+ lo (p/cast i64 (% (>> r 1) width)))))))))
+(defn bounded-real! [(s u64) (fl bool) (lo f64) (hi f64) (single bool)] (-> u64)
+  (let [inf (jm/infinity)]
+    (if (not (and (< lo hi) (< hi inf) (> lo (- 0.0 inf))))
+      (v/illegal! (if single "bound must be finite and positive" "bound must be greater than origin"))
+      (let [d (next-real! s fl)
+            r (if (< (- hi lo) inf) (+ (* d (- hi lo)) lo)
+                  (* 2.0 (+ (* d (- (* 0.5 hi) (* 0.5 lo))) (* 0.5 lo))))
+            val (if fl (cast f64 (cast f32 r)) r)]
+        (jm/floating (if (>= val hi) (jm/step hi (- 0.0 inf) fl) val) fl)))))
+(defn gaussian! [(s u64)] (-> u64)
+  (block :done
+    (when (!= (v/c s) 0)
+      (let [x (v/c s)] (v/put-c! s 0) (return-from :done x)))
+    (while true
+      (let [a (- (* 2.0 (next-real! s false)) 1.0) b (- (* 2.0 (next-real! s false)) 1.0)
+            r (+ (* a a) (* b b))]
+        (when (and (> r 0.0) (< r 1.0))
+          (let [scale (math/sqrt (/ (* -2.0 (math/log r)) r))]
+            (v/put-c! s (v/floating (* b scale)))
+            (return-from :done (v/floating (* a scale)))))))
+    0))
+(defn limit [(x u64) (wide bool)] (-> i64)
+  (if wide (v/number (nums/casts "unchecked-long" x)) (num/int-value x)))
+(defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [s (v/d (load argv)) op (opname f) args (slice::new argv n) a (arg args 1) b (arg args 2)]
+      (cond
+        (= op "nextBytes") (if (= n 2) (bytes! s a) (v/arity! (- n 1) op))
+        (= op "split") (if (= n 1) (create SPLIT (next64! s) (gamma (step! s))) (v/arity! (- n 1) op))
+        (= op "nextBoolean") (if (= n 1) (v/boolean (!= 0 (>> (next32! s) 31))) (v/arity! (- n 1) op))
+        (= op "nextGaussian") (if (= n 1) (gaussian! s) (v/arity! (- n 1) op))
+        (or (> n 3) (and (or (= op "setSeed") (= op "generateSeed")) (!= n 2))) (v/arity! (- n 1) op)
+        (or (and (> n 1) (not (num/number? a))) (and (> n 2) (not (num/number? b)))) (v/type-error! "Expected number")
+        (= op "setSeed") (do (v/put-a! s (seed (p/cast u64 (limit a true)))) (v/put-c! s 0) 0)
+        (= op "generateSeed")
+        (let [count (num/int-value a)]
+          (when (< count 0) (return-from :done (v/illegal! "numBytes cannot be negative")))
+          (let [x (ar/allocate (v/intern "[B") count (v/small 0))]
+            (if (or (= x v/FAIL) (= (bytes! s x) v/FAIL)) v/FAIL x)))
+        (or (= op "nextDouble") (= op "nextFloat"))
+        (let [fl (= op "nextFloat")]
+          (if (= n 1) (jm/floating (next-real! s fl) fl)
+            (bounded-real! s fl (if (= n 2) 0.0 (num/real a)) (num/real (if (= n 2) a b)) (= n 2))))
+        :else (let [w (= op "nextLong")]
+          (if (= n 1) (v/integer (signed (draw! s w) w))
+              (bounded! s w (if (= n 2) 0 (limit a w)) (limit (if (= n 2) a b) w) (= n 2))))))))
+(defn create [(kind i64) (initial u64) (step u64)] (-> u64)
+  (let [s (v/make v/BOX kind initial step 0 0) entry (bind/address (fnptr-of op))]
+    (cond (= kind SPLIT) (obj/make "java.util.SplittableRandom" s "split nextLong nextInt nextDouble nextBoolean nextFloat nextBytes" entry)
+          (= kind SECURE) (obj/make "java.security.SecureRandom" s "nextInt nextLong nextDouble nextFloat nextBytes nextBoolean generateSeed nextGaussian" entry)
+          :else (obj/make "java.util.Random" s "setSeed nextInt nextLong nextDouble nextFloat nextBytes nextBoolean nextGaussian" entry))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (cond (= cl "SecureRandom") (create SECURE 0 0)
+        (or (= cl "Random") (= cl "SplittableRandom"))
+        (let [x (if (= 0 (len xs)) (v/integer (p/cast i64 (random-word))) (ub/integer (arg xs 0) false))]
+          (cond (= x v/FAIL) v/FAIL (> (len xs) 1) (v/arity! (len xs) cl)
+                (= cl "Random") (create LCG (seed (p/cast u64 (v/number x))) 0)
+                :else (create SPLIT (p/cast u64 (v/number x)) 0x9e3779b97f4a7c15)))
+        :else v/ABSENT))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (if (and (= cl "SecureRandom") (or (= nm "getInstanceStrong") (= nm "getInstance")))
+    (create SECURE 0 0) v/ABSENT))
+(defn init! [] (-> void)
+  (obj/parents! "java.security.SecureRandom" "java.util.Random")
+  (obj/parents! "java.util.Random" "java.io.Serializable java.util.random.RandomGenerator")
+  (obj/parents! "java.util.SplittableRandom" "java.util.random.RandomGenerator$SplittableGenerator java.util.random.RandomGenerator"))
