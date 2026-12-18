@@ -1,0 +1,70 @@
+;;; Record literals bind to a class in program order, which can be later
+;;; than image loading. Their contents are data. Traverse nested literals
+;;; without handing symbols or lists to the evaluator.
+(module clj.literals)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.registry" :as reg)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "coil.cc" :as cc)
+
+(defn deferred? [(x u64)] (-> bool)
+  (block :found
+    (let [t (v/tag x)]
+      (cond
+        (or (= t v/RECORD-FORM) (= t v/RECORD) (ty/user-type? x)) (return-from :found true)
+        (vec/vector? x)
+        (for [i (range 0 (v/length x))]
+          (when (deferred? (vec/nth x i)) (return-from :found true)))
+        (col/dict? x)
+        (let [kv (col/pairs x)]
+          (for [i (range 0 (* 2 (v/length x)))]
+            (when (deferred? (v/at kv i)) (return-from :found true))))
+        (or (= t v/LIST) (= t v/CONS))
+        (let [(mut s) (col/seq x)]
+          (while (and (!= s 0) (!= s v/FAIL))
+            (when (deferred? (col/first-of s)) (return-from :found true))
+            (set! s (col/next-of s))))
+        :else (do)))
+    false))
+(defn attach [(x u64) (result u64)] (-> u64)
+  (if (or (= result v/FAIL) (= 0 (v/meta x))) result (v/with-meta result (v/meta x))))
+(defn record! [(x u64)] (-> u64)
+  (block :done
+    (when (!= 0 (v/c x)) (return-from :done (v/c x)))
+    (let [name (v/string (v/a x)) cl (ty/resolve (reg/active) name) fields (realize! (v/b x))
+          val (cond (= fields v/FAIL) v/FAIL
+                    (or (= cl 0) (= 0 (v/d cl)))
+                    (v/error! "java.lang.RuntimeException" (v/string (v/join "No reader function for tag " name)))
+                    (vec/vector? fields) (ty/create cl (v/view (col/collect fields)))
+                    (= 1 (v/length cl)) (ty/from-map cl fields)
+                    :else (v/illegal! "Map literal requires a record class"))
+          r (attach x val)]
+      (unless (= r v/FAIL) (v/put-c! x r))
+      r)))
+(defn realize! [(x u64)] (-> u64)
+  (block :done
+    (cond
+      (v/is? x v/RECORD-FORM) (record! x)
+      (not (deferred? x)) x
+      (col/dict? x)
+      (let [set (v/is? x v/SET) kv (col/pairs x) (mut out) (if set (col/set-new) (col/map-new))]
+        (for [i (range 0 (v/length x))]
+          (let [k (realize! (v/at kv (* 2 i)))]
+            (when (= k v/FAIL) (return-from :done k))
+            (let [a (if set k (realize! (v/at kv (+ 1 (* 2 i)))))]
+              (when (= a v/FAIL) (return-from :done a))
+              (set! out (col/assoc out k a)))))
+        (attach x out))
+      (or (vec/vector? x) (v/is? x v/LIST) (v/is? x v/CONS))
+      (let [b (col/collect x)]
+        (when (= b v/FAIL) (return-from :done b))
+        (for [i (range 0 (v/length b))]
+          (let [z (realize! (v/item b i))]
+            (when (= z v/FAIL) (return-from :done z))
+            (v/put! (v/a b) i z)))
+        (attach x (if (vec/vector? x) (vec/from-buffer b) (col/list-of (v/view b)))))
+      :else x)))
+(defn instantiate :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (realize! x))

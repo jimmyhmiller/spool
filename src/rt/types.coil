@@ -26,7 +26,12 @@
 (defn local-name [(ns String) (name String)] (-> u64)
   (v/join (v/string (v/join ns ".")) name))
 (defn new-class! [(name u64) (fields u64)] (-> u64)
-  (v/add! (load (classes)) name (v/make v/CLASS 0 name (v/table) (v/table) fields)))
+  ; Store both the source namespace spelling and the JVM binary name.
+  ; The two spellings identify the very same class, also after a redefinition.
+  (let [binary (if (= 0 fields) name (strings/munge (v/string name)))
+        cl (v/make v/CLASS 0 binary (v/table) (v/table) fields)]
+    (when (!= (v/string binary) (v/string name)) (v/add! (load (classes)) name cl))
+    (v/add! (load (classes)) binary cl)))
 (defn named [(s String)] (-> u64)
   (let [old (v/lookup (load (classes)) s)]
     (if (!= old 0) old (new-class! (v/intern s) 0))))
@@ -110,6 +115,8 @@
               :else "clojure.lang.PersistentArrayMap$TransientArrayMap"))
       (= t v/ARRAY) (v/string (v/b x))
       :else "java.lang.Object")))
+(defn user-type? [(x u64)] (-> bool)
+  (and (v/is? x v/OBJECT) (!= 0 (v/d (v/a x))) (!= 0 (v/meta (v/d (v/a x))))))
 (defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/is? x v/OBJECT)))
 (defn of [(x u64)] (-> u64)
   (cond (= x 0) 0 (instance? x) (v/a x) :else (named (builtin-name x))))
@@ -148,15 +155,19 @@
       :else false)))
 ; A class privately owns a normalised vector of keys. For wide records
 ; index them once here, instead of hashing keys in every constructor.
-(defn layout [(fields u64) (tags u64)] (-> u64)
+(defn layout [(fields u64) (tags u64) (metas u64)] (-> u64)
   (let [ks (vec/from-buffer (col/collect fields)) n (v/length ks)
+        basis (v/buffer n) (mut ms) (col/seq metas)
         (mut index) (col/map-new) (mut conversions) v/NIL]
     (for [i (range 0 n)]
+      (let [nm (v/symbol "" (v/string (vec/nth ks i))) md (if (= 0 ms) 0 (col/first-of ms))]
+        (v/append! basis (if (= 0 md) nm (v/with-meta nm md)))
+        (when (!= 0 ms) (set! ms (col/next-of ms))))
       (when (> n 8) (set! index (col/assoc index (vec/nth ks i) (v/small i))))
       (when (= (v/string (col/nth tags i 0)) "double") (set! conversions tags)))
     ; This is an internal vector. Keep the layout on a private copy,
     ; including for the shared, empty vector.
-    (v/with-meta ks (v/two v/BOX index conversions))))
+    (v/with-meta ks (v/make v/BOX 0 index conversions 0 (vec/from-buffer basis)))))
 (defn typed-value [(tags u64) (i i64) (x u64)] (-> u64)
   (if (and (!= x 0) (not (v/is? x v/DOUBLE)) (= "double" (v/string (col/nth tags i 0))) (num/number? x))
       (v/floating (num/real x)) x))
@@ -323,8 +334,8 @@
       (= name "retired-class?") (v/boolean (and (v/is? x v/CLASS) (!= x (v/lookup (load (classes)) (cls-name x)))))
       (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
       (= name "make-deftype-ctor")
-      (let [cl (new-class! (local-name (reg/active) s) (layout y z))]
-        (v/put-c! (v/meta (v/d cl)) (v/symbol "" (v/string (strings/munge (cls-name cl)))))
+      (let [cl (new-class! (local-name (reg/active) s) (layout y z (arg xs 4)))]
+        (v/put-c! (v/meta (v/d cl)) (v/symbol "" (cls-name cl)))
         (bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "clojure.lang.IType")]))
         (v/set-meta! cl (col/field! (col/field! (col/map-new) "field-tags" z) "mutable" w))
         cl)

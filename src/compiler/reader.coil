@@ -25,11 +25,11 @@
 (import "coil.cc" :as cc)
 
 (defstruct Reader [(s String) (i i64) (line i64) (col i64) (file u64)
-                   (numbered bool) (edn bool) (opts u64) (depth i64)
+                   (numbered bool) (defer-records bool) (edn bool) (opts u64) (depth i64)
                    (params u64) (maxarg i64) (suppress bool) (discard u64)
                    (source u64) (chunk (ptr StringBuilder)) (eof bool) (io-error u64)])
 (defn begin [(s String) (file u64) (numbered bool)] (-> Reader)
-  (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :edn false :opts 0
+  (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :defer-records false :edn false :opts 0
           :depth 0 :params 0 :maxarg 0 :suppress false :discard 0 :source 0 :chunk (p/cast (ptr StringBuilder) 0) :eof false :io-error 0))
 (defn refill! [(r (ptr Reader))] (-> void)
   (let [c (input/read! (.source r))]
@@ -358,15 +358,19 @@
           (= s "bigdec") (let [d (num/parse-decimal (v/string form))]
                              (if (= 0 d) (fail! r "Invalid big decimal literal") d))
           (= s "inst") (if (v/is? form v/STR) (cal/read-instant (v/string form)) (fail! r "Expected string after #inst"))
+          ; A top-level do can define the record before its first literal.
+          ; Preserve the data (including quoted lists) until the class exists.
+          (and (.defer-records r) (not (.edn r)) (or (v/is? form v/MAP) (vec/vector? form))
+               (= 0 (v/b tag)) (< (len (ty/bare s)) (len s)) (form/class-name? s)
+               (= default 0) (= 0 (ty/resolve (reg/active) s)))
+          (v/two v/RECORD-FORM (v/a tag) form)
           (!= default 0) (inv/two default tag form)
           :else
           (let [cl (ty/resolve (reg/active) s)]
             (cond (and (!= cl 0) (!= 0 (v/d cl)) (vec/vector? form))
                   (ty/create cl (v/view (col/collect form)))
                   (and (!= cl 0) (= 1 (v/length cl)) (v/is? form v/MAP))
-                  (let [short (ty/bare s) ns (sub s 0 (- (- (len s) (len short)) 1))
-                        f (reg/find-var ns (v/string (v/join "map->" short)))]
-                    (if (= 0 f) (fail! r "Record has no map constructor") (inv/one f form)))
+                  (ty/from-map cl form)
                   :else (fail! r (v/string (v/join "No reader function for tag " s))))))))
 (defn ns-map! [(r (ptr Reader))] (-> u64)
   (let [auto (= (peek r) 58)]
