@@ -21,6 +21,12 @@
 (const USED (: 1 u64))
 (const MARK (: 2 u64))
 (const ATOMIC (: 4 u64))
+(const RANGE (: 8 u64))
+(defstruct Range [(low u64) (high u64)])
+;;; An inactive native stack is traced only if its continuation is reachable.
+(defn stack-range [] (-> (ptr Range))
+  (let [addr (allocate (sizeof Range) false) h (p/cast (ptr u64) (- addr 8))]
+    (store! h (| RANGE (load h))) (p/cast (ptr Range) addr)))
 
 ;;; A large block can occupy multiple pages. All its descriptors point to
 ;;; the first page. Small allocations occupy a power-of-two slot in a page.
@@ -77,11 +83,13 @@
   (let [(mut regs) (zeroed (array u64 64))
         addr (p/cast u64 (p/cast (ptr u64) (mut regs)))]
     (when (!= 0 (_setjmp (p/cast (ptr u8) addr))) (panic "unexpected GC jump"))
-    (scan! s addr (pthread_get_stackaddr_np (pthread_self)))
+    (scan! s addr (.high (sched/current)))
     (let [(mut node) (.head (sched/runtime))]
       (while (!= 0 node)
         (let [t (p/cast (ptr sched/Thread) node) (mut local) (.locals t)]
           (mark! s (.owner t))
+          (when (!= 0 (.fiber t))
+            (mark! s (.fiber t)) (scan! s (.outer-low t) (.outer-high t)))
           (while (!= 0 local)
             (let [slot (p/cast (ptr sched/Local) local)]
               (mark! s (load (.cell slot))) (set! local (.next slot))))
@@ -137,8 +145,10 @@
       (shade-roots! s)
       (let [(mut i) 0]
         (while (< i (len (.gray s)))
-          (let [h (get (.gray s) i) n (>> (load (p/cast (ptr u64) h)) 3)]
-            (scan! s (+ h 8) (+ h n)))
+          (let [h (get (.gray s) i) bits (load (p/cast (ptr u64) h)) n (>> bits 4)]
+            (if (= 0 (& bits RANGE))
+                (scan! s (+ h 8) (+ h n))
+                (let [r (p/cast (ptr Range) (+ h 8))] (scan! s (.low r) (.high r)))))
           (set! i (+ i 1))))
       (clear! (mut (.gray s)))
       (release-unmarked! s)
@@ -172,7 +182,7 @@
   (let [s (state) size (* 8 (+ 1 (/ (+ (max 1 bytes) 7) 8)))]
     (when (>= (.bytes s) (.limit s)) (collect!))
     (let [h (take-slot! s size) x (index h 1)]
-      (store! h (| (<< (p/cast u64 size) 3) (if atomic (| USED ATOMIC) USED)))
+      (store! h (| (<< (p/cast u64 size) 4) (if atomic (| USED ATOMIC) USED)))
       (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8)))
       (set! (.total s) (+ (.total s) size))
       (p/cast u64 x))))

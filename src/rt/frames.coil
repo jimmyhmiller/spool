@@ -2,6 +2,7 @@
 ;;; nothing for tracing. Capture resolves return addresses only on request,
 ;;; for both the executable image and dynamically emitted procedures.
 (module clj.frames)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "coil.primitive" :as p)
@@ -29,8 +30,23 @@
           (when (and (>= pc (v/a entry)) (< (- pc (v/a entry)) (p/cast u64 (v/length entry))))
             (return-from :done entry))))
       0)))
+;;; libc backtrace assumes a pthread's original stack. On an alternate
+;;; stack start from the ABI frame pointer and stop at its actual limit.
+(extern unw_getcontext :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
+(extern unw_init_local :cc (cc/NativeCc::C) [(ptr u64) (ptr u64)] (-> i32))
+(extern unw_get_reg :cc (cc/NativeCc::C) [(ptr u64) i32 (ptr u64)] (-> i32))
+(defn fiber-trace [(pcs u64)] (-> i64)
+  (let [(mut regs) (zeroed (array u64 256)) (mut cur) (zeroed (array u64 256))
+        context (p/cast (ptr u64) (mut regs)) cursor (p/cast (ptr u64) (mut cur))
+        (mut fp) (: 0 u64) (mut n) 0 high (.high (sched/current))]
+    (sched/check! (unw_getcontext context)) (sched/check! (unw_init_local cursor context))
+    (sched/check! (unw_get_reg cursor 29 (mut fp)))
+    (while (and (< n 512) (>= fp (p/cast u64 context)) (< fp (- high 8)) (= 0 (& fp 15)))
+      (let [next (v/at fp 0)]
+        (v/put! pcs n (v/at fp 1)) (set! n (+ n 1))
+        (when (<= next fp) (break)) (set! fp next))) n))
 (defn capture [] (-> u64)
-  (let [pcs (v/slots 512) n (p/cast i64 (backtrace (v/raw pcs) 512)) b (v/buffer 8)]
+  (let [pcs (v/slots 512) n (if (= 0 (sched/fiber)) (p/cast i64 (backtrace (v/raw pcs) 512)) (fiber-trace pcs)) b (v/buffer 8)]
     (for [i (range 0 n)]
       (let [pc (v/at pcs i) frame (if (= pc 0) 0 (find-frame (- pc 1)))]
         (when (!= frame 0) (v/append! b frame))))

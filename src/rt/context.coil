@@ -1,0 +1,78 @@
+;;; Darwin native coroutines. A fiber is pinned to one carrier, so addresses
+;;; of thread locals and stack objects remain valid across a park. Only the
+;;; pages the fiber actually uses are committed. The GC scans the parent
+;;; stack during execution and the live stack range of a suspended context.
+(module clj.context)
+(import "clj.scheduler" :as sched)
+(import "clj.heap" :as gc)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+;;; Darwin ucontext_t prefix and space for the opaque register save area.
+(defstruct Context
+  [(flags u64) (stack u64) (size u64) (stack-flags u64) (link (ptr Context)) (registers (array u64 224))])
+(extern getcontext :cc (cc/NativeCc::C) [(ptr Context)] (-> i32))
+(extern makecontext :cc (cc/NativeCc::C) [(ptr Context) (fnptr (cc/NativeCc::C) [] void) i32] (-> void))
+(extern swapcontext :cc (cc/NativeCc::C) [(ptr Context) (ptr Context)] (-> i32))
+(extern mprotect :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
+(extern munmap :cc (cc/NativeCc::C) [(ptr i8) i64] (-> i32))
+(const SIZE 4194304)
+(const GUARD 16384)
+(defstruct Stack
+  [(ctx (ptr Context)) (parent (ptr Context)) (span (ptr gc/Range)) (base u64) (count i64) (locals (ptr u64))])
+(defn context [] (-> (ptr Context))
+  (let [raw (gc/allocate (+ 16 (sizeof Context)) false)]
+    (p/cast (ptr Context) (& (+ 15 raw) 0xfffffffffffffff0))))
+(defn release :cc (cc/NativeCc::C) [(raw u64)] (-> void)
+  (let [s (p/cast (ptr Stack) raw)]
+    (when (!= 0 (.base s))
+      (munmap (p/cast (ptr i8) (.base s)) SIZE) (set! (.base s) 0))))
+(defn stack [(parent (ptr Context))] (-> (ptr Stack))
+  (let [raw (gc/allocate (sizeof Stack) false) s (p/cast (ptr Stack) raw)
+        base (gc/memory SIZE) (mut loc) (.locals (sched/current)) (mut size) 0]
+    (while (!= 0 loc) (set! size (+ size 1)) (set! loc (.next (p/cast (ptr sched/Local) loc))))
+    (sched/check! (mprotect (p/cast (ptr u8) base) GUARD 0))
+    (set! (.base s) base) (set! (.count s) size) (set! (.parent s) parent)
+    (set! (.span s) (gc/stack-range)) (set! (.ctx s) (context)) (set! (.locals s) (gc/words size))
+    (gc/on-free! raw (fnptr-of release)) s))
+(defn reset! [(s (ptr Stack)) (entry (fnptr (cc/NativeCc::C) [] void))] (-> void)
+  (let [cx (.ctx s)]
+    (for [i (range 0 (.count s))] (store! (index (.locals s) i) 0))
+    (sched/check! (getcontext cx))
+    ; Darwin makecontext initializes the entire supplied interval. Give
+    ; it the entry page for its argument frame, then grow the stack down
+    ; to the guard before first use. Lower pages stay demand-zero.
+    (set! (.stack cx) (- (+ (.base s) SIZE) GUARD))
+    (set! (.size cx) GUARD)
+    (set! (.stack-flags cx) 0)
+    (set! (.link cx) (.parent s))
+    (makecontext cx entry 0)
+    (set! (.stack cx) (+ (.base s) GUARD))
+    (set! (.size cx) (cast u64 (- SIZE GUARD)))))
+(defn swap-locals! [(s (ptr Stack))] (-> void)
+  (let [(mut loc) (.locals (sched/current)) (mut i) 0]
+    (while (!= 0 loc)
+      (let [l (p/cast (ptr sched/Local) loc) entry (index (.locals s) i) value (load (.cell l))]
+        (store! (.cell l) (load entry)) (store! entry value)
+        (set! loc (.next l)) (set! i (+ i 1))))))
+;;; The switch frame contains no application pointers. Callers' roots are
+;;; above it or in the non-volatile registers saved by swapcontext.
+(defn switch! :inline (Never) [(from (ptr Context)) (to (ptr Context)) (low (ptr u64))] (-> void)
+  (let [(mut mark) (: 0 u64)]
+    (store! low (p/cast u64 (p/cast (ptr u64) (mut mark))))
+    (sched/check! (swapcontext from to))
+    (store! low 0)))
+(defn resume! [(s (ptr Stack)) (slice (ptr sched/Slice)) (thread u64)] (-> void)
+  (let [t (sched/current) high (.high t) limit (.limit t) owner (.owner t)]
+    (swap-locals! s)
+    (set! (.outer-high t) high) (set! (.high t) (+ (.base s) SIZE))
+    (set! (.limit t) (+ (.base s) (cast u64 (+ GUARD 131072))))
+    (set! (.owner t) thread) (set! (.fiber t) (p/cast u64 slice))
+    (set! (.high (.span s)) 0)
+    (switch! (.parent s) (.ctx s) (mut (.outer-low t)))
+    (set! (.high (.span s)) (.high t))
+    (set! (.fiber t) 0) (set! (.owner t) owner)
+    (set! (.high t) high) (set! (.limit t) limit)
+    (swap-locals! s)))
+(defn suspend! [(s (ptr Stack))] (-> void)
+  (switch! (.ctx s) (.parent s) (mut (.low (.span s)))))

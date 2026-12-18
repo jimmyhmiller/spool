@@ -2,6 +2,7 @@
 ;;; one request. Committing an alternative removes every other registration
 ;;; before publishing the result. Pending puts survive a subsequent close.
 (module clj.ports)
+(import "clj.fibers" :as fib)
 (import "clj.async-dispatch" :as dispatch)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
@@ -29,7 +30,7 @@
 (defstruct Channel
   [(buffer u64) (puts u64) (takes u64) (xf u64) (handler u64) (completion u64) (owed u64) (closed bool) (pumping bool)])
 (defstruct Request
-  [(registrations u64) (callback u64) (handler u64) (result u64) (error u64)
+  [(registrations u64) (fiber u64) (callback u64) (handler u64) (result u64) (error u64)
    (claimed bool) (ready bool) (inline bool) (parked bool) (alt bool)])
 (defn state [(x u64)] (-> (ptr Channel)) (p/cast (ptr Channel) (v/d x)))
 (defn channel? [(x u64)] (-> bool)
@@ -96,6 +97,14 @@
   (while (!= 0 (.registrations r))
     (let [link (.registrations r)]
       (remove! (v/a link)) (set! (.registrations r) (v/b link)))))
+(defn cancel :cc (cc/NativeCc::C) [(raw u64)] (-> void)
+  (let [r (p/cast (ptr Request) raw)]
+    (unless (.claimed r) (detach! r))))
+(defn arm! [(r (ptr Request)) (intr bool)] (-> void)
+  (set! (.parked r) true)
+  (let [f (fib/current)]
+    (when (!= 0 f)
+      (set! (.fiber r) f) (fib/arm! f (p/cast u64 r) intr (fnptr-of cancel)))))
 (defn port-var [(nm String)] (-> u64) (dispatch/var "clojure.core.async.impl.protocols" nm))
 (defn claim! [(r (ptr Request))] (-> bool)
   (if (.claimed r) false
@@ -124,7 +133,9 @@
   (let [result (if (.alt r) (vec/from [value x]) value)]
     (set! (.result r) result) (set! (.ready r) true)
     (when (.parked r)
-      (if (= 0 (.callback r)) (sched/signal!)
+      (when (!= 0 (.fiber r)) (fib/disarm! (.fiber r)))
+      (if (= 0 (.callback r))
+          (if (= 0 (.fiber r)) (sched/signal!) (fib/wake! (.fiber r)))
           (let [s (state x)]
             (when (= 0 (.owed s)) (set! (.owed s) (v/buffer 4)))
             (v/append! (.owed s) (p/cast u64 r)))))))
@@ -219,11 +230,12 @@
           (.ready r) (.result r) :else v/ABSENT)))
 (defn await! [(r (ptr Request)) (interruptible bool)] (-> u64)
   (block :done
-    (set! (.parked r) true)
+    (arm! r interruptible)
     (while (not (.ready r))
-      (when (and interruptible (not (.claimed r)) (th/check-interrupt!))
+      (when (and (not (.claimed r)) (or (sched/interrupted?) (and interruptible (th/check-interrupt!))))
+        (when (!= 0 (.fiber r)) (fib/disarm! (.fiber r)))
         (detach! r) (return-from :done (th/interrupted!)))
-      (th/await! sched/FOREVER))
+      (if (= 0 (.fiber r)) (th/await! sched/FOREVER) (sched/pause! sched/DIRECT)))
     (if (= 0 (.error r)) (.result r) (v/raise! (.error r)))))
 (defn blocking! [(x u64) (write bool) (value u64) (interruptible bool)] (-> u64)
   (if (not (channel? x))

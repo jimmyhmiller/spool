@@ -31,12 +31,27 @@
 ;;; Registration records are outside the GC. A new thread's owner becomes
 ;;; a strong root before pthread_create, even if it runs much later.
 (defstruct Local [(cell (ptr u64)) (next u64)])
-(defstruct Thread [(next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
+;;; Per-fiber interrupt state follows the logical thread across switches.
+;;; A kill unwinds through finally arms, bypassing application catch arms.
+(defstruct Slice
+  [(process u64) (pause (fnptr (cc/NativeCc::C) [i64] void)) (until i64)
+   (pending u64) (unwind u64) (masked bool) (kill bool)])
+(defstruct Thread [(fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
 (defstruct Runtime
-  [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (live bool)])
+  [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (epoch u64) (live bool)])
 (defn runtime [] (-> (ptr Runtime)) (p/alloc-static Runtime))
 (defn local [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn current [] (-> (ptr Thread)) (p/cast (ptr Thread) (load (local))))
+(defn fiber [] (-> u64) (.fiber (current)))
+(defn active [] (-> (ptr Slice)) (p/cast (ptr Slice) (fiber)))
+(defn interrupted? [] (-> bool)
+  (and (!= 0 (fiber)) (not (.masked (active))) (!= 0 (.pending (active)))))
+(defn take-interrupt! [] (-> u64)
+  (if (not (interrupted?)) 0
+    (let [a (active) ex (.pending a)]
+      (set! (.pending a) 0)
+      (when (.kill a) (set! (.unwind a) ex) (set! (.kill a) false))
+      ex)))
 (defn owner [] (-> u64) (.owner (current)))
 (defn multiple? [] (-> bool) (> (.count (runtime)) 1))
 (defn mutex [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.mutex (runtime)))))
@@ -84,9 +99,17 @@
 (defn ms [(millis i64)] (-> i64)
   (cond (<= millis 0) (now) (> millis 9223372036854) FOREVER :else (deadline (* millis 1000000))))
 (defn expired? [(until i64)] (-> bool) (and (!= until FOREVER) (>= (now) until)))
-(defn signal! [] (-> void)
+(defn wake! [] (-> void)
   (when (> (.waiting (runtime)) 0) (check! (pthread_cond_broadcast (condition)))))
+(defn signal! [] (-> void)
+  (let [r (runtime)] (set! (.epoch r) (p/iadd (.epoch r) 1))) (wake!))
+(const YIELD -1)
+(const DIRECT -2)
+(defn pause! [(until i64)] (-> void)
+  (let [f (.pause (active))] (f until)))
 (defn await! [(until i64)] (-> void)
+  (if (!= 0 (fiber)) (pause! until) (native-await! until)))
+(defn native-await! [(until i64)] (-> void)
   (activate!)
   (let [t (current) r (runtime) remaining (- until (now))]
     (when (> remaining 0)
@@ -112,12 +135,15 @@
         (set! (.low t) 0) r))))
 (defn yield-now :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
   (sched_yield) 0)
-(defn yield! [] (-> void) (block! (fnptr-of yield-now) 0) (do))
+(defn yield! [] (-> void)
+  (if (= 0 (fiber)) (do (block! (fnptr-of yield-now) 0) (do)) (pause! YIELD)))
 (defn poll! [] (-> void)
   (let [r (runtime)]
     (when (> (.count r) 1)
       (set! (.ticks r) (+ (.ticks r) 1))
-      (when (>= (.ticks r) 1024) (set! (.ticks r) 0) (yield!)))))
+      (when (= 0 (& (.ticks r) 127))
+        (when (>= (.ticks r) 1024) (set! (.ticks r) 0) (block! (fnptr-of yield-now) 0))
+        (when (and (!= 0 (fiber)) (expired? (.until (active)))) (pause! YIELD))))))
 (defn launch! [(x u64) (worker (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i32)
   (activate!)
   (let [t (register! x) (mut attr) (zeroed (array u64 8)) ptr (p/cast (ptr i8) (mut attr))]

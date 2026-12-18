@@ -1,0 +1,291 @@
+;;; A pool owns a fixed set of native carriers. Runnable fibers stay on
+;;; their original carrier. Ordinary waits suspend their native stack.
+;;; The go pass can instead park a continuation with no retained stack.
+(module clj.fibers)
+(import "clj.context" :as ctx)
+(import "clj.scheduler" :as sched)
+(import "clj.heap" :as gc)
+(import "clj.threads" :as th)
+(import "clj.waiters" :as w)
+(import "clj.value" :as v)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.numeric" :as num)
+(import "clj.system" :as sys)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(const READY 0)
+(const RUNNING 1)
+(const PARKED 2)
+(const DONE 3)
+(const DEAD 4)
+(defstruct Pool [(name u64) (size i64) (workers u64) (next i64) (closed bool)])
+(defstruct Carrier
+  [(pool u64) (queue u64) (waiting u64) (count i64) (nearest i64) (epoch u64)
+   (parent (ptr ctx/Context)) (spare u64)])
+(defstruct Live [(prev u64) (next u64) (owner u64)])
+(defstruct Fiber
+  [(slice sched/Slice) (thread u64) (worker (ptr Carrier)) (status i64)
+   (body u64) (bindings u64) (ns u64) (result u64) (err u64) (monitors u64) (node u64)
+   (stack u64) (deadline i64) (waiter u64) (blocker u64) (restart bool)
+   (registration u64) (interruptible bool) (cancel (fnptr (cc/NativeCc::C) [u64] void))])
+(defn registry [] (-> (ptr u64)) (p/alloc-static u64))
+(defn default-pool [] (-> (ptr u64)) (p/alloc-static u64))
+(defn pool? [(x u64)] (-> bool) (and (v/is? x v/OBJECT) (= "jolt.fibers.Pool" (ty/cls-name (v/a x)))))
+(defn fiber? [(x u64)] (-> bool) (and (v/is? x v/OBJECT) (= "jolt.fibers.Fiber" (ty/cls-name (v/a x)))))
+(defn pool [(x u64)] (-> (ptr Pool)) (p/cast (ptr Pool) (v/d x)))
+(defn state [(x u64)] (-> (ptr Fiber)) (p/cast (ptr Fiber) (v/d x)))
+(defn stack [(f (ptr Fiber))] (-> (ptr ctx/Stack)) (p/cast (ptr ctx/Stack) (.stack f)))
+(defn current [] (-> u64) (if (= 0 (sched/fiber)) 0 (.process (sched/active))))
+(defn setting [(nm String)] (-> u64) (v/a (reg/find-var "clojure.core.async" nm)))
+(defn carrier-count [] (-> i64)
+  (let [c (setting "*fiber-carrier-count*")
+        prop (sys/property (v/intern "clojure.core.async.pool-size") 0)
+        size (if (= 0 c) (num/parse-int (v/string prop) 10 false) c)]
+    (if (and (v/is? size v/LONG) (> (v/number size) 0)) (v/number size) (max 8 (th/processors)))))
+(defn ticks [] (-> i64)
+  (let [t (setting "*fiber-preempt-ticks*")]
+    (if (and (v/is? t v/LONG) (>= (v/number t) 100)) (v/number t) 1000000)))
+(defn invalid! [(s String) (k String) (x u64)] (-> u64)
+  (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo") (v/text s)
+                   (col/field! (col/map-new) k x) 0)))
+;;; Opaque links form a weak list. A live handle keeps its own link alive,
+;;; never its neighbors. The cleanup runs before reclaiming any slots.
+(defn link [(raw u64)] (-> (ptr Live)) (p/cast (ptr Live) raw))
+(defn unlink :cc (cc/NativeCc::C) [(raw u64)] (-> void)
+  (let [node (link raw)]
+    (when (!= 0 (.owner node))
+      (if (= 0 (.prev node)) (store! (registry) (.next node)) (set! (.next (link (.prev node))) (.next node)))
+      (when (!= 0 (.next node)) (set! (.prev (link (.next node))) (.prev node)))
+      (let [f (state (.owner node)) c (.worker f)]
+        (set! (.count c) (- (.count c) 1))
+        (when (and (= (.count c) 0) (.closed (pool (.pool c)))) (sched/wake!)))
+      (set! (.owner node) 0))))
+(defn register! [(x u64)] (-> void)
+  (let [raw (gc/allocate (sizeof Live) true) node (link raw)]
+    (set! (.owner node) x) (set! (.next node) (load (registry)))
+    (when (!= 0 (.next node)) (set! (.prev (link (.next node))) raw))
+    (set! (.node (state x)) raw)
+    (store! (registry) raw) (gc/on-free! raw (fnptr-of unlink))))
+(defn live [] (-> u64)
+  (let [xs (v/buffer 16) (mut raw) (load (registry))]
+    (while (!= 0 raw)
+      (v/append! xs (.owner (link raw))) (set! raw (.next (link raw))))
+    (col/list-of (v/view xs))))
+(defn report! [(e u64)] (-> void)
+  (when (= v/FAIL (th/report! (th/current) e (load (th/default-handler)))) (v/take-error!)))
+(defn monitor! [(x u64) (cb u64)] (-> u64)
+  (let [f (state x)]
+    (if (>= (.status f) DONE)
+        (if (= v/FAIL (inv/one cb (.err f))) v/FAIL 0)
+        (do (when (= 0 (.monitors f)) (set! (.monitors f) (v/buffer 2)))
+            (v/append! (.monitors f) cb) 0))))
+(defn finish! [(f (ptr Fiber)) (value u64)] (-> void)
+  (if (= value v/FAIL)
+      (do (set! (.err f) (v/take-error!)) (set! (.status f) DEAD))
+      (do (set! (.result f) value) (set! (.status f) DONE)))
+  (unlink (.node f))
+  (set! (.body f) 0) (set! (.bindings f) 0) (set! (.ns f) 0)
+  (let [t (th/state (.thread f)) c (.worker f) monitors (.monitors f)]
+    (set! (.status t) th/TERMINATED) (set! (.fiber t) 0) (set! (.locals t) 0)
+    (set! (.monitors f) 0)
+    (when (!= 0 monitors)
+      (for [cb (v/view monitors)]
+        (when (= v/FAIL (inv/one cb (.err f))) (report! (v/take-error!)))))
+    (sched/signal!)))
+(defn enqueue! [(x u64)] (-> void)
+  (let [f (state x) c (.worker f)]
+    (set! (.status f) READY)
+    (v/put-a! (w/add! (.queue c) x) 0)))
+(defn wake! [(x u64)] (-> void)
+  (let [f (state x)]
+    (when (= (.status f) PARKED)
+      (when (!= 0 (.waiter f))
+        (w/remove! (.waiting (.worker f)) (.waiter f))
+        (set! (.waiter f) 0))
+      (enqueue! x) (sched/wake!))))
+;;; Channel waits have an exact wake source. An interrupt withdraws the
+;;; registration before returning, so a subsequent put cannot lose a value.
+(defn arm! [(x u64) (reg u64) (intr bool) (cancel (fnptr (cc/NativeCc::C) [u64] void))] (-> void)
+  (let [f (state x)]
+    (set! (.registration f) reg) (set! (.interruptible f) intr) (set! (.cancel f) cancel)))
+(defn disarm! [(x u64)] (-> void) (set! (.registration (state x)) 0))
+(defn withdraw! [(x u64)] (-> void)
+  (let [f (state x) r (.registration f)]
+    (when (!= r 0)
+      (let [cancel (.cancel f)] (disarm! x) (cancel r)))))
+(defn java-interrupt :cc (cc/NativeCc::C) [(x u64)] (-> void)
+  (let [f (state x)]
+    (when (and (!= 0 (.registration f)) (.interruptible f)) (withdraw! x) (wake! x))))
+(defn interrupt! [(x u64) (err u64) (kill bool)] (-> u64)
+  (let [f (state x) slice (p/cast (ptr sched/Slice) (mut (.slice f)))]
+    (cond (>= (.status f) DONE) v/FALSE
+          (= 0 err) (v/illegal! "A fiber interrupt needs a throwable")
+          :else
+          (do (when (or kill (not (.kill slice)))
+                (set! (.pending slice) err) (set! (.kill slice) kill))
+              (unless (.masked slice) (withdraw! x) (wake! x)) v/TRUE))))
+(defn masked! [(body u64) (flag bool)] (-> u64)
+  (if (= 0 (sched/fiber)) (inv/zero body)
+    (let [s (sched/active) old (.masked s) unwind (.unwind s)]
+      (set! (.masked s) flag)
+      (let [r (if (sched/interrupted?) (v/raise! (sched/take-interrupt!)) (inv/zero body))]
+        (set! (.masked s) old)
+        (when (and old (not flag)) (set! (.unwind s) unwind))
+        (if (and (!= r v/FAIL) (sched/interrupted?)) (v/raise! (sched/take-interrupt!)) r)))))
+(defn pause :cc (cc/NativeCc::C) [(until i64)] (-> void)
+  (let [x (current) f (state x) c (.worker f)]
+    (if (= until sched/YIELD) (enqueue! x)
+      (do (set! (.status f) PARKED)
+          (when (!= until sched/DIRECT)
+            (set! (.deadline f) until)
+            (set! (.waiter f) (w/add! (.waiting c) x))
+            (set! (.nearest c) (min until (.nearest c))))))
+    (ctx/suspend! (stack f))))
+;;; Returned continuations park without a native stack. The channel or
+;;; interrupt that wakes one places the same process on its carrier.
+(defn enter :cc (cc/NativeCc::C) [] (-> void)
+  (let [f (state (current))]
+    (store! (reg/current) (.ns f)) (store! (reg/stack) (.bindings f))
+    (let [r (inv/zero (.body f))]
+      (if (= r v/ABSENT) (set! (.status f) PARKED) (finish! f r)))
+    (set! (.restart f) true)
+    (ctx/suspend! (stack f))
+    (panic "returned to a completed fiber")))
+(defn run! [(x u64)] (-> void)
+  (let [f (state x) c (.worker f)]
+    (when (= 0 (.stack f))
+      (let [s (if (= 0 (.spare c)) (ctx/stack (.parent c)) (p/cast (ptr ctx/Stack) (.spare c)))]
+        (set! (.spare c) 0)
+        (set! (.stack f) (p/cast u64 s))
+        (ctx/reset! s (fnptr-of enter))))
+    (set! (.status f) RUNNING)
+    (set! (.until (.slice f)) (sched/deadline (/ (ticks) 2)))
+    (ctx/resume! (stack f) (p/cast (ptr sched/Slice) (mut (.slice f))) (.thread f))
+    (when (.restart f)
+      (let [s (stack f)]
+        (set! (.restart f) false)
+        (set! (.low (.span s)) 0) (set! (.high (.span s)) 0)
+        (if (= 0 (.spare c)) (set! (.spare c) (.stack f)) (ctx/release (.stack f)))
+        (set! (.stack f) 0)))))
+(defn refresh! [(c (ptr Carrier))] (-> void)
+  (let [epoch (.epoch (sched/runtime)) all (!= epoch (.epoch c))]
+    (when (or all (sched/expired? (.nearest c)))
+      (set! (.epoch c) epoch) (set! (.nearest c) sched/FOREVER)
+      (let [(mut node) (v/a (.waiting c))]
+        (while (!= 0 node)
+          (let [after (v/c node) x (v/d node) f (state x)]
+            (if (or all (sched/expired? (.deadline f)))
+              (do (w/remove! (.waiting c) node) (set! (.waiter f) 0) (enqueue! x))
+              (set! (.nearest c) (min (.nearest c) (.deadline f))))
+            (set! node after)))))))
+(defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [c (p/cast (ptr Carrier) (v/c self)) p (pool (.pool c))]
+    (while (or (not (.closed p)) (> (.count c) 0))
+      (refresh! c)
+      (let [node (v/a (.queue c))]
+        (if (= node 0) (sched/native-await! (.nearest c))
+          (let [x (v/d node)]
+            (w/remove! (.queue c) node) (run! x) (sched/poll!)))))
+    (when (!= 0 (.spare c)) (ctx/release (.spare c)) (set! (.spare c) 0))
+    0))
+(defn add-carrier! [(group u64)] (-> u64)
+  (let [p (pool group) raw (gc/allocate (sizeof Carrier) false) c (p/cast (ptr Carrier) raw)
+        f (bind/builtin (bind/address (fnptr-of worker)) "fiber-carrier" raw)
+        t (th/create f (th/label "fiber-carrier-" (v/length (.workers p))) 0 false false)]
+    (set! (.pool c) group) (set! (.parent c) (ctx/context))
+    (set! (.queue c) (w/queue)) (set! (.waiting c) (w/queue)) (set! (.nearest c) sched/FOREVER)
+    (set! (.daemon (th/state t)) true)
+    (if (= v/FAIL (th/start! t)) v/FAIL (do (v/append! (.workers p) raw) raw))))
+(defn make-pool [(name u64) (size i64) (start bool)] (-> u64)
+  (block :done
+    (let [raw (gc/allocate (sizeof Pool) false) p (p/cast (ptr Pool) raw)
+          group (v/make v/OBJECT 0 (ty/named "jolt.fibers.Pool") (col/map-new) 0 raw)]
+      (set! (.workers p) (v/buffer 4)) (set! (.size p) size) (set! (.name p) name)
+      (when start
+        (for [i (range 0 size)]
+          (when (= v/FAIL (add-carrier! group))
+            (set! (.closed p) true) (sched/wake!) (return-from :done v/FAIL))))
+      group)))
+(defn spawn! [(group u64) (body u64)] (-> u64)
+  (block :done
+    (when (and (= group 0) (= 0 (load (default-pool))))
+      (store! (default-pool) (make-pool 0 (carrier-count) false)))
+    (let [g (if (= 0 group) (load (default-pool)) group) p (pool g)]
+      (when (.closed p) (return-from :done 0))
+      (let [i (.next p) raw (if (< i (v/length (.workers p))) (v/item (.workers p) i) (add-carrier! g))]
+        (when (= raw v/FAIL) (return-from :done v/FAIL))
+        (set! (.next p) (% (+ i 1) (.size p)))
+        (let [c (p/cast (ptr Carrier) raw) mem (gc/allocate (sizeof Fiber) false) f (p/cast (ptr Fiber) mem)
+              x (v/make v/OBJECT 0 (ty/named "jolt.fibers.Fiber") (col/map-new) 0 mem) thread (th/create 0 0 0 true false)]
+          (set! (.worker f) c) (set! (.count c) (+ 1 (.count c)))
+          (set! (.process (.slice f)) x) (set! (.pause (.slice f)) (fnptr-of pause))
+          (set! (.thread f) thread) (set! (.status (th/state thread)) th/RUNNING) (set! (.fiber (th/state thread)) x)
+          (set! (.body f) body) (set! (.ns f) (load (reg/current)))
+          (set! (.bindings f) (v/make v/BOX 1 (reg/bindings) 0 0 0))
+          (register! x) (enqueue! x) (sched/wake!) x)))))
+(defn state-key [(k i64)] (-> u64)
+  (v/kw (cond (= k READY) "ready" (= k RUNNING) "running" (= k PARKED) "parked"
+              (= k DONE) "done" :else "dead")))
+(defn join-wait! [(target u64) (body u64)] (-> u64)
+  (block :done
+    (let [here (current) (mut x) target]
+      (when (= here 0) (return-from :done (inv/zero body)))
+      (while (!= 0 x)
+        (when (= here x) (return-from :done (invalid! "Cycle in fiber joins" "fiber" x)))
+        (set! x (.blocker (state x))))
+      (let [f (state here) prior (.blocker f)]
+        (set! (.blocker f) target)
+        (let [r (inv/zero body)] (set! (.blocker f) prior) r)))))
+(defn configure! [(name String) (x u64)] (-> u64)
+  (let [size (= name "fiber-carrier-count-set!")]
+    (if (and (!= x 0) (or (not (v/is? x v/LONG)) (< (v/number x) (if size 1 100))))
+        (if size (invalid! "carrier count must be nil or a positive int" "given" x)
+          (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo")
+            (v/text "preempt ticks must be nil or an int >= 100")
+            (col/from-pairs [(v/kw "given") x (v/kw "floor") (v/small 100)] false) 0)))
+        (do (reg/root! "clojure.core.async" (if size "*fiber-carrier-count*" "*fiber-preempt-ticks*") x) 0))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond (= nm "fiber-spawn") (spawn! 0 x)
+          (= nm "current-fiber") (current)
+          (= nm "fiber?") (v/boolean (!= 0 (current)))
+          (= nm "fiber-instance?") (v/boolean (fiber? x))
+          (= nm "fiber-pool?") (v/boolean (pool? x))
+          (= nm "fiber-yield")
+          (do (sched/yield!) (if (sched/interrupted?) (v/raise! (sched/take-interrupt!)) 0))
+          (or (= nm "fiber-masked") (= nm "fiber-unmasked")) (masked! x (= nm "fiber-masked"))
+          (= nm "fiber-live") (live)
+          (= nm "fiber-carrier-count") (v/small (carrier-count))
+          (= nm "fiber-preempt-ticks") (v/small (ticks))
+          (or (= nm "fiber-carrier-count-set!") (= nm "fiber-preempt-ticks-set!")) (configure! nm x)
+          (= nm "fiber-pool-make")
+          (if (and (v/is? y v/LONG) (> (v/number y) 0)) (make-pool x (v/number y) true)
+              (invalid! "pool size must be a positive int" "given" y))
+          (pool? x)
+          (let [p (pool x)]
+            (cond (= nm "fiber-pool-spawn") (spawn! x y)
+                  (= nm "fiber-pool-shutdown!") (do (set! (.closed p) true) (sched/wake!) 0)
+                  (= nm "fiber-pool-name") (.name p)
+                  (= nm "fiber-pool-size") (v/small (.size p))
+                  :else (v/illegal! "Expected a fiber")))
+          (not (fiber? x)) (v/illegal! "Expected a fiber")
+          (= nm "fiber-state") (state-key (.status (state x)))
+          (= nm "fiber-result") (.result (state x))
+          (= nm "fiber-pool-of")
+          (let [group (.pool (.worker (state x)))] (if (= group (load (default-pool))) 0 group))
+          (= nm "fiber-join-wait") (join-wait! x y)
+          (= nm "fiber-monitor!") (monitor! x y)
+          (or (= nm "fiber-kill!") (= nm "fiber-interrupt!")) (interrupt! x y (= nm "fiber-kill!"))
+          :else (v/illegal! "Expected a fiber pool"))))
+(defn init! [] (-> void)
+  (gc/root! (default-pool))
+  (store! (th/on-interrupt) (p/cast u64 (p/cast (ptr i8) (fnptr-of java-interrupt))))
+  (reg/root! "clojure.core.async" "*fiber-carrier-count*" 0)
+  (reg/root! "clojure.core.async" "*fiber-preempt-ticks*" 0)
+  (bind/host! "fiber-spawn current-fiber fiber? fiber-instance? fiber-pool? fiber-yield fiber-masked fiber-unmasked fiber-live fiber-carrier-count fiber-preempt-ticks fiber-carrier-count-set! fiber-preempt-ticks-set! fiber-pool-make fiber-pool-spawn fiber-pool-shutdown! fiber-pool-name fiber-pool-size fiber-state fiber-result fiber-pool-of fiber-join-wait fiber-monitor! fiber-kill! fiber-interrupt!" (fnptr-of op)))
