@@ -1,0 +1,261 @@
+;;; Java List, Deque and view operations. Wrappers share the backing store
+;;; and its structural modification count. Iterators retain the count they
+;;; saw on creation and refresh it after edits through the iterator itself.
+(module clj.lists)
+(import "clj.hash" :as h)
+(import "clj.hashcode" :as hc)
+(import "clj.vector" :as vec)
+(import "clj.objects" :as obj)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.collections" :as col)
+(import "clj.order" :as order)
+(import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.invoke" :as inv)
+(import "clj.input" :use [num])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(import "coil.math" :use [max])
+
+(const READONLY 1)
+(const NO-NULL 2)
+(const FIXED 4)
+(const DEQUE 8)
+(defn flags [(x u64)] (-> i64) (v/length (v/d x)))
+(defn has? [(x u64) (f i64)] (-> bool) (!= 0 (& f (flags x))))
+(defn buffer [(x u64)] (-> u64) (v/a (v/d x)))
+(defn cme! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.util.ConcurrentModificationException") 0)))
+(defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
+(defn bounds! [(i i64) (n i64)] (-> u64)
+  (let [(mut msg) (utf/builder)]
+    (format! (mut msg) "Index {} out of bounds for length {}" i n)
+    (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut msg))))))
+(defn array [(buf u64) (target u64)] (-> u64)
+  (block :done
+    (let [n (v/length buf) dest (if (v/is? target v/ARRAY) target 0)
+          kind (if (= dest 0) (v/intern "[Ljava.lang.Object;") (v/b dest))
+          a (if (or (= dest 0) (< (v/length dest) n)) (ar/allocate kind n 0) dest)]
+      (when (= v/FAIL a) (return-from :done a))
+      (for [i (range 0 n)]
+        (let [el (ar/element (v/string kind) (v/item buf i))]
+          (when (= el v/FAIL) (return-from :done el))
+          (v/put! (v/a a) i el)))
+      (when (< n (v/length a)) (v/put! (v/a a) n 0)) a)))
+(defn text [(x u64)] (-> u64)
+  (let [(mut out) (utf/builder) buf (buffer x)]
+    (push! (mut out) 91)
+    (for [i (range 0 (v/length buf))]
+      (when (> i 0) (push-str! (mut out) ", "))
+      (let [z (v/item buf i)]
+        (push-str! (mut out) (cond (= z 0) "null" (= z x) "(this Collection)" :else (v/string (pr/string z))))))
+    (push! (mut out) 93) (v/finish! (mut out))))
+(defn bump! [(buf u64)] (-> void) (v/put-c! buf (+ 1 (v/c buf))))
+(defn valid? [(x u64)] (-> bool)
+  (let [state (v/d x) parent (v/b state)]
+    (or (= 0 parent) (and (valid? parent) (= (v/d state) (v/c (buffer parent)))))))
+(defn refresh! [(x u64) (n i64)] (-> void)
+  (let [state (v/d x) parent (v/b state) b (buffer parent) offset (v/number (v/c state)) part (buffer x)]
+    (v/put-a! part (p/cast u64 (index (v/raw (v/a b)) offset)))
+    (v/set-length! part n) (v/put-b! part (p/cast u64 n)) (v/put-c! part (v/c b))
+    (v/put-d! part parent) (v/put-d! state (v/c b))))
+(defn sublist [(x u64) (lo i64) (hi i64)] (-> u64)
+  (let [b (buffer x) name (ty/cls-name (v/a x))]
+    (cond (or (< lo 0) (> hi (v/length b))) (bounds! (if (< lo 0) lo hi) (v/length b))
+          (> lo hi) (v/illegal! "fromIndex > toIndex")
+          :else
+          (let [cls (cond (utf/starts? name "java.util.Collections$Unmodifiable") name
+                          (or (= name "java.util.ArrayList") (= name "java.util.ArrayList$SubList")) "java.util.ArrayList$SubList"
+                          (ty/isa? (v/a x) "java.util.RandomAccess") "java.util.AbstractList$RandomAccessSubList"
+                          :else "java.util.AbstractList$SubList")
+                y (wrap cls (v/buffer 0) (flags x))]
+            (v/put-b! (v/d y) x) (v/put-c! (v/d y) (v/small lo))
+            (refresh! y (- hi lo)) y))))
+(defn change! [(x u64) (i i64) (val u64) (add bool)] (-> u64)
+  (let [buf (buffer x) n (v/length buf)]
+    (cond (or (has? x READONLY) (and (or add (= v/ABSENT val)) (has? x FIXED))) (obj/unsupported!)
+          (or (< i 0) (> i n) (and (= i n) (not add))) (bounds! i n)
+          (and (= 0 val) (has? x NO-NULL)) (npe!)
+          (!= 0 (v/b (v/d x)))
+          (let [st (v/d x) r (change! (v/b st) (+ (v/number (v/c st)) i) val add)]
+            (when (!= v/FAIL r) (refresh! x (cond add (+ n 1) (= val v/ABSENT) (- n 1) :else n))) r)
+          add (do (v/append! buf val)
+                  (let [(mut j) n]
+                    (while (> j i) (v/put! (v/a buf) j (v/item buf (- j 1))) (set! j (- j 1))))
+                  (v/put! (v/a buf) i val) (bump! buf) 0)
+          :else (let [r (v/item buf i)]
+                  (if (= val v/ABSENT)
+                      (do (for [j (range (+ 1 i) n)] (v/put! (v/a buf) (- j 1) (v/item buf j)))
+                          (v/put! (v/a buf) (- n 1) 0) (v/set-length! buf (- n 1)) (bump! buf))
+                      (v/put! (v/a buf) i val)) r))))
+(defn find [(buf u64) (key u64) (rev bool)] (-> i64)
+  (block :found
+    (for [j (range 0 (v/length buf))]
+      (let [i (if rev (- (- (v/length buf) j) 1) j)]
+        (when (col/equal? (v/item buf i) key) (return-from :found i)))) -1))
+(defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) it (arg xs 0) a (arg xs 1) state (v/d it) x (v/a state)
+        buf (buffer x) size (v/length buf) i (v/length state) rev (= (v/d state) v/TRUE) pos (if rev (- i 1) i)
+        last (v/number (v/c state)) edit (or (= nm "remove") (= nm "set") (= nm "add"))]
+    (cond (= nm "hasNext") (v/boolean (if rev (> i 0) (!= i size)))
+          (= nm "hasPrevious") (v/boolean (> i 0))
+          (= nm "nextIndex") (v/small i)
+          (= nm "previousIndex") (v/small (- i 1))
+          (and edit (has? x READONLY)) (obj/unsupported!)
+          (and edit (!= nm "add") (< last 0)) (obj/state! "")
+          (or (not (valid? x)) (!= (v/b state) (v/c buf))) (cme!)
+          (= nm "forEachRemaining")
+          (block :done
+            (while (if rev (> (v/length state) 0) (< (v/length state) size))
+              (let [j (v/length state) idx (if rev (- j 1) j)]
+                (v/set-length! state (if rev (- j 1) (+ 1 j))) (v/put-c! state (v/small idx))
+                (when (= v/FAIL (obj/invoke a "accept" [(v/item buf idx)])) (return-from :done v/FAIL))
+                (when (!= (v/b state) (v/c buf)) (return-from :done (cme!))))) 0)
+          edit (let [r (change! x (if (= nm "add") i last) (if (= nm "remove") v/ABSENT a) (= nm "add"))]
+                 (if (= r v/FAIL) r
+                     (do (when (!= nm "set")
+                           (v/put-c! state (v/small -1))
+                           (v/set-length! state (cond (= nm "add") (+ i 1) (< last i) (- i 1) :else i))
+                           (v/put-b! state (v/c buf))) 0)))
+          :else (let [idx (if (= nm "previous") (- i 1) pos)]
+                  (if (or (< idx 0) (>= idx size)) (obj/exhausted!)
+                      (do (v/set-length! state (if (or rev (= nm "previous")) (- i 1) (+ i 1)))
+                          (v/put-c! state (v/small idx)) (v/item buf idx)))))))
+(defn iterator [(x u64) (nm String) (idx i64)] (-> u64)
+  (let [b (buffer x) rev (= nm "descendingIterator") list (= nm "listIterator") size (v/length b)
+        i (if rev size idx) name (cond (utf/starts? (ty/cls-name (v/a x)) "java.util.Collections$Unmodifiable")
+                   (if list "java.util.Collections$UnmodifiableList$1" "java.util.Collections$UnmodifiableCollection$1")
+                   (and list (= "java.util.ArrayList" (ty/cls-name (v/a x)))) "java.util.ArrayList$ListItr"
+                   list "java.util.ListIterator" :else "java.util.AbstractList$Itr")]
+    (if (or (< i 0) (> i size)) (bounds! i size)
+        (obj/make name (v/make v/BOX i x (v/c b) (v/small -1) (v/boolean rev))
+          (if list "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
+                   "hasNext next remove forEachRemaining") (bind/address (fnptr-of iter-op))))))
+(defn range-copy [(b u64) (lo i64) (hi i64)] (-> u64)
+  (let [out (v/buffer (- hi lo))] (v/block-copy! (v/a out) 0 (v/a b) lo (- hi lo))
+    (v/set-length! out (- hi lo)) out))
+(defn many! [(x u64) (nm String) (a u64) (i i64)] (-> u64)
+  (block :done
+    (let [buf (buffer x) init (v/length buf)
+          items (if (or (= nm "removeIf") (= nm "replaceAll") (= nm "forEach")) 0 (col/collect a))]
+      (when (= items v/FAIL) (return-from :done v/FAIL))
+      (cond (= nm "addAll")
+            (do (for [k (range 0 (v/length items))]
+                  (when (= v/FAIL (change! x (+ i k) (v/item items k) true)) (return-from :done v/FAIL)))
+                (v/boolean (!= init (v/length buf))))
+            (= nm "containsAll")
+            (do (for [key (v/view items)] (when (< (find buf key false) 0) (return-from :done v/FALSE))) v/TRUE)
+            :else
+            (let [(mut j) 0 (mut version) (v/c buf)]
+              (while (< j (v/length buf))
+                (let [old (v/item buf j)
+                      r (cond (= nm "forEach") (obj/invoke a "accept" [old])
+                              (= nm "replaceAll") (obj/invoke a "apply" [old])
+                              (= nm "removeIf") (obj/invoke a "test" [old])
+                              :else (v/boolean (= (= nm "retainAll") (< (find items old false) 0))))]
+                  (when (= v/FAIL r) (return-from :done r))
+                  (when (!= version (v/c buf)) (return-from :done (cme!)))
+                  (cond (= nm "forEach") (set! j (+ j 1))
+                        (= nm "replaceAll") (do (v/put! (v/a buf) j r) (set! j (+ j 1)))
+                        (v/truth? r) (do (when (= (change! x j v/ABSENT false) v/FAIL) (return-from :done v/FAIL))
+                                         (set! version (v/c buf)))
+                        :else (set! j (+ j 1)))))
+              (if (or (= nm "replaceAll") (= nm "forEach")) 0 (v/boolean (!= init (v/length buf)))))))))
+(defn list-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1) z (arg xs 2)
+        b (buffer x) size (v/length b) i (num a -1) tail (or (and (= "java.util.Stack" (ty/cls-name (v/a x))) (or (= nm "peek") (= nm "pop"))) (= nm "pollLast") (= nm "removeLast")
+               (= nm "getLast") (= nm "peekLast")) idx (if tail (- size 1) 0)]
+    (cond
+      (not (valid? x)) (cme!)
+      (= nm "subList") (sublist x i (num z -1))
+      (= nm "seq") (col/seq b)
+      (or (= nm "size") (= nm "count")) (v/small size)
+      (= nm "isEmpty") (v/boolean (= size 0))
+      (or (= nm "get") (= nm "nth")) (if (or (< i 0) (>= i size))
+                                         (if (and (= nm "nth") (> n 2)) z (bounds! i size)) (v/item b i))
+      (= nm "toArray") (array b a)
+      (= nm "toString") (text x)
+      (= nm "hashCode") (if (v/flavor? x v/JLIST) (hc/value x) (v/small (p/cast i64 (h/identity x))))
+      (= nm "contains") (v/boolean (>= (find b a false) 0))
+      (or (= nm "indexOf") (= nm "lastIndexOf")) (v/small (find b a (= nm "lastIndexOf")))
+      (or (= nm "iterator") (= nm "listIterator") (= nm "descendingIterator"))
+      (iterator x nm (if (> n 1) i 0))
+      (or (= nm "peek") (= nm "peekFirst") (= nm "peekLast") (= nm "element") (= nm "getFirst") (= nm "getLast"))
+      (cond (> size 0) (v/item b idx) (utf/starts? nm "peek") 0 :else (obj/exhausted!))
+      (or (= nm "forEach") (= nm "containsAll")) (many! x nm a 0)
+      (= nm "clone") (wrap (ty/cls-name (v/a x)) (range-copy b 0 size) (flags x))
+      (has? x READONLY) (obj/unsupported!)
+      (= nm "set") (change! x i z false)
+      (and (= nm "add") (= n 3)) (change! x i z true)
+      (or (= nm "add") (= nm "push") (utf/starts? nm "offer") (utf/starts? nm "addFirst") (= nm "addLast"))
+      (let [front (or (and (= nm "push") (!= (ty/cls-name (v/a x)) "java.util.Stack")) (= nm "offerFirst") (= nm "addFirst")) r (change! x (if front 0 size) a true)]
+        (cond (= r v/FAIL) r (and (= nm "push") (= (ty/cls-name (v/a x)) "java.util.Stack")) a (or (= nm "add") (utf/starts? nm "offer")) v/TRUE :else 0))
+      (= nm "addAll") (many! x nm (if (= n 3) z a) (if (= n 3) i size))
+      (or (= nm "removeIf") (= nm "replaceAll") (= nm "retainAll") (= nm "removeAll")) (many! x nm a 0)
+      (and (= nm "remove") (= n 2) (v/is? a v/LONG) (not (has? x DEQUE))) (change! x i v/ABSENT false)
+      (or (= nm "removeFirstOccurrence") (= nm "removeLastOccurrence") (and (= nm "remove") (= n 2)))
+      (let [p (find b a (= nm "removeLastOccurrence"))]
+        (cond (< p 0) v/FALSE (= v/FAIL (change! x p v/ABSENT false)) v/FAIL :else v/TRUE))
+      (or (= nm "pop") (utf/starts? nm "poll") (utf/starts? nm "remove"))
+      (cond (> size 0) (change! x idx v/ABSENT false) (utf/starts? nm "poll") 0 :else (obj/exhausted!))
+      (= nm "sort") (let [r (order/sort! (range-copy b 0 size) a 0)]
+                        (if (= r v/FAIL) r (do (v/block-copy! (v/a b) 0 (v/a r) 0 size) (bump! b) 0)))
+      (and (= nm "clear") (!= 0 (v/b (v/d x))))
+      (do (for [j (range 0 size)] (change! x (- (- size j) 1) v/ABSENT false)) 0)
+      (= nm "clear") (if (has? x FIXED) (obj/unsupported!)
+                         (do (for [k (range 0 size)] (v/put! (v/a b) k 0))
+                             (v/set-length! b 0) (bump! b) 0))
+      :else (bind/unimplemented! "Unknown List operation " nm))))
+(defn wrap [(cls String) (buf u64) (flags i64)] (-> u64)
+  (let [x (obj/make cls (v/make v/BOX flags buf 0 0 0)
+            "seq count hashCode size subList isEmpty get nth getFirst getLast set add addAll addFirst addLast push offer offerFirst offerLast remove removeFirst removeLast removeFirstOccurrence removeLastOccurrence peek peekFirst peekLast poll pollFirst pollLast pop element contains containsAll indexOf lastIndexOf removeIf removeAll retainAll replaceAll sort clear clone forEach iterator listIterator descendingIterator toArray toString"
+            (bind/address (fnptr-of list-op)))]
+    (v/set-length! x (if (!= 0 (& flags DEQUE)) v/JCOLLECTION v/JLIST)) x))
+(defn immutable [(buf u64)] (-> u64)
+  (wrap "java.util.ImmutableCollections$ListN" buf READONLY))
+(defn mutable [(buf u64)] (-> u64) (wrap "java.util.ArrayList" buf 0))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (block :done
+    (unless (or (= cl "ArrayList") (= cl "ArrayDeque") (= cl "LinkedList") (= cl "Vector") (= cl "Stack"))
+      (return-from :done v/ABSENT))
+    (let [x (arg xs 0) cap (v/is? x v/LONG) dq (= cl "ArrayDeque")
+          b (cond (= (len xs) 0) (v/buffer 10) (= 0 x) (npe!)
+                  cap (if (and (< (v/number x) 0) (not dq)) (v/illegal! "Illegal Capacity")
+                          (v/buffer (max 0 (v/number x))))
+                  :else (col/collect x))]
+      (when (= v/FAIL b) (return-from :done b))
+      (when dq (for [k (v/view b)] (when (= k 0) (return-from :done (npe!)))))
+      (wrap (v/string (v/join "java.util." cl)) b (if dq (| NO-NULL DEQUE) 0)))))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) args (if (and (= 1 (len xs)) (v/is? x v/ARRAY)) (v/view x) xs)]
+    (cond
+      (and (= cl "Arrays") (= nm "asList"))
+      (let [b (if (v/is? x v/ARRAY) (v/make v/BUFFER (v/length x) (v/a x) (p/cast u64 (v/length x)) 0 x)
+                  (let [b (v/buffer (len args))] (for [k args] (v/append! b k)) b))]
+        (wrap "java.util.Arrays$ArrayList" b FIXED))
+      (and (= cl "List") (or (= nm "of") (= nm "copyOf")))
+      (block :done
+        (let [b (if (= nm "of") (let [b (v/buffer (len args))] (for [a args] (v/append! b a)) b) (col/collect x))]
+          (when (= b v/FAIL) (return-from :done b))
+          (for [k (v/view b)] (when (= k 0) (return-from :done (npe!))))
+          (wrap (if (or (= 1 (v/length b)) (= 2 (v/length b))) "java.util.ImmutableCollections$List12"
+                    "java.util.ImmutableCollections$ListN") b (| READONLY NO-NULL))))
+      (and (= cl "Collections") (= nm "unmodifiableList"))
+      (let [cls (ty/cls-name (ty/of x)) random (or (vec/vector? x) (ty/isa? (ty/of x) "java.util.RandomAccess"))]
+        (if (utf/starts? cls "java.util.Collections$Unmodifiable") x
+            (let [b (if (v/flavor? x v/JLIST) (buffer x) (col/collect x))]
+              (if (= b v/FAIL) b (wrap (if random "java.util.Collections$UnmodifiableRandomAccessList"
+                                         "java.util.Collections$UnmodifiableList") b READONLY)))))
+      :else v/ABSENT)))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.ArrayList$ListItr" "java.util.ListIterator java.util.Iterator")
+  (for [name (split "java.util.ArrayList$SubList java.util.AbstractList$RandomAccessSubList java.util.AbstractList$SubList java.util.ImmutableCollections$ListN java.util.ImmutableCollections$List12 java.util.ArrayList java.util.LinkedList java.util.Vector java.util.Stack java.util.Arrays$ArrayList java.util.Collections$UnmodifiableRandomAccessList java.util.Collections$UnmodifiableList" " ")]
+    (obj/parents! name "java.util.List java.util.Collection java.lang.Iterable")
+    (unless (or (= name "java.util.AbstractList$SubList") (= name "java.util.LinkedList") (= name "java.util.Collections$UnmodifiableList"))
+      (obj/parents! name "java.util.RandomAccess")))
+  (obj/parents! "java.util.ArrayDeque" "java.util.Collection java.util.Queue java.util.Deque java.lang.Iterable")
+  (obj/parents! "java.util.AbstractList$Itr" "java.util.Iterator")
+  (obj/parents! "java.util.ListIterator" "java.util.Iterator"))
