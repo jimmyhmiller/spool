@@ -1,0 +1,276 @@
+;;; Filter streams consume only the input needed for the requested bytes.
+;;; A GZIP member may end anywhere in the input buffer. The bytes left by
+;;; inflate are the start of its trailer, or even of the next member.
+(module clj.compression)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.streams" :as io)
+(import "clj.input" :as input)
+(import "clj.nio-buffer" :as nb)
+(import "clj.zlib" :as z)
+(import "clj.bind" :as bind :use [arg])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+
+(defstruct State
+  [(codec u64) (buf u64) (cap i64) (pos i64) (limit i64) (crc u64) (octet u64)
+   (gzip bool) (own bool) (sync bool) (eof bool) (done bool)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn zip! [(msg String)] (-> u64) (v/error! "java.util.zip.ZipException" msg))
+(defn eof! [] (-> u64) (nb/exception! "java.io.EOFException"))
+(defn null! [] (-> u64) (nb/exception! "java.lang.NullPointerException"))
+(defn beyond! [] (-> u64) (input/err! "write beyond end of stream"))
+(defn bad-ctor! [(name String)] (-> u64)
+  (v/illegal! (v/string (v/join "No matching ctor found for class " name))))
+(defn raw-byte! [(x u64) (check bool)] (-> i64)
+  (let [s (state x) i (.pos s)
+        n (if (< i (.limit s))
+              (do (set! (.pos s) (+ i 1)) (cast i64 (bs/at (.buf s) i)))
+              (io/read-one! (v/c x)))]
+    (when (= n -1) (eof!))
+    (when (and check (>= n 0))
+      (bs/put! (.octet s) 0 (cast u8 n)) (set! (.crc s) (z/crc (.crc s) (.octet s) 0 1))) n))
+(defn field! [(x u64) (width i64) (check bool)] (-> i64)
+  (block :done
+    (let [(mut k) 0]
+      (for [i (range 0 width)]
+        (let [n (raw-byte! x check)]
+          (when (< n 0) (return-from :done -1))
+          (set! k (| k (<< n (* i 8)))))) k)))
+(defn header! [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x)]
+      (set! (.crc s) 0)
+      (let [magic (field! x 2 true)]
+        (when (< magic 0) (return-from :done v/FAIL))
+        (when (!= magic 0x8b1f) (return-from :done (zip! "Not in GZIP format"))))
+      (let [method (raw-byte! x true)]
+        (when (< method 0) (return-from :done v/FAIL))
+        (unless (= method 8) (return-from :done (zip! "Unsupported compression method"))))
+      (let [flags (raw-byte! x true)]
+        (when (or (< flags 0) (< (field! x 6 true) 0)) (return-from :done v/FAIL))
+        (when (!= 0 (& flags 4))
+          (let [n (field! x 2 true)]
+            (when (< n 0) (return-from :done v/FAIL))
+            (for [i (range 0 n)] (when (< (raw-byte! x true) 0) (return-from :done v/FAIL)))))
+        (for [k (range 3 5)]
+          (when (!= 0 (& flags (<< 1 k)))
+            (let [(mut ch) (raw-byte! x true)]
+              (while (> ch 0) (set! ch (raw-byte! x true)))
+              (when (< ch 0) (return-from :done v/FAIL)))))
+        (when (!= 0 (& flags 2))
+          (let [expected (field! x 2 false)]
+            (when (< expected 0) (return-from :done v/FAIL))
+            (when (!= (cast u64 expected) (& (.crc s) 0xffff)) (return-from :done (zip! "Corrupt GZIP header"))))))
+      (set! (.crc s) 0) 0)))
+(defn trailer! [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x) codec (.codec s) crc (field! x 4 false)]
+      (when (< crc 0) (return-from :done v/FAIL))
+      (when (!= (cast u64 crc) (.crc s)) (return-from :done (zip! "Corrupt GZIP trailer")))
+      (let [size (field! x 4 false)]
+        (when (< size 0) (return-from :done v/FAIL))
+        (when (!= size (& (.written (z/state codec)) 0xffffffff)) (return-from :done (zip! "Corrupt GZIP trailer"))))
+      ;; available() can be zero while more members are readable.
+      (if (= v/FAIL (header! x))
+          (let [e (v/take-error!)]
+            (unless (ty/isa? (ty/of e) "java.io.IOException") (return-from :done (v/raise! e))))
+          (do (when (= v/FAIL (z/reset! codec)) (return-from :done v/FAIL))
+              (z/feed! codec (.buf s) (.pos s) (- (.limit s) (.pos s)))
+              (return-from :done v/TRUE)))
+      (set! (.done s) true) 0)))
+(defn fill! [(x u64)] (-> i64)
+  (let [s (state x) k (io/read! (v/c x) (.buf s) 0 (.cap s))]
+    (when (>= k 0)
+      (set! (.pos s) 0) (set! (.limit s) k)
+      (z/feed! (.codec s) (.buf s) 0 k)) k))
+(defn inflate! [(x u64) (b u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (let [s (state x) codec (.codec s) d (z/state codec)]
+      (while (not (.done s))
+        (let [got (z/pump! codec b off n 0)]
+          (set! (.pos s) (- (.limit s) (z/remaining codec)))
+          (when (< got 0)
+            (let [e (v/take-error!)]
+              (return-from :done (if (= (v/string (v/a e)) "java.util.zip.DataFormatException")
+                                     (zip! (v/string (v/b e))) (v/raise! e)))))
+          (when (> got 0)
+            (when (.gzip s) (set! (.crc s) (z/crc (.crc s) b off got)))
+            (return-from :done (v/small got)))
+          (cond (or (.finished d) (.dictionary d))
+                (do (set! (.eof s) true)
+                    (unless (.gzip s) (return-from :done (v/small -1)))
+                    (when (= v/FAIL (trailer! x)) (return-from :done v/FAIL)))
+                (= (z/remaining codec) 0)
+                (let [k (fill! x)]
+                  (when (= k io/ERR) (return-from :done v/FAIL))
+                  (when (< k 0) (return-from :done (v/error! "java.io.EOFException" "Unexpected end of ZLIB input stream"))))
+                :else (return-from :done (zip! "Invalid ZLIB data format")))))
+      (v/small -1))))
+(defn deflate-read! [(x u64) (b u64) (off i64) (n i64)] (-> u64)
+  (block :done
+    (let [s (state x) codec (.codec s) d (z/state codec) (mut total) 0]
+      (while (and (< total n) (not (.finished d)))
+        (when (and (= 0 (z/remaining codec)) (not (.finish d)))
+          (let [k (fill! x)]
+            (when (= k io/ERR) (return-from :done v/FAIL))
+            (when (< k 0) (set! (.finish d) true))))
+        (let [got (z/pump! codec b (+ off total) (- n total) 0)]
+          (when (< got 0) (return-from :done v/FAIL))
+          (set! total (+ total got))))
+      (when (= total 0) (set! (.eof s) true))
+      (v/small (if (= total 0) -1 total)))))
+(defn push! [(x u64) (codec u64) (buf u64) (cap i64) (flush i64)] (-> u64)
+  (block :done
+    (let [d (z/state codec)]
+      (while (and (not (.finished d)) (or (.finish d) (> (z/remaining codec) 0) (!= flush 0)))
+        (let [made (z/pump! codec buf 0 cap flush)]
+          (when (< made 0) (return-from :done v/FAIL))
+          (when (and (> made 0) (= v/FAIL (io/write! x buf 0 made))) (return-from :done v/FAIL))
+          (when (and (!= flush 0) (< made cap) (= 0 (z/remaining codec))) (return-from :done 0)))) 0)))
+(defn write! [(x u64) (blob u64) (off i64) (n i64)] (-> u64)
+  (let [s (state x) codec (.codec s)]
+    (cond (.finished (z/state codec)) (beyond!) (= n 0) 0
+          :else
+          (do (z/feed! codec blob off n)
+              (if (= v/FAIL (push! (v/c x) codec (.buf s) (.cap s) 0)) v/FAIL
+                (do (when (.gzip s) (set! (.crc s) (z/crc (.crc s) blob off n))) 0))))))
+(defn finish! [(x u64)] (-> u64)
+  (let [s (state x) codec (.codec s) d (z/state codec)]
+    (if (.finished d) 0
+      (do (set! (.finish d) true)
+          (cond (= v/FAIL (push! (v/c x) codec (.buf s) (.cap s) 0)) v/FAIL
+                (not (.gzip s)) 0
+                :else (let [b (bs/buffer 8)]
+                        (bs/push-uint! b 4 true (.crc s)) (bs/push-uint! b 4 true (cast u64 (.consumed d)))
+                        (io/put! (v/c x) b)))))))
+(defn close! [(x u64)] (-> u64)
+  (let [s (state x) codec (.codec s) out (v/is? x v/BYTE-OUT)
+        status (if out (finish! x) 0)]
+    (when (.own s) (z/end! codec))
+    (if (= v/FAIL status) v/FAIL
+        (let [r (io/close! (v/c x))]
+          (when (or (!= r v/FAIL) (and (not out) (.deflater (z/state codec))))
+            (set! (.closed (io/state x)) true))
+          r))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) x (arg args 0) name (arg args 1) buf (arg args 2)
+        off (v/number (arg args 3)) len (v/number (arg args 4)) s (state x)
+        codec (.codec s) d (z/state codec)]
+    (cond (= name (v/kw "read"))
+          (if (.deflater d) (deflate-read! x buf off len) (inflate! x buf off len))
+          (= name (v/kw "available")) (v/small (if (or (.eof s) (and (not (.deflater d)) (.finished d))) 0 1))
+          (= name (v/kw "close")) (close! x)
+          (= name (v/kw "write")) (write! x buf off len)
+          (= name (v/kw "flush"))
+          (let [small (< (.cap s) 7)]
+            (if (and (.sync s) (not (.finished d))
+                     (= v/FAIL (push! (v/c x) codec (if small (bs/buffer 512) (.buf s)) (if small 512 (.cap s)) 2)))
+              v/FAIL (io/flush! (v/c x))))
+          :else (bind/unimplemented! "Unknown compression stream operation " (v/string name)))))
+(defn stream [(name String) (source u64) (given u64) (size i64) (out bool) (deflater bool) (gzip bool) (sync bool)] (-> u64)
+  (block :done
+    (let [codec (if (= 0 given) (z/codec deflater -1 gzip) given)
+          s (p/cast (ptr State) (gc/allocate (sizeof State) false))
+          ops (bind/builtin (bind/address (fnptr-of op)) "compression" 0)
+          x (io/transform (if out v/BYTE-OUT v/BYTE-IN) name source ops (p/cast u64 s))]
+      (when (= codec v/FAIL) (return-from :done v/FAIL))
+      (set! (.codec s) codec) (set! (.own s) (= given 0)) (set! (.cap s) size)
+      (set! (.buf s) (bs/buffer size)) (set! (.gzip s) gzip) (set! (.sync s) sync)
+      (when gzip
+        (let [status
+              (if out
+                (let [b (bs/buffer 10)]
+                  (bs/push-uint! b 8 true 0x088b1f) (bs/push-uint! b 2 true 0xff00) (io/put! source b))
+                (do (set! (.octet s) (bs/buffer 1)) (header! x)))]
+          (when (= status v/FAIL) (z/end! codec) (return-from :done v/FAIL))))
+      x)))
+(defn bool? [(x u64)] (-> bool) (or (= x v/TRUE) (= x v/FALSE)))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [out (or (= cl "GZIPOutputStream") (= cl "DeflaterOutputStream"))
+          gzip (or (= cl "GZIPInputStream") (= cl "GZIPOutputStream")) din (= cl "DeflaterInputStream")]
+      (unless (or out gzip din (= cl "InflaterInputStream")) (return-from :done v/ABSENT))
+      (let [name (v/string (v/join "java.util.zip." cl)) n (len xs) a (arg xs 0) b (arg xs 1)
+            max (+ (if gzip 2 3) (if out 1 0)) overload (and out (> n 1) (< n max))
+            deflate (or out din) flag (and overload (bool? (arg xs (- n 1))))
+            given (and (not gzip) (> n 1) (not (and flag (= n 2))))
+            cls (if deflate "java.util.zip.Deflater" "java.util.zip.Inflater")
+            index (if gzip 1 2) size? (and (> n index) (not flag))
+            sz (if size? (arg xs index) (v/small 512))
+            sync (if (and out (or flag (= n max))) (arg xs (- n 1)) v/FALSE)]
+        (when (or (< n 1) (> n max)) (return-from :done (bad-ctor! name)))
+        (when (and (!= 0 a) (not (if out (io/out? a) (io/in? a))))
+          (return-from :done (if overload (bad-ctor! name)
+                                (err/cast-error! a (if out "java.io.OutputStream" "java.io.InputStream")))))
+        (when (and given (!= b 0) (not (ty/isa? (ty/of b) cls)))
+          (return-from :done (if overload (bad-ctor! name) (err/cast-error! b cls))))
+        (when (and overload size? (not (v/is? sz v/LONG))) (return-from :done (bad-ctor! name)))
+        (let [size (ub/integer sz true)]
+          (cond (= v/FAIL size) v/FAIL
+                (= sync 0) (ub/npe! "Cannot invoke \"java.lang.Boolean.booleanValue()\" because \"null\" is null")
+                (not (bool? sync)) (err/cast-error! sync "java.lang.Boolean")
+                (= 0 a) (if din (ub/npe! "Null input") (null!))
+                (and given (= 0 b)) (if din (ub/npe! "Null deflater") (null!))
+                (<= (v/number size) 0) (v/illegal! (if din "Buffer size < 1" "buffer size <= 0"))
+                :else (stream name a (if given b 0) (v/number size) out deflate gzip (= sync v/TRUE))))))))
+(defn bad-buffer! [] (-> u64) (ub/npe! "Cannot read the array length because \"b\" is null"))
+(defn access! [(x u64) (name String) (args (slice u64)) (finished bool) (done bool) (din bool)] (-> u64)
+  (block :done
+    (let [a (arg args 0) count (len args) write (= name "write") multi (= name "readNBytes") one (= count 1)]
+      (when (and (= count 0) (= name "read")) (return-from :done (io/member x name args)))
+      (unless (or one (= count 3)) (return-from :done (js/bad-call! x name count)))
+      (when (and one multi)
+        (let [n (ub/integer a true)]
+          (return-from :done (cond (= n v/FAIL) v/FAIL (< (v/number n) 0) (v/illegal! "len < 0")
+                                  (.closed (io/state x)) (io/closed!)
+                                  :else (io/member x name [n])))))
+      (when (and one write (v/is? a v/LONG))
+        (let [i (ub/integer a true)]
+          (return-from :done (cond (= i v/FAIL) v/FAIL finished (beyond!) :else (io/put-one! x (v/number i))))))
+      (when (and (!= a 0) (not (bs/array? a)))
+        (return-from :done (if (and one write) (js/bad-call! x name count) (err/cast-error! a "[B"))))
+      (when (and one (= a 0)) (return-from :done (bad-buffer!)))
+      (let [first (if one (v/small 0) (ub/integer (arg args 1) true))]
+        (when (= v/FAIL first) (return-from :done v/FAIL))
+        (let [last (if one (v/small (v/length a)) (ub/integer (arg args 2) true))]
+          (when (= v/FAIL last) (return-from :done v/FAIL))
+          (let [off (v/number first) n (v/number last)]
+            (cond (and write finished) (beyond!)
+                  (and multi (= n 0) (!= a 0) (bs/valid? (v/length a) off n)) (v/small 0)
+                  (.closed (io/state x)) (io/closed!)
+                  (and done (not multi)) (v/small -1)
+                  (= a 0) (cond write (bad-buffer!) din (ub/npe! "Null buffer for read") :else (null!))
+                  (not (bs/valid? (v/length a) off n))
+                  (if write (nb/exception! "java.lang.IndexOutOfBoundsException")
+                      (z/range! "java.lang.IndexOutOfBoundsException" off n (v/length a)))
+                  write (io/put! x (bs/from-array a off n))
+                  :else (io/array-read! x a off n multi))))))))
+(defn standard [(x u64) (name String) (args (slice u64)) (finished bool) (done bool) (din bool)] (-> u64)
+  (let [in (v/is? x v/BYTE-IN) n (len args)]
+    (cond (or (and in (or (= name "read") (= name "readNBytes"))) (and (not in) (= name "write")))
+          (access! x name args finished done din)
+          (and in (or (= name "mark") (= name "skip") (= name "skipNBytes")))
+          (if (!= n 1) (js/bad-call! x name n)
+            (let [k (ub/integer (arg args 0) (= name "mark"))]
+              (cond (= k v/FAIL) v/FAIL (= name "mark") 0
+                    (and (= name "skip") (< (v/number k) 0)) (v/illegal! "negative skip length")
+                    :else (io/member x name [k]))))
+          (and in (= name "transferTo") (= n 1)) (io/member x name args)
+          (and (!= n 0) (or (= name "available") (= name "flush") (= name "close")
+                 (= name "reset") (= name "markSupported") (= name "readAllBytes")))
+          (js/bad-call! x name n)
+          (and in (= name "reset")) (input/err! "mark/reset not supported")
+          :else (io/member x name args))))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [s (state x) d (z/state (.codec s)) out (v/is? x v/BYTE-OUT)]
+    (if (and out (= name "finish"))
+        (if (= (len args) 0) (finish! x) (js/bad-call! x name (len args)))
+        (standard x name args (and out (.finished d)) (.done s) (.deflater d)))))
