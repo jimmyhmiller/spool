@@ -10,6 +10,7 @@
 (import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
 (import "coil.primitive" :as p)
+(import "coil.libc" :as c)
 (import "coil.cc" :as cc)
 
 (const CALL 0)
@@ -31,7 +32,12 @@
 (const ONCE 16)
 ; The remaining slots are canonical core roots. Compiled code compares
 ; each assumed Var with its original implementation before specializing.
-(const ROOTS 17)
+(const FLOAT 17)
+(const INTEGER 18)
+(const OBJECT-ARRAY 19)
+(const MATH 20)
+(const MATH-COUNT 24)
+(const ROOTS (+ MATH MATH-COUNT))
 (const COUNT (+ ROOTS 64))
 
 (defn entries [] (-> (ptr u64)) (p/alloc-static u64))
@@ -73,6 +79,16 @@
       (let [val (inv/zero (load args))]
         (unless (= v/FAIL val) (v/put-a! cell val))
         val)))
+(defn floating :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (v/one v/DOUBLE x))
+(defn integer :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (v/integer (p/cast i64 x)))
+(defn object-array :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (= "[Ljava.lang.Object;" (v/string (v/b x))) 1 0))
+(defn math-name [(id i64)] (-> String)
+  (let [names ["sin" "cos" "tan" "asin" "acos" "atan" "sinh" "cosh" "tanh" "exp" "expm1" "log"
+               "log1p" "log10" "cbrt" "floor" "ceil" "rint" "sqrt" "fabs" "atan2" "pow" "hypot" "remainder"]]
+    (get names id)))
 (defn start! [] (-> void)
   (gc/root! (entries))
   (store! (entries) (v/slots COUNT))
@@ -90,4 +106,12 @@
   (install! MAP (fnptr-of map))
   (install! SET (fnptr-of set))
   (install! SET-VAR (fnptr-of assign))
-  (install! ONCE (fnptr-of once)))
+  (install! ONCE (fnptr-of once))
+  (install! FLOAT (fnptr-of floating))
+  (install! INTEGER (fnptr-of integer))
+  (install! OBJECT-ARRAY (fnptr-of object-array))
+  (for [i (range 0 MATH-COUNT)]
+    (let [name (math-name i)
+          symbol (c/dlsym (p/cast (ptr i8) (: -2 i64)) (p/cast (ptr i8) (data (v/string (v/intern name)))))]
+      (when (= 0 (p/cast u64 symbol)) (panic "missing math entry {}" name))
+      (v/put! (load (entries)) (+ MATH i) (p/cast u64 symbol)))))

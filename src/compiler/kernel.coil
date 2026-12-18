@@ -1,0 +1,411 @@
+;;; Type-directed specialization for single-entry numeric regions. The plan
+;;; below is built before emitting any instructions. A failed type proof
+;;; leaves the original lowering untouched. Every speculative input is
+;;; guarded, including the roots of the arithmetic Vars and of constants.
+(module clj.kernel)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.registry" :as reg)
+(import "clj.links" :as link)
+(import "clj.cir" :as e :use [Gen])
+(import "clj.fast" :as fast :use [fld nm nth bin choose guard!])
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+
+(const UNKNOWN 0)
+(const INT 1)
+(const FP 2)
+(const PRED 3)
+(const NEVER 4)
+(const NIL 5)
+(const ARRAY 8)
+(const FLOOR-DIV 60)
+(const MATH 64)
+
+; Typed expressions are scratch records. Local references point directly
+; at their binding, keeping shadowing and simultaneous recur assignments
+; independent of the order in which the operands are emitted.
+(defstruct Plan [(params u64) (globals u64) (uses u64) (reads bool) (writes bool)
+                 (recur bool) (flex bool) (mode i64) (cost i64) (slow u32)])
+(defn make [(t i64) (op u64) (b u64) (c u64)] (-> u64) (v/make v/BOX t op b c 0))
+(defn kind [(x u64)] (-> i64) (if (= x 0) -1 (v/length x)))
+(defn numeric? [(t i64)] (-> bool) (or (= t INT) (= t FP)))
+(defn param-kind [(h u64)] (-> i64)
+  (cond (= h 0) UNKNOWN (= h (v/kw "long")) INT (= h (v/kw "double")) FP
+        (= h (v/kw "objects")) ARRAY (= h (v/kw "bytes")) (+ ARRAY 1)
+        (= h (v/kw "shorts")) (+ ARRAY 2) (= h (v/kw "ints")) (+ ARRAY 3)
+        (= h (v/kw "longs")) (+ ARRAY 4) (= h (v/kw "doubles")) (+ ARRAY 6)
+        :else -1))
+(defn demand! [(x u64) (t i64)] (-> bool)
+  (when (= UNKNOWN (kind x)) (v/set-length! x t))
+  (= (kind x) t))
+(defn constant [(x u64)] (-> u64)
+  (let [k (cond (v/small? x) INT (v/is? x v/DOUBLE) FP (= 0 x) NIL
+                (or (= x v/TRUE) (= x v/FALSE)) PRED :else -1)]
+    (if (= k -1) 0 (make k (v/kw "const") x 0))))
+(defn global! [(p (ptr Plan)) (node u64)] (-> u64)
+  (let [vr (reg/find-var (v/string (fld node "ns")) (v/string (nm node)))]
+    (if (or (= 0 vr) (!= 0 (& (v/length vr) reg/DYNAMIC)) (not (v/small? (v/a vr)))) 0
+      (do (v/append! (.globals p) (v/two v/BOX vr (v/a vr))) (constant (v/a vr))))))
+(defn math-id [(f u64) (casts u64) (n i64)] (-> i64)
+  (block :out
+    (let [cls (v/string (fld f "class")) name (v/string (fld f "member"))
+          cast (v/string (nth casts 0))]
+      (unless (and (or (= cls "Math") (= cls "java.lang.Math")) (= n (col/count casts))
+                   (or (= 1 n) (and (= 2 n) (= cast (v/string (nth casts 1)))))) (return-from :out -1))
+      (when (= cast "long")
+        (return-from :out
+          (cond (and (= n 1) (= name "abs")) 49 (!= n 2) -1
+                (= name "min") 8 (= name "max") 7 (= name "floorDiv") FLOOR-DIV
+                (= name "floorMod") 36 :else -1)))
+      (when (= cast "double")
+        (when (and (= n 1) (= name "abs")) (return-from :out (+ MATH 19)))
+        (when (and (= n 2) (= name "IEEEremainder")) (return-from :out (+ MATH 23)))
+        (for [i (range 0 link/MATH-COUNT)]
+          (when (and (= name (link/math-name i)) (= n (if (< i 20) 1 2)))
+            (return-from :out (+ MATH i))))) -1)))
+(defn array! [(p (ptr Plan)) (i i64) (args u64)] (-> i64)
+  (block :out
+    (let [a (v/item args 0)]
+      (when (= UNKNOWN (kind a))
+        (set! (.flex p) true)
+        (v/set-length! a (+ ARRAY (.mode p))))
+      (when (< (kind a) ARRAY) (return-from :out -1))
+      (when (= i 39) (return-from :out INT))
+      (unless (demand! (v/item args 1) INT) (return-from :out -1))
+      (let [t (if (= (kind a) (+ ARRAY 6)) FP INT)]
+        (if (= i 38) (set! (.reads p) true)
+            (do
+              (when (or (not (or (= (kind a) ARRAY) (= (kind a) (+ ARRAY 4)) (= t FP)))
+                        (not (demand! (v/item args 2) t))) (return-from :out -1))
+              (set! (.writes p) true)))
+        t))))
+(defn result! [(p (ptr Plan)) (i i64) (args u64)] (-> i64)
+  (block :out
+    (let [n (v/length args)]
+      (unless (or (>= i MATH) (fast/applicable? i n) (and (or (= i 0) (= i 1) (= i 2)) (> n 2))
+                  (and (= n 1) (or (= i 37) (= i 39) (= i 47) (= i 49)))
+                  (and (= n 2) (or (= i 36) (= i 38) (= i 40) (= i 46) (= i 48) (= i FLOOR-DIV)))
+                  (and (= n 3) (= i 41))) (return-from :out -1))
+      (when (or (= i 38) (= i 39) (= i 41)) (return-from :out (array! p i args)))
+      (let [(mut t) (if (>= i MATH) FP INT)]
+        (for [a (v/view args)] (when (= (kind a) FP) (set! t FP)))
+        (for [a (v/view args)]
+          (when (= (kind a) UNKNOWN) (v/set-length! a t))
+          (unless (numeric? (kind a)) (return-from :out -1)))
+        (cond
+          (or (>= i MATH) (= i 37)) FP
+          (= t FP)
+          (cond (or (= i 14) (= i 15)) (if (= (kind (v/item args 0)) (kind (v/item args 1))) PRED -1)
+                (and (>= i 9) (<= i 18)) PRED
+                (or (<= i 4) (= i 40) (and (>= i 21) (<= i 25)) (and (>= i 31) (<= i 35))) FP
+                :else -1)
+          (= i 40) -1
+          (fast/predicate? i) PRED :else INT)))))
+(defn operands! [(p (ptr Plan)) (xs u64) (env u64)] (-> u64)
+  (block :out
+    (let [n (col/count xs) args (v/buffer n)]
+      (for [i (range 0 n)]
+        (let [a (plan! p (nth xs i) env 0)]
+          (when (or (= a 0) (= (kind a) NEVER)) (return-from :out 0))
+          (v/append! args a))) args)))
+(defn call! [(p (ptr Plan)) (node u64) (env u64)] (-> u64)
+  (block :out
+    (let [f (fld node "fn") op (fld f "op") xs (fld node "args") n (col/count xs)
+          core (and (= op (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
+          id (cond core (fast/index-of (v/string (nm f)))
+                  (= op (v/kw "host-static")) (math-id f (fld node "arg-casts") n)
+                  :else -1)]
+      (when (< id 0) (return-from :out 0))
+      (let [args (operands! p xs env)]
+        (when (= args 0) (return-from :out 0))
+        (let [t (result! p id args)]
+          (when (< t 0) (return-from :out 0))
+          (when core (set! (.uses p) (| (.uses p) (<< (: 1 u64) (p/cast u64 id)))))
+          (set! (.cost p) (+ (.cost p) 1))
+          (make t (v/small id) args 0))))))
+(defn plan! [(p (ptr Plan)) (node u64) (env u64) (tail u64)] (-> u64)
+  (block :out
+    (let [op (fld node "op")]
+      (cond
+        (= op (v/kw "const")) (constant (fld node "val"))
+        (= op (v/kw "local")) (if (= 0 (fld node "dcast")) (col/lookup env (nm node) 0) 0)
+        (= op (v/kw "var")) (global! p node)
+        (= op (v/kw "invoke")) (call! p node env)
+        (= op (v/kw "coerce"))
+        (let [id (fast/index-of (v/string (fld node "kind"))) x (plan! p (fld node "expr") env 0)]
+          (when (or (= x 0) (not (or (= id 30) (= id 37)))) (return-from :out 0))
+          (let [args (v/buffer 1)]
+            (v/append! args x)
+            (let [t (result! p id args)] (if (> t 0) (make t (v/small id) args 0) 0))))
+        (= op (v/kw "if"))
+        (let [test (plan! p (fld node "test") env 0)]
+          (unless (= PRED (kind test)) (return-from :out 0))
+          (let [yes (plan! p (fld node "then") env tail) no (plan! p (fld node "else") env tail)
+                t (if (= NEVER (kind yes)) (kind no) (kind yes))]
+            (if (or (<= t 0) (and (!= (kind no) NEVER) (!= t (kind no)))) 0
+                (v/make v/BOX t op test yes no))))
+        (= op (v/kw "do"))
+        (let [items (operands! p (fld node "statements") env)]
+          (when (= 0 items) (return-from :out 0))
+          (let [r (plan! p (fld node "ret") env tail)] (if (= r 0) 0 (make (kind r) op items r))))
+        (or (= op (v/kw "loop")) (= op (v/kw "let")))
+        (let [bs (fld node "bindings") n (col/count bs) loop (= op (v/kw "loop"))
+              (mut scope) env vars (v/buffer n)]
+          (when (v/truth? (fld node "letrec")) (return-from :out 0))
+          (for [i (range 0 n)]
+            (let [pair (nth bs i) init (plan! p (nth pair 1) scope 0)]
+              (when (or (= 0 init) (= NEVER (kind init))) (return-from :out 0))
+              (when (and loop (= (kind init) UNKNOWN)) (v/set-length! init INT))
+              (let [local (if (and (not loop) (= (v/a init) (v/kw "local"))) init
+                               (make (kind init) (v/kw "local") init 0))]
+                (when (!= local init) (v/append! vars local))
+                (set! scope (col/assoc scope (nth pair 0) local)))))
+          (let [r (plan! p (fld node "body") scope (if loop vars tail))]
+            (if (= r 0) 0 (make (kind r) op vars r))))
+        (= op (v/kw "recur"))
+        (do (when (= tail 0) (return-from :out 0))
+            (let [args (operands! p (fld node "args") env)]
+              (when (or (= 0 args) (!= (v/length args) (v/length tail))) (return-from :out 0))
+              (for [i (range 0 (v/length tail))]
+                (unless (demand! (v/item args i) (kind (v/item tail i))) (return-from :out 0)))
+              (set! (.recur p) true)
+              (make NEVER op args tail)))
+        :else 0))))
+
+
+; Native values are untagged machine integers or IEEE doubles. We delay
+; boxing until a value crosses the Clojure calling convention.
+(defn int! [(g (ptr Gen)) (x u32) (slow u32)] (-> u32)
+  (let [one (e/iconst g 1)]
+    (guard! g (bin g op/OP-AND x one) slow) (bin g op/OP-ASHR x one)))
+(defn tag! [(g (ptr Gen)) (x u32) (slow u32)] (-> u32)
+  (e/add g (fast/checked! g op/OP-ADD x x slow) 1))
+(defn number! [(g (ptr Gen)) (x u32) (t i64)] (-> u32)
+  (if (= FP t) x (cir/op1-inst! (.f g) op/OP-SITOFP op/T-F64 x 0 0)))
+(defn float! [(g (ptr Gen)) (x f64)] (-> u32)
+  (cir/const! (.f g) op/T-F64 (v/bits x) 0))
+(defn typed! [(g (ptr Gen)) (k i64) (x u32) (y u32)] (-> u32)
+  (cir/op2! (.f g) k op/T-F64 x y 0 0))
+(defn compare! [(g (ptr Gen)) (i i64) (a u32) (b u32) (fp bool)] (-> u32)
+  (if fp
+    (let [test (cond (or (= i 9) (= i 18)) cir/F-OLT (= i 10) cir/F-OLE
+                     (or (= i 11) (= i 17)) cir/F-OGT (= i 12) cir/F-OGE (= i 15) cir/F-UNE
+                     :else cir/F-OEQ)]
+      (cir/op2! (.f g) op/OP-FCMP op/T-I64 a b test 0))
+    (e/cmp g (cond (or (= i 9) (= i 18)) cir/P-SLT (= i 10) cir/P-SLE
+                   (or (= i 11) (= i 17)) cir/P-SGT (= i 12) cir/P-SGE (= i 15) cir/P-NE
+                   :else cir/P-EQ) a b)))
+(defn divide! [(g (ptr Gen)) (i i64) (a u32) (b u32) (slow u32)] (-> u32)
+  (let [zero (e/iconst g 0)]
+    (guard! g (e/cmp g cir/P-NE b zero) slow)
+    (when (or (= i 5) (= i FLOOR-DIV))
+      (guard! g (bin g op/OP-OR (e/cmp g cir/P-NE a (e/iconst g -9223372036854775808))
+                                   (e/cmp g cir/P-NE b (e/iconst g -1))) slow))
+    (if (= i 5) (bin g op/OP-SDIV a b)
+      (let [r (bin g op/OP-SREM a b)]
+        (if (= i 6) r
+          (let [adjust (bin g op/OP-AND (e/cmp g cir/P-NE r zero)
+                                       (e/cmp g cir/P-SLT (bin g op/OP-XOR r b) zero))]
+            (if (= i FLOOR-DIV) (bin g op/OP-SUB (bin g op/OP-SDIV a b) adjust)
+              (bin g op/OP-ADD r (choose g adjust b zero)))))))))
+(defn integer-op! [(g (ptr Gen)) (i i64) (x u32) (y u32) (slow u32)] (-> u32)
+  (let [zero (e/iconst g 0) one (e/iconst g 1)]
+    (cond (or (= i 0) (= i 33)) (fast/checked! g op/OP-ADD x y slow)
+          (or (= i 1) (= i 34)) (if (= y (cir/none)) (fast/checked! g op/OP-SUB zero x slow)
+                                    (fast/checked! g op/OP-SUB x y slow))
+          (or (= i 2) (= i 35)) (fast/checked! g op/OP-MUL x y slow)
+          (or (= i 3) (= i 31)) (fast/checked! g op/OP-ADD x one slow)
+          (or (= i 4) (= i 32)) (fast/checked! g op/OP-SUB x one slow)
+          (or (= i 5) (= i 6) (= i 36) (= i FLOOR-DIV)) (divide! g i x y slow)
+          (= i 7) (choose g (e/cmp g cir/P-SGT x y) x y)
+          (= i 8) (choose g (e/cmp g cir/P-SLT x y) x y)
+          (or (= i 19) (= i 20)) (e/cmp g (if (= i 19) cir/P-EQ cir/P-NE) (bin g op/OP-AND x one) zero)
+          (fast/predicate? i) (compare! g i x (if (= y (cir/none)) zero y) false)
+          (= i 21) (e/add g x 1) (= i 22) (e/add g x -1)
+          (= i 23) (bin g op/OP-ADD x y)
+          (= i 24) (if (= y (cir/none)) (bin g op/OP-SUB zero x) (bin g op/OP-SUB x y))
+          (= i 25) (bin g op/OP-MUL x y)
+          (or (= i 26) (= i 46) (= i 48))
+          (bin g (cond (= i 26) op/OP-ASHR (= i 46) op/OP-SHL :else op/OP-LSHR)
+               x (bin g op/OP-AND y (e/iconst g 63)))
+          (= i 27) (bin g op/OP-AND x y)
+          (= i 28) (bin g op/OP-OR x y)
+          (= i 29) (bin g op/OP-XOR x y)
+          (= i 30) x
+          (= i 47) (bin g op/OP-XOR x (e/iconst g -1))
+          (= i 49) (choose g (e/cmp g cir/P-SLT x zero) (bin g op/OP-SUB zero x) x)
+          :else (panic "unhandled numeric intrinsic {}" i))))
+(defn float-op! [(g (ptr Gen)) (i i64) (x u32) (y u32)] (-> u32)
+  (cond
+    (or (= i 0) (= i 23) (= i 33)) (typed! g op/OP-FADD x y)
+    (or (= i 1) (= i 24) (= i 34)) (if (= y (cir/none)) (cir/op1-inst! (.f g) op/OP-FNEG op/T-F64 x 0 0)
+                                     (typed! g op/OP-FSUB x y))
+    (or (= i 2) (= i 25) (= i 35)) (typed! g op/OP-FMUL x y)
+    (or (= i 3) (= i 21) (= i 31)) (typed! g op/OP-FADD x (float! g 1.0))
+    (or (= i 4) (= i 22) (= i 32)) (typed! g op/OP-FSUB x (float! g 1.0))
+    (fast/predicate? i) (compare! g i x (if (= y (cir/none)) (float! g 0.0) y) true)
+    (= i 37) x
+    (= i 40) (typed! g op/OP-FDIV x y)
+    :else (panic "unhandled floating point intrinsic {}" i)))
+(defn libm! [(g (ptr Gen)) (id i64) (x u32) (y u32)] (-> u32)
+  (cond (= id 18) (cir/op1-inst! (.f g) op/OP-FSQRT op/T-F64 x 0 0)
+        (= id 19) (cir/op1-inst! (.f g) op/OP-FABS op/T-F64 x 0 0)
+        :else
+        (do
+          (clear! (mut (.args g))) (clear! (mut (.flags g))) (clear! (mut (.types g)))
+          (push! (mut (.args g)) x) (push! (mut (.flags g)) 0)
+          (when (!= y (cir/none)) (push! (mut (.args g)) y) (push! (mut (.flags g)) 0))
+          (push! (mut (.types g)) (cast u8 op/T-F64))
+          (let [target (e/ld g (.rt g) (* 8 (+ id link/MATH)))
+                r (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)]
+            (clear! (mut (.flags g))) (for [i (range 0 3)] (push! (mut (.flags g)) 0))
+            (clear! (mut (.types g))) (push! (mut (.types g)) (cast u8 op/T-I64)) r))))
+(defn array-op! [(p (ptr Plan)) (g (ptr Gen)) (id i64) (args u64)] (-> u32)
+  (let [a (v/item args 0) x (expr! p g a) length (e/ld g x 8) k (- (kind a) ARRAY)]
+    (if (= id 39) length
+      (let [idx (expr! p g (v/item args 1))
+            value (if (= id 41) (expr! p g (v/item args 2)) (cir/none))
+            width (cond (= k 1) 1 (= k 2) 2 (= k 3) 4 :else 8)
+            offset (bin g op/OP-MUL idx (e/iconst g width))]
+        (guard! g (e/cmp g cir/P-ULT idx length) (.slow p))
+        (let [addr (bin g op/OP-ADD (e/ld g x 24) offset)]
+          (cond
+            (= id 41)
+            (do (e/st! g addr 0 (if (= k 0) (tag! g value (.slow p)) value)) value)
+            (= k 0) (int! g (e/ld g addr 0) (.slow p))
+            (= k 6) (cir/load-mem! (.f g) op/T-F64 addr 0 8 false)
+            :else (cir/load-mem! (.f g) op/T-I64 addr 0 width true)))))))
+(defn invoke! [(p (ptr Plan)) (g (ptr Gen)) (id i64) (args u64)] (-> u32)
+  (if (or (= id 38) (= id 39) (= id 41)) (array-op! p g id args)
+    (let [a (v/item args 0) n (v/length args) (mut t) (kind a) (mut x) (expr! p g a)]
+      (cond
+        (>= id MATH)
+        (let [b (if (= n 1) 0 (v/item args 1))]
+          (libm! g (- id MATH) (number! g x t) (if (= b 0) (cir/none) (number! g (expr! p g b) (kind b)))))
+        (= id 37) (number! g x t)
+        (= n 1) (if (= t FP) (float-op! g id x (cir/none)) (integer-op! g id x (cir/none) (.slow p)))
+        :else
+        (do
+          (for [i (range 1 n)]
+            (let [b (v/item args i) y (expr! p g b)]
+              (if (or (= t FP) (= (kind b) FP))
+                (do (set! x (float-op! g id (number! g x t) (number! g y (kind b)))) (set! t FP))
+                (set! x (integer-op! g id x y (.slow p)))))) x)))))
+
+
+(defn local! [(g (ptr Gen)) (t i64)] (-> u32)
+  (cir/new-var! (.f g) (if (= FP t) op/T-F64 op/T-I64)))
+(defn bind! [(g (ptr Gen)) (x u64) (val u32)] (-> void)
+  (let [slot (local! g (kind x))]
+    (e/assign! g slot val)
+    (v/put-d! x (p/cast u64 slot))))
+(defn slot [(x u64)] (-> u32) (p/cast u32 (v/d x)))
+(defn expr! [(p (ptr Plan)) (g (ptr Gen)) (node u64)] (-> u32)
+  (let [op (v/a node) x (v/b node) y (v/c node) t (kind node)]
+    (cond
+      (v/small? op) (invoke! p g (v/number op) x)
+      (= op (v/kw "local")) (e/use! g (slot node))
+      (= op (v/kw "const"))
+      (cond (= t INT) (e/iconst g (v/number x)) (= t FP) (cir/const! (.f g) op/T-F64 (v/a x) 0)
+            :else (e/iconst g (if (= x v/TRUE) 1 0)))
+      (= op (v/kw "if"))
+      (let [test (expr! p g x) yes (e/block! g) no (e/block! g)
+            out (local! g t) (mut exit) (cir/none)]
+        (e/branch! g test yes no)
+        (for [arm [yes no]]
+          (e/at! g arm)
+          (let [val (expr! p g (if (= arm yes) y (v/d node)))]
+            (unless (e/done? g)
+              (when (= exit (cir/none)) (set! exit (e/block! g)))
+              (e/assign! g out val) (e/jump! g exit))))
+        (if (= exit (cir/none)) exit (do (e/at! g exit) (e/use! g out))))
+      (= op (v/kw "do"))
+      (do (for [v (v/view x)] (expr! p g v)) (expr! p g y))
+      (= op (v/kw "recur"))
+      (let [(mut vs) (fast/args)]
+        (for [v (v/view x)] (push! (mut vs) (expr! p g v)))
+        (for [i (range 0 (len vs))] (e/assign! g (slot (v/item y i)) (get vs i)))
+        (free! (mut vs)) (e/jump! g (.target g)) (cir/none))
+      :else
+      (let [outer (.target g)]
+        (for [var (v/view x)] (bind! g var (expr! p g (v/b var))))
+        (when (= op (v/kw "loop"))
+          (let [head (e/block! g)]
+            (e/jump! g head) (e/at! g head) (set! (.target g) head)))
+        (let [r (expr! p g y)] (set! (.target g) outer) r)))))
+(defn unpack! [(p (ptr Plan)) (g (ptr Gen)) (x u32) (t i64)] (-> u32)
+  (let [slow (.slow p)]
+    (cond (= t UNKNOWN) x (= t INT) (int! g x slow)
+      :else
+      (do
+        (guard! g (e/cmp g cir/P-NE x (e/iconst g 0)) slow)
+        (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 0)) slow)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g (if (= t FP) v/DOUBLE v/ARRAY))) slow)
+        (if (= t FP) (cir/load-mem! (.f g) op/T-F64 x 24 8 false)
+          (do (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (- t ARRAY))) slow)
+              (when (and (= t ARRAY) (.writes p))
+                (guard! g (e/raw-call! g link/OBJECT-ARRAY x x x) slow))
+              x))))))
+(defn pack! [(g (ptr Gen)) (x u32) (t i64)] (-> u32)
+  (cond (= t INT)
+        (let [half (e/iconst g 1) twice (bin g op/OP-ADD x x)
+              small (e/block! g) large (e/block! g)]
+          (e/branch! g (e/cmp g cir/P-EQ x (bin g op/OP-ASHR twice half)) small large)
+          (e/at! g small) (e/ret! g (e/add g twice 1))
+          (e/at! g large) (e/raw-call! g link/INTEGER x x x))
+        (= t FP)
+        (let [bits (cir/op1-inst! (.f g) op/OP-BITCAST op/T-I64 x 0 0)]
+          (e/raw-call! g link/FLOAT bits bits bits))
+        (= t PRED) (choose g x (e/lit g v/TRUE) (e/lit g v/FALSE))
+        :else x))
+(defn emit! [(p (ptr Plan)) (g (ptr Gen)) (root u64)] (-> void)
+  (let [slow (e/block! g) params (.params p) outer (.target g) (mut checks) (e/iconst g 1)]
+    (set! (.optimize g) true) (set! (.slow p) slow)
+    (for [i (range 0 (- link/COUNT link/ROOTS))]
+      (when (!= 0 (& (.uses p) (<< (: 1 u64) (p/cast u64 i))))
+        (set! checks (bin g op/OP-AND checks (fast/original? g i)))))
+    (for [pair (v/view (.globals p))]
+      (let [cell (e/lit g (v/a pair)) root (e/ld g cell 24)]
+        (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ root (e/lit g (v/b pair)))))
+        (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ
+                         (bin g op/OP-AND (e/ld g cell 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0))))))
+    (guard! g checks slow)
+    (for [i (range 0 (v/length params))]
+      (let [var (v/item params i)]
+        (bind! g var (unpack! p g (e/ld g (.argv g) (* i 8)) (kind var)))))
+    (let [head (e/block! g)]
+      (e/jump! g head) (e/at! g head) (set! (.target g) head)
+      (let [val (expr! p g root)]
+        (unless (e/done? g) (e/ret! g (pack! g val (kind root))))))
+    (set! (.target g) outer)
+    (e/at! g slow)))
+(defn variant! [(p (ptr Plan)) (g (ptr Gen)) (ar u64)] (-> void)
+  (block :out
+    (let [names (fld ar "params") n (col/count names) vars (v/buffer n) (mut env) (col/map-new)
+          nh (fld ar "nhints") ah (fld ar "ahints") ret (param-kind (fld ar "ret-nhint"))]
+      (set! (.params p) vars) (set! (.globals p) (v/buffer 4))
+      (for [i (range 0 n)]
+        (let [name (nth names i) num (fast/hint nh name)
+              k (param-kind (if (!= 0 num) num (fast/hint ah name))) local (make k (v/kw "local") 0 0)]
+          (when (< k 0) (return-from :out (do)))
+          (v/append! vars local) (set! env (col/assoc env name local))))
+      (let [root (plan! p (fld ar "body") env vars)]
+        ; A guard failure re-enters the original body. Pure arithmetic is
+        ; replayable. Bulk fills are also replayable only when they never
+        ; read mutable data, even through an aliased parameter.
+        (when (and (> (kind root) 0) (!= (kind root) NEVER)
+                   (or (= ret UNKNOWN) (= ret (kind root)))
+                   (or (.recur p) (>= (.cost p) 3))
+                   (not (and (.writes p) (.reads p))))
+          (emit! p g root))))))
+(defn enter! [(g (ptr Gen)) (ar u64)] (-> void)
+  (block :done
+    (when (= 0 (fld ar "rest"))
+      (for [mode [6 4 0 3 1 2]]
+        (let [(mut plan) (zeroed Plan)]
+          (set! (.mode plan) mode)
+          (variant! (mut plan) g ar)
+          (unless (.flex plan) (return-from :done (do))))))))
+
