@@ -1,0 +1,170 @@
+;;; Persistent AVL tree. Height supports rotations and subtree size gives
+;;; counts for bound seeks. Each node retains a separate [key value] pair
+;;; so a rotation shares entries and never changes key identity.
+(module clj.tree)
+(import "clj.value" :as v)
+(import "clj.invoke" :as inv)
+(import "clj.vector" :as vec)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [max])
+
+(defn default-comparator [] (-> (ptr u64)) (p/alloc-static u64))
+(defn cmp [(f u64) (a u64) (b u64)] (-> u64)
+  (inv/two (if (= f 0) (load (default-comparator)) f) a b))
+(defn height [(t u64)] (-> i64) (if (= t 0) 0 (v/length t)))
+(defn size [(t u64)] (-> i64) (if (= t 0) 0 (p/cast i64 (v/d t))))
+(defn key [(t u64)] (-> u64) (v/item t 0))
+(defn value [(t u64)] (-> u64) (v/item t 1))
+(defn entry [(t u64) (mode i64)] (-> u64)
+  (cond (= t 0) 0 (= mode 1) (key t) (= mode 2) (value t) :else (vec/entry (key t) (value t))))
+(defn pair [(k u64) (x u64)] (-> u64)
+  (let [ps (v/slots 2)] (v/put! ps 0 k) (v/put! ps 1 x) ps))
+(defn node [(kv u64) (l u64) (r u64)] (-> u64)
+  (v/make v/TREE-NODE (+ 1 (max (height l) (height r))) kv l r (p/cast u64 (+ 1 (+ (size l) (size r))))))
+(defn balance [(kv u64) (l u64) (r u64)] (-> u64)
+  (let [d (- (height l) (height r))]
+    (cond
+      (> d 1)
+      (let [ll (v/b l) lr (v/c l)]
+        (if (>= (height ll) (height lr))
+            (node (v/a l) ll (node kv lr r))
+            (node (v/a lr) (node (v/a l) ll (v/b lr)) (node kv (v/c lr) r))))
+      (< d -1)
+      (let [rl (v/b r) rr (v/c r)]
+        (if (>= (height rr) (height rl))
+            (node (v/a r) (node kv l rl) rr)
+            (node (v/a rl) (node kv l (v/b rl)) (node (v/a r) (v/c rl) rr))))
+      :else (node kv l r))))
+(defn find [(root u64) (f u64) (k u64)] (-> u64)
+  (block :done
+    (let [(mut t) root]
+      (while (!= 0 t)
+        (let [r (cmp f k (key t))]
+          (when (or (= r v/FAIL) (= r (v/small 0))) (return-from :done (if (= r v/FAIL) r t)))
+          (set! t (if (< (v/number r) 0) (v/b t) (v/c t))))))
+    0))
+(defn minimum [(t u64)] (-> u64)
+  (let [(mut q) t] (while (and (!= q 0) (!= 0 (v/b q))) (set! q (v/b q))) q))
+(defn remove-min [(t u64)] (-> u64)
+  (if (= 0 (v/b t)) (v/c t) (balance (v/a t) (remove-min (v/b t)) (v/c t))))
+(defn edit [(t u64) (f u64) (k u64) (x u64)] (-> u64)
+  (if (= t 0)
+      (cond (= x v/ABSENT) 0 (and (= f 0) (= v/FAIL (check-key k))) v/FAIL :else (node (pair k x) 0 0))
+      (let [c (cmp f k (key t)) l (v/b t) r (v/c t)]
+        (cond
+          (= c v/FAIL) v/FAIL
+          (= c (v/small 0))
+          (cond (= x (value t)) t
+                (!= x v/ABSENT) (node (pair (key t) x) l r)
+                (= 0 l) r (= 0 r) l
+                :else (balance (v/a (minimum r)) l (remove-min r)))
+          :else
+          (let [left (< (v/number c) 0) prev (if left l r) result (edit prev f k x)]
+            (cond (= result v/FAIL) v/FAIL (= result prev) t
+                  left (balance (v/a t) result r)
+                  :else (balance (v/a t) l result)))))))
+(defn flatten! [(t u64) (dest u64) (i i64) (keys bool)] (-> i64)
+  (if (= t 0) i
+      (let [j (flatten! (v/b t) dest i keys)]
+        (v/put! dest j (key t)) (v/put! dest (+ j 1) (if keys (key t) (value t)))
+        (flatten! (v/c t) dest (+ j 2) keys))))
+(defn lookup [(m u64) (k u64)] (-> u64)
+  (let [t (find (v/a m) (v/a (v/c m)) k)]
+    (if (or (= 0 t) (= v/FAIL t)) t (v/a t))))
+(defn with-tree [(m u64) (root u64)] (-> u64)
+  (cond (= root v/FAIL) v/FAIL (= root (v/a m)) m
+        :else (let [v (v/make (v/tag m) (size root) root 1 (v/c m) 0)] (v/set-meta! v (v/meta m)) v)))
+(defn update [(m u64) (k u64) (x u64)] (-> u64)
+  (with-tree m (edit (v/a m) (v/a (v/c m)) k (if (and (v/is? m v/SET) (!= x v/ABSENT)) 0 x))))
+(defn step [(stack u64) (n i64) (mode i64) (asc bool)] (-> u64)
+  (if (= stack 0) 0
+      (v/make v/TREE-SEQ n (entry (v/a stack) mode) stack (p/cast u64 mode) (v/boolean asc))))
+(defn descend [(root u64) (tail u64) (asc bool)] (-> u64)
+  (let [(mut stack) tail (mut t) root]
+    (while (!= t 0)
+      (set! stack (v/two v/BOX t stack))
+      (set! t (if asc (v/b t) (v/c t))))
+    stack))
+(defn walk [(root u64) (mode i64) (asc bool)] (-> u64)
+  (step (descend root 0 asc) (size root) mode asc))
+(defn next [(s u64)] (-> u64)
+  (let [stack (v/b s) top (v/a stack) asc (= (v/d s) v/TRUE)]
+    (step (descend (if asc (v/c top) (v/b top)) (v/b stack) asc)
+          (- (v/length s) 1) (p/cast i64 (v/c s)) asc)))
+(defn seek [(root u64) (mode i64) (asc bool) (f u64) (k u64)] (-> u64)
+  (block :done
+    (let [(mut t) root (mut stack) (: 0 u64) (mut n) 0]
+      (while (!= t 0)
+        (let [c (cmp f k (key t)) near (if asc (v/b t) (v/c t)) far (if asc (v/c t) (v/b t))]
+          (when (= c v/FAIL) (return-from :done v/FAIL))
+          (if (if asc (<= (v/number c) 0) (>= (v/number c) 0))
+              (do (set! stack (v/two v/BOX t stack))
+                  (set! n (+ n (+ 1 (size far))))
+                  (set! t (if (= c (v/small 0)) 0 near)))
+              (set! t far))))
+      (step stack n mode asc))))
+
+;;; Stable bulk loading. Probe for an already sorted input, sort only
+;;; if necessary, then coalesce comparator-equal entries before building.
+(defn merge-sort! [(ps u64) (tmp u64) (lo i64) (hi i64) (f u64)] (-> u64)
+  (block :done
+    (when (> (- hi lo) 1)
+      (let [mid (/ (+ lo hi) 2) (mut i) lo (mut j) mid]
+        (when (or (= v/FAIL (merge-sort! ps tmp lo mid f)) (= v/FAIL (merge-sort! ps tmp mid hi f)))
+          (return-from :done v/FAIL))
+        (let [c (cmp f (v/at (v/at ps mid) 0) (v/at (v/at ps (- mid 1)) 0))]
+          (when (= v/FAIL c) (return-from :done v/FAIL))
+          (when (>= (v/number c) 0) (return-from :done ps)))
+        (for [k (range lo hi)]
+          (let [c (cond (>= i mid) (v/small -1) (>= j hi) (v/small 1)
+                        :else (cmp f (v/at (v/at ps j) 0) (v/at (v/at ps i) 0)))]
+            (when (= v/FAIL c) (return-from :done v/FAIL))
+            (if (< (v/number c) 0) (do (v/put! tmp k (v/at ps j)) (set! j (+ 1 j)))
+                (do (v/put! tmp k (v/at ps i)) (set! i (+ 1 i))))))
+        (v/block-copy! ps lo tmp lo (- hi lo))))
+    ps))
+(defn build [(ps u64) (lo i64) (hi i64)] (-> u64)
+  (if (>= lo hi) 0
+      (let [mid (/ (+ lo hi) 2)]
+        (node (v/at ps mid) (build ps lo mid) (build ps (+ 1 mid) hi)))))
+(defn merge-tree [(t u64) (ps u64) (n i64) (f u64)] (-> u64)
+  (block :done
+    (when (= 0 t) (return-from :done (build ps 0 n)))
+    (let [out (v/slots (+ n (size t))) (mut changed) false (mut i) 0 (mut o) 0 (mut stack) (descend t 0 true)]
+      (while (or (!= stack 0) (< i n))
+        (let [old (if (= 0 stack) 0 (v/a stack)) kv (if (= n i) 0 (v/at ps i))
+              c (cond (= old 0) (v/small -1) (= kv 0) (v/small 1) :else (cmp f (v/at kv 0) (key old)))]
+          (when (= c v/FAIL) (return-from :done v/FAIL))
+          (cond
+            (< (v/number c) 0) (do (v/put! out o kv) (set! changed true))
+            (and (= c (v/small 0)) (!= (value old) (v/at kv 1)))
+            (do (v/put! out o (pair (key old) (v/at kv 1))) (set! changed true))
+            :else (v/put! out o (v/a old)))
+          (when (<= (v/number c) 0) (set! i (+ i 1)))
+          (when (>= (v/number c) 0) (set! stack (descend (v/c old) (v/b stack) true)))
+          (set! o (+ o 1))))
+      (if changed (build out 0 o) t))))
+(defn bulk [(t u64) (f u64) (ps u64) (n i64)] (-> u64)
+  (block :done
+    (let [(mut ordered) true (mut unique) true (mut i) 1 (mut end) n]
+      (while (and ordered (< i n))
+        (let [c (cmp f (v/at (v/at ps i) 0) (v/at (v/at ps (- i 1)) 0))]
+          (when (= v/FAIL c) (return-from :done v/FAIL))
+          (when (= (v/number c) 0) (set! unique false))
+          (when (< (v/number c) 0) (set! ordered false))
+          (set! i (+ i 1))))
+      (unless ordered
+        (when (= v/FAIL (merge-sort! ps (v/slots n) 0 n f)) (return-from :done v/FAIL)))
+      (unless (and unique ordered)
+        (set! end 1)
+        (for [j (range 1 n)]
+          (let [kv (v/at ps j) prev (v/at ps (- end 1)) c (cmp f (v/at kv 0) (v/at prev 0))]
+            (when (= c v/FAIL) (return-from :done v/FAIL))
+            (if (= (v/number c) 0) (v/put! prev 1 (v/at kv 1))
+                (do (v/put! ps end kv) (set! end (+ end 1)))))))
+      (when (and (= 0 f) (= 0 t))
+        (for [j (range 0 end)]
+          (when (= v/FAIL (check-key (v/at (v/at ps j) 0))) (return-from :done v/FAIL))))
+      (merge-tree t ps end f))))
+(defn default-check [] (-> (ptr u64)) (p/alloc-static u64))
+(defn check-key [(k u64)] (-> u64) (inv/one (load (default-check)) k))

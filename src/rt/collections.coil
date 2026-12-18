@@ -3,6 +3,7 @@
 ;;; branch is either [key value] or [ABSENT child]. A collision node contains
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
+(import "clj.tree" :as tree)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
 (import "clj.value" :as v)
@@ -12,8 +13,8 @@
 (import "coil.primitive" :as p)
 (import "coil.math" :use [min max])
 
-(defn map-new [] (-> u64) (v/make v/MAP 0 0 0 0 0))
-(defn set-new [] (-> u64) (v/make v/SET 0 0 1 0 0))
+(defn map-new [] (-> u64) (v/singleton v/MAP))
+(defn set-new [] (-> u64) (v/singleton v/SET))
 (defn dict? [(x u64)] (-> bool) (or (v/is? x v/MAP) (v/is? x v/SET)))
 (defn rank [(bits u64)] (-> i64)
   (let [(mut b) bits (mut i) 0]
@@ -45,12 +46,14 @@
                   (return-from :done (if (key-eq? key k) (+ n (p/cast u64 (* i 8))) 0)))))))
       0)))
 (defn find-pair [(coll u64) (key u64)] (-> u64)
-  (if (= 0 (v/b coll))
+  (cond (!= 0 (v/c coll)) (tree/lookup coll key)
+      (= 0 (v/b coll))
       (let [i (pair-index (v/a coll) 0 (v/length coll) key)]
         (if (< i 0) 0 (+ (v/a coll) (p/cast u64 (* 8 i)))))
-      (trie-index (v/a coll) (hasheq key) key)))
+      :else (trie-index (v/a coll) (hasheq key) key)))
 (defn lookup [(coll u64) (key u64) (default u64)] (-> u64)
-  (let [p (find-pair coll key)] (if (= p 0) default (v/at p 1))))
+  (let [p (find-pair coll key)] (cond (= p 0) default (= p v/FAIL) v/FAIL
+      :else (v/at p (if (v/is? coll v/SET) 0 1)))))
 (defn field-of [(m u64) (k String)] (-> u64)
   (if (v/is? m v/MAP) (lookup m (v/kw k) v/NIL) v/NIL))
 (defn insert-pair [(data u64) (len i64) (i i64) (k u64) (x u64)] (-> u64)
@@ -109,18 +112,20 @@
     (changed m (v/length m) root 1)))
 (defn assoc [(m u64) (key u64) (val u64)] (-> u64)
   (let [data (v/a m) count (v/length m)]
-    (if (= 0 (v/b m))
+    (cond (!= 0 (v/c m)) (tree/update m key val)
+        (= 0 (v/b m))
         (let [i (pair-index data 0 count key) n (* count 2)]
           (cond
             (>= i 0) (if (= val (v/at data (+ 1 i))) m
                           (let [a (v/duplicate data n n)] (v/put! a (+ 1 i) val) (changed m count a 0)))
             (>= count 8) (assoc (as-trie m) key val)
             :else (changed m (+ count 1) (insert-pair data n n key val) 0)))
-        (let [(mut added) false root (trie-assoc data 0 (hasheq key) key val (mut added))]
+        :else (let [(mut added) false root (trie-assoc data 0 (hasheq key) key val (mut added))]
           (changed m (if added (+ 1 count) count) root 1)))))
 (defn dissoc [(m u64) (key u64)] (-> u64)
   (let [data (v/a m) count (v/length m) hash (hasheq key)]
-    (cond (= 0 (v/b m))
+    (cond (!= 0 (v/c m)) (tree/update m key v/ABSENT)
+          (= 0 (v/b m))
           (let [i (pair-index data 0 count key)]
             (if (< i 0) m (changed m (- count 1) (remove-pair data (* 2 count) i) 0)))
           (= 0 (trie-index data hash key)) m
@@ -136,7 +141,7 @@
 (defn pairs [(m u64)] (-> u64)
   (if (or (= (v/b m) 0) (= (v/a m) 0)) (v/a m)
       (let [dest (v/slots (* 2 (v/length m)))]
-        (flatten! (v/a m) 0 dest 0)
+        (if (= 0 (v/c m)) (flatten! (v/a m) 0 dest 0) (tree/flatten! (v/a m) dest 0 (v/is? m v/SET)))
         dest)))
 (defn from-pairs [(xs (slice u64)) (check bool)] (-> u64)
   (block :done
@@ -159,7 +164,7 @@
 
 ;;; Sequences are persistent. A lazy sequence caches the result of its
 ;;; producer, not the traversal position of any particular consumer.
-(defn empty-list [] (-> u64) (v/one v/LIST 0))
+(defn empty-list [] (-> u64) (v/singleton v/LIST))
 (defn cons [(x u64) (tail u64)] (-> u64)
   (if (or (= tail 0) (v/is? tail v/LIST))
       (v/make v/LIST (if (= tail 0) 1 (+ 1 (v/length tail))) x tail 0 0)
@@ -169,8 +174,8 @@
     (for [i (range 0 (len xs))] (set! ret (cons (get xs (- (- (len xs) i) 1)) ret))) ret))
 (defn seq? [(x u64)] (-> bool)
   (let [t (v/tag x)]
-    (or (= t v/CHUNK) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE))))
-(defn sequential? [(x u64)] (-> bool) (or (vec/vector? x) (seq? x)))
+    (or (= t v/CHUNK) (= t v/QUEUE-SEQ) (= t v/TREE-SEQ) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/ITER) (= t v/ITERATE))))
+(defn sequential? [(x u64)] (-> bool) (or (vec/vector? x) (seq? x) (v/is? x v/QUEUE)))
 (defn seqable? [(x u64)] (-> bool)
   (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY)))
 (defn delay! [(x u64)] (-> u64)
@@ -190,18 +195,31 @@
   (if (>= i (v/length x)) 0 (v/make v/SEQ (- (v/length x) i) x (p/cast u64 i) 0 0)))
 (defn dict-seq [(m u64) (mode i64)] (-> u64)
   (let [n (v/length m)]
-    (if (= n 0) 0
-        (let [flat (pairs m) buf (v/buffer n)]
+    (cond (= n 0) 0 (!= 0 (v/c m)) (tree/walk (v/a m) mode true)
+        :else (let [flat (pairs m) buf (v/buffer n)]
           (for [i (range 0 n)]
             (let [k (v/at flat (* i 2)) x (v/at flat (+ 1 (* i 2)))]
               (v/append! buf (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)))))
           (indexed buf 0)))))
+; A queue is a front sequence and an append-only rear vector. Rotate the
+; rear into the front by taking its sequence when the front runs out.
+(defn enqueue [(q u64) (x u64)] (-> u64)
+  (v/set-meta!
+    (if (= 0 (v/length q)) (v/make v/QUEUE 1 (cons x 0) (vec/empty) 0 0)
+        (v/make v/QUEUE (+ 1 (v/length q)) (v/a q) (vec/conj (v/b q) x) 0 0)) (v/meta q)))
+(defn dequeue [(q u64)] (-> u64)
+  (if (= 0 (v/length q)) q
+      (let [s (next-of (v/a q))]
+        (v/set-meta!
+          (if (= s 0) (v/make v/QUEUE (- (v/length q) 1) (seq (v/b q)) (vec/empty) 0 0)
+              (v/make v/QUEUE (- (v/length q) 1) s (v/b q) 0 0)) (v/meta q)))))
 (defn seq [(x u64)] (-> u64)
   (let [(mut val) x]
     (while (v/is? val v/LAZY) (set! val (delay! val)))
     (let [t (v/tag val)]
       (cond
         (or (= val v/FAIL) (= val 0)) val
+        (= t v/QUEUE) (if (= 0 (v/length val)) 0 (v/make v/QUEUE-SEQ (v/length val) (first-of (v/a val)) val 0 0))
         (= t v/LIST) (if (= 0 (v/length val)) 0 val)
         (or (seq? val) (= t v/CHUNK)) val
         (or (vec/vector? val) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
@@ -221,6 +239,10 @@
 (defn tail-of [(s u64)] (-> u64)
   (let [t (v/tag s)]
     (cond (or (= s 0) (= s v/FAIL)) s
+          (= t v/QUEUE-SEQ) (seq (dequeue (v/b s)))
+          (= t v/TREE-SEQ) (tree/next s)
+          (and (= t v/SEQ) (= (v/c s) v/END))
+          (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (- (v/b s) 1) v/END 0))
           (= t v/SEQ)
           (let [x (v/a s) i (p/cast i64 (v/b s))]
             (indexed x (if (v/is? x v/STR) (next-boundary (v/string x) i) (+ 1 i))))
@@ -317,7 +339,7 @@
             (let [h (if (dict? x) (dict-hash x) (ordered-hash x))]
               (v/put-d! x (p/cast u64 h)) h))
         (v/is? x v/RECORD) (^ (hasheq (v/b x)) (h/scalar (v/a x)))
-        (seq? x) (ordered-hash x)
+        (sequential? x) (ordered-hash x)
         :else (h/scalar x)))
 (defn seq-equal? [(x u64) (y u64)] (-> bool)
   (block :done
@@ -336,10 +358,16 @@
 (defn dict-equal? [(x u64) (y u64)] (-> bool)
   (block :done
     (unless (= (v/length x) (v/length y)) (return-from :done false))
-    (let [ps (pairs x)]
+    (let [set (v/is? x v/SET) ps (pairs (if set y x)) target (if set x y)]
       (for [i (range 0 (v/length x))]
-        (let [other (lookup y (v/at ps (* i 2)) v/ABSENT)]
-          (when (or (= other v/ABSENT) (not (equal? (v/at ps (+ 1 (* i 2))) other)))
+        (let [other (lookup target (v/at ps (* i 2)) v/ABSENT)]
+          (when (= other v/FAIL)
+            (let [e (load (v/pending))]
+              (when (and (v/is? e v/ERROR) (or set (!= (v/c x) 0))
+                         (or (= (v/string (v/a e)) "java.lang.ClassCastException")
+                             (= (v/string (v/a e)) "java.lang.NullPointerException"))) (v/take-error!)))
+            (return-from :done false))
+          (when (or (= other v/ABSENT) (and (not set) (not (equal? (v/at ps (+ 1 (* i 2))) other))))
             (return-from :done false)))))
     true))
 (defn equal? [(x u64) (y u64)] (-> bool)

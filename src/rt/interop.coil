@@ -1,4 +1,5 @@
 (module clj.interop)
+(import "clj.heap" :as gc)
 (import "clj.numbers" :as nums)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
@@ -33,6 +34,20 @@
         (when (v/is? x v/STR) (pr/append! builder x)) builder)
       (= name "clojure.lang.Cons") (v/two v/CONS x y)
       :else (bind/unimplemented! "No constructor for " name))))
+(defn empty-cache [] (-> (ptr u64)) (p/alloc-static u64))
+(defn empty-field [(cl String)] (-> u64)
+  (let [old (v/lookup (load (empty-cache)) cl)]
+    (if (!= 0 old) old
+        (let [x (cond (= cl "PersistentQueue") (v/singleton v/QUEUE)
+                      (= cl "PersistentList") (col/empty-list)
+                      (= cl "PersistentHashMap") (v/make v/MAP 0 0 1 0 0)
+                      (= cl "PersistentArrayMap") (col/map-new)
+                      (= cl "PersistentVector") (vec/empty)
+                      (= cl "PersistentHashSet") (col/set-new)
+                      (= cl "PersistentTreeMap") (inv/zero (reg/core "sorted-map"))
+                      (= cl "PersistentTreeSet") (inv/zero (reg/core "sorted-set"))
+                      :else (bind/unimplemented! "Unknown EMPTY field on " cl))]
+          (if (= x v/FAIL) x (v/add! (load (empty-cache)) (v/intern cl) x))))))
 (defn static [(name String) (member String) (xs (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1)]
     (cond
@@ -60,7 +75,7 @@
       (and (= cl "Long") (= member "MIN_VALUE")) (v/integer -9223372036854775808)
       (and (= cl "Integer") (= member "MAX_VALUE")) (v/small 2147483647)
       (and (= cl "Integer") (= member "MIN_VALUE")) (v/small -2147483648)
-      (and (= cl "PersistentList") (= member "EMPTY")) (col/empty-list)
+      (= member "EMPTY") (empty-field cl)
       (= member "TYPE") (ty/named (cond (= cl "Long") "long" (= cl "Integer") "int"
                                       (= cl "Double") "double" (= cl "Float") "float"
                                       (= cl "Character") "char" (= cl "Boolean") "boolean"
@@ -101,6 +116,12 @@
       (and (= t v/STR) (= nm "toUpperCase")) (utf/change-case (v/string x) true)
       (and (= t v/STR) (= nm "toLowerCase")) (utf/change-case (v/string x) false)
       (= nm "getClass") (ty/of x)
+      (and (= nm "empty") (or (col/dict? x) (col/sequential? x))) (inv/one (reg/core "empty") x)
+      (and (= nm "peek") (col/sequential? x)) (inv/one (reg/core "peek") x)
+      (and (= nm "pop") (col/sequential? x)) (inv/one (reg/core "pop") x)
+      (= nm "hasheq") (inv/one (reg/core "hash") x)
+      (= nm "withMeta") (inv/two (reg/core "with-meta") x y)
+      (= nm "meta") (v/meta x)
       (= nm "equals") (v/boolean (col/equal? x y))
       (and (= nm "hashCode") (or (= t v/ITERATE) (and (= t v/ITER) (= (v/length x) 0))
                             (and (= t v/RANGE) (< (v/length x) 0))))
@@ -130,5 +151,6 @@
 (defn coerce :cc (cc/NativeCc::C) [(what u64) (n i64) (argv (ptr u64))] (-> u64)
   (nums/casts (v/string what) (load argv)))
 (defn init! [] (-> void)
+  (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
   (link/install! link/HOST (fnptr-of host))
   (link/install! link/COERCE (fnptr-of coerce)))
