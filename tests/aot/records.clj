@@ -17,4 +17,17 @@
   (assert (= x (assoc (dissoc y :k) :j 10)))
   (assert (not (record? (dissoc x :j))))
   (assert (= :miss (try (.-k y) (catch IllegalArgumentException _ :miss)))))
+(defn duplicate [x]
+  (binding [*read-eval* true] (read-string (binding [*print-dup* true] (pr-str x)))))
+(let [tagged (with-meta (->Expr 'f [{:k (float 2.5)} (sorted-set 4 2)]) {:line 8})
+      copy (duplicate tagged)]
+  (assert (instance? Expr copy))
+  (assert (= tagged copy))
+  (assert (= (meta tagged) (meta copy)))
+  (assert (= [2 4] (vec (second (:args copy))))))
+(assert (= #'inc (duplicate #'inc)))
+(assert (= 43 ((duplicate inc) 42)))
+(assert (= String (duplicate String)))
+(assert (= :denied (binding [*read-eval* false]
+                     (try (read-string "#=(+ 1 2)") (catch RuntimeException _ :denied)))))
 (println "Records OK")
