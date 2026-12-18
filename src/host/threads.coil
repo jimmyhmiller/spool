@@ -330,9 +330,28 @@
         (when (and (alive? x) (not (.virtual (state x))))
           (set! m (col/assoc m x (stack-trace x))))
         (set! node (.next ctx)))) m))
+; CLOCK_THREAD_CPUTIME_ID is a nanosecond counter. Mach additionally
+; separates user and kernel time, in seconds and microseconds.
+(extern pthread_mach_thread_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u32))
+(extern thread_info :cc (cc/NativeCc::C) [u32 i32 (ptr i32) (ptr u32)] (-> i32))
+(defn thread-bean [] (-> (ptr u64)) (p/alloc-static u64))
+(defn user-ns [] (-> i64)
+  (let [port (pthread_mach_thread_np (sched/pthread_self)) (mut count) (: 10 u32)
+        info (p/cast (ptr i32) (gc/bytes! 40))]
+    (if (= 0 (thread_info port 3 info (mut count)))
+        (+ (* 1000000000 (p/cast i64 (load info))) (* 1000 (p/cast i64 (load (index info 1))))) -1)))
+(defn bean-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (load argv)]
+    (cond (or (= nm "isCurrentThreadCpuTimeSupported") (= nm "isThreadCpuTimeSupported")) v/TRUE
+          (= nm "setThreadCpuTimeEnabled") (do (v/put-d! x (arg (slice::new argv n) 1)) 0)
+          (= nm "isThreadCpuTimeEnabled") (v/d x)
+          (= (v/d x) v/FALSE) (v/small -1)
+          (= nm "getCurrentThreadUserTime") (v/integer (user-ns))
+          :else (v/integer (p/cast i64 (sched/clock_gettime_nsec_np 16))))))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0)]
-    (cond (and (= cl "ThreadLocal") (= nm "withInitial"))
+    (cond (and (= cl "ManagementFactory") (= nm "getThreadMXBean")) (load (thread-bean))
+          (and (= cl "ThreadLocal") (= nm "withInitial"))
           (if (= x 0) (ub/npe! "supplier") (local "java.lang.ThreadLocal$SuppliedThreadLocal" x))
           (!= cl "Thread") v/ABSENT
           (= nm "currentThread") (current)
@@ -355,6 +374,10 @@
     (local (if (v/truth? (arg xs 1)) "java.lang.InheritableThreadLocal" "java.lang.ThreadLocal") (arg xs 0))))
 (defn cpu :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64) (v/small (processors)))
 (defn init! [] (-> void)
+  (gc/root! (thread-bean))
+  (store! (thread-bean) (obj/make "com.sun.management.internal.HotSpotThreadImpl" v/TRUE
+      "getCurrentThreadUserTime getCurrentThreadCpuTime isCurrentThreadCpuTimeSupported isThreadCpuTimeSupported isThreadCpuTimeEnabled setThreadCpuTimeEnabled"
+      (bind/address (fnptr-of bean-op))))
   (ty/install-classes! "java.lang" "ThreadLocal InheritableThreadLocal ThreadGroup InterruptedException IllegalThreadStateException IllegalMonitorStateException" true)
   (obj/parents! "java.lang.VirtualThread" "java.lang.Thread java.lang.Runnable")
   (obj/parents! "java.lang.ThreadLocal$SuppliedThreadLocal" "java.lang.ThreadLocal")
