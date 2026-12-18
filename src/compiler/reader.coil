@@ -331,8 +331,8 @@
         (let [k (required! r)]
           (when (= k v/FAIL) (return-from :done k))
           (unless (v/is? k v/KEY) (return-from :done (fail! r "Feature should be a keyword")))
-          (let [ok (and (= result v/ABSENT) (or (= k (v/kw "jolt")) (= k (v/kw "clj")) (= k (v/kw "default"))
-                         (!= 0 (col/get-key features k 0)))) old (.suppress r)]
+          (let [ok (and (= result v/ABSENT) (= 0 (v/b k))
+                          (or (included? (load (feature-names)) (v/c k)) (!= 0 (col/get-key features k 0)))) old (.suppress r)]
             (skip! r)
             (when (= 41 (peek r)) (return-from :done (fail! r "read-cond requires an even number of forms.")))
             (set! (.suppress r) (or old (not ok)))
@@ -552,6 +552,9 @@
 (defn read-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)]
     (cond
+      (= op "__reader-features") (load (feature-names))
+      (= op "__reader-features-set!") (features! x false)
+      (= op "add-reader-features!") (features! x true)
       (= op "tagged-literal") (if (= n 2) (v/two v/TAGGED x y) (v/arity! n op))
       (= op "reader-conditional") (if (= n 2) (v/two v/CONDITIONAL x (v/boolean (v/truth? y))) (v/arity! n op))
       (!= 0 (v/c self))
@@ -599,6 +602,10 @@
                             (wrap-error! false (.line r) (.col r)))))
                 :else (vec/from [val idx])))))))
 (defn init! [] (-> void)
+  (gc/root! (feature-names))
+  (store! (feature-names) (vec/from [(v/intern "jolt") (v/intern "clj") (v/intern "default")]))
+  (bind/core! "__reader-features __reader-features-set!" (fnptr-of read-op))
+  (bind/host! "add-reader-features!" (fnptr-of read-op))
   (gc/root! (current-opts))
   (sq/init!)
   (reg/dynamic! "*data-readers*" (col/map-new))
@@ -613,3 +620,20 @@
   (reg/dynamic! "*read-eval*" v/TRUE)
   (bind/core! "reader-conditional tagged-literal read-string __read-tagged __read-form-edn __string-line-from __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
   (bind/host! "call-with-read-opts" (fnptr-of read-op)))
+
+(defn feature-names [] (-> (ptr u64)) (p/alloc-static u64))
+(defn included? [(names u64) (name u64)] (-> bool)
+  (block :found
+    (for [i (range 0 (v/length names))]
+      (when (= (v/string name) (v/string (vec/nth names i))) (return-from :found true)))
+    false))
+(defn features! [(xs u64) (append bool)] (-> u64)
+  (block :done
+    (let [(mut names) (if append (load (feature-names)) (vec/empty)) (mut s) (col/seq xs)]
+      (while (and (!= s 0) (!= s v/FAIL))
+        (let [x (col/first-of s) name (cond (v/is? x v/KEY) (v/c x) (v/is? x v/STR) x :else (pr/pr x))]
+          (when (= name v/FAIL) (return-from :done v/FAIL))
+          (unless (and append (included? names name)) (set! names (vec/conj names name))))
+        (set! s (col/next-of s)))
+      (when (= s v/FAIL) (return-from :done v/FAIL))
+      (store! (feature-names) names) 0)))

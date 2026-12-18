@@ -1,6 +1,9 @@
 (module clj.strings)
 (import "clj.numbers" :as nums)
 (import "clj.utf" :as utf)
+(import "clj.print" :as pr)
+(import "clj.unicode" :as uc)
+(import "clj.text-buffer" :as tb)
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.collections" :as col)
@@ -13,6 +16,7 @@
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
     (cond
       (or (= op "str-upper") (= op "str-lower")) (utf/change-case s (= op "str-upper"))
+      (= op "__str-escape-by") (escape x y)
       (= op "str-reverse-b")
       (let [b (v/buffer (len s)) (mut out) (utf/builder)]
         (for [r (runes s)] (v/append! b (p/cast u64 (.value r))))
@@ -44,7 +48,7 @@
           (v/finish! (mut sb))))
       :else (panic "unknown string operation {}" op))))
 (defn init! [] (-> void)
-  (bind/core! "str-upper str-lower str-reverse-b subs str-find str-last-find str-join str-trim str-triml str-trimr __jtrim" (fnptr-of string-fn)))
+  (bind/core! "__str-escape-by str-upper str-lower str-reverse-b subs str-find str-last-find str-join str-trim str-triml str-trimr __jtrim" (fnptr-of string-fn)))
 
 (defn token [(c u8)] (-> String)
   (cond (= c 58) "COLON" (= c 43) "PLUS" (= c 62) "GT" (= c 60) "LT" (= c 61) "EQ"
@@ -77,3 +81,22 @@
                 (push! (mut b) out))
               :else (push! (mut b) c))))
     (v/finish! (mut b))))
+
+;;; Keep UTF-16 code units through adjacent character substitutions so a
+;;; pair of surrogate replacements combines when we form the result.
+(defn escape [(x u64) (cmap u64)] (-> u64)
+  (block :done
+    (let [b (tb/create false (utf/size x)) s (v/string x)]
+      (for [r (runes s)]
+        (let [code (p/cast i64 (.value r)) k (v/character code)
+              value (if (col/dict? cmap) (col/lookup cmap k 0) (inv/one cmap k))]
+          (when (= v/FAIL value) (return-from :done v/FAIL))
+          (if (or (not (v/truth? value)) (v/is? value v/CHAR))
+              (let [cp (if (v/truth? value) (v/code value) code) i (tb/size b)]
+                (tb/length! b (+ i (if (> cp 65535) 2 1)))
+                (if (<= cp 65535) (tb/put! b i cp)
+                    (do (tb/put! b i (uc/high cp)) (tb/put! b (+ i 1) (uc/low cp)))))
+              (let [txt (pr/string value)]
+                (when (= v/FAIL txt) (return-from :done txt))
+                (tb/append! b txt)))))
+      (tb/text b))))
