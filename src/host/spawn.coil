@@ -1,0 +1,168 @@
+;;; Darwin posix_spawn with explicit descriptor inheritance. A pipe end
+;;; belongs to the launch until it has been handed to a stream or to the
+;;; next stage of a pipeline. Failure unwinds every untransferred end.
+(module clj.spawn)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.paths" :as path)
+(import "clj.collections" :as col)
+(import "clj.scheduler" :as sched)
+(import "clj.utf" :as utf)
+(import "coil.os" :as os)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.string" :use [format!])
+(extern posix_spawnp :cc (cc/NativeCc::C) [(ptr i32) (ptr i8) (ptr u64) (ptr u64) (ptr (ptr i8)) (ptr (ptr i8))] (-> i32))
+(extern posix_spawn_file_actions_init :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
+(extern posix_spawn_file_actions_destroy :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
+(extern posix_spawn_file_actions_addopen :cc (cc/NativeCc::C) [(ptr u64) i32 (ptr i8) i32 u16] (-> i32))
+(extern posix_spawn_file_actions_adddup2 :cc (cc/NativeCc::C) [(ptr u64) i32 i32] (-> i32))
+(extern posix_spawn_file_actions_addinherit_np :cc (cc/NativeCc::C) [(ptr u64) i32] (-> i32))
+(extern posix_spawn_file_actions_addchdir_np :cc (cc/NativeCc::C) [(ptr u64) (ptr i8)] (-> i32))
+(extern posix_spawnattr_init :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
+(extern posix_spawnattr_destroy :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
+(extern posix_spawnattr_setflags :cc (cc/NativeCc::C) [(ptr u64) i16] (-> i32))
+(extern pipe :cc (cc/NativeCc::C) [(ptr i32)] (-> i32))
+(extern fcntl :cc (cc/NativeCc::C) [i32 i32 ...] (-> i32))
+(extern waitpid :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern kill :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(extern getpid :cc (cc/NativeCc::C) [] (-> i32))
+(extern proc_listchildpids :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(const PIPE 0)
+(const INHERIT 1)
+(const READ 2)
+(const WRITE 3)
+(const APPEND 4)
+(const DISCARD 5)
+(defn pid [] (-> i64) (p/cast i64 (getpid)))
+(defn signal! [(id i64) (sig i32)] (-> bool)
+  (and (> id 0) (<= id 2147483647) (= 0 (kill (p/cast i32 id) sig))))
+(defn alive? [(id i64)] (-> bool)
+  (and (> id 0) (<= id 2147483647) (or (signal! id 0) (= 1 (os/errno)))))
+(defn wait :cc (cc/NativeCc::C) [(id u64)] (-> i64)
+  (block :done
+    (let [(mut status) (: 0 i32)]
+      (while (< (waitpid (p/cast i32 id) (mut status) 0) 0)
+        (when (!= (os/errno) 4) (return-from :done (- 0 (os/errno)))))
+      (let [sig (& status 127)]
+        (p/cast i64 (if (= 0 sig) (& (>> status 8) 255) (+ 128 sig)))))))
+(defn wait! [(id i64)] (-> i64) (sched/block! (fnptr-of wait) (p/cast u64 id)))
+(defn children! [(id i64) (out u64)] (-> void)
+  (block :done
+    (let [(mut size) (: 128 i32)]
+      (while (> size 0)
+        (let [pids (p/cast (ptr i32) (gc/bytes! (p/cast i64 size)))
+              n (proc_listchildpids (p/cast i32 id) pids size)]
+          (when (< n (/ size 4))
+            (for [i (range 0 (p/cast i64 n))]
+              (let [k (load (index pids i))]
+                (when (> k 0) (v/append! out (v/small (p/cast i64 k))))))
+            (return-from :done (do)))
+          (set! size (* 2 size)))))))
+(defn cstr [(x u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string x))))
+(defn invalid! [(msg String)] (-> u64) (v/error! "java.io.IOException" msg))
+(defn os-error! [(err i64) (program u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Cannot run program \"{}\": error={}, {}" (v/string program) err (os/errno-message err))
+    (invalid! (v/string (v/finish! (mut b))))))
+(defn command [(items u64)] (-> u64)
+  (block :done
+    (let [xs (col/collect items)]
+      (when (= xs v/FAIL) (return-from :done v/FAIL))
+      (when (= 0 (v/length xs)) (return-from :done (v/error! "java.lang.IndexOutOfBoundsException" "Empty command")))
+      (let [argv (v/slots (+ 1 (v/length xs)))]
+        (for [i (range 0 (v/length xs))]
+          (let [x (v/item xs i)]
+            (cond (= 0 x) (return-from :done (v/error! "java.lang.NullPointerException" "null command element"))
+                  (not (v/is? x v/STR)) (return-from :done (v/type-error! "Expected string command"))
+                  (path/has-nul? (v/string x)) (return-from :done (invalid! "invalid null character in command"))
+                  :else (v/put! argv i (p/cast u64 (cstr x))))))
+        (v/two v/BOX argv (v/item xs 0))))))
+(defn environment [(env u64)] (-> u64)
+  (block :done
+    (let [m (col/snapshot env)]
+      (when (= m v/FAIL) (return-from :done m))
+      (let [pairs (col/pairs m) result (v/slots (+ (v/length m) 1))]
+        (for [i (range 0 (v/length m))]
+          (let [k (v/at pairs (* 2 i)) x (v/at pairs (+ 1 (* 2 i)))]
+            (unless (and (v/is? k v/STR) (v/is? x v/STR))
+              (return-from :done (v/type-error! "Environment must contain string keys and values")))
+            (when (or (path/has-nul? (v/string k)) (path/has-nul? (v/string x)) (>= (utf/search (v/string k) "=" 0 false) 0))
+              (return-from :done (v/illegal! "Invalid environment entry")))
+            (let [entry (v/join (v/string (v/join (v/string k) "=")) (v/string x))]
+              (v/put! result i (p/cast u64 (cstr entry))))))
+        result))))
+(defstruct Launch [(pid i32) (actions u64) (attr u64) (argv u64) (env u64) (child u64) (parent u64)])
+(defn invoke :cc (cc/NativeCc::C) [(data u64)] (-> i64)
+  (let [s (p/cast (ptr Launch) data) argv (p/cast (ptr (ptr i8)) (.argv s))]
+    (p/cast i64 (posix_spawnp (field s pid) (load argv) (field s actions) (field s attr)
+                              argv (p/cast (ptr (ptr i8)) (.env s))))))
+(defn fd [(ends u64) (i i64)] (-> i32) (p/cast i32 (v/number (v/at ends i))))
+(defn take! [(ends u64) (i i64)] (-> i32)
+  (let [f (fd ends i)] (v/put! ends i (v/small -1)) f))
+(defn dispose! [(ends u64)] (-> void)
+  (for [i (range 0 3)] (let [f (take! ends i)] (when (>= f 0) (c/close f) (do)))))
+(defn ends [] (-> u64)
+  (let [a (v/slots 3)] (for [i (range 0 3)] (v/put! a i (v/small -1))) a))
+(defn open-pipe! [(s (ptr Launch)) (i i64)] (-> i32)
+  (block :done
+    (let [pair (p/cast (ptr i32) (gc/bytes! 8)) child (if (= i 0) 0 1)]
+      (when (< (pipe pair) 0) (return-from :done (p/cast i32 (os/errno))))
+      (for [k (range 0 2)]
+        (let [f (load (index pair k))]
+          ; A process launched with a closed stdio descriptor can get it
+          ; back from pipe(). Keep the duplication sources above stderr.
+          (when (< f 3)
+            (let [high (fcntl f 67 (: 3 i32))]
+              (when (< high 0)
+                (let [err (os/errno)]
+                  (c/close (load pair)) (c/close (load (index pair 1))) (return-from :done (p/cast i32 err))))
+              (c/close f) (store! (index pair k) high)))))
+      (let [a (load (index pair child)) b (load (index pair (- 1 child)))]
+        (v/put! (.child s) i (v/small (p/cast i64 a))) (v/put! (.parent s) i (v/small (p/cast i64 b)))
+        (when (or (< (fcntl a 2 (: 1 i32)) 0) (< (fcntl b 2 (: 1 i32)) 0)
+                  (and (= i 0) (< (fcntl b 73 (: 1 i32)) 0)))
+          (return-from :done (p/cast i32 (os/errno))))
+        (posix_spawn_file_actions_adddup2 (field s actions) a (p/cast i32 i))))))
+(defn redirect! [(s (ptr Launch)) (i i64) (redirect u64) (merge bool) (previous i32)] (-> i32)
+  (let [action (field s actions) r (v/d redirect) kind (v/length r) dest (p/cast i32 i)]
+    (cond (and (= i 0) (>= previous 0)) (posix_spawn_file_actions_adddup2 action previous 0)
+          (and (= i 2) merge) (posix_spawn_file_actions_adddup2 action 1 2)
+          (= kind PIPE) (open-pipe! s i)
+          (= kind INHERIT) (posix_spawn_file_actions_addinherit_np action dest)
+          :else
+          (let [path (v/a (v/a r)) flags (cond (= kind READ) 0 (= kind APPEND) 0x209 :else 0x601)]
+            (if (path/has-nul? (v/string path)) 22
+              (posix_spawn_file_actions_addopen action dest (cstr path) (p/cast i32 flags) 0o666))))))
+(defn configure! [(s (ptr Launch)) (dir u64) (redirects u64) (merge bool) (previous i32)] (-> i64)
+  (block :done
+    (let [r (posix_spawnattr_setflags (field s attr) 0x4000)]
+      (when (!= r 0) (return-from :done (p/cast i64 r))))
+    (when (!= 0 dir)
+      (when (path/has-nul? (v/string (v/a dir))) (return-from :done 22))
+      (let [r (posix_spawn_file_actions_addchdir_np (field s actions) (cstr (v/a dir)))]
+        (when (!= r 0) (return-from :done (p/cast i64 r)))))
+    (for [i (range 0 3)]
+      (let [r (redirect! s i (v/at redirects i) merge previous)]
+        (when (!= r 0) (return-from :done (p/cast i64 r)))))
+    (sched/block! (fnptr-of invoke) (p/cast u64 s))))
+(defn start! [(cmd u64) (env u64) (dir u64) (redirects u64) (merge bool) (previous i32)] (-> u64)
+  (block :done
+    (let [argv (command cmd)]
+      (when (= argv v/FAIL) (return-from :done v/FAIL))
+      (let [envp (environment env)]
+        (when (= envp v/FAIL) (return-from :done v/FAIL))
+        (let [(mut state) (zeroed Launch) s (p/cast (ptr Launch) (mut state))
+              first (posix_spawnattr_init (field s attr))]
+          (when (!= first 0) (return-from :done (os-error! (p/cast i64 first) (v/b argv))))
+          (let [second (posix_spawn_file_actions_init (field s actions))]
+            (when (!= second 0)
+              (posix_spawnattr_destroy (field s attr)) (return-from :done (os-error! (p/cast i64 second) (v/b argv)))))
+          (set! (.argv s) (v/a argv)) (set! (.env s) envp)
+          (set! (.child s) (ends)) (set! (.parent s) (ends))
+          (let [err (configure! s dir redirects merge previous)]
+            (posix_spawnattr_destroy (field s attr)) (posix_spawn_file_actions_destroy (field s actions))
+            (dispose! (.child s))
+            (if (= err 0) (v/make v/BOX (p/cast i64 (.pid s)) (.parent s) 0 0 0)
+              (do (dispose! (.parent s)) (os-error! err (v/b argv))))))))))

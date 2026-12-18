@@ -1,0 +1,241 @@
+;;; ProcessBuilder and Process. The reaper is the sole owner of waitpid.
+;;; Blocking it publishes its stack and releases the language runtime.
+;;; waitFor and each independent onExit future observe the same exit.
+(module clj.process)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.spawn" :as spawn)
+(import "clj.threads" :as th)
+(import "clj.scheduler" :as sched)
+(import "clj.stages" :as cf)
+(import "clj.system" :as sys)
+(import "clj.objects" :as obj)
+(import "clj.lists" :as jl)
+(import "clj.maps" :as jm)
+(import "clj.types" :as ty)
+(import "clj.pipeline" :as streams)
+(import "clj.streams" :as io)
+(import "clj.paths" :as path)
+(import "clj.enums" :as en)
+(import "clj.collections" :as col)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.slice" :use [subslice])
+(import "coil.string" :use [format!])
+
+(defn defaults [] (-> (ptr u64)) (p/alloc-static u64))
+(defn is-class? [(x u64) (name String)] (-> bool)
+  (and (v/is? x v/OBJECT) (= name (ty/cls-name (v/a x)))))
+(defn redirection-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) r (v/d (load argv)) k (v/length r)
+        typ (en/at "java.lang.ProcessBuilder$Redirect$Type" (if (= k spawn/DISCARD) spawn/WRITE k))]
+    (cond (= nm "type") typ
+          (= nm "file") (v/a r)
+          (= nm "append") (v/boolean (= k spawn/APPEND))
+          (or (= k spawn/PIPE) (= k spawn/INHERIT) (= k spawn/DISCARD)) (v/a typ)
+          :else
+          (let [(mut b) (utf/builder)]
+            (format! (mut b) "redirect to {} file \"{}\""
+                     (cond (= k spawn/READ) "read from" (= k spawn/APPEND) "append to" :else "write to")
+                     (v/string (v/a (v/a r))))
+            (v/finish! (mut b))))))
+(defn redirect [(kind i64) (file u64)] (-> u64)
+  (obj/make "java.lang.ProcessBuilder$Redirect" (v/make v/BOX kind file 0 0 0)
+            "type file append toString" (bind/address (fnptr-of redirection-op))))
+(defn redirection [(kind i64) (arg u64)] (-> u64)
+  (cond (= arg 0) (th/exception! "java.lang.NullPointerException")
+        (is-class? arg "java.lang.ProcessBuilder$Redirect") arg
+        (v/is? arg v/FILE) (redirect kind arg)
+        (v/is? arg v/PATH) (redirect kind (path/file (v/string (v/a arg))))
+        :else (v/type-error! "Expected a File or a Redirect")))
+(defn init! [] (-> void)
+  (gc/root! (defaults))
+  (let [ds (v/slots 6)]
+    (store! (defaults) ds)
+    (v/put! ds spawn/PIPE (redirect spawn/PIPE 0))
+    (v/put! ds spawn/INHERIT (redirect spawn/INHERIT 0))
+    (v/put! ds spawn/DISCARD (redirect spawn/DISCARD (path/file "/dev/null")))))
+(defn handle [(pid i64) (process u64)] (-> u64)
+  (obj/make "java.lang.ProcessHandle" (v/make v/BOX pid process 0 0 0)
+            "isAlive pid destroy destroyForcibly supportsNormalTermination children descendants equals equiv compareTo hashCode toString"
+            (bind/address (fnptr-of handle-op))))
+(defn descendants [(pid i64) (deep bool)] (-> u64)
+  (let [ids (v/buffer 8) handles (v/buffer 8) (mut i) 0]
+    (spawn/children! pid ids)
+    (while (< i (v/length ids))
+      (let [k (v/number (v/item ids i))]
+        (v/append! handles (handle k 0))
+        (when deep (spawn/children! k ids)))
+      (set! i (+ 1 i)))
+    (streams/from-seq (col/seq handles) 0)))
+(defn handle-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) s (v/d (load argv)) pid (v/length s) proc (v/a s)
+        y (arg xs 1) known (is-class? y "java.lang.ProcessHandle") other (if known (v/length (v/d y)) 0)
+        done (and (!= proc 0) (!= 0 (v/b (v/d proc))))]
+    (cond (= nm "pid") (v/small pid)
+          (= nm "isAlive") (v/boolean (and (not done) (spawn/alive? pid)))
+          (= nm "toString") (th/label "" pid)
+          (or (= nm "equals") (= nm "equiv")) (v/boolean (and known (= pid other)))
+          (= nm "compareTo") (if known (v/small (cond (< pid other) -1 (> pid other) 1 :else 0))
+                              (v/type-error! "Expected ProcessHandle"))
+          (= nm "hashCode") (v/small pid)
+          (= nm "supportsNormalTermination") v/TRUE
+          (or (= nm "children") (= nm "descendants")) (descendants pid (= nm "descendants"))
+          (or (= nm "destroy") (= nm "destroyForcibly"))
+          (if (= pid (spawn/pid)) (v/error! "java.lang.IllegalStateException" "destroy of current process not allowed")
+            (v/boolean (and (not done) (spawn/signal! pid (if (= nm "destroy") 15 9)))))
+          :else (panic "Unknown process handle operation {}" nm))))
+(defn stream [(fd i32) (index i64)] (-> u64)
+  (let [tag (if (= index 0) v/BYTE-OUT v/BYTE-IN)]
+    (cond (>= fd 0)
+          (io/assign-fd! (io/instance tag io/DESCRIPTOR
+            (if (= index 0) "java.lang.ProcessImpl$ProcessPipeOutputStream" "java.lang.ProcessImpl$ProcessPipeInputStream") 0) fd true)
+          (= index 0) (let [x (io/instance tag io/DESCRIPTOR "java.lang.ProcessBuilder$NullOutputStream" 0)]
+                        (set! (.closed (io/state x)) true) x)
+          :else (io/instance tag io/MEMORY "java.lang.ProcessBuilder$NullInputStream" 0))))
+(defn complete! [(proc u64) (future u64)] (-> void)
+  (let [code (v/b (v/d proc))]
+    (if (v/is? code v/ERROR) (cf/complete! future 0 code false) (cf/complete! future proc 0 false)) (do)))
+(defn reap :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [proc (v/c self) s (v/d proc) code (spawn/wait! (v/length s)) fs (v/c s)]
+    (v/put-b! s (if (< code 0) (v/two v/ERROR (v/intern "java.io.IOException") (th/label "waitpid error " (- 0 code)))
+                    (v/small code)))
+    (v/put-c! s 0)
+    (sched/signal!)
+    (for [future (v/view fs)] (complete! proc future))
+    0))
+(defn wait! [(s u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [timed (!= 0 (len args)) until (if timed (th/timeout (arg args 0) (arg args 1)) sched/FOREVER)]
+      (when (< until 0) (return-from :done v/FAIL))
+      (while (= 0 (v/b s))
+        (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
+        (when (sched/expired? until) (return-from :done v/FALSE))
+        (th/await! until))
+      (cond (v/is? (v/b s) v/ERROR) (v/raise! (v/b s))
+            timed v/TRUE :else (v/b s)))))
+(defn process-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) proc (load argv) s (v/d proc) pid (v/length s) code (v/b s)]
+    (cond (= nm "getOutputStream") (v/at (v/a s) 0)
+          (= nm "getInputStream") (v/at (v/a s) 1)
+          (= nm "getErrorStream") (v/at (v/a s) 2)
+          (= nm "pid") (v/small pid)
+          (= nm "isAlive") (v/boolean (= code 0))
+          (= nm "toHandle") (v/d s)
+          (or (= nm "children") (= nm "descendants")) (descendants pid (= nm "descendants"))
+          (= nm "supportsNormalTermination") v/TRUE
+          (= nm "onExit") (let [f (cf/create)]
+                             (if (= code 0) (v/append! (v/c s) f) (complete! proc f)) f)
+          (= nm "exitValue") (cond (= code 0) (v/error! "java.lang.IllegalThreadStateException" "process hasn't exited")
+                                   (v/is? code v/ERROR) (v/raise! code) :else code)
+          (= nm "waitFor") (wait! s (slice::new (index argv 1) (- n 1)))
+          (or (= nm "destroy") (= nm "destroyForcibly"))
+          (do (when (= code 0) (spawn/signal! pid (if (= nm "destroy") 15 9)) (do))
+              (if (= nm "destroy") 0 proc))
+          (= nm "toString")
+          (let [(mut b) (utf/builder)]
+            (format! (mut b) "Process[pid={}, exitValue={}]" pid
+                     (if (v/is? code v/LONG) (v/string (th/label "" (v/number code))) "\"not exited\""))
+            (v/finish! (mut b)))
+          :else (panic "Unknown process operation {}" nm))))
+(defn attach! [(child u64)] (-> u64)
+  (let [pid (v/length child) ends (v/a child) ports (v/slots 3)
+        s (v/make v/BOX pid ports 0 (v/buffer 2) 0)
+        proc (obj/make "java.lang.Process" s
+               "getOutputStream getInputStream getErrorStream pid isAlive destroy destroyForcibly supportsNormalTermination waitFor exitValue toHandle children descendants onExit toString"
+               (bind/address (fnptr-of process-op)))
+        target (bind/builtin (bind/address (fnptr-of reap)) "process reaper" proc)
+        thread (th/create target (th/label "process reaper " pid) 0 false false)]
+    (v/put-d! s (handle pid proc))
+    (for [i (range 0 3)] (v/put! ports i (stream (spawn/take! ends i) i)))
+    (when (!= thread v/FAIL) (set! (.daemon (th/state thread)) true))
+    (if (or (= thread v/FAIL) (= (th/start! thread) v/FAIL))
+        (let [ex (v/take-error!)]
+          (spawn/signal! pid 9)
+          (for [i (range 0 3)] (io/close! (v/at ports i)))
+          (spawn/wait! pid)
+          (v/raise! ex))
+        proc)))
+
+; A builder stores its mutable command list, optional environment and
+; directory, then the three redirections. Each launch snapshots them.
+(defn set-command! [(obj u64) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) b (if (and (= 1 (len xs)) (not (v/is? x v/STR))) (col/collect x)
+                          (let [out (v/buffer (len xs))] (for [s xs] (v/append! out s)) out))]
+    (if (= v/FAIL b) b (do (v/put-a! (v/d obj) (if (v/flavor? x v/JLIST) x (jl/mutable b))) obj))))
+(defn start! [(s u64) (prev i32)] (-> u64)
+  (spawn/start! (v/a s) (if (= (v/b s) 0) (sys/environ) (v/b s)) (v/c s) (v/d s) (!= (v/length s) 0) prev))
+(defn change-redirect! [(x u64) (index i64) (arg u64)] (-> u64)
+  (let [r (redirection (if (= index 0) spawn/READ spawn/WRITE) arg)]
+    (if (= r v/FAIL) v/FAIL
+      (let [k (v/length (v/d r))]
+        (cond (and (= index 0) (>= k spawn/WRITE)) (v/illegal! "Redirect invalid for reading")
+              (and (!= index 0) (= k spawn/READ)) (v/illegal! "Redirect invalid for writing")
+              :else (do (v/put! (v/d (v/d x)) index r) x))))))
+(defn builder-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) nm (opname self) x (load argv) s (v/d x) y (arg xs 1)]
+    (cond (= nm "command") (if (= n 1) (v/a s) (set-command! x (subslice xs 1 n)))
+          (= nm "directory")
+          (cond (= n 1) (v/c s) (or (= y 0) (v/is? y v/FILE)) (do (v/put-c! s y) x)
+                (v/is? y v/PATH) (do (v/put-c! s (path/file (v/string (v/a y)))) x)
+                :else (v/type-error! "Expected File"))
+          (= nm "environment") (do (when (= 0 (v/b s)) (v/put-b! s (jm/map-of (sys/environ)))) (v/b s))
+          (= nm "redirectErrorStream")
+          (if (= n 1) (v/boolean (!= 0 (v/length s))) (do (v/set-length! s (if (v/truth? y) 1 0)) x))
+          (= nm "inheritIO") (do (for [i (range 0 3)] (v/put! (v/d s) i (v/at (load (defaults)) spawn/INHERIT))) x)
+          (= nm "start") (let [child (start! s -1)] (if (= child v/FAIL) child (attach! child)))
+          :else (let [idx (cond (= nm "redirectInput") 0 (= nm "redirectOutput") 1 :else 2)]
+                  (if (= n 1) (v/at (v/d s) idx) (change-redirect! x idx y))))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (if (!= cl "ProcessBuilder") v/ABSENT
+      (let [rs (v/slots 3) s (v/make v/BOX 0 0 0 0 rs)
+            x (obj/make "java.lang.ProcessBuilder" s "command directory environment redirectErrorStream redirectInput redirectOutput redirectError inheritIO start"
+                         (bind/address (fnptr-of builder-op)))]
+        (for [i (range 0 3)] (v/put! rs i (v/at (load (defaults)) spawn/PIPE)))
+        (set-command! x args))))
+(defn pipeline! [(xs u64)] (-> u64)
+  (block :done
+    (let [builders (col/collect xs)]
+      (when (= builders v/FAIL) (return-from :done v/FAIL))
+      (let [n (v/length builders) procs (v/buffer n) (mut prev) (: -1 i32)]
+        (for [i (range 0 n)]
+          (let [b (v/item builders i)]
+            (unless (is-class? b "java.lang.ProcessBuilder") (return-from :done (v/type-error! "Expected ProcessBuilder")))
+            (let [rs (v/d (v/d b))]
+              (when (and (> i 0) (!= spawn/PIPE (v/length (v/d (v/at rs 0)))))
+                (return-from :done (v/illegal! "builder redirectInput() must be PIPE except for the first builder")))
+              (when (and (< (+ 1 i) n) (!= spawn/PIPE (v/length (v/d (v/at rs 1)))))
+                (return-from :done (v/illegal! "builder redirectOutput() must be PIPE except for the last builder"))))))
+        (for [i (range 0 n)]
+          (let [child (start! (v/d (v/item builders i)) prev)]
+            (when (>= prev 0) (c/close prev) (do))
+            (set! prev (if (or (= child v/FAIL) (= (+ 1 i) n)) -1 (spawn/take! (v/a child) 1)))
+            (let [proc (if (= child v/FAIL) child (attach! child))]
+              (when (= proc v/FAIL)
+                (let [ex (v/take-error!)]
+                  (when (>= prev 0) (c/close prev) (do))
+                  (for [p (v/view procs)]
+                    (when (= 0 (v/b (v/d p))) (spawn/signal! (v/length (v/d p)) 9) (do)))
+                  (for [p (v/view procs)]
+                    (when (= v/FAIL (wait! (v/d p) [])) (v/take-error!) (do)))
+                  (return-from :done (v/raise! ex))))
+              (v/append! procs proc))))
+        (jl/mutable procs)))))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0)]
+    (cond (= cl "ProcessBuilder$Redirect")
+          (cond (= nm "PIPE") (v/at (load (defaults)) spawn/PIPE)
+                (= nm "INHERIT") (v/at (load (defaults)) spawn/INHERIT)
+                (= nm "DISCARD") (v/at (load (defaults)) spawn/DISCARD)
+                (= nm "to") (redirection spawn/WRITE x)
+                (= nm "from") (redirection spawn/READ x)
+                (= nm "appendTo") (redirection spawn/APPEND x)
+                :else v/ABSENT)
+          (and (= cl "ProcessBuilder") (= nm "startPipeline")) (pipeline! x)
+          (and (= cl "ProcessHandle") (= nm "current")) (handle (spawn/pid) 0)
+          (and (= cl "ProcessHandle") (= nm "of") (v/is? x v/LONG))
+          (let [id (v/number x)] (streams/optional 0 (if (spawn/alive? id) (handle id 0) 0)))
+          :else v/ABSENT)))
