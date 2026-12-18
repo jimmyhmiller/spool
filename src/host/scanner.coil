@@ -1,0 +1,293 @@
+;;; A scan keeps the delimiter and token cursors separate. Lookahead can
+;;; grow the buffer but never advances the visible cursor. In particular
+;;; nextLine sees the separator left behind by a numeric read.
+(module clj.scanner)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.unicode" :as uc)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.bind" :as bind :use [opname arg])
+(import "clj.text-buffer" :as tb)
+(import "clj.arrays" :as ar)
+(import "clj.nio-buffer" :as nio)
+(import "clj.textio" :as txt)
+(import "clj.input" :as input)
+(import "clj.streams" :as io)
+(import "clj.pipeline" :as pipe)
+(import "clj.regex" :as rx)
+(import "clj.numeric" :as num)
+(import "clj.integral" :as integral)
+(import "clj.decimal-text" :as dec)
+(import "clj.host-math" :as jm)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+
+(defstruct Scanner
+  [(source u64) (input u64) (chunk u64) (delimiter u64) (last u64) (error u64)
+   (pos i64) (lo i64) (hi i64) (radix i64) (cached bool) (closed bool) (eof bool)])
+(defn state [(x u64)] (-> (ptr Scanner)) (p/cast (ptr Scanner) (v/d x)))
+(defn exception! [(name String) (msg u64)] (-> u64)
+  (v/raise! (v/two v/ERROR (v/intern name) msg)))
+(defn save-error! [(s (ptr Scanner))] (-> u64)
+  (let [e (v/take-error!)]
+    (if (ty/isa? (ty/of e) "java.io.IOException")
+        (do (set! (.error s) e) (set! (.eof s) true) 0) (v/raise! e))))
+(defn close! [(s (ptr Scanner))] (-> u64)
+  (block :done
+    (unless (.closed s)
+      (set! (.closed s) true)
+      (let [x (.source s)
+            r (cond (v/is? x v/READER) (input/close! x)
+                    (and (!= x 0) (!= (ty/method x "close") 0)) (obj/invoke x "close" [])
+                    :else 0)]
+        (when (= r v/FAIL) (return-from :done (save-error! s)))))
+    0))
+(defn compact! [(s (ptr Scanner))] (-> void)
+  (when (and (>= (.pos s) 4096) (not (.eof s)) (not (.cached s)))
+    (tb/splice! (.input s) 0 (.pos s) "")
+    (set! (.pos s) 0)))
+(defn fill! [(s (ptr Scanner))] (-> u64)
+  (block :done
+    (when (.eof s) (return-from :done 0))
+    (let [r (.source s) buf (.input s) start (tb/size buf) a (.chunk s) n (v/length a)
+          k (cond (v/is? r v/READER) (input/transfer! r a 0 n false)
+                  (ty/isa? (ty/of r) "java.io.Reader") (obj/invoke r "read" [a (v/small 0) (v/small n)])
+                  :else (obj/invoke r "read" [(nio/wrap nio/CHAR a 0 n)]))]
+      (when (= k v/FAIL) (return-from :done (save-error! s)))
+      (let [size (input/num k -2)]
+        (cond (= size -1) (set! (.eof s) true)
+              (or (< size -1) (> size n)) (return-from :done (input/err! "Invalid read count"))
+              :else (do (tb/length! buf (+ start size))
+                        (c/memcpy (tb/ptr buf start) (p/cast (ptr i8) (v/a a)) (p/cast isize (* size 2)))))
+        0))))
+(defn at [(b u64) (i i64)] (-> i64) (p/cast i64 (load (index (tb/chars b) i))))
+(defn slice-text [(b u64) (lo i64) (hi i64)] (-> u64)
+  (utf/decode (index (tb/chars b) lo) (- hi lo)))
+(defn white? [(c i64)] (-> bool)
+  (if (< c 128) (or (and (>= c 9) (<= c 13)) (and (>= c 28) (<= c 32)))
+      (!= 0 (& 128 (uc/property c 1)))))
+(defn white-token! [(s (ptr Scanner))] (-> u64)
+  (block :done
+    (let [b (.input s) (mut i) (.pos s) (mut start) -1]
+      (while true
+        (while (< i (tb/size b))
+          (if (white? (at b i))
+              (when (>= start 0)
+                (set! (.lo s) start) (set! (.hi s) i) (return-from :done v/TRUE))
+              (when (< start 0) (set! start i)))
+          (set! i (+ i 1)))
+        (when (.eof s)
+          (set! (.lo s) start) (set! (.hi s) i) (return-from :done (v/boolean (>= start 0))))
+        (when (= v/FAIL (fill! s)) (return-from :done v/FAIL)))
+      v/FALSE)))
+(defn region [(pat u64) (b u64) (lo i64) (hi i64)] (-> u64)
+  (let [m (rx/matcher pat (tb/text b))]
+    (when (!= m v/FAIL)
+      (rx/region! m lo hi)
+      (set! (.anchor (rx/state m)) false)
+      (set! (.transparent (rx/state m)) true))
+    m))
+;;; Consume at most one leading delimiter, then search for the first
+;;; separator. A zero-width match at the start cannot split off a token.
+(defn pattern-token! [(s (ptr Scanner))] (-> u64)
+  (block :done
+    (let [b (.input s) p (.delimiter s) (mut i) (.pos s) (mut more) true]
+      (while more
+        (let [m (region p b i (tb/size b)) ok (rx/run! m 2)]
+          (when (= ok v/FAIL) (return-from :done v/FAIL))
+          (if (and (not (.eof s)) (.hit (rx/state m)))
+              (do (when (= v/FAIL (fill! s)) (return-from :done v/FAIL)))
+              (do (set! more false) (when (= ok v/TRUE) (set! i (rx/offset m 0 true)))))))
+      (set! (.lo s) i)
+      (while true
+        (let [n (tb/size b) m (region p b i n) (mut ok) (rx/run! m 0)]
+          (when (and (= ok v/TRUE) (= i (rx/offset m 0 true))) (set! ok (rx/run! m 0)))
+          (when (= ok v/FAIL) (return-from :done v/FAIL))
+          (when (and (= ok v/TRUE) (or (.eof s) (not (.require (rx/state m)))))
+            (set! (.hi s) (rx/offset m 0 false)) (return-from :done (v/boolean (< i n))))
+          (when (.eof s) (set! (.hi s) n) (return-from :done (v/boolean (< i n))))
+          (when (= v/FAIL (fill! s)) (return-from :done v/FAIL))))
+      v/FALSE)))
+(defn token! [(s (ptr Scanner))] (-> u64)
+  (if (.cached s) v/TRUE
+    (do (compact! s)
+        (let [r (if (= 0 (.delimiter s)) (white-token! s) (pattern-token! s))]
+          (set! (.cached s) (= r v/TRUE)) r))))
+(defn advance! [(s (ptr Scanner)) (pos i64) (m u64)] (-> void)
+  (set! (.pos s) pos) (set! (.last s) m) (set! (.cached s) false))
+(defn separator? [(c i64)] (-> bool)
+  (or (= c 10) (= c 13) (= c 133) (= c 8232) (= c 8233)))
+(defn line! [(s (ptr Scanner)) (peek bool) (pat u64)] (-> u64)
+  (block :done
+    (compact! s)
+    (let [b (.input s) pos (.pos s) (mut i) pos]
+      (while true
+        (let [n (tb/size b)]
+          (when (and peek (< pos n)) (return-from :done v/TRUE))
+          (while (and (< i n) (not (separator? (at b i)))) (set! i (+ i 1)))
+          (when (or (.eof s) (and (< i n) (or (!= (at b i) 13) (< (+ i 1) n))))
+            (when (!= pat 0)
+              (when (= i pos) (return-from :done 0))
+              (let [m (region pat b pos i) found (rx/run! m 0)]
+                (when (!= found v/TRUE) (return-from :done (if (= found v/FAIL) v/FAIL 0)))
+                (advance! s (rx/offset m 0 true) m) (return-from :done (rx/group m 0 "group"))))
+            (when (= pos n)
+              (return-from :done (if peek v/FALSE (v/error! "java.util.NoSuchElementException" "No line found"))))
+            (let [crlf (and (< (+ i 1) n) (= (at b i) 13) (= (at b (+ i 1)) 10))]
+              (advance! s (if (= i n) n (+ i (if crlf 2 1))) 0)
+              (return-from :done (slice-text b pos i))))
+          (when (= v/FAIL (fill! s)) (return-from :done v/FAIL))))
+      0)))
+(defn skip! [(x u64) (pat u64)] (-> u64)
+  (block :done
+    (let [s (state x) b (.input s)]
+      (compact! s)
+      (while true
+        (let [m (region pat b (.pos s) (tb/size b)) ok (rx/run! m 2)]
+          (when (= ok v/FAIL) (return-from :done v/FAIL))
+          (when (or (.eof s) (not (.hit (rx/state m))))
+            (unless (= ok v/TRUE) (return-from :done (obj/exhausted!)))
+            (advance! s (rx/offset m 0 true) m) (return-from :done x))
+          (when (= v/FAIL (fill! s)) (return-from :done v/FAIL))))
+      0)))
+(defn sign-end [(s String)] (-> i64)
+  (if (and (> (len s) 0) (or (= (get s 0) 43) (= (get s 0) 45))) 1 0))
+(defn digit [(c u8) (radix i64)] (-> bool) (< (num/digit c) radix))
+;;; Normalize non-ASCII decimal digits before checking the sizes of
+;;; thousands groups. The parser for each target type handles overflow.
+(defn normalize [(s String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (for [r (runes s)]
+      (let [cp (p/cast i64 (.value r)) d (if (< cp 128) -1 (uc/property cp 8))]
+        (utf/write! (mut b) (if (and (>= d 0) (< d 10)) (+ 48 d) cp))))
+    (v/finish! (mut b))))
+(defn digits-end [(s String) (i i64) (base i64)] (-> i64)
+  (let [(mut j) i]
+    (while (and (< j (len s)) (digit (get s j) base)) (set! j (+ j 1))) j))
+(defn numeral [(x u64) (base i64) (real bool) (special bool)] (-> u64)
+  (block :done
+    (let [text (if (utf/ascii? x) x (normalize (v/string x))) s (v/string text) n (len s)
+          start (sign-end s) tail (sub s start n)
+          (mut i) (digits-end s start base) grouped (and (< i n) (= (get s i) 44))]
+      (when (and special (or (= tail "NaN") (= tail "Infinity"))) (return-from :done text))
+      (when grouped
+        (when (or (= i start) (> (- i start) 3) (= (get s start) 48)) (return-from :done 0))
+        (while (and (< i n) (= (get s i) 44))
+          (let [j (digits-end s (+ i 1) base)]
+            (unless (= j (+ i 4)) (return-from :done 0))
+            (set! i j))))
+      (when (and (= i start) (not (and real (< i n) (= (get s i) 46)))) (return-from :done 0))
+      (when (and real (< i n) (= (get s i) 46))
+        (set! i (digits-end s (+ i 1) 10))
+        (when (= i (+ start 1)) (return-from :done 0)))
+      (when (and real (< i n) (or (= (get s i) 69) (= (get s i) 101)))
+        (set! i (+ i 1))
+        (set! i (+ i (sign-end (sub s i n))))
+        (when (= i n) (return-from :done 0))
+        (set! i (digits-end s i 10)))
+      (unless (= i n) (return-from :done 0))
+      (if (not grouped) text
+        (let [(mut b) (utf/builder)]
+          (for [k (range 0 n)]
+            (unless (= (get s k) 44) (utf/write! (mut b) (p/cast i64 (get s k)))))
+          (v/finish! (mut b)))))))
+(defn folded? [(s String) (word String)] (-> bool)
+  (block :done
+    (unless (= (len s) (len word)) (return-from :done false))
+    (for [i (range 0 (len s))]
+      (unless (= (| 32 (get s i)) (get word i)) (return-from :done false)))
+    true))
+(defn number [(x u64) (kind String) (base i64)] (-> u64)
+  (let [bits (if (= kind "Int") 32 (integral/width kind)) big (= kind "BigInteger")
+        real (and (= bits 0) (not big)) decimal (= kind "BigDecimal")
+        clean (numeral x (if real 10 base) real (and real (not decimal))) s (v/string clean)]
+    (cond (= clean 0) 0
+          big (num/parse-int s base true)
+          (!= 0 bits) (integral/parse s base bits false false false)
+          decimal (dec/parse s)
+          :else (jm/parse s (= kind "Float")))))
+(defn invalid-radix! [(r i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "radix:{}" r) (v/illegal! (v/string (v/finish! (mut b))))))
+(defn read-token! [(s (ptr Scanner)) (kind String) (peek bool) (argc i64) (arg0 u64)] (-> u64)
+  (block :done
+    (let [pat (if (and (= kind "") (> argc 0)) (rx/pattern arg0) 0)
+          base (if (and (!= kind "") (> argc 0)) (input/num arg0 -1) (.radix s))]
+      (when (= pat v/FAIL) (return-from :done v/FAIL))
+      (when (or (< base 2) (> base 36)) (return-from :done (invalid-radix! base)))
+      (let [ok (token! s)]
+        (when (= ok v/FAIL) (return-from :done v/FAIL))
+        (when (= ok v/FALSE) (return-from :done (if peek v/FALSE (obj/exhausted!)))))
+      (let [b (.input s) lo (.lo s) hi (.hi s) x (slice-text b lo hi) text (v/string x)
+            m (if (= pat 0) 0 (region pat b lo hi))
+            result (cond (!= m 0) (let [r (rx/run! m 1)] (cond (= r v/TRUE) x (= r v/FAIL) v/FAIL :else 0))
+                         (= kind "") x
+                         (= kind "Boolean") (cond (folded? text "true") v/TRUE (folded? text "false") v/FALSE :else 0)
+                         :else (number x kind base))]
+        (when (= result v/FAIL)
+          (let [e (v/take-error!)]
+            (unless (= "java.lang.NumberFormatException" (v/string (v/a e))) (return-from :done (v/raise! e)))
+            (return-from :done (if peek v/FALSE (exception! "java.util.InputMismatchException" (v/b e))))))
+        (cond peek (v/boolean (!= result 0))
+              (= result 0) (do (set! (.pos s) lo) (exception! "java.util.InputMismatchException" 0))
+              :else (do (advance! s hi (if (= m 0) (v/two v/BOX (v/small lo) (v/small hi)) m)) result))))))
+(defn last-match [(s (ptr Scanner))] (-> u64)
+  (let [m (.last s)]
+    (cond (= m 0) (obj/state! "No match result available")
+          (v/is? m v/BOX)
+          (let [r (region (rx/pattern (v/intern "(?s:.*)")) (.input s) (v/number (v/a m)) (v/number (v/b m)))]
+            (if (= (rx/run! r 1) v/FAIL) v/FAIL r))
+          :else m)))
+(defn pull :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (state (v/c f))]
+    (gc/write! (v/d (v/c f)))
+    (cond (= (opname f) "close") (close! s)
+          (.closed s) (obj/state! "Scanner closed")
+          :else (let [ok (token! s)]
+                  (cond (= ok v/FAIL) v/FAIL (= ok v/FALSE) v/END
+                        :else (read-token! s "" false 0 0))))))
+(defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [self (load argv) s (state self) op (opname f) a (arg (slice::new argv n) 1)]
+    (gc/write! (v/d self))
+    (cond (= op "remove") (obj/unsupported!)
+          (= op "close") (close! s)
+          (= op "ioException") (.error s)
+          (= op "delimiter") (if (= 0 (.delimiter s)) (rx/pattern (v/intern "\\p{javaWhitespace}+")) (.delimiter s))
+          (= op "useDelimiter") (let [pat (rx/pattern a)]
+                  (if (= pat v/FAIL) pat (do (set! (.cached s) false) (set! (.delimiter s) pat) self)))
+          (= op "radix") (v/small (.radix s))
+          (= op "useRadix") (let [r (input/num a -1)]
+                              (if (or (< r 2) (> r 36)) (invalid-radix! r) (do (set! (.radix s) r) self)))
+          (= op "reset") (do (set! (.cached s) false) (set! (.radix s) 10) (set! (.delimiter s) 0) self)
+          (= op "match") (last-match s)
+          (.closed s) (obj/state! "Scanner closed")
+          (= op "tokens") (let [entry (bind/address (fnptr-of pull))]
+                            (pipe/source (bind/builtin entry "next" self) (bind/builtin entry "close" self)))
+          (= op "skip") (skip! self (rx/pattern a))
+          (= op "findInLine") (let [p (rx/pattern a)] (if (= p v/FAIL) p (line! s false p)))
+          (or (= op "nextLine") (= op "hasNextLine")) (line! s (= op "hasNextLine") 0)
+          :else (let [peek (utf/starts? op "hasNext")]
+                  (read-token! s (sub op (if peek 7 4) (len op)) peek (- n 1) a)))))
+(defn construct [(name String) (xs (slice u64))] (-> u64)
+  (block :done
+    (unless (= name "Scanner") (return-from :done v/ABSENT))
+    (let [x (arg xs 0) encoding (arg xs 1) str (v/is? x v/STR)
+          src (cond (= 0 x) (rx/npe!) str 0
+                    (or (v/is? x v/FILE) (v/is? x v/PATH)) (txt/file-reader x encoding)
+                    (io/in? x) (txt/reader x encoding "java.io.InputStreamReader")
+                    (or (v/is? x v/READER) (ty/isa? (ty/of x) "java.io.Reader") (ty/isa? (ty/of x) "java.lang.Readable")) x
+                    :else (v/type-error! "Expected string, file, stream or Readable"))]
+      (when (= src v/FAIL) (return-from :done v/FAIL))
+      (let [p (gc/allocate (sizeof Scanner) false) s (p/cast (ptr Scanner) p)
+            b (tb/create false (if str (utf/size x) 1024))]
+        (set! (.source s) src) (set! (.eof s) str) (set! (.input s) b) (set! (.radix s) 10)
+        (if str (tb/append! b x) (set! (.chunk s) (ar/allocate (v/intern "[C") 1024 0)))
+        (obj/make "java.util.Scanner" p
+          "next hasNext nextLine hasNextLine nextInt hasNextInt nextLong hasNextLong nextByte hasNextByte nextShort hasNextShort nextBigInteger hasNextBigInteger nextFloat hasNextFloat nextDouble hasNextDouble nextBigDecimal hasNextBigDecimal nextBoolean hasNextBoolean findInLine match skip useDelimiter delimiter useRadix radix reset close tokens ioException remove"
+          (bind/address (fnptr-of op)))))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.Scanner" "java.util.Iterator java.io.Closeable java.lang.AutoCloseable"))

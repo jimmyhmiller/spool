@@ -76,4 +76,22 @@
 (let [i (Long/parseLong "4294967297")]
   (assert (= :b (get [:a :b] i)))
   (assert (= :overflow (try (nth [:a :b] i) (catch ArithmeticException _ :overflow)))))
+(with-open [s (java.util.Scanner. (java.io.StringReader. "12,345\n雪\u2028東京 1e5"))]
+  (assert (not (.hasNextByte s)))
+  (assert (= 12345 (.nextInt s)))
+  (.skip s "(\r\n|[\n\r\u2028\u2029\u0085])?")
+  (assert (= "雪" (.nextLine s)))
+  (assert (= "東京" (.next s)))
+  (assert (= 1.0e5 (.nextDouble s)))
+  (assert (not (.hasNext s))))
+(let [reads (atom 0)
+      src (proxy [java.io.InputStream] []
+            (read [b off len]
+              (swap! reads inc)
+              (aset-byte b off (byte 97))
+              (aset-byte b (inc off) (byte 32))
+              2))
+      stream (.tokens (java.util.Scanner. src))]
+  (assert (= 2 (.count (.limit stream 2))))
+  (assert (= 2 @reads)))
 (println "Numeric OK")
