@@ -1,0 +1,355 @@
+;;; Buffers share storage, never cursor state. The offset is in bytes for
+;;; byte-backed views, in elements for arrays and live CharSequences.
+(module clj.nio-buffer)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.arrays" :as ar)
+(import "clj.bytes" :as bs)
+(import "clj.numeric" :as num)
+(import "clj.host-math" :as math)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.objects" :as obj)
+(import "clj.print" :as pr)
+(import "clj.types" :as ty)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
+(import "coil.slice" :use [subslice])
+
+(const BYTE 1)
+(const SHORT 2)
+(const CHAR 3)
+(const INT 4)
+(const LONG 5)
+(const FLOAT 6)
+(const DOUBLE 7)
+(defstruct Buffer
+  [(storage u64) (base i64) (capacity i64) (pos i64) (limit i64) (mark i64)
+   (kind i64) (bytes bool) (direct bool) (ro bool) (le bool) (chars bool)])
+(defn state [(x u64)] (-> (ptr Buffer)) (p/cast (ptr Buffer) (v/d x)))
+(defn buffer? [(x u64)] (-> bool) (v/flavor? x v/JBUFFER))
+(defn of? [(x u64) (k i64)] (-> bool) (and (buffer? x) (= (.kind (state x)) k)))
+(defn byte? [(x u64)] (-> bool) (of? x BYTE))
+(defn char? [(x u64)] (-> bool) (of? x CHAR))
+(defn remaining [(x u64)] (-> i64) (- (.limit (state x)) (.pos (state x))))
+(defn advance! [(x u64) (n i64)] (-> void) (let [s (state x)] (set! (.pos s) (+ (.pos s) n))))
+(defn width [(k i64)] (-> i64)
+  (cond (= k BYTE) 1 (or (= k SHORT) (= k CHAR)) 2 (or (= k INT) (= k FLOAT)) 4 :else 8))
+(defn kind [(nm String)] (-> i64)
+  (cond (or (= nm "ByteBuffer") (= nm "Byte")) BYTE
+        (or (= nm "IntBuffer") (= nm "Int")) INT
+        (or (= nm "LongBuffer") (= nm "Long")) LONG
+        (or (= nm "ShortBuffer") (= nm "Short")) SHORT
+        (or (= nm "CharBuffer") (= nm "Char")) CHAR
+        (or (= nm "DoubleBuffer") (= nm "Double")) DOUBLE
+        (or (= nm "FloatBuffer") (= nm "Float")) FLOAT :else 0))
+(defn desc [(k i64)] (-> String)
+  (cond (= k BYTE) "[B" (= k INT) "[I" (= k SHORT) "[S" (= k CHAR) "[C"
+        (= k LONG) "[J" (= k FLOAT) "[F" :else "[D"))
+(defn buffer-name [(k i64)] (-> String)
+  (cond (= k BYTE) "ByteBuffer" (= k INT) "IntBuffer" (= k SHORT) "ShortBuffer" (= k CHAR) "CharBuffer"
+        (= k LONG) "LongBuffer" (= k FLOAT) "FloatBuffer" :else "DoubleBuffer"))
+(defn class-name [(s (ptr Buffer))] (-> u64)
+  (let [view (and (.bytes s) (!= (.kind s) BYTE)) (mut b) (utf/builder)]
+    (push-str! (mut b) "java.nio.")
+    (cond (.direct s) (push-str! (mut b) "Direct")
+          view (push-str! (mut b) "ByteBufferAs")
+          (.chars s) (push-str! (mut b) "String")
+          :else (push-str! (mut b) "Heap"))
+    (push-str! (mut b) (buffer-name (.kind s)))
+    (when (and (.ro s) (not (.chars s))) (push! (mut b) 82))
+    (when view (push-str! (mut b) (if (.direct s) (if (.le s) "U" "S") (if (.le s) "L" "B"))))
+    (v/finish! (mut b))))
+(defn exception! [(name String)] (-> u64) (v/raise! (v/two v/ERROR (v/intern name) 0)))
+(defn read-only! [] (-> u64) (exception! "java.nio.ReadOnlyBufferException"))
+(defn overflow! [] (-> u64) (exception! "java.nio.BufferOverflowException"))
+(defn underflow! [] (-> u64) (exception! "java.nio.BufferUnderflowException"))
+(defn invalid! [(what String) (i i64) (max-name String) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (if (< i 0) (format! (mut b) "{} < 0: ({} < 0)" what i)
+        (format! (mut b) "{} > {}: ({} > {})" what max-name i n))
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn bad-type! [] (-> u64) (v/type-error! "Incompatible buffer type"))
+(defn order-big [] (-> (ptr u64)) (p/alloc-static u64))
+(defn order-little [] (-> (ptr u64)) (p/alloc-static u64))
+(defn order [(little bool)] (-> u64) (if little (load (order-little)) (load (order-big))))
+(defn order-name :cc (cc/NativeCc::C) [(f u64) (n i64) (a (ptr u64))] (-> u64) (v/d (load a)))
+(defn init! [] (-> void)
+  (gc/root! (order-big)) (gc/root! (order-little))
+  (let [op (bind/address (fnptr-of order-name))]
+    (store! (order-big) (obj/make "java.nio.ByteOrder" (v/intern "BIG_ENDIAN") "toString" op))
+    (store! (order-little) (obj/make "java.nio.ByteOrder" (v/intern "LITTLE_ENDIAN") "toString" op)))
+  (obj/parents! "java.nio.InvalidMarkException" "java.lang.IllegalStateException")
+  (obj/parents! "java.nio.ReadOnlyBufferException" "java.lang.UnsupportedOperationException"))
+(defn create [(storage u64) (base i64) (cap i64) (pos i64) (lim i64) (mark i64) (k i64)
+              (bytes bool) (direct bool) (ro bool) (le bool) (chars bool)] (-> u64)
+  (let [ptr (gc/allocate (sizeof Buffer) false) s (p/cast (ptr Buffer) ptr)]
+    (set! (.storage s) storage) (set! (.base s) base) (set! (.capacity s) cap)
+    (set! (.pos s) pos) (set! (.limit s) lim) (set! (.mark s) mark) (set! (.kind s) k)
+    (set! (.bytes s) bytes) (set! (.direct s) direct) (set! (.ro s) ro) (set! (.le s) le) (set! (.chars s) chars)
+    (let [class (class-name s) name (v/string class) cl (ty/named name) fn (bind/address (fnptr-of method))]
+      (when (= 0 (v/length (v/b cl)))
+        (obj/parents! name "java.nio.Buffer java.lang.Comparable")
+        (obj/parents! name (v/string (v/join "java.nio." (buffer-name k))))
+        (obj/methods! cl "get put remaining hasRemaining position limit capacity clear rewind flip compact mark reset slice duplicate asReadOnlyBuffer hasArray array arrayOffset isDirect isReadOnly order equals equiv hashCode compareTo mismatch toString" fn)
+        (when (= k CHAR)
+          (obj/parents! name "java.lang.CharSequence java.lang.Appendable java.lang.Readable")
+          (obj/methods! cl "length isEmpty charAt subSequence append read" fn))
+        (when (= k BYTE)
+          (obj/methods! cl "getShort putShort getChar putChar getInt putInt getLong putLong getFloat putFloat getDouble putDouble asShortBuffer asCharBuffer asIntBuffer asLongBuffer asFloatBuffer asDoubleBuffer alignmentOffset alignedSlice" fn)))
+      (v/make v/OBJECT v/JBUFFER cl (col/map-new) 0 ptr))))
+(defn size-of [(x u64)] (-> i64)
+  (cond (v/is? x v/STR) (utf/units (v/string x)) (v/is? x v/ARRAY) (v/length x)
+        (col/character-seq? x) (col/char-length x) :else -1))
+(defn index-of [(v u64)] (-> i64) (if (num/number? v) (ar/size-of v) -1))
+(defn wrap [(k i64) (x u64) (off i64) (end i64)] (-> u64)
+  (let [n (size-of x) chars (not (v/is? x v/ARRAY))]
+    (cond (= x 0) (exception! "java.lang.NullPointerException")
+          (= n -2) v/FAIL
+          (if chars (or (< n 0) (!= k CHAR)) (!= (v/string (v/b x)) (desc k))) (bad-type!)
+          (not (bs/valid? n off (- end off))) (bs/bounds!)
+          :else (create x 0 n off end -1 k (= k BYTE) false chars (!= k BYTE) chars))))
+(defn allocate [(k i64) (cap i64) (direct bool)] (-> u64)
+  (cond (< cap 0) (invalid! "capacity" cap "" 0)
+        direct (let [b (bs/buffer cap)] (v/set-length! b cap)
+                 (create b 0 cap 0 cap -1 BYTE true true false false false))
+        :else (let [d (v/intern (desc k)) a (ar/allocate d cap (ar/fill d))]
+                (if (= a v/FAIL) a (wrap k a 0 cap)))))
+(defn static [(cl String) (name String) (args (slice u64))] (-> u64)
+  (let [k (kind cl) x (arg args 0)]
+    (cond (= cl "ByteOrder")
+          (cond (= name "BIG_ENDIAN") (order false)
+                (or (= name "nativeOrder") (= name "LITTLE_ENDIAN")) (order true) :else v/ABSENT)
+          (or (= k 0) (!= cl (buffer-name k))) v/ABSENT
+          (= name "allocate") (allocate k (index-of x) false)
+          (and (= k BYTE) (= name "allocateDirect")) (allocate k (index-of x) true)
+          (= name "wrap")
+          (if (= 1 (len args)) (wrap k x 0 (size-of x))
+            (let [off (index-of (arg args 1)) length (index-of (arg args 2))]
+              (wrap k x off (if (v/is? x v/ARRAY) (+ off length) length))))
+          :else v/ABSENT)))
+
+;;; Typed accesses explicitly preserve the floating-point bit pattern.
+(defn bits [(x u64) (k i64)] (-> u64)
+  (cond (= k FLOAT) (p/cast u64 (math/float-bits (num/real x)))
+        (= k DOUBLE) (v/bits (num/real x)) (= k CHAR) (p/cast u64 (v/code x))
+        :else (p/cast u64 (v/number x))))
+(defn value [(bits u64) (k i64)] (-> u64)
+  (cond (= k BYTE) (bs/signed (p/cast u8 bits))
+        (= k SHORT) (v/small (p/cast i64 (p/cast i16 bits)))
+        (= k CHAR) (v/character (p/cast i64 bits))
+        (= k INT) (v/small (p/cast i64 (p/cast i32 bits)))
+        (= k LONG) (v/integer (p/cast i64 bits))
+        (= k FLOAT) (v/one v/FLOAT (v/bits (math/binary32 (p/cast u32 bits))))
+        :else (v/one v/DOUBLE bits)))
+(defn offset [(s (ptr Buffer)) (i i64)] (-> i64)
+  (+ (.base s) (if (.bytes s) (* i (width (.kind s))) i)))
+(defn char-at [(storage u64) (i i64)] (-> u64)
+  (cond (v/is? storage v/STR) (utf/nth (v/string storage) i v/ABSENT)
+        (>= i (col/char-length storage)) (bs/bounds!)
+        :else (col/char-at storage i)))
+(defn read-at [(s (ptr Buffer)) (i i64) (k i64)] (-> u64)
+  (let [a (.storage s) j (offset s i) w (width k)]
+    (cond (.chars s) (char-at a j)
+          (.direct s) (value (bs/uint a j w (.le s)) k)
+          (or (not (.bytes s)) (= k BYTE)) (v/item a j)
+          :else (let [(mut acc) (: 0 u64)]
+            (for [d (range 0 w)]
+              (let [idx (+ j (if (.le s) (- (- w d) 1) d))]
+                (set! acc (| (<< acc 8) (p/cast u64 (bs/byte (v/item a idx)))))))
+            (value acc k)))))
+(defn write-at! [(s (ptr Buffer)) (i i64) (k i64) (x u64)] (-> void)
+  (let [a (.storage s) j (offset s i) w (width k)]
+    (cond (.direct s) (bs/set-uint! a j w (.le s) (bits x k))
+          (or (not (.bytes s)) (= k BYTE)) (v/put! (v/a a) j x)
+          :else (let [num (bits x k)]
+            (for [d (range 0 w)]
+              (let [idx (+ j (if (.le s) d (- (- w d) 1)))]
+                (v/put! (v/a a) idx (bs/signed (p/cast u8 (>> num (p/cast u64 (* 8 d))))))))))))
+
+(defn scalar [(x u64) (k i64) (put bool) (args (slice u64))] (-> u64)
+  (let [s (state x) len-args (len args) relative (= len-args (if put 1 0))
+        need (if (= k (.kind s)) 1 (width k))
+        i (if relative (.pos s) (index-of (arg args 0)))]
+    (cond (and put (.ro s)) (read-only!)
+          (and (not relative) (!= len-args (if put 2 1))) (v/illegal! "Invalid buffer arguments")
+          (not (bs/valid? (.limit s) i need))
+          (cond (not relative) (bs/bounds!) put (overflow!) :else (underflow!))
+          :else
+          (let [r (if put (ar/element (desc k) (arg args (- len-args 1))) (read-at s i k))]
+            (if (= r v/FAIL) r
+              (do (when put (write-at! s i k r))
+                  (when relative (advance! x need)) (if put x r)))))))
+(defn bulk? [(a u64)] (-> bool) (or (v/is? a v/ARRAY) (buffer? a) (v/is? a v/STR)))
+(defn bulk [(x u64) (put bool) (args (slice u64))] (-> u64)
+  (block :done
+    (let [s (state x) k (.kind s) n (len args) relative (or (= n 1) (= n 3)) start (if relative 0 1)
+          other (arg args start) i (if relative (.pos s) (index-of (arg args 0)))
+          source (buffer? other) string (v/is? other v/STR)
+          len-other (if source (.limit (state other)) (size-of other))
+          j (cond (>= n 3) (index-of (arg args (+ start 1)))
+                  source (.pos (state other)) :else 0)
+          count (if (>= n 3) (- (index-of (arg args (+ start 2))) (if string j 0)) (- len-other j))]
+      (when (and put (.ro s)) (return-from :done (read-only!)))
+      (when (and relative (= x other)) (return-from :done (v/illegal! "The source buffer is this buffer")))
+      (unless (cond source (and put (of? other k)) string (and put (= k CHAR))
+                    :else (and (v/is? other v/ARRAY) (= (v/string (v/b other)) (desc k))))
+        (return-from :done (bad-type!)))
+      (unless (bs/valid? len-other j count) (return-from :done (bs/bounds!)))
+      (unless (bs/valid? (.limit s) i count)
+        (return-from :done (cond (not relative) (bs/bounds!) put (overflow!) :else (underflow!))))
+      ;; Snapshot when the source and destination can alias. A view can
+      ;; use a different byte order from another view of the same bytes.
+      (let [a (if source (.storage (state other)) other)
+            tmp (if (= a (.storage s)) (v/slots count) 0)
+            text (if string (utf/encode (v/string other)) (p/cast (ptr u16) 0))]
+        (for [d (range 0 count)]
+          (let [value (cond (not put) (read-at s (+ i d) k)
+                         source (read-at (state other) (+ j d) k)
+                         string (v/character (p/cast i64 (load (index text (+ j d)))))
+                         :else (v/item other (+ j d)))]
+            (when (= value v/FAIL) (return-from :done v/FAIL))
+            (cond (!= 0 tmp) (v/put! tmp d value)
+                  put (write-at! s (+ i d) k value)
+                  :else (v/put! (v/a other) (+ j d) value))))
+        (when (!= 0 tmp)
+          (for [d (range 0 count)]
+            (if put (write-at! s (+ i d) k (v/at tmp d)) (v/put! (v/a other) (+ j d) (v/at tmp d))))))
+      (when relative (advance! x count) (when source (advance! other count)))
+      x)))
+(defn duplicate [(x u64) (ro bool)] (-> u64)
+  (let [s (state x)]
+    (create (.storage s) (.base s) (.capacity s) (.pos s) (.limit s) (.mark s) (.kind s)
+            (.bytes s) (.direct s) (or (.ro s) ro) (and (!= (.kind s) BYTE) (.le s)) (.chars s))))
+(defn view [(x u64) (i i64) (n i64) (k i64)] (-> u64)
+  (let [s (state x) same (= k (.kind s)) size (if same n (/ n (width k)))]
+    (if (not (bs/valid? (.limit s) i n)) (bs/bounds!)
+        (create (.storage s) (offset s i) size 0 size -1 k (.bytes s) (.direct s) (.ro s)
+                (and (!= k BYTE) (.le s)) (.chars s)))))
+(defn compact! [(x u64)] (-> u64)
+  (let [s (state x) k (.kind s) n (remaining x)]
+    (if (.ro s) (read-only!)
+      (do (when (> (.pos s) 0)
+            (for [i (range 0 n)] (write-at! s i k (read-at s (+ (.pos s) i) k))))
+          (set! (.pos s) n) (set! (.limit s) (.capacity s)) (set! (.mark s) -1) x))))
+(defn position! [(x u64) (pos i64)] (-> u64)
+  (let [s (state x)]
+    (if (or (< pos 0) (> pos (.limit s))) (invalid! "newPosition" pos "limit" (.limit s))
+      (do (when (> (.mark s) pos) (set! (.mark s) -1)) (set! (.pos s) pos) x))))
+(defn limit! [(x u64) (lim i64)] (-> u64)
+  (let [s (state x)]
+    (if (or (< lim 0) (> lim (.capacity s))) (invalid! "newLimit" lim "capacity" (.capacity s))
+      (do (when (> (.mark s) lim) (set! (.mark s) -1))
+          (set! (.limit s) lim) (set! (.pos s) (min lim (.pos s))) x))))
+(defn array? [(s (ptr Buffer))] (-> bool)
+  (and (not (.direct s)) (not (.chars s)) (or (not (.bytes s)) (= (.kind s) BYTE))))
+(defn alignment [(x u64) (idx i64) (unit i64) (slice? bool)] (-> u64)
+  (let [s (state x) mask (- unit 1) base (if (.direct s) (+ (.base s) (p/cast i64 (v/a (.storage s)))) (.base s))]
+    (cond (< idx 0) (invalid! "Index" idx "" 0)
+          (or (< unit 1) (!= 0 (& unit mask))) (v/illegal! "Unit size not a power of two")
+          (and (not (.direct s)) (> unit 8)) (obj/unsupported!)
+          slice? (let [start (+ (.pos s) (& (- 0 (+ base (.pos s))) mask)) end (- (.limit s) (& (+ base (.limit s)) mask))]
+                   (if (> start end) (view x (.pos s) 0 BYTE) (view x start (- end start) BYTE)))
+          :else (v/small (& (+ base idx) mask)))))
+(defn cmp [(k i64) (x u64) (y u64)] (-> i64)
+  (cond (= k CHAR) (- (v/code x) (v/code y))
+        (or (= k DOUBLE) (= k FLOAT))
+        (let [a (v/as-float x) b (v/as-float y)]
+          (cond (= a b) 0 (!= a a) (if (!= b b) 0 1)
+                (!= b b) -1 (< a b) -1 :else 1))
+        (or (= k BYTE) (= k SHORT)) (- (v/number x) (v/number y))
+        :else (let [a (v/number x) b (v/number y)] (cond (= a b) 0 (< a b) -1 :else 1))))
+(defn comparison [(x u64) (y u64) (op String)] (-> u64)
+  (block :done
+    (let [s (state x) k (.kind s) n (remaining x)
+          eq (or (= op "equals") (= op "equiv")) mismatch (= op "mismatch")]
+      (unless (of? y k) (return-from :done (if eq v/FALSE (bad-type!))))
+      (let [t (state y) m (remaining y) common (min n m)]
+        (when (and eq (!= n m)) (return-from :done v/FALSE))
+        (for [i (range 0 common)]
+          (let [a (read-at s (+ (.pos s) i) k) b (read-at t (+ (.pos t) i) k)]
+            (when (or (= a v/FAIL) (= b v/FAIL)) (return-from :done v/FAIL))
+            (let [d (cmp k a b)]
+              (unless (= 0 d) (return-from :done (cond eq v/FALSE mismatch (v/small i) :else (v/small d)))))))
+        (cond eq v/TRUE mismatch (v/small (if (= n m) -1 common)) :else (v/small (- n m)))))))
+(defn hash-code [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x) k (.kind s) (mut h) 1]
+      (for [i (range 0 (remaining x))]
+        (let [a (read-at s (- (- (.limit s) 1) i) k)]
+          (when (= a v/FAIL) (return-from :done v/FAIL))
+          (let [part (cond (= k CHAR) (v/code a) (or (= k FLOAT) (= k DOUBLE)) (ar/size-of a)
+                           :else (p/cast i64 (p/cast i32 (v/number a))))]
+            (set! h (p/cast i64 (p/cast i32 (+ (* 31 h) part)))))))
+      (v/small h))))
+(defn text [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x) n (remaining x)]
+      (if (= (.kind s) CHAR)
+          (let [buf (p/cast (ptr u16) (gc/bytes! (* 2 (+ n 1))))]
+            (for [i (range 0 n)]
+              (let [c (read-at s (+ (.pos s) i) CHAR)]
+                (when (= c v/FAIL) (return-from :done v/FAIL))
+                (store! (index buf i) (p/cast u16 (v/code c)))))
+            (utf/decode buf n))
+          (let [(mut b) (utf/builder)]
+            (format! (mut b) "{}[pos={} lim={} cap={}]" (ty/cls-name (ty/of x)) (.pos s) (.limit s) (.capacity s))
+            (v/finish! (mut b)))))))
+(defn char-method [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [s (state x) n (remaining x) a (arg args 0) i (index-of a)]
+    (cond (= name "length") (v/small n) (= name "isEmpty") (v/boolean (= n 0))
+          (= name "charAt") (if (or (< i 0) (>= i n)) (bs/bounds!) (read-at s (+ (.pos s) i) CHAR))
+          (= name "subSequence")
+          (let [end (index-of (arg args 1))]
+            (if (not (bs/valid? n i (- end i))) (bs/bounds!)
+                (let [y (duplicate x false)]
+                  (limit! y (+ (.pos s) end)) (position! y (+ (.pos s) i)))))
+          (= name "append")
+          (if (v/is? a v/CHAR) (scalar x CHAR true args)
+              (let [str (if (= a 0) (v/intern "null") (pr/string a))]
+                (cond (= v/FAIL str) str (= 1 (len args)) (bulk x true [str])
+                      :else (bulk x true [str (arg args 1) (arg args 2)]))))
+          (= name "read")
+          (cond (not (char? a)) (bad-type!) (= n 0) (v/small -1) (= 0 (remaining a)) (v/small 0)
+                :else (let [count (min n (remaining a)) part (view x (.pos s) count CHAR)]
+                        (if (= v/FAIL (bulk a true [part])) v/FAIL (do (advance! x count) (v/small count)))))
+          :else (obj/unsupported!))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) s (state x) k (.kind s)
+        args (subslice xs 1 n) a (arg args 0) b (arg args 1)]
+    (cond
+      (or (= name "put") (= name "get"))
+      (if (or (bulk? a) (bulk? b)) (bulk x (= name "put") args) (scalar x k (= name "put") args))
+      (= name "position") (if (= n 1) (v/small (.pos s)) (position! x (index-of a)))
+      (= name "limit") (if (= n 1) (v/small (.limit s)) (limit! x (index-of a)))
+      (= name "capacity") (v/small (.capacity s))
+      (= name "remaining") (v/small (remaining x))
+      (= name "hasRemaining") (v/boolean (> (remaining x) 0))
+      (= name "isDirect") (v/boolean (.direct s))
+      (= name "isReadOnly") (v/boolean (.ro s))
+      (= name "hasArray") (v/boolean (and (array? s) (not (.ro s))))
+      (or (= name "array") (= name "arrayOffset"))
+      (cond (not (array? s)) (obj/unsupported!) (.ro s) (read-only!)
+            (= name "array") (.storage s) :else (v/small (.base s)))
+      (= name "mark") (do (set! (.mark s) (.pos s)) x)
+      (= name "reset") (if (< (.mark s) 0) (exception! "java.nio.InvalidMarkException") (position! x (.mark s)))
+      (or (= name "clear") (= name "flip") (= name "rewind"))
+      (do (when (= name "flip") (set! (.limit s) (.pos s)))
+          (when (= name "clear") (set! (.limit s) (.capacity s)))
+          (set! (.pos s) 0) (set! (.mark s) -1) x)
+      (= name "compact") (compact! x)
+      (= name "order") (cond (= n 1) (order (.le s)) (!= k BYTE) (obj/unsupported!)
+                             :else (do (set! (.le s) (!= a (order false))) x))
+      (= name "slice") (if (= n 1) (view x (.pos s) (remaining x) k) (view x (index-of a) (index-of b) k))
+      (or (= name "duplicate") (= name "asReadOnlyBuffer")) (duplicate x (= name "asReadOnlyBuffer"))
+      (= name "alignmentOffset") (alignment x (index-of a) (index-of b) false)
+      (= name "alignedSlice") (alignment x (.pos s) (index-of a) true)
+      (= name "toString") (text x)
+      (= name "hashCode") (hash-code x)
+      (or (= name "compareTo") (= name "mismatch") (= name "equals") (= name "equiv")) (comparison x a name)
+      (= k CHAR) (char-method x name args)
+      (utf/starts? name "as") (view x (.pos s) (remaining x) (kind (sub name 2 (len name))))
+      :else (scalar x (kind (sub name 3 (len name))) (utf/starts? name "put") args))))
