@@ -8,6 +8,7 @@
 (import "coil.libc" :as c)
 
 (extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(extern pthread_get_stacksize_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 (extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
 (extern _setjmp :cc (cc/NativeCc::C) [(ptr u8)] (-> i32))
 (extern calloc :cc (cc/NativeCc::C) [isize isize] (-> (ptr i8)))
@@ -30,7 +31,7 @@
 ;;; Registration records are outside the GC. A new thread's owner becomes
 ;;; a strong root before pthread_create, even if it runs much later.
 (defstruct Local [(cell (ptr u64)) (next u64)])
-(defstruct Thread [(next u64) (owner u64) (locals u64) (low u64) (high u64) (handle u64)])
+(defstruct Thread [(next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
 (defstruct Runtime
   [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (live bool)])
 (defn runtime [] (-> (ptr Runtime)) (p/alloc-static Runtime))
@@ -48,7 +49,11 @@
     (set! (.count r) (+ 1 (.count r))) t))
 (defn enter! [(t (ptr Thread))] (-> void)
   (store! (local) (p/cast u64 t))
-  (set! (.high t) (pthread_get_stackaddr_np (pthread_self))))
+  (set! (.high t) (pthread_get_stackaddr_np (pthread_self)))
+  (set! (.limit t) (+ 131072 (- (.high t) (pthread_get_stacksize_np (pthread_self))))))
+;;; Keep enough stack for exception construction, unwinding and GC.
+(defn near-limit? [] (-> bool)
+  (let [(mut mark) (: 0 u64)] (< (p/cast u64 (p/cast (ptr u64) (mut mark))) (.limit (current)))))
 (defn root! [(cell (ptr u64))] (-> void)
   (let [t (current) l (p/cast (ptr Local) (calloc 1 (cast isize (sizeof Local))))]
     (when (= (p/cast u64 l) 0) (panic "thread local registration failed"))
