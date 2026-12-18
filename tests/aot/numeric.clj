@@ -52,4 +52,15 @@
 (assert (= 7 (sum-reads [0 0 1/2] 2)))
 (assert (= 22 (sum-reads [0 0 8] 2)))
 (assert (= 26 (with-redefs [nth (constantly 5)] (sum-reads [0 0 8] 2))))
+;; Literal scales and contexts are part of the compiled program.
+(assert (= ["3.00" "1.50"] (mapv str (.divideAndRemainder 7.50M 2M))))
+(assert (= "1.414213562373095" (str (.sqrt 2M java.math.MathContext/DECIMAL64))))
+(assert (= 0.1000000000000000055511151231257827021181583404541015625M (BigDecimal. 0.1)))
+(assert (= "1.071508607E+301" (str (.pow 2M 1000 (java.math.MathContext. 10)))))
+(with-precision 3 :rounding FLOOR
+  (assert (= "0.333" (str (/ 1M 3))))
+  (assert (= "0.666" (str (- 1M 1/3))))
+  (assert (= 1.23456M (.plus 1.23456M)))
+  (assert (= "-0.34" (with-precision 2 :rounding FLOOR (str (/ -1M 3M))))))
+(assert (nil? *math-context*))
 (println "Numeric OK")

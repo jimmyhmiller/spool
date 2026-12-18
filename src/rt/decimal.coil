@@ -1,0 +1,191 @@
+;;; Exact and context-limited base ten operations. Each decimal carries
+;;; an integer coefficient and a signed scale, including for zero. The
+;;; preferred scale matters even when several encodings compare equal.
+(module clj.decimal)
+(import "clj.value" :as v)
+(import "clj.big" :as b :use [Big])
+(import "clj.numeric" :as num :use [big decimal power arithmetic! quotient])
+(import "coil.math" :use [min max])
+(import "coil.primitive" :as p)
+
+;;; Ordinals of java.math.RoundingMode
+(const UP 0)
+(const DOWN 1)
+(const CEILING 2)
+(const FLOOR 3)
+(const HALF-UP 4)
+(const HALF-DOWN 5)
+(const HALF-EVEN 6)
+(const UNNECESSARY 7)
+(defn absolute [(a Big)] (-> Big) (if (.neg a) (b/negate a) a))
+(defn sign [(a Big)] (-> i64) (cond (b/zero? a) 0 (.neg a) -1 :else 1))
+(defn digits [(n Big)] (-> i64)
+  (if (b/fits-i64? n)
+    (let [(mut a) (b/to-i64 n) (mut count) 1]
+      (while (or (> a 9) (< a -9)) (set! a (/ a 10)) (set! count (+ 1 count))) count)
+    ; An n-bit magnitude has either floor(n*log10(2)) digits or one more.
+    (let [e (cast i64 (* (cast f64 (b/bit-length (.mag n))) 0.3010299956639812))]
+      (if (< (b/cmp (absolute n) (power 10 e)) 0) e (+ 1 e)))))
+(defn times-ten [(n Big) (places i64)] (-> Big)
+  (if (or (= places 0) (b/zero? n)) n (b/mul n (power 10 places))))
+(defn inc? [(mode i64) (neg bool) (mid i64) (q Big)] (-> bool)
+  (cond (= mode UP) true (= mode DOWN) false (= mode CEILING) (not neg) (= mode FLOOR) neg
+        (> mid 0) true (< mid 0) false (= mode HALF-UP) true
+        (= mode HALF-EVEN) (not (b/even? q)) :else false))
+(defn increment [(q Big) (neg bool)] (-> Big)
+  (b/add q (b/from-i64 (if neg -1 1))))
+(defn rounded [(a Big) (d Big) (scale i64) (mode i64)] (-> u64)
+  (let [(mut r) (b/from-i64 0) q (b/quotient a d (mut r)) neg (!= (.neg a) (.neg d))]
+    (cond (b/zero? r) (decimal q scale)
+          (= mode UNNECESSARY) (arithmetic! "Rounding necessary")
+          (inc? mode neg (b/cmp (absolute (b/add r r)) (absolute d)) q)
+          (decimal (increment q neg) scale)
+          :else (decimal q scale))))
+(defn plain [(x u64) (scale i64) (mode i64)] (-> u64)
+  (let [a (big (v/a x)) k (- scale (v/length x))]
+    (cond (= k 0) x (b/zero? a) (decimal a scale)
+          (> k 0) (times-checked a k scale)
+          (> (- 0 k) (digits a))
+          (if (= mode UNNECESSARY) (arithmetic! "Rounding necessary")
+            (decimal (b/from-i64 (if (inc? mode (.neg a) -1 (b/from-i64 0)) (sign a) 0)) scale))
+          :else (rounded a (power 10 (- 0 k)) scale mode))))
+(defn times-checked [(a Big) (k i64) (scale i64)] (-> u64)
+  (if (> k 646456993) (arithmetic! "BigInteger would overflow supported range")
+    (decimal (times-ten a k) scale)))
+(defn strip [(x u64) (preferred i64)] (-> u64)
+  (block :done
+    (when (or (= x v/FAIL) (<= (v/length x) preferred)) (return-from :done x))
+    (let [(mut a) (big (v/a x)) (mut s) (v/length x) ten (b/from-i64 10)]
+      (when (b/zero? a) (return-from :done (decimal a preferred)))
+      (while (and (> s preferred) (b/even? a))
+        (let [(mut r) (b/from-i64 0) q (b/quotient a ten (mut r))]
+          (unless (b/zero? r) (return-from :done (decimal a s)))
+          (set! a q) (set! s (- s 1))))
+      (if (= s (v/length x)) x (decimal a s)))))
+(defn round [(x u64) (prec i64) (mode i64)] (-> u64)
+  (if (or (= x v/FAIL) (= prec 0)) x
+    (let [a (big (v/a x)) drop (- (digits a) prec)]
+      (if (<= drop 0) x
+        ; A carry can increase the digit count by one.
+        (round (rounded a (power 10 drop) (- (v/length x) drop) mode) prec mode)))))
+(defn negate [(x u64) (prec i64) (mode i64)] (-> u64)
+  (round (decimal (b/negate (big (v/a x))) (v/length x)) prec mode))
+(defn divzero! [(a Big)] (-> u64)
+  (arithmetic! (if (b/zero? a) "Division undefined" "Division by zero")))
+(defn divide [(a Big) (d Big) (scale i64) (prec i64) (mode i64)] (-> u64)
+  (cond (b/zero? d) (divzero! a) (b/zero? a) (decimal a scale)
+        (= prec 0) (num/decimal-quot a d scale)
+        :else
+        (let [e (- (digits a) (digits d))
+              smaller (< (b/cmp (times-ten (absolute a) (max 0 (- 0 e)))
+                                 (times-ten (absolute d) (max 0 e))) 0)
+              shift (- (- prec (if smaller 0 1)) e)
+              u (times-ten a (max 0 shift)) w (times-ten d (max 0 (- 0 shift)))
+              (mut r) (b/from-i64 0) q (b/quotient u w (mut r)) neg (!= (.neg a) (.neg d))
+              places (+ shift scale)]
+          (cond (b/zero? r) (strip (decimal q places) scale)
+                (= mode UNNECESSARY) (arithmetic! "Rounding necessary")
+                (inc? mode neg (b/cmp (absolute (b/add r r)) (absolute w)) q)
+                (round (decimal (increment q neg) places) prec mode)
+                :else (decimal q places)))))
+(defn divided [(x u64) (y u64) (scale i64) (mode i64)] (-> u64)
+  (let [a (big (v/a x)) d (big (v/a y)) shift (- scale (- (v/length x) (v/length y)))]
+    (if (b/zero? d) (divzero! a)
+      (rounded (times-ten a (max 0 shift)) (times-ten d (max 0 (- 0 shift))) scale mode))))
+(defn integral [(a Big) (d Big) (scale i64) (prec i64)] (-> u64)
+  (cond (b/zero? d) (divzero! a)
+        (or (b/zero? a) (> scale (- (digits a) (digits d)))) (decimal (b/from-i64 0) scale)
+        :else
+        (let [q (quotient (times-ten a (max 0 (- 0 scale))) (times-ten d (max 0 scale)))
+              preferred (if (or (= prec 0) (b/zero? q)) scale (min scale (- prec (digits q))))
+              z (if (>= preferred 0) (decimal (times-ten q preferred) preferred)
+                  (strip (decimal q 0) preferred))]
+          (if (and (> prec 0) (> (digits (big (v/a z))) prec))
+            (arithmetic! "Division impossible") z))))
+(defn add [(a Big) (sx i64) (d Big) (sy i64) (prec i64) (mode i64)] (-> u64)
+  (let [s (max sx sy)]
+    (cond
+      (and (b/zero? a) (b/zero? d)) (decimal a s)
+      (and (> prec 0) (b/zero? d) (not (b/zero? a)))
+      (let [z (round (decimal a sx) prec mode)]
+        (if (= z v/FAIL) z (plain z (min s (+ (v/length z) (- prec (digits (big (v/a z)))))) mode)))
+      (and (> prec 0) (b/zero? a) (not (b/zero? d))) (add d sy a sx prec mode)
+      (and (> prec 0) (> sx sy)) (add d sy a sx prec mode)
+      ; Below the last retained place and the last digit of the larger
+      ; operand, only the sign of the smaller operand can affect rounding.
+      (and (> prec 0) (> (- sy (digits d)) (+ sx (+ 2 (max 0 (- prec (digits a)))))))
+      (add a sx (b/from-i64 (sign d)) (+ sx (+ 3 (max 0 (- prec (digits a))))) prec mode)
+      (> (- s (min sx sy)) 646456993) (arithmetic! "BigInteger would overflow supported range")
+      :else (round (decimal (b/add (times-ten a (- s sx)) (times-ten d (- s sy))) s) prec mode))))
+(defn operation [(op i64) (x u64) (y u64) (prec i64) (mode i64)] (-> u64)
+  (let [a (big (v/a x)) d (big (v/a y)) sx (v/length x) sy (v/length y)]
+    (cond (= op num/PLUS) (add a sx d sy prec mode)
+          (= op num/MINUS) (add a sx (b/negate d) sy prec mode)
+          (= op num/TIMES) (round (decimal (b/mul a d) (+ sx sy)) prec mode)
+          (= op num/DIVIDE) (divide a d (- sx sy) prec mode)
+          :else
+          (let [q (integral a d (- sx sy) prec)]
+            (if (or (= op num/QUOT) (= q v/FAIL)) q
+              (let [r (add a sx (b/negate (b/mul (big (v/a q)) d)) (+ sy (v/length q)) 0 mode)]
+                (if (and (= op num/MOD) (!= r v/FAIL) (= -1 (* (sign (big (v/a r))) (sign d))))
+                  (operation num/PLUS r y prec mode) r)))))))
+(defn convert [(x u64) (prec i64) (mode i64)] (-> u64)
+  (if (v/is? x v/RATIO) (divide (big (v/a x)) (big (v/b x)) 0 prec mode) (num/to-decimal x)))
+
+;;; BigDecimal(double) preserves the entire binary value. In contrast,
+;;; valueOf(double) goes through Double.toString.
+(defn from-double [(x f64)] (-> u64)
+  (let [bits (b/f64-bits x) e (p/cast i64 (& (>> bits 52) 2047))
+        (mut m) (| (& bits 4503599627370495) (if (= e 0) 0 (: 4503599627370496 u64)))
+        (mut k) (- (max 1 e) 1075)]
+    (cond (= e 2047) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
+          (= m 0) (decimal (b/from-i64 0) 0)
+          :else
+          (do (while (and (< k 0) (= (& m 1) 0)) (set! m (>> m 1)) (set! k (+ k 1)))
+              (let [s (max 0 (- 0 k)) mult (if (>= k 0) (power 2 k) (power 5 s))
+                    n (b/mul (b/from-u64 m) mult)]
+                (decimal (if (< x 0.0) (b/negate n) n) s))))))
+(defn pow [(x u64) (n i64) (prec i64) (mode i64)] (-> u64)
+  (block :done
+    (when (or (> n 999999999) (< n -999999999) (and (< n 0) (= prec 0)))
+      (return-from :done (arithmetic! "Invalid operation")))
+    (let [k (if (< n 0) (- 0 n) n) extra (digits (b/from-i64 k))
+          work (if (= prec 0) 0 (+ (+ prec extra) 1))
+          one (decimal (b/from-i64 1) 0) (mut acc) one (mut mask) 1]
+      (when (and (> prec 0) (> extra prec)) (return-from :done (arithmetic! "Invalid operation")))
+      (while (<= mask (/ k 2)) (set! mask (* mask 2)))
+      (while (> mask 0)
+        (unless (= acc one)
+          (set! acc (operation num/TIMES acc acc work mode))
+          (when (= acc v/FAIL) (return-from :done v/FAIL)))
+        (when (!= 0 (& k mask))
+          (set! acc (operation num/TIMES acc x work mode))
+          (when (= acc v/FAIL) (return-from :done v/FAIL)))
+        (set! mask (/ mask 2)))
+      (round (if (< n 0) (operation num/DIVIDE one acc work mode) acc) prec mode))))
+(defn isqrt [(n Big)] (-> Big)
+  (let [(mut out) (b/mag-new) limbs (len (.mag n))]
+    (for [i (range 0 (+ 3 (/ limbs 2)))] (push! (mut out) 0))
+    (let [used (b/limbs-isqrt! (data (slice out)) (data (slice (.mag n))) limbs)]
+      (while (> (len out) used) (pop! (mut out)))
+      (Big :mag out :neg false))))
+(defn floor-half [(n i64)] (-> i64) (if (< n 0) (/ (- n 1) 2) (/ n 2)))
+(defn sqrt [(x u64) (prec i64) (mode i64)] (-> u64)
+  (block :done
+    (let [a (big (v/a x)) s (v/length x) preferred (/ s 2)]
+      (when (.neg a) (return-from :done (arithmetic! "Attempted square root of negative BigDecimal")))
+      (when (b/zero? a) (return-from :done (decimal a preferred)))
+      ; Scale until the integer square root has the requested precision.
+      ; Compare 4*n to (2*q + 1)^2*d for the exact halfway decision.
+      (let [e (floor-half (- (- (digits a) 1) s))
+            target (if (= prec 0) (- 0 (floor-half (- 0 s))) (- (- prec 1) e))
+            k (- (* target 2) s) u (times-ten a (max k 0)) d (power 10 (max 0 (- 0 k)))
+            q (isqrt (if (< k 0) (quotient u d) u))
+            exact (= 0 (b/cmp (b/mul (b/mul q q) d) u))]
+        (cond exact (strip (decimal q target) preferred)
+              (or (= prec 0) (= mode UNNECESSARY)) (arithmetic! "Computed square root not exact.")
+              :else
+              (let [odd (increment (b/add q q) false)
+                    mid (b/cmp (b/mul u (b/from-i64 4)) (b/mul d (b/mul odd odd)))
+                    value (if (inc? mode false mid q) (increment q false) q)]
+                (round (decimal value target) prec mode)))))))

@@ -1,0 +1,180 @@
+(module clj.big-decimal)
+(import "clj.types" :as ty)
+(import "clj.value" :as v)
+(import "clj.numeric" :as num)
+(import "clj.numbers" :as nums)
+(import "clj.big" :as b)
+(import "clj.decimal" :as dc)
+(import "clj.decimal-text" :as dt)
+(import "clj.math-context" :as mc)
+(import "clj.throwable" :as err)
+(import "clj.bind" :use [arg])
+(import "clj.arrays" :as arr)
+(import "clj.unbox" :as ub)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(import "coil.math" :use [max min])
+
+(defn rounded [(x u64) (args (slice u64)) (pos i64)] (-> u64)
+  (if (or (= x v/FAIL) (<= (len args) pos)) x
+    (let [c (mc/require (arg args pos))]
+      (if (= c v/FAIL) c (dc/round x (mc/precision c) (mc/mode c))))))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (block :done
+    (when (= name "MathContext") (return-from :done (mc/construct args)))
+    (unless (= name "BigDecimal") (return-from :done v/ABSENT))
+    (let [x (arg args 0) y (arg args 1) n (len args)]
+      (cond
+        (v/is? x v/ARRAY)
+        (let [start (if (>= n 3) (ub/integer y true) (v/small 0))
+              size (if (>= n 3) (ub/integer (arg args 2) true) (v/small (v/length x)))]
+          (when (or (= start v/FAIL) (= size v/FAIL)) (return-from :done v/FAIL))
+          (let [off (v/number start) count (v/number size) (mut buf) (utf/builder)]
+            (when (or (< off 0) (< count 0) (> (+ off count) (v/length x)))
+              (return-from :done (dt/invalid! "Bad offset or len arguments for char[] input.")))
+            (for [i (range off (+ off count))]
+              (let [c (v/item x i)]
+                (unless (v/is? c v/CHAR) (return-from :done (err/cast-error! x "[C")))
+                (utf/write! (mut buf) (v/code c))))
+            (rounded (dt/parse (as-str buf)) args (if (>= n 3) 3 1))))
+        (and (v/is? x v/BIGINT) (v/is? y v/LONG))
+        (let [s (ub/integer y true)]
+          (if (= s v/FAIL) s (rounded (num/decimal (num/big x) (v/number s)) args 2)))
+        (num/float? x) (rounded (dc/from-double (v/as-float x)) args 1)
+        (or (v/is? x v/STR) (num/int? x)) (rounded (nums/as-decimal x) args 1)
+        (= x 0) (ub/npe! "Cannot invoke \"String.toCharArray()\" because \"val\" is null")
+        :else (v/illegal! "No matching ctor found for class java.math.BigDecimal")))))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [x (arg args 0) y (arg args 1)]
+    (cond (= cl "MathContext") (let [r (v/lookup (load (mc/constants)) nm)] (if (mc/context? r) r v/ABSENT))
+          (!= cl "BigDecimal") v/ABSENT
+          (= nm "valueOf")
+          (cond (v/is? y v/LONG) (let [s (ub/integer y true) k (ub/integer x false)]
+                                    (if (or (= s v/FAIL) (= k v/FAIL)) v/FAIL
+                                      (num/decimal (num/big k) (v/number s))))
+                (num/float? x) (dt/value-of x)
+                :else (let [k (ub/integer x false)] (if (= k v/FAIL) k (num/decimal (num/big k) 0))))
+          :else (let [r (v/lookup (load (mc/constants)) nm)]
+                  (if (or (v/is? r v/DECIMAL) (v/is? r v/LONG)) r v/ABSENT)))))
+(defn init! [] (-> void)
+  (mc/init!)
+  (let [t (load (mc/constants)) (mut i) 0]
+    (for [name (split "ZERO ONE TWO TEN" " ")]
+      (v/add! t (v/intern name) (num/decimal (b/from-i64 (if (= i 3) 10 i)) 0))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (for [name (split "ROUND_UP ROUND_DOWN ROUND_CEILING ROUND_FLOOR ROUND_HALF_UP ROUND_HALF_DOWN ROUND_HALF_EVEN ROUND_UNNECESSARY" " ")]
+      (v/add! t (v/intern name) (v/small i)) (set! i (+ i 1)))))
+(defn rounding [(x u64)] (-> u64)
+  (cond (mc/rounding? x) (v/small (v/length x))
+        (v/is? x v/LONG) (if (and (>= (v/number x) 0) (< (v/number x) 8)) x (v/illegal! "Invalid rounding mode"))
+        (= 0 x) (ub/npe! "Cannot read field \"oldMode\" because \"roundingMode\" is null")
+        :else (err/cast-error! x "java.math.RoundingMode")))
+(defn null-operand! [(name String) (context bool) (scaled bool)] (-> u64)
+  (ub/npe!
+    (cond (= name "add") (if context "Cannot invoke \"java.math.BigDecimal.signum()\" because \"augend\" is null"
+                                     "Cannot read field \"intCompact\" because \"augend\" is null")
+          (= name "subtract") (if context "Cannot invoke \"java.math.BigDecimal.negate()\" because \"subtrahend\" is null"
+                                          "Cannot read field \"intCompact\" because \"subtrahend\" is null")
+          (= name "multiply") "Cannot read field \"scale\" because \"multiplicand\" is null"
+          (and (= name "divide") scaled) "Cannot read field \"intCompact\" because \"divisor\" is null"
+          (= name "divide") "Cannot invoke \"java.math.BigDecimal.signum()\" because \"divisor\" is null"
+          context "Cannot read field \"intCompact\" because \"val\" is null"
+          :else "Cannot read field \"scale\" because \"divisor\" is null")))
+(defn binary [(x u64) (nm String) (op i64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [y (arg args 0) z (arg args 1) n (len args)
+          scaled (and (= op num/DIVIDE) (or (= n 3) (mc/rounding? z) (v/is? z v/LONG)))]
+      (when (= y 0) (return-from :done (null-operand! nm (mc/context? z) scaled)))
+      (unless (v/is? y v/DECIMAL)
+        ; A statically selected method already cast the argument in the
+        ; generated caller. Reflection must select among divide overloads.
+        (let [(mut msg) (utf/builder)]
+          (if (and (= op num/DIVIDE) (> n 1))
+            (do (format! (mut msg) "No matching method divide found taking {} args for class java.math.BigDecimal" n)
+                (return-from :done (v/illegal! (v/string (v/finish! (mut msg))))))
+            (do (format! (mut msg) "Cannot cast {} to java.math.BigDecimal" (ty/cls-name (ty/of y)))
+                (return-from :done (v/type-error! (v/string (v/finish! (mut msg)))))))))
+      (when scaled
+        (let [s (if (= n 3) (ub/integer z true) (v/small (v/length x)))
+              r (rounding (arg args (- n 1)))]
+          (return-from :done (if (or (= r v/FAIL) (= s v/FAIL)) v/FAIL
+            (dc/divided x y (v/number s) (v/number r))))))
+      (let [c (if (> n 1) (mc/require z) 0)]
+        (when (= c v/FAIL) (return-from :done v/FAIL))
+        (let [p (mc/precision c) m (mc/mode c) r (dc/operation op x y p m)]
+          (if (or (!= nm "divideAndRemainder") (= r v/FAIL)) r
+            (let [out (arr/allocate (v/intern "[Ljava.math.BigDecimal;") 2 0)
+                  product (dc/operation num/TIMES y r 0 m)]
+              (when (= product v/FAIL) (return-from :done product))
+              (let [rem (dc/operation num/MINUS x product 0 m)]
+                (when (= rem v/FAIL) (return-from :done rem))
+                (v/put-item! out 0 r) (v/put-item! out 1 rem) out))))))))
+(defn exact-int [(x u64) (nm String)] (-> u64)
+  (block :done
+    (let [t (dc/plain x 0 dc/UNNECESSARY)]
+      (when (= t v/FAIL) (return-from :done t))
+      (let [a (num/big (v/a t)) n (b/to-i64 a)]
+        (cond (= nm "toBigIntegerExact") (num/integer a true)
+              (or (not (b/fits-i64? a))
+                  (and (= nm "intValueExact") (!= n (p/cast i64 (p/cast i32 n))))
+                  (and (= nm "shortValueExact") (!= n (p/cast i64 (p/cast i16 n))))
+                  (and (= nm "byteValueExact") (!= n (p/cast i64 (p/cast i8 n)))))
+              (num/arithmetic! "Overflow")
+              :else (v/integer n))))))
+(defn plain-text [(x u64) (engineering bool)] (-> u64)
+  (let [a (num/big (v/a x)) raw (cast String (b/to-text (dc/absolute a) 10))
+        scale (v/length x) n (len raw) point (- n scale) (mut s) (utf/builder)
+        sci (and engineering (or (< scale 0) (< point -5)))
+        offset (if sci (% (+ (% (- point 1) 3) 3) 3) 0)
+        first (if sci (if (b/zero? a) (if (= offset 0) 1 (- offset 2)) (+ offset 1)) point)
+        exp (- point first)]
+    (when (.neg a) (push! (mut s) 45))
+    (cond (<= first 0) (do (push-str! (mut s) "0.") (for [i (range first 0)] (push! (mut s) 48)) (push-str! (mut s) raw))
+          (>= first n) (do (push-str! (mut s) raw) (unless (b/zero? a) (for [i (range n first)] (push! (mut s) 48))))
+          :else (do (push-str! (mut s) (sub raw 0 first)) (push! (mut s) 46) (push-str! (mut s) (sub raw first n))))
+    (when (!= exp 0) (when (> exp 0) (push-str! (mut s) "E+")) (when (< exp 0) (push! (mut s) 69)) (format! (mut s) "{}" exp))
+    (v/finish! (mut s))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) y (arg args 0) z (arg args 1) s (v/length x)
+          op (cond (= nm "add") num/PLUS (= nm "subtract") num/MINUS (= nm "multiply") num/TIMES
+                   (= nm "divide") num/DIVIDE (= nm "remainder") num/REM
+                   (or (= nm "divideToIntegralValue") (= nm "divideAndRemainder")) num/QUOT :else -1)]
+      (cond
+        (>= op 0) (binary x nm op args)
+        (= nm "scale") (v/small s)
+        (= nm "precision") (v/small (dc/digits (num/big (v/a x))))
+        (= nm "signum") (v/small (dc/sign (num/big (v/a x))))
+        (= nm "unscaledValue") (num/integer (num/big (v/a x)) true)
+        (= nm "toBigInteger") (num/integer (num/truncated x) true)
+        (or (= nm "longValueExact") (= nm "intValueExact") (= nm "byteValueExact")
+            (= nm "shortValueExact") (= nm "toBigIntegerExact")) (exact-int x nm)
+        (= nm "ulp") (num/decimal (b/from-i64 1) s)
+        (= nm "stripTrailingZeros") (if (b/zero? (num/big (v/a x))) (num/decimal (b/from-i64 0) 0) (dc/strip x -2147483648))
+        (or (= nm "toPlainString") (= nm "toEngineeringString")) (plain-text x (= nm "toEngineeringString"))
+        (or (= nm "min") (= nm "max"))
+        (if (v/is? y v/DECIMAL)
+          (if (if (= nm "min") (<= (num/cmp x y) 0) (>= (num/cmp x y) 0)) x y)
+          (err/cast-error! y "java.math.BigDecimal"))
+        (= nm "setScale")
+        (let [scale (ub/integer y true) m (if (> n 1) (rounding z) (v/small dc/UNNECESSARY))]
+          (if (or (= scale v/FAIL) (= v/FAIL m)) v/FAIL (dc/plain x (v/number scale) (v/number m))))
+        (or (= nm "movePointLeft") (= nm "movePointRight") (= nm "scaleByPowerOfTen"))
+        (let [k (ub/integer y true)]
+          (when (= k v/FAIL) (return-from :done k))
+          (let [places (if (= nm "movePointLeft") (+ s (v/number k)) (- s (v/number k)))
+                r (num/decimal (num/big (v/a x)) places)]
+            (if (or (= r v/FAIL) (= nm "scaleByPowerOfTen") (>= places 0) (= k (v/small 0))) r (dc/plain r 0 dc/UNNECESSARY))))
+        (= nm "pow")
+        (let [e (ub/integer y true) c (if (> n 1) (mc/require z) 0)]
+          (if (or (= e v/FAIL) (= c v/FAIL)) v/FAIL (dc/pow x (v/number e) (mc/precision c) (mc/mode c))))
+        (or (= nm "plus") (= nm "negate") (= nm "abs") (= nm "round") (= nm "sqrt"))
+        (let [c (if (> n 0) (mc/require y) 0)]
+          (when (= c v/FAIL) (return-from :done c))
+          (let [prec (mc/precision c) m (mc/mode c)]
+            (cond (= nm "sqrt") (dc/sqrt x prec m)
+                  (or (= nm "negate") (and (= nm "abs") (< (dc/sign (num/big (v/a x))) 0))) (dc/negate x prec m)
+                  :else (dc/round x prec m))))
+        :else v/ABSENT))))

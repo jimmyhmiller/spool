@@ -1,0 +1,50 @@
+;;; Arithmetic dispatch is separate from parsing and comparison so the
+;;; reader can build literal decimals without a dynamic math context.
+(module clj.arithmetic)
+(import "clj.value" :as v)
+(import "clj.numeric" :as num :use [PLUS MINUS TIMES DIVIDE QUOT REM MOD CHECKED WRAP PROMOTE
+                                     number? float? exact-op float-op zero-div! overflow!])
+(import "clj.big" :as b)
+(import "clj.decimal" :as dc)
+(import "coil.primitive" :as p)
+
+(defn decimals [(op i64) (x u64) (y u64) (prec i64) (rounding i64)] (-> u64)
+  ; Clojure subtraction adds the negated right operand. A decimal
+  ; negate itself uses the current MathContext, before addition does.
+  (let [a (dc/convert x prec rounding)
+        d (cond (and (= op MINUS) (v/is? y v/DECIMAL)) (dc/negate y prec rounding)
+                (and (= op MINUS) (v/is? y v/RATIO))
+                (dc/divide (b/negate (num/big (v/a y))) (num/big (v/b y)) 0 prec rounding)
+                :else (dc/convert y prec rounding))]
+    (cond (or (= a v/FAIL) (= d v/FAIL)) v/FAIL
+          (and (>= op DIVIDE) (b/zero? (num/big (v/a d)))) (zero-div!)
+          (and (= op MINUS) (or (v/is? y v/DECIMAL) (v/is? y v/RATIO)))
+          (dc/operation PLUS a d prec rounding)
+          :else (dc/operation op a d prec rounding))))
+(defn binary [(op i64) (mode i64) (x u64) (y u64)] (-> u64)
+  (cond
+    (and (v/is? x v/LONG) (v/is? y v/LONG))
+    (let [a (v/number x) d (v/number y)]
+      (cond
+        (< op DIVIDE)
+        (let [l (p/cast i128 a) r (p/cast i128 d)
+              z (cond (= op PLUS) (+ l r) (= op MINUS) (- l r) :else (* l r))
+              narrow (p/cast i64 z)]
+          (cond (or (= mode WRAP) (= z (p/cast i128 narrow))) (v/integer narrow)
+                (= mode PROMOTE) (exact-op op x y) :else (overflow!)))
+        (= d 0) (zero-div!)
+        (and (= a -9223372036854775808) (= d -1))
+        (cond (= op DIVIDE) (exact-op op x y) (= op QUOT) x :else (v/small 0))
+        (= op QUOT) (v/integer (/ a d))
+        :else (let [rem (% a d)]
+                (cond (= op DIVIDE) (if (= 0 rem) (v/integer (/ a d)) (exact-op op x y))
+                      (and (= op MOD) (!= 0 rem) (!= (< rem 0) (< d 0))) (v/integer (+ rem d))
+                      :else (v/integer rem)))))
+    (v/flavor? x v/JNUMBER) (binary op mode (v/item (v/d x) 0) y)
+    (v/flavor? y v/JNUMBER) (binary op mode x (v/item (v/d y) 0))
+    (or (= x v/FAIL) (= y v/FAIL)) v/FAIL
+    (or (= x 0) (= y 0)) (v/error! "java.lang.NullPointerException" "Cannot operate on nil")
+    (not (and (number? x) (number? y))) (v/type-error! "Expected number")
+    (or (float? x) (float? y)) (float-op op x y)
+    (or (v/is? x v/DECIMAL) (v/is? y v/DECIMAL)) (decimals op x y 0 dc/HALF-UP)
+    :else (exact-op op x y)))

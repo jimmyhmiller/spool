@@ -1,4 +1,8 @@
 (module clj.numbers)
+(import "clj.arithmetic" :as ar)
+(import "clj.decimal" :as dc)
+(import "clj.decimal-text" :as dt)
+(import "clj.math-context" :as mc)
 (import "clj.host-math" :as jm)
 (import "clj.invoke" :as inv)
 (import "clj.address" :as address)
@@ -19,11 +23,28 @@
 
 (extern arc4random :cc (cc/NativeCc::C) [] (-> u32))
 (defn nan? [(x u64)] (-> bool) (and (num/float? x) (!= (v/as-float x) (v/as-float x))))
+(defn as-decimal [(x u64)] (-> u64)
+  (cond (v/is? x v/STR) (dt/parse (v/string x)) (num/float? x) (dt/value-of x)
+        (v/is? x v/RATIO) (let [c (mc/current)]
+          (if (= c v/FAIL) c (dc/convert x (mc/precision c) (mc/mode c))))
+        :else (num/to-decimal x)))
+(defn calculate [(op i64) (mode i64) (a u64) (d u64)] (-> u64)
+  (if (and (or (v/is? a v/DECIMAL) (v/is? d v/DECIMAL))
+           (and (num/number? a) (num/number? d)) (not (or (num/float? a) (num/float? d))))
+    (let [c (mc/current)]
+      (if (= c v/FAIL) c (ar/decimals op a d (mc/precision c) (mc/mode c))))
+    (ar/binary op mode a d)))
+(defn numeric-compare [(x u64) (y u64)] (-> u64)
+  (cond (and (v/is? x v/RATIO) (v/is? y v/DECIMAL))
+        (let [a (as-decimal x)] (if (= a v/FAIL) a (v/small (num/cmp a y))))
+        (and (v/is? y v/RATIO) (v/is? x v/DECIMAL))
+        (let [d (as-decimal y)] (if (= d v/FAIL) d (v/small (num/cmp x d))))
+        :else (v/small (num/cmp x y))))
 (defn compare [(x u64) (y u64)] (-> u64)
   (let [t (v/tag x)]
     (cond
       (= x y) (v/small 0) (= 0 x) (v/small -1) (= 0 y) (v/small 1)
-      (and (num/number? x) (num/number? y)) (v/small (num/cmp x y))
+      (and (num/number? x) (num/number? y)) (numeric-compare x y)
       (and (vec/vector? x) (vec/vector? y))
       (block :result
         (when (!= (v/length x) (v/length y)) (return-from :result (v/small (if (< (v/length x) (v/length y)) -1 1))))
@@ -61,7 +82,8 @@
             (unless (and (num/number? left) (num/number? right)) (return-from :done (v/type-error! "Expected number")))
             (when (nan? left) (return-from :done (if extremum left v/FALSE)))
             (when (nan? right) (return-from :done (if extremum right v/FALSE)))
-            (let [c (num/cmp left right)]
+            (let [comp (numeric-compare left right) c (if (= comp v/FAIL) 0 (v/number comp))]
+              (when (= comp v/FAIL) (return-from :done v/FAIL))
               (if extremum
                 (when (if (= name "min") (>= c 0) (<= c 0)) (set! left right))
                 (do (unless (cond (= name "<") (< c 0) (= name ">") (> c 0)
@@ -89,12 +111,15 @@
         (return-from :done (cond (= id num/PLUS) (v/small 0) (= id num/TIMES) (v/small 1) :else (v/arity! n name))))
       (let [(mut r) x]
         (when (= n 1)
-          (set! r (cond (or (= op "inc") (= op "dec")) (num/binary id mode x (v/small 1))
-                        (= id num/MINUS) (num/binary id mode (v/small 0) x)
-                        (= id num/DIVIDE) (num/binary id mode (v/small 1) x)
+          (set! r (cond (or (= op "inc") (= op "dec")) (calculate id mode x (v/small 1))
+                        (and (= id num/MINUS) (v/is? x v/DECIMAL))
+                        (let [c (mc/current)] (if (= c v/FAIL) c (dc/negate x (mc/precision c) (mc/mode c))))
+                        (and (= id num/MINUS) (num/float? x)) (v/floating (* -1.0 (v/as-float x)))
+                        (= id num/MINUS) (calculate id mode (v/small 0) x)
+                        (= id num/DIVIDE) (calculate id mode (v/small 1) x)
                         (num/number? x) x :else (v/type-error! "Expected number"))))
         (for [i (range 1 n)]
-          (set! r (num/binary id mode r (get xs i)))
+          (set! r (calculate id mode r (get xs i)))
           (when (= r v/FAIL) (return-from :done r)))
         (if (and narrow (v/is? r v/LONG)) (v/small (p/cast i64 (p/cast i32 (v/number r)))) r)))))
 (defn casts [(name String) (x u64)] (-> u64)
@@ -102,7 +127,7 @@
         unchecked (utf/starts? op "unchecked-") kind (if unchecked (sub op 10 (len op)) op)]
     (cond
       (= kind "boolean") (v/boolean (v/truth? x))
-      (= kind "bigdec") (num/to-decimal x)
+      (= kind "bigdec") (as-decimal x)
       (and (or (= kind "bigint") (= kind "biginteger")) (v/is? x v/STR))
       (let [r (num/parse-int (v/string x) 10 true)] (if (= r 0) (v/error! "java.lang.NumberFormatException" "Invalid integer") r))
       (v/is? x v/CHAR) (casts op (v/small (v/code x)))
@@ -111,7 +136,7 @@
       (= kind "double") (if (v/is? x v/DOUBLE) x (v/floating (num/real x)))
       (= kind "float") (if (v/is? x v/FLOAT) x (jm/floating (num/real x) true))
       (or (= kind "bigint") (= kind "biginteger"))
-      (let [n (if (num/float? x) (num/to-decimal x) x)]
+      (let [n (if (num/float? x) (as-decimal x) x)]
         (cond (= 0 n) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
               (= n v/FAIL) n :else (num/integer (num/truncated n) true)))
       :else
@@ -134,7 +159,7 @@
     (cond
       (= op "rand") (if (> n 1) (v/arity! n op)
                       (let [r (v/floating (/ (cast f64 (arc4random)) 4294967296.0))]
-                        (if (= n 0) r (num/binary num/TIMES num/CHECKED r x))))
+                        (if (= n 0) r (calculate num/TIMES num/CHECKED r x))))
       (!= n 1) (v/arity! n op)
       (or (= op "exact?") (= op "rational-type?")) (v/boolean (num/exact? x))
       (= op "zero?") (if (num/number? x) (v/boolean (= 0 (num/cmp x (v/small 0)))) (v/type-error! "Expected number"))
@@ -144,7 +169,7 @@
           (v/illegal! "parse-long requires a string"))
       (= op "rationalize")
       (cond (or (num/float? x) (v/is? x v/DECIMAL))
-            (let [d (num/to-decimal x)]
+            (let [d (as-decimal x)]
               (cond (= d 0) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
                     (= d v/FAIL) d :else (num/ratio (num/numerator d) (num/denominator d) false)))
             (num/number? x) x :else (v/type-error! "Expected number"))

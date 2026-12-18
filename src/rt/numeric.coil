@@ -68,7 +68,10 @@
       (when (!= 0 (& i 1)) (set! out (b/mul out a)))
       (set! i (>> i 1))
       (when (> i 0) (set! a (b/mul a a)))) out))
-(defn decimal [(n Big) (scale i64)] (-> u64) (v/make v/DECIMAL scale (integer n false) 0 0 0))
+(defn decimal [(n Big) (scale i64)] (-> u64)
+  (cond (and (not (b/zero? n)) (> scale 2147483647)) (arithmetic! "Underflow")
+        (and (not (b/zero? n)) (< scale -2147483648)) (arithmetic! "Overflow")
+        :else (v/make v/DECIMAL (math/min 2147483647 (math/max -2147483648 scale)) (integer n false) 0 0 0)))
 (defn parse-decimal [(s String)] (-> u64)
   (block :end
     (let [(mut buf) (StringBuilder::new (gc/byte-allocator))
@@ -145,23 +148,6 @@
         (v/is? x v/STR) (let [d (parse-decimal (v/string x))]
                          (if (= d 0) (v/error! "java.lang.NumberFormatException" "Invalid decimal") d))
         :else (v/type-error! "Expected number")))
-(defn decimal-op [(op i64) (x u64) (y u64)] (-> u64)
-  (let [a (to-decimal x) d (to-decimal y)]
-    (if (or (= a v/FAIL) (= d v/FAIL)) v/FAIL
-        (let [ax (big (v/a a)) bx (big (v/a d)) sx (v/length a) sy (v/length d)]
-          (cond (= op TIMES) (decimal (b/mul ax bx) (+ sx sy))
-                (= op DIVIDE) (decimal-quot ax bx (- sx sy))
-                :else
-                (let [scale (math/max sx sy)
-                      l (if (= scale sx) ax (b/mul ax (power 10 (- scale sx))))
-                      r (if (= scale sy) bx (b/mul bx (power 10 (- scale sy))))]
-                  (cond (= op PLUS) (decimal (b/add l r) scale)
-                        (= op MINUS) (decimal (b/sub l r) scale)
-                        (b/zero? r) (zero-div!)
-                        :else (let [(mut rem) (b/from-i64 0) q (b/quotient l r (mut rem))]
-                                (cond (= op QUOT) (decimal q 0)
-                                      (and (= op MOD) (not (b/zero? rem)) (!= (.neg rem) (.neg r))) (decimal (b/add rem r) scale)
-                                      :else (decimal rem scale))))))))))
 (defn exact-op [(op i64) (x u64) (y u64)] (-> u64)
   (let [a (numerator x) b (denominator x) c (numerator y) d (denominator y)
         ints (and (int? x) (int? y)) force (and ints (or (v/is? x v/BIGINT) (v/is? y v/BIGINT)))]
@@ -185,30 +171,3 @@
           (= b 0.0) (zero-div!) (= op QUOT) (v/floating (math/trunc (/ a b)))
           :else (let [r (fmod a b)]
                   (v/floating (if (and (= op MOD) (!= r 0.0) (!= (< r 0.0) (< b 0.0))) (+ r b) r))))))
-(defn binary [(op i64) (mode i64) (x u64) (y u64)] (-> u64)
-  (cond
-    (and (v/is? x v/LONG) (v/is? y v/LONG))
-    (let [a (v/number x) d (v/number y)]
-      (cond
-        (< op DIVIDE)
-        (let [l (p/cast i128 a) r (p/cast i128 d)
-              z (cond (= op PLUS) (+ l r) (= op MINUS) (- l r) :else (* l r))
-              narrow (p/cast i64 z)]
-          (cond (or (= mode WRAP) (= z (p/cast i128 narrow))) (v/integer narrow)
-                (= mode PROMOTE) (exact-op op x y) :else (overflow!)))
-        (= d 0) (zero-div!)
-        (and (= a -9223372036854775808) (= d -1))
-        (cond (= op DIVIDE) (exact-op op x y) (= op QUOT) x :else (v/small 0))
-        (= op QUOT) (v/integer (/ a d))
-        :else (let [rem (% a d)]
-                (cond (= op DIVIDE) (if (= 0 rem) (v/integer (/ a d)) (exact-op op x y))
-                      (and (= op MOD) (!= 0 rem) (!= (< rem 0) (< d 0))) (v/integer (+ rem d))
-                      :else (v/integer rem)))))
-    (v/flavor? x v/JNUMBER) (binary op mode (v/item (v/d x) 0) y)
-    (v/flavor? y v/JNUMBER) (binary op mode x (v/item (v/d y) 0))
-    (or (= x v/FAIL) (= y v/FAIL)) v/FAIL
-    (or (= x 0) (= y 0)) (v/error! "java.lang.NullPointerException" "Cannot operate on nil")
-    (not (and (number? x) (number? y))) (v/type-error! "Expected number")
-    (or (float? x) (float? y)) (float-op op x y)
-    (or (v/is? x v/DECIMAL) (v/is? y v/DECIMAL)) (decimal-op op x y)
-    :else (exact-op op x y)))

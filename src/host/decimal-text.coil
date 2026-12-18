@@ -1,0 +1,59 @@
+(module clj.decimal-text)
+(import "clj.value" :as v)
+(import "clj.numeric" :as num)
+(import "clj.unicode" :as uc)
+(import "clj.utf" :as utf)
+(import "clj.digits" :as dg)
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+
+(defn invalid! [(s String)] (-> u64) (v/error! "java.lang.NumberFormatException" s))
+(defn missing! [(i i64) (n i64)] (-> u64)
+  (let [(mut s) (utf/builder)]
+    (format! (mut s) "Index {} out of bounds for length {}" i n)
+    (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.NumberFormatException") 0 0
+                        (v/two v/ERROR (v/intern "java.lang.ArrayIndexOutOfBoundsException") (v/finish! (mut s)))))))
+(defn digit [(c i64)] (-> i64)
+  (cond (and (>= c 48) (<= c 57)) (- c 48) (< c 128) -1
+        :else (let [k (uc/property c 8)] (if (>= k 10) -1 k))))
+(defn parse [(s String)] (-> u64)
+  (block :done
+    (let [n (utf/units s) buf (utf/encode s) (mut i) 0 (mut dot) false
+          (mut count) 0 (mut scale) 0 (mut text) (utf/builder)]
+      (when (= n 0) (return-from :done (missing! 0 0)))
+      (when (or (= (load buf) 45) (= (load buf) 43))
+        (when (= (load buf) 45) (push! (mut text) 45)) (set! i 1))
+      (let [large (> (- n i) 18)]
+        (while (< i n)
+          (let [c (cast i64 (load (index buf i))) d (digit c)]
+            (set! i (+ i 1))
+            (cond (>= d 0)
+                  (do (push! (mut text) (cast u8 (+ d 48))) (set! count (+ count 1))
+                      (when dot (set! scale (+ scale 1))))
+                  (= c 46)
+                  (do (when dot (return-from :done (invalid! "Character array contains more than one decimal point.")))
+                      (set! dot true))
+                  (or (= c 69) (= c 101))
+                  (let [neg (and (< i n) (= (load (index buf i)) 45)) (mut exp) 0]
+                    (when (or neg (and (< i n) (= (load (index buf i)) 43))) (set! i (+ i 1)))
+                    (when (= i n) (return-from :done (missing! i n)))
+                    (while (< i n)
+                      (let [k (digit (cast i64 (load (index buf i))))]
+                        (when (< k 0) (return-from :done (invalid! "Not a digit.")))
+                        (when (and (> (- n i) 10) (!= k 0)) (return-from :done (invalid! "Too many nonzero exponent digits.")))
+                        (set! exp (+ (* exp 10) k)) (set! i (+ i 1))))
+                    (when (> exp 2147483647) (return-from :done (invalid! "Exponent overflow.")))
+                    (set! scale (if neg (+ scale exp) (- scale exp)))
+                    (when (> scale 2147483647) (return-from :done (invalid! "Scale out of range."))))
+                  large (return-from :done (invalid! "Character array is missing \"e\" notation exponential mark."))
+                  :else
+                  (let [(mut msg) (utf/builder)]
+                    (format! (mut msg) "Character {} is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark." (v/string (utf/single c)))
+                    (return-from :done (invalid! (v/string (v/finish! (mut msg))))))))))
+      (if (= count 0) (invalid! "No digits found.")
+        (v/make v/DECIMAL scale (num/parse-int (as-str text) 10 false) 0 0 0)))))
+(defn value-of [(x u64)] (-> u64)
+  (let [f (v/as-float x) (mut s) (utf/builder)]
+    (if (or (!= f f) (and (!= f 0.0) (= (* 0.5 f) f)))
+      (invalid! "Infinite or NaN")
+      (do (dg/render-real! (mut s) f false) (num/parse-decimal (as-str s))))))
