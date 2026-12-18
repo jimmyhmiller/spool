@@ -1,0 +1,123 @@
+;;; Throwable identity, causes and suppression. A proxy and the Throwable
+;;; delegate share one exception state. Returned arrays are defensive copies.
+(module clj.throwable)
+(import "clj.value" :as v)
+(import "clj.frames" :as frames)
+(import "clj.utf" :as utf)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.print" :as pr)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+(const NO-SUPPRESSION 1)
+(const NO-TRACE 2)
+(const CAUSE-SET 4)
+(defn base [(x u64)] (-> u64) (if (v/is? x v/ERROR) x (v/base x)))
+(defn error? [(x u64)] (-> bool) (v/is? (base x) v/ERROR))
+(defn state [(x u64)] (-> u64) (.meta (v/obj (base x))))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) b (arg args 1) long (= 4 (len args))
+        cause-only (and (= (len args) 1) (error? a))
+        msg (if cause-only (pr/string a) a) cause (if cause-only a b)
+        flags (| (if (and long (= (arg args 2) v/FALSE)) NO-SUPPRESSION 0)
+                 (| (if (and long (= (arg args 3) v/FALSE)) NO-TRACE 0)
+                    (if (or cause-only (> (len args) 1)) CAUSE-SET 0)))]
+    (if (= msg v/FAIL) msg (v/make v/ERROR flags (v/intern name) msg 0 cause))))
+(defn cast-error! [(x u64) (target String)] (-> u64)
+  (let [s (ty/cls-name (ty/of x)) (mut out) (utf/builder)]
+    (format! (mut out) "class {} cannot be cast to class {} (" s target)
+    (if (utf/starts? s "java.")
+        (format! (mut out) "{} and {} are in module java.base of loader 'bootstrap')" s target)
+        (format! (mut out) "{} is in unnamed module of loader 'app'; {} is in module java.base of loader 'bootstrap')" s target))
+    (v/type-error! (v/string (v/finish! (mut out))))))
+(defn add! [(x u64) (other u64)] (-> u64)
+  (let [e (base x)]
+    (cond
+      (= other 0) (v/error! "java.lang.NullPointerException" "Cannot suppress a null exception.")
+      (not (error? other)) (cast-error! other "java.lang.Throwable")
+      (= e (base other)) (v/raise! (v/make v/ERROR CAUSE-SET (v/intern "java.lang.IllegalArgumentException")
+                                         (v/intern "Self-suppression not permitted") 0 other))
+      :else (do (when (= 0 (& NO-SUPPRESSION (v/length e))) (v/append! (v/b (state x)) other)) 0))))
+(defn copy [(items u64) (class String)] (-> u64)
+  (let [n (v/length items) slot (v/slots n)]
+    (v/block-copy! slot 0 (v/a items) 0 n)
+    (v/make v/ARRAY n slot (v/intern class) 0 0)))
+(defn render-frame! [(b (mut StringBuilder)) (cl u64) (method u64) (file u64) (line u64)] (-> void)
+  (format! (mut b) "{}.{}(" (v/string cl) (v/string method))
+  (cond (= line (v/small -2)) (push-str! (mut b) "Native Method")
+        (or (= 0 file) (= (v/string file) "NO_SOURCE_FILE")) (push-str! (mut b) "Unknown Source")
+        :else (do (push-str! (mut b) (v/string file))
+                  (when (and (v/is? line v/LONG) (>= (v/number line) 0)) (format! (mut b) ":{}" (v/number line)))))
+  (push! (mut b) 41))
+(defn frame-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [d (v/d (load argv)) nm (opname self)]
+    (cond (= nm "getClassName") (v/a d) (= nm "getMethodName") (v/b d)
+          (= nm "getFileName") (v/c d) (= nm "getLineNumber") (v/d d)
+          (= nm "isNativeMethod") (v/boolean (= (v/d d) (v/small -2)))
+          :else (let [(mut out) (utf/builder)]
+                  (render-frame! (mut out) (v/a d) (v/b d) (v/c d) (v/d d)) (v/finish! (mut out))))))
+(defn element [(cl u64) (method u64) (file u64) (line u64)] (-> u64)
+  (obj/make "java.lang.StackTraceElement" (v/make v/BOX 0 cl method file line)
+    "getClassName getMethodName getFileName getLineNumber isNativeMethod toString" (bind/address (fnptr-of frame-op))))
+(defn as-element [(frame u64)] (-> u64)
+  (if (v/is? frame v/OBJECT) frame
+      (element (v/b frame) (v/intern "invoke") (v/c frame) (if (= 0 (v/d frame)) (v/small -1) (v/d frame)))))
+(defn as-array [(buf u64)] (-> u64)
+  (let [n (v/length buf) a (v/slots n)]
+    (for [i (range 0 n)] (v/put! a i (as-element (v/item buf i))))
+    (v/make v/ARRAY n a (v/intern "[Ljava.lang.StackTraceElement;") 0 0)))
+(defn trace! [(b (mut StringBuilder)) (x u64) (seen u64) (depth i64) (kind String)] (-> u64)
+  (block :done
+    (let [text (pr/string x) s (state x)]
+      (when (= text v/FAIL) (return-from :done text))
+      (for [i (range 0 depth)] (push! (mut b) 9))
+      (push-str! (mut b) kind)
+      (for [item (v/view seen)]
+        (when (= item (base x))
+          (format! (mut b) "[CIRCULAR REFERENCE: {}]\n" (v/string text))
+          (return-from :done 0)))
+      (v/append! seen (base x))
+      (push-str! (mut b) (v/string text)) (push! (mut b) 10)
+      (for [frame (v/view (v/a s))]
+        (for [i (range 0 depth)] (push! (mut b) 9))
+        (format! (mut b) "\tat {}\n" (v/string (pr/string (as-element frame)))))
+      (for [e (v/view (v/b s))]
+        (when (= v/FAIL (trace! (mut b) e seen (+ depth 1) "Suppressed: ")) (return-from :done v/FAIL)))
+      (let [cause (v/d (base x))]
+        (if (error? cause) (trace! (mut b) cause seen depth "Caused by: ") 0)))))
+(defn set-trace! [(x u64) (a u64)] (-> u64)
+  (block :done
+    (unless (v/is? a v/ARRAY) (return-from :done (v/error! "java.lang.NullPointerException" "stackTrace")))
+    (let [buf (v/buffer (v/length a))]
+      (for [item (v/view a)]
+        (when (= item 0) (return-from :done (v/error! "java.lang.NullPointerException" "stackTrace element")))
+        (unless (= (ty/cls-name (ty/of item)) "java.lang.StackTraceElement")
+          (return-from :done (cast-error! item "java.lang.StackTraceElement")))
+        (v/append! buf item))
+      (when (= 0 (& NO-TRACE (v/length x))) (v/put-a! (state x) buf))
+      0)))
+(defn member [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0)]
+    (cond (= name "addSuppressed") (add! x a)
+          (= name "getSuppressed") (copy (v/b (state x)) "[Ljava.lang.Throwable;")
+          (or (= name "getMessage") (= name "getLocalizedMessage")) (v/b x)
+          (= name "getCause") (v/d x)
+          (= name "getData") (v/c x)
+          (= name "initCause")
+          (cond (or (!= 0 (v/d x)) (!= 0 (& CAUSE-SET (v/length x)))) (obj/state! "Can't overwrite cause")
+                (= x (base a)) (v/illegal! "Self-causation not permitted")
+                (and (!= a 0) (not (error? a))) (cast-error! a "java.lang.Throwable")
+                :else (do (v/set-length! x (| (v/length x) CAUSE-SET)) (v/put-d! x a) x))
+          (= name "getStackTrace") (as-array (v/a (state x)))
+          (= name "setStackTrace") (set-trace! x a)
+          (= name "fillInStackTrace")
+          (do (when (= 0 (& NO-TRACE (v/length x))) (v/put-a! (state x) (frames/capture))) x)
+          (= name "printStackTrace")
+          (let [(mut b) (utf/builder) writer (if (= (len args) 0) (reg/core "*err*") a)]
+            (cond (= v/FAIL (trace! (mut b) x (v/buffer 8) 0 "")) v/FAIL
+                  (= v/FAIL (pr/append! writer (v/finish! (mut b)))) v/FAIL
+                  :else (pr/flush! writer)))
+          :else v/ABSENT)))

@@ -1,0 +1,42 @@
+;;; Address ranges, not active stack entries. Normal function calls pay
+;;; nothing for tracing. Capture resolves return addresses only on request,
+;;; for both the executable image and dynamically emitted procedures.
+(module clj.frames)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(extern backtrace :cc (cc/NativeCc::C) [(ptr u64) i32] (-> i32))
+(const SIZE 2048)
+(defn pages [] (-> (ptr u64)) (p/alloc-static u64))
+(defn bucket [(page u64)] (-> i64) (p/cast i64 (& page 2047)))
+(defn register! [(f u64)] (-> u64)
+  (let [pc (v/a f) bytes (v/length f) location (v/meta (v/b f))
+        entry (v/make v/BOX bytes pc (v/d f) (if (= 0 location) 0 (v/a location)) (if (= 0 location) 0 (v/b location)))
+        (mut page) (>> pc 12) last (>> (+ pc (p/cast u64 (- bytes 1))) 12) table (load (pages))]
+    (while (<= page last)
+      (let [idx (bucket page) chain (v/at table idx)]
+        (if (= 0 chain)
+            (let [b (v/buffer 8)] (v/put! table idx b) (v/append! b entry))
+            (v/append! chain entry)))
+      (set! page (+ 1 page))))
+  f)
+(defn find-frame [(pc u64)] (-> u64)
+  (block :done
+    (let [chain (v/at (load (pages)) (bucket (>> pc 12)))]
+      (when (!= chain 0)
+        (for [entry (v/view chain)]
+          (when (and (>= pc (v/a entry)) (< (- pc (v/a entry)) (p/cast u64 (v/length entry))))
+            (return-from :done entry))))
+      0)))
+(defn capture [] (-> u64)
+  (let [pcs (v/slots 512) n (p/cast i64 (backtrace (v/raw pcs) 512)) b (v/buffer 8)]
+    (for [i (range 0 n)]
+      (let [pc (v/at pcs i) frame (if (= pc 0) 0 (find-frame (- pc 1)))]
+        (when (!= frame 0) (v/append! b frame))))
+    b))
+(defn attach :cc (cc/NativeCc::C) [(x u64)] (-> void)
+  (set! (.meta (v/obj x)) (v/two v/BOX (if (= 0 (& 2 (v/length x))) (capture) (v/buffer 0)) (v/buffer 1))))
+(defn init! [] (-> void)
+  (gc/root! (pages)) (store! (pages) (v/slots SIZE))
+  (store! (v/on-error) (p/cast u64 (p/cast (ptr i8) (fnptr-of attach)))))
