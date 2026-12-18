@@ -2,6 +2,7 @@
 ;;; terminal operation can stop before asking for a subsequent element.
 ;;; All derived stages share ownership of the source and close actions.
 (module clj.pipeline)
+(import "clj.spliterators" :as sp)
 (import "clj.maps" :as maps)
 (import "clj.format" :as fmt)
 (import "clj.objects" :as obj)
@@ -68,8 +69,20 @@
   (let [cl (cond (= kind 1) "java.util.stream.IntStream" (= kind 2) "java.util.stream.LongStream"
                  (= kind 3) "java.util.stream.DoubleStream" :else "java.util.stream.Stream")]
     (obj/make cl (v/two v/BOX pull closers)
-      "close onClose iterator isParallel sequential unordered filter map mapToObj mapToInt mapToLong mapToDouble mapMulti flatMap flatMapToDouble flatMapToLong flatMapToInt peek distinct sorted limit skip takeWhile dropWhile boxed asLongStream asDoubleStream count sum min max average reduce anyMatch allMatch noneMatch toList toArray forEach forEachOrdered collect findFirst findAny summaryStatistics"
+      "close onClose iterator spliterator isParallel parallel sequential unordered filter map mapToObj mapToInt mapToLong mapToDouble mapMulti flatMap flatMapToDouble flatMapToLong flatMapToInt peek distinct sorted limit skip takeWhile dropWhile boxed asLongStream asDoubleStream count sum min max average reduce anyMatch allMatch noneMatch toList toArray forEach forEachOrdered collect findFirst findAny summaryStatistics"
       (bind/address (fnptr-of stream-op)))))
+(defn from-split [(split u64) (kind i64) (parallel bool)] (-> u64)
+  (cond (= split v/FAIL) v/FAIL (= split 0) (jl/npe!)
+        (not (v/flavor? split v/JSPLIT)) (v/type-error! "Expected Spliterator")
+        :else (let [x (stage (sp/pull split) (v/buffer 1) kind)]
+                (v/put-c! (v/d x) split) (v/put-d! (v/d x) (v/boolean parallel)) x)))
+(defn cursor [(s u64) (kind i64)] (-> u64)
+  (if (!= (v/c s) 0) (v/c s)
+      (sp/cursor (v/a s) sp/LIMIT (if (= (opname (v/a s)) "generate") 0 sp/ORDERED) kind)))
+(defn derive [(x u64) (fn u64) (op String) (a u64) (kind i64)] (-> u64)
+  (let [s (v/d x) y (stage fn (v/b s) kind)
+        split (sp/wrapping (cursor s (kind-of (ty/bare (ty/cls-name (v/a x))))) fn op a kind)]
+    (v/put-c! (v/d y) split) (v/put-d! (v/d y) (v/d s)) y))
 (defn source [(pull u64) (close u64)] (-> u64)
   (let [b (v/buffer 2)] (when (!= close 0) (v/append! b close)) (stage pull b 0)))
 (defn from-seq [(seq u64) (kind i64)] (-> u64) (stage (obj/source seq) (v/buffer 1) kind))
@@ -203,17 +216,20 @@
     (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1)
           k (kind x) s (v/d x) closers (v/b s) pull (v/a s)]
       (when (= nm "close") (return-from :done (close! closers)))
-      (when (= nm "isParallel") (return-from :done v/FALSE))
+      (when (= nm "isParallel") (return-from :done (v/boolean (v/truth? (v/d s)))))
+      (when (or (= nm "parallel") (= nm "sequential"))
+        (v/put-d! s (v/boolean (= nm "parallel"))) (return-from :done x))
       (when (or (!= 0 (v/length s)) (!= 0 (v/c closers))) (return-from :done (consumed!)))
       (when (= nm "onClose")
         (when (= a 0) (return-from :done (jl/npe!)))
         (v/append! closers a) (return-from :done x))
-      (when (or (= nm "sequential") (= nm "unordered")) (return-from :done x))
       (v/set-length! s 1)
       (cond
         (= nm "iterator") (obj/cursor pull)
+        (= nm "spliterator") (cursor s k)
+        (= nm "unordered") (derive x pull nm a k)
         (or (= nm "boxed") (= nm "asLongStream") (= nm "asDoubleStream"))
-        (stage pull closers (cond (= nm "boxed") 0 (= nm "asLongStream") 2 :else 3))
+        (derive x pull nm a (cond (= nm "boxed") 0 (= nm "asLongStream") 2 :else 3))
         (or (= nm "toList") (= nm "toArray"))
         (let [b (drain! pull)]
           (cond (= b v/FAIL) b (= nm "toList") (jl/immutable b)
@@ -228,7 +244,7 @@
           (when (or (= nm "skip") (= nm "limit"))
             (unless (v/is? a v/LONG) (return-from :done (v/type-error! "Expected long")))
             (when (< (v/number a) 0) (return-from :done (v/illegal! (v/string (pr/string a))))))
-          (stage (fn0 (bind/address (fnptr-of transformed)) nm (v/two v/BOX pull a)) closers kind))
+          (derive x (fn0 (bind/address (fnptr-of transformed)) nm (v/two v/BOX pull a)) nm a kind))
         (= nm "collect") (collect! pull a)
         (= nm "summaryStatistics") (statistics! pull k)
         :else (terminal nm pull k (subslice xs 1 n))))))
@@ -328,6 +344,12 @@
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [a (arg args 0) b (arg args 1) c (arg args 2) kind (kind-of cl)]
     (cond
+      (or (= cl "Spliterator") (= cl "Spliterators") (and (= cl "Arrays") (= nm "spliterator")))
+      (sp/static cl nm args)
+      (and (= cl "StreamSupport") (or (= nm "stream") (= nm "intStream") (= nm "longStream") (= nm "doubleStream")))
+      (from-split (if (= 3 (len args)) (obj/invoke a "get" []) a)
+                  (cond (= nm "intStream") 1 (= nm "longStream") 2 (= nm "doubleStream") 3 :else 0)
+                  (v/truth? (if (= 3 (len args)) c b)))
       (or (= cl "Optional") (= cl "OptionalInt") (= cl "OptionalLong") (= cl "OptionalDouble"))
       (cond (= nm "empty") (optional kind 0) (= nm "ofNullable") (optional kind a)
             (= nm "of") (if (= 0 a) (jl/npe!) (optional kind a)) :else v/ABSENT)
@@ -339,13 +361,19 @@
       (cond (= 0 a) (jl/npe!) (not (v/is? a v/ARRAY)) (v/type-error! "Expected array")
             :else (let [d (v/string (v/b a)) lo (input/num b 0) hi (input/num c (v/length a))]
                     (if (or (< lo 0) (> hi (v/length a)) (> lo hi)) (jl/bounds! lo hi)
-                        (from-seq (if (= 1 (len args)) a (jl/range-copy a lo hi))
-                              (cond (= d "[I") 1 (= d "[J") 2 (= d "[D") 3 :else 0)))))
+                        (let [k (sp/primitive a)] (from-split (sp/array a lo hi (| sp/ORDERED sp/IMMUTABLE) k) k false)))))
       (or (= cl "Stream") (= cl "IntStream") (= cl "LongStream") (= cl "DoubleStream"))
       (cond
-        (= nm "empty") (from-seq 0 kind)
-        (= nm "ofNullable") (from-seq (if (= a 0) 0 (col/cons a 0)) kind)
-        (= nm "of") (from-seq (if (and (= (len args) 1) (v/is? a v/ARRAY)) a (vec/from args)) kind)
+        (or (= nm "empty") (and (= nm "ofNullable") (= a 0))) (from-split (sp/empty kind) kind false)
+        (or (= nm "of") (= nm "ofNullable"))
+        (let [items (if (and (= (len args) 1) (v/is? a v/ARRAY) (= "of" nm)) a (vec/from args))]
+          (from-split (sp/array items 0 (v/length items) (| sp/ORDERED sp/IMMUTABLE) kind) kind false))
+        (and (utf/starts? nm "range") (v/is? a v/LONG) (v/is? b v/LONG) (>= (v/number b) (v/number a))
+             (>= (- (v/number b) (v/number a)) 0)
+             (or (= nm "range") (< (- (v/number b) (v/number a)) sp/LIMIT)))
+        (from-split (sp/numbers (v/number a) (+ (- (v/number b) (v/number a)) (if (= nm "range") 0 1)) kind) kind false)
+        (and (utf/starts? nm "range") (v/is? a v/LONG) (v/is? b v/LONG) (< (v/number b) (v/number a)))
+        (from-split (sp/empty kind) kind false)
         (or (= nm "generate") (= nm "iterate") (= nm "range") (= nm "rangeClosed"))
         (if (and (utf/starts? nm "range") (not (and (v/is? a v/LONG) (v/is? b v/LONG)))) (v/type-error! "Expected integer")
             (stage (fn0 (bind/address (fnptr-of generate)) nm (v/make v/BOX 0 a b c 0)) (v/buffer 1) kind))

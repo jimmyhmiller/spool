@@ -1,0 +1,300 @@
+;;; A spliterator owns a half-open range, a late-bound collection or a
+;;; single-use iterator. Splitting transfers a prefix to the new cursor.
+;;; The version check belongs after a callback, including the final one.
+(module clj.spliterators)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.collections" :as col)
+(import "clj.heap" :as gc)
+(import "clj.input" :use [num])
+(import "clj.invoke" :as inv)
+(import "clj.lists" :as jl)
+(import "clj.maps" :as maps)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+
+(const DISTINCT 1)
+(const SORTED 4)
+(const ORDERED 16)
+(const SIZED 64)
+(const NONNULL 256)
+(const IMMUTABLE 1024)
+(const CONCURRENT 4096)
+(const SUBSIZED 16384)
+(const LIMIT 9223372036854775807)
+(const INDEXED 0)
+(const LIST 1)
+(const MAP 2)
+(const CURSOR 3)
+(const RANGE 4)
+(const WRAPPED 5)
+(const BATCHED 6)
+(defstruct State
+  [(mode i64) (bits i64) (primitive i64) (owner u64) (items u64) (version u64)
+   (index i64) (fence i64) (bound bool) (pull u64) (cmp u64) (batch i64)
+   (bias i64) (estimate i64) (base u64) (operation u64) (argument u64)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/d x)))
+(defn bits [(x u64)] (-> i64) (.bits (state x)))
+(defn has? [(s (ptr State)) (flag i64)] (-> bool) (= flag (& flag (.bits s))))
+(defn array-class [(k i64)] (-> String)
+  (cond (= k 1) "java.util.Spliterators$IntArraySpliterator"
+        (= k 2) "java.util.Spliterators$LongArraySpliterator"
+        (= k 3) "java.util.Spliterators$DoubleArraySpliterator"
+        :else "java.util.Spliterators$ArraySpliterator"))
+(defn interface [(k i64)] (-> String)
+  (cond (= k 1) "java.util.Spliterator$OfInt" (= k 2) "java.util.Spliterator$OfLong"
+        (= k 3) "java.util.Spliterator$OfDouble" :else "java.util.Spliterator"))
+(defn make [(name String) (mode i64) (flags i64) (k i64) (x u64) (size i64)] (-> u64)
+  (let [s (p/cast (ptr State) (gc/allocate (cast i64 (sizeof State)) false))
+        sp (obj/make name (p/cast u64 s)
+          "estimateSize getExactSizeIfKnown characteristics hasCharacteristics getComparator tryAdvance trySplit forEachRemaining"
+          (bind/address (fnptr-of member)))]
+    (unless (ty/isa? (v/a sp) "java.util.Spliterator")
+      (obj/parents! name "java.util.Spliterator")
+      (when (!= k 0) (obj/parents! name (interface k))))
+    (v/set-length! sp v/JSPLIT)
+    (set! (.mode s) mode) (set! (.bits s) flags) (set! (.primitive s) k)
+    (set! (.owner s) x) (set! (.fence s) size) (set! (.bound s) (>= size 0)) sp))
+(defn empty [(k i64)] (-> u64)
+  (make (cond (= k 1) "java.util.Spliterators$EmptySpliterator$OfInt"
+              (= k 2) "java.util.Spliterators$EmptySpliterator$OfLong"
+              (= k 3) "java.util.Spliterators$EmptySpliterator$OfDouble"
+              :else "java.util.Spliterators$EmptySpliterator$OfRef")
+        INDEXED (| SIZED SUBSIZED) k 0 0))
+(defn array [(x u64) (lo i64) (hi i64) (flags i64) (k i64)] (-> u64)
+  (cond (= 0 x) (jl/npe!)
+        (or (< lo 0) (> hi (v/length x)) (> lo hi)) (jl/bounds! lo hi)
+        :else (let [sp (make (array-class k) INDEXED (| flags (| SIZED SUBSIZED)) k x hi)]
+                (set! (.index (state sp)) lo) sp)))
+(defn numbers [(start i64) (size i64) (k i64)] (-> u64)
+  (if (<= size 0) (empty k)
+    (let [sp (make (if (= k 1) "java.util.stream.Streams$RangeIntSpliterator"
+                          "java.util.stream.Streams$RangeLongSpliterator")
+                  RANGE (| 16464 (| IMMUTABLE (| NONNULL (| SORTED DISTINCT)))) k 0 size)]
+      (set! (.bias (state sp)) start) sp)))
+(defn cursor [(pull u64) (size i64) (flags i64) (kind i64)] (-> u64)
+  (let [sp (make "java.util.Spliterators$IteratorSpliterator" CURSOR flags kind 0 size)]
+    (set! (.pull (state sp)) pull) sp))
+(defn fetch-iterator :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [it (v/c f) more (obj/invoke it "hasNext" [])]
+    (cond (= v/FAIL more) more (v/truth? more) (obj/invoke it "next" []) :else v/END)))
+(defn iterator-pull [(it u64)] (-> u64)
+  (bind/builtin (bind/address (fnptr-of fetch-iterator)) "next" it))
+(defn from-map [(x u64) (backing u64) (mode i64)] (-> u64)
+  (let [cls (ty/cls-name (v/a backing)) values (= mode 2)
+        suffix (cond values "$ValueSpliterator" (= mode 0) "$EntrySpliterator" :else "$KeySpliterator")
+        skip (utf/starts? cls "java.util.concurrent.ConcurrentSkipList")
+        concurrent (or skip (= cls "java.util.concurrent.ConcurrentHashMap"))
+        sorted (maps/has? backing maps/SORTED)
+        linked (maps/has? backing maps/LINKED)
+        hash (or (= cls "java.util.HashMap") (= cls "java.util.HashSet") (= cls "java.util.WeakHashMap")
+                 (= cls "java.util.IdentityHashMap"))
+        origin (cond skip "java.util.concurrent.ConcurrentSkipListMap" concurrent cls sorted "java.util.TreeMap"
+                     (= cls "java.util.HashSet") "java.util.HashMap" :else cls)
+        name (if (or concurrent sorted hash) (v/string (v/join origin suffix)) "java.util.Spliterators$IteratorSpliterator")
+        flags (| (if values 0 DISTINCT)
+                 (cond concurrent (| (| CONCURRENT NONNULL) (if skip ORDERED 0))
+                       (or sorted hash) SIZED
+                       :else (| SIZED SUBSIZED)))
+        extra (cond sorted (| ORDERED (if values 0 SORTED)) linked ORDERED :else 0)
+        sp (make name MAP (| flags extra) 0 x -1) s (state sp)]
+    (set! (.base s) backing)
+    (when (has? s SORTED) (set! (.cmp s) (obj/invoke backing "comparator" [])))
+    sp))
+(defn collection [(x u64)] (-> u64)
+  (let [cl (ty/of x) name (ty/cls-name cl)]
+    (cond
+      (v/proxy? x)
+      (make "java.util.Spliterators$IteratorSpliterator" BATCHED
+            (if (v/flavor? x v/JLIST) 16464 16448) 0 x -1)
+      (vec/vector? x) (make "clojure.lang.PersistentVector$3" INDEXED 17488 0 x (v/length x))
+      (v/is? x v/MAP) (cursor (obj/source x) LIMIT 0 0)
+      (v/is? x v/SET) (cursor (obj/source x) (v/length x) 16449 0)
+      (or (= name "java.util.concurrent.CopyOnWriteArraySet") (= name "java.util.concurrent.CopyOnWriteArrayList")
+          (= name "java.util.concurrent.CopyOnWriteArrayList$Reversed"))
+      (let [b (col/collect x)]
+        (if (= b v/FAIL) b (array b 0 (v/length b) (| IMMUTABLE (if (v/flavor? x v/JSET) DISTINCT ORDERED)) 0)))
+      (or (v/flavor? x v/JLIST) (= name "java.util.ArrayDeque") (= name "java.util.ReverseOrderDequeView")
+          (= name "java.util.PriorityQueue"))
+      (let [dq (jl/has? x jl/DEQUE) priority (= name "java.util.PriorityQueue")
+            source (if (utf/starts? name "java.util.Collections$Unmodifiable")
+                       (v/string (v/d (v/d x))) name)
+            nm (cond (= source "java.util.ArrayList") "java.util.ArrayList$ArrayListSpliterator"
+                     (= name "java.util.ArrayList$SubList") "java.util.ArrayList$SubList$2"
+                     (= source "java.util.LinkedList") "java.util.LinkedList$LLSpliterator"
+                     (jl/has? x jl/VECTOR) "java.util.Vector$VectorSpliterator"
+                     (= name "java.util.Arrays$ArrayList") (array-class 0)
+                     priority "java.util.PriorityQueue$PriorityQueueSpliterator"
+                     dq "java.util.ArrayDeque$DeqSpliterator"
+                     :else "java.util.AbstractList$RandomAccessSpliterator")
+            flags (cond priority 16704 dq 16720 :else 16464)]
+        (make nm LIST flags 0 x -1))
+      (v/flavor? x v/JSET) (from-map x x 1)
+      (v/flavor? x v/JVIEW)
+      (from-map x (v/a (v/d x)) (v/length (v/d x)))
+      (or (= name "java.util.concurrent.ConcurrentLinkedQueue") (= name "java.util.concurrent.ConcurrentLinkedDeque"))
+      (let [sp (make (if (= name "java.util.concurrent.ConcurrentLinkedQueue")
+                         "java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator"
+                         "java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator") CURSOR 4368 0 x LIMIT)]
+        (set! (.pull (state sp)) (iterator-pull (obj/invoke x "iterator" []))) sp)
+      :else (make "java.util.Spliterators$IteratorSpliterator" BATCHED
+                  (if (ty/isa? cl "java.util.Set") 16449 16464) 0 x -1))))
+(defn bind! [(s (ptr State))] (-> u64)
+  (block :out
+    (when (.bound s) (return-from :out 0))
+    (let [mode (.mode s) x (.owner s)]
+      (cond
+        (= mode LIST)
+        (do (unless (jl/valid? x) (return-from :out (jl/cme!)))
+            (set! (.version s) (v/c (jl/buffer x)))
+            (set! (.fence s) (v/length (jl/buffer x))))
+        (= mode MAP)
+        (let [origin (.base s) b (col/collect x)]
+          (when (= b v/FAIL) (return-from :out v/FAIL))
+          (set! (.items s) b) (set! (.version s) (p/cast u64 (v/length (maps/root origin))))
+          (set! (.fence s) (v/length b)))
+        (= mode WRAPPED)
+        (let [up (state (.base s)) nm (v/string (.operation s)) a (num (.argument s) 0)]
+          (when (= (bind! up) v/FAIL) (return-from :out v/FAIL))
+          (let [n (- (.fence up) (.index up))]
+            (set! (.fence s) (cond (not (has? s SIZED)) n (= nm "skip") (max 0 (- n a))
+                                   (= nm "limit") (min n a) :else n))))
+        :else
+        (let [n (if (col/endless? x) LIMIT (col/count x))]
+          (when (< n 0) (return-from :out v/FAIL))
+          (set! (.fence s) n)
+          (set! (.pull s) (if (!= 0 (ty/method x "iterator")) (iterator-pull (obj/invoke x "iterator" [])) (obj/source x)))))
+      (set! (.bound s) true) 0)))
+(defn check! [(s (ptr State))] (-> u64)
+  (let [x (.owner s)]
+    (cond (has? s CONCURRENT) 0
+          (and (= (.mode s) LIST) (not (jl/has? x jl/DEQUE))
+               (or (not (jl/valid? x)) (!= (.version s) (v/c (jl/buffer x))))) (jl/cme!)
+          (and (= (.mode s) MAP) (!= (.version s) (p/cast u64 (v/length (maps/root (.base s)))))) (jl/cme!)
+          :else 0)))
+(defn next! [(s (ptr State))] (-> u64)
+  (block :out
+    (when (= v/FAIL (bind! s)) (return-from :out v/FAIL))
+    (let [mode (.mode s) i (.index s) x (.owner s)]
+      (when (and (>= i (.fence s)) (!= mode WRAPPED) (!= mode CURSOR)) (return-from :out v/END))
+      (let [result
+            (cond (= mode LIST) (cond (< i (v/length (jl/buffer x))) (jl/at x i)
+                                      (jl/has? x jl/DEQUE) (jl/cme!) :else 0)
+                  (= mode RANGE) (v/integer (+ (.bias s) i))
+                  (= mode MAP) (v/item (.items s) i)
+                  (= mode INDEXED) (if (vec/vector? x) (vec/nth x i) (v/item x i))
+                  :else (inv/zero (.pull s)))]
+        (when (and (!= v/END result) (!= v/FAIL result) (< i (.fence s))
+                   (or (!= (.fence s) LIMIT) (has? s SIZED)))
+          (set! (.index s) (+ 1 i)))
+        result))))
+(defn fetch :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (state (v/c f)) r (next! s)]
+    (if (or (= r v/FAIL) (= v/FAIL (check! s))) v/FAIL r)))
+(defn pull [(x u64)] (-> u64)
+  (bind/builtin (bind/address (fnptr-of fetch)) "advance" x))
+(defn consume! [(s (ptr State)) (fn u64) (once bool)] (-> u64)
+  (block :done
+    (when (= fn 0) (return-from :done (jl/npe!)))
+    (while true
+      (let [r (next! s)]
+        (when (= r v/FAIL) (return-from :done r))
+        (when (= r v/END)
+          (return-from :done (if once v/FALSE (check! s))))
+        (when (= v/FAIL (obj/invoke fn "accept" [r])) (return-from :done v/FAIL))
+        (when once (return-from :done (if (= v/FAIL (check! s)) v/FAIL v/TRUE)))))
+    0))
+(defn batched! [(s (ptr State)) (n i64)] (-> u64)
+  (block :done
+    (let [concurrent (has? s CONCURRENT) step (if concurrent 1 1024)
+          size (min n (min (+ step (.batch s)) 33554432)) b (v/buffer size) (mut end) false]
+      (while (and (not end) (< (v/length b) size))
+        (let [r (next! s)]
+          (cond (= r v/FAIL) (return-from :done r)
+                (= r v/END) (set! end true)
+                :else (v/append! b r))))
+      (set! (.batch s) (v/length b))
+      (cond (= (check! s) v/FAIL) v/FAIL (= 0 (v/length b)) 0
+            (and (= (.fence s) LIMIT) (not concurrent))
+            ; Unsized parents retain their estimate. Prefix storage has
+            ; a real bound independent of the reported size hint.
+            (let [k (.primitive s) p (make (array-class k) INDEXED (.bits s) k b (v/length b))]
+              (set! (.estimate (state p)) (/ LIMIT 2)) p)
+            :else (array b 0 (v/length b) (.bits s) (.primitive s))))))
+(defn split! [(x u64)] (-> u64)
+  (block :done
+    (let [s (state x) cls (ty/cls-name (v/a x))]
+      (when (= (bind! s) v/FAIL) (return-from :done v/FAIL))
+      (let [n (- (.fence s) (.index s))]
+        (cond (or (<= n 1) (= (.mode s) WRAPPED)) 0
+              (or (= (.mode s) BATCHED) (= (.mode s) CURSOR)
+                  (= cls "java.util.LinkedList$LLSpliterator") (= cls "java.util.Spliterators$IteratorSpliterator"))
+              (batched! s n)
+              :else
+              (let [mid (+ (.index s) (/ n 2))
+                    out (make cls (.mode s) (.bits s) (.primitive s) (.owner s) mid) p (state out)]
+                (store! p (load s)) (set! (.fence p) mid) (set! (.index s) mid) out))))))
+(defn member :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname f) x (load argv) s (state x) a (arg (slice::new argv n) 1)]
+    (cond
+      (= nm "characteristics") (v/small (.bits s))
+      (= nm "hasCharacteristics") (v/boolean (has? s (num a 0)))
+      (= nm "getComparator") (if (has? s SORTED) (.cmp s) (obj/state! ""))
+      (= nm "trySplit") (split! x)
+      (or (= nm "forEachRemaining") (= nm "tryAdvance")) (consume! s a (= nm "tryAdvance"))
+      (and (= nm "getExactSizeIfKnown") (not (has? s SIZED))) (v/small -1)
+      (= v/FAIL (bind! s)) v/FAIL
+      (!= 0 (.estimate s)) (v/integer (.estimate s))
+      :else (v/integer (- (.fence s) (.index s))))))
+; Pipeline transformations retain encounter order and exact sizes only
+; where the operation guarantees them. filter may still give an upper
+; bound even though its public exact size is unknown.
+(defn wrapping [(base u64) (fn u64) (op String) (a u64) (kind i64)] (-> u64)
+  (let [cls (cond (= kind 1) "java.util.stream.StreamSpliterators$IntWrappingSpliterator"
+                  (= kind 2) "java.util.stream.StreamSpliterators$LongWrappingSpliterator"
+                  (= kind 3) "java.util.stream.StreamSpliterators$DoubleWrappingSpliterator"
+                  :else "java.util.stream.StreamSpliterators$WrappingSpliterator")
+        flags (& (bits base) (| 16464 (| DISTINCT SORTED)))
+        unsized (& flags (^ -1 (| SIZED SUBSIZED)))
+        output (cond (= op "unordered") (& flags (^ -1 ORDERED))
+                     (= op "distinct") (| DISTINCT unsized)
+                     (or (= op "filter") (= op "takeWhile") (= op "dropWhile")) unsized
+                     (= op "sorted") (| ORDERED (if (= a 0) (| flags SORTED) (& flags (^ -1 SORTED))))
+                     (or (utf/starts? op "flatMap") (= op "mapMulti")) (& unsized ORDERED)
+                     (utf/starts? op "map") (& flags 16464)
+                     :else flags)
+        sp (make cls WRAPPED output kind 0 -1) s (state sp)]
+    (set! (.base s) base) (set! (.pull s) fn)
+    (set! (.operation s) (v/intern op)) (set! (.argument s) a) sp))
+(defn primitive [(a u64)] (-> i64)
+  (let [d (if (v/is? a v/ARRAY) (v/string (v/b a)) "")]
+    (cond (= d "[I") 1 (= d "[J") 2 (= d "[D") 3 :else 0)))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) b (arg args 1) c (arg args 2) d (arg args 3)]
+    (cond
+      (= cl "Spliterator")
+      (cond (= nm "DISTINCT") (v/small DISTINCT) (= nm "SORTED") (v/small SORTED)
+            (= nm "ORDERED") (v/small ORDERED) (= nm "SIZED") (v/small SIZED)
+            (= nm "NONNULL") (v/small NONNULL) (= nm "IMMUTABLE") (v/small IMMUTABLE)
+            (= nm "CONCURRENT") (v/small CONCURRENT) (= nm "SUBSIZED") (v/small SUBSIZED)
+            :else v/ABSENT)
+      (and (= cl "Arrays") (= nm "spliterator"))
+      (array a (num b 0) (num c (v/length a)) (| IMMUTABLE ORDERED) (primitive a))
+      (!= cl "Spliterators") v/ABSENT
+      (= nm "emptySpliterator") (empty 0) (= nm "emptyIntSpliterator") (empty 1)
+      (= nm "emptyLongSpliterator") (empty 2) (= nm "emptyDoubleSpliterator") (empty 3)
+      (= 0 a) (jl/npe!)
+      (= nm "iterator") (obj/cursor (pull a))
+      (= nm "spliteratorUnknownSize") (cursor (iterator-pull a) LIMIT (& (num b 0) (^ -1 16448)) 0)
+      (and (= nm "spliterator") (v/is? a v/ARRAY))
+      (if (= 2 (len args)) (array a 0 (v/length a) (num b 0) (primitive a))
+        (array a (num b 0) (num c 0) (num d 0) (primitive a)))
+      (and (= nm "spliterator") (= (len args) 3))
+      (cursor (iterator-pull a) (num b 0) (| (num c 0) 16448) 0)
+      (= nm "spliterator") (make "java.util.Spliterators$IteratorSpliterator" BATCHED (| (num b 0) 16448) 0 a -1)
+      :else v/ABSENT)))

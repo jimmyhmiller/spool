@@ -74,3 +74,20 @@
 (defn dynamic-literal [] {:path [:id (swap! hits inc)] :flags #{1 2}})
 (assert (= [:id 1] (:path (dynamic-literal))))
 (assert (= [:id 2] (:path (dynamic-literal))))
+(let [q (java.util.PriorityQueue. [7 1 5 2 3]) it (.iterator q)]
+  (while (.hasNext it)
+    (when (odd? (.next it)) (.remove it)))
+  (assert (= [2 nil] [(.poll q) (.poll q)])))
+(let [a (proxy [java.util.AbstractList] [] (size [] 4) (get [i] (* i i)))
+      prefix (.spliterator a)]
+  (assert (= 4 (.estimateSize prefix)))
+  (assert (= [0 1 4 9] (vec (.toList (.stream a))))))
+(let [values (java.util.ArrayList. [0 1]) tail (.spliterator values)]
+  (.add values 2)
+  (assert (= 3 (.getExactSizeIfKnown tail)))
+  (let [prefix (.trySplit tail)]
+    (assert (= [0] (vec (iterator-seq (java.util.Spliterators/iterator prefix)))))
+    (.add values 3)
+    (assert (= :changed
+               (try (.tryAdvance tail (reify java.util.function.Consumer (accept [_ x])))
+                    (catch java.util.ConcurrentModificationException _ :changed))))))

@@ -1,0 +1,173 @@
+;;; java.util.PriorityQueue. The iteration order is the level order of
+;;; the binary heap. Removing an item can move a later element *before*
+;;; the cursor, in which case the iterator owes the caller that element.
+(module clj.priority)
+(import "clj.value" :as v)
+(import "clj.hash" :as h)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.collections" :as col)
+(import "clj.order" :as order)
+(import "clj.navigable" :as nav)
+(import "clj.lists" :as jl)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn compare [(q u64) (a u64) (b u64)] (-> u64)
+  (let [f (v/b (v/d q))]
+    (if (= 0 f) (nav/natural-compare a b) (order/cmp f a b))))
+(defn down! [(q u64) (start i64) (value u64)] (-> i64)
+  (block :done
+    (let [buf (jl/buffer q) size (v/length buf) (mut i) start]
+      (while (< i (/ size 2))
+        (let [l (+ 1 (* i 2)) r (+ l 1)
+              c (if (< r size) (compare q (v/item buf l) (v/item buf r)) (v/small -1))]
+          (when (= v/FAIL c) (return-from :done -1))
+          (let [child (if (> (v/number c) 0) r l)
+                result (compare q value (v/item buf child))]
+            (when (= v/FAIL result) (return-from :done -1))
+            (when (<= (v/number result) 0) (break))
+            (v/put-item! buf i (v/item buf child))
+            (set! i child))))
+      (v/put-item! buf i value) i)))
+(defn up! [(q u64) (start i64) (value u64)] (-> i64)
+  (block :done
+    (let [buf (jl/buffer q) (mut i) start]
+      (while (> i 0)
+        (let [parent (/ (- i 1) 2) item (v/item buf parent) c (compare q value item)]
+          (when (= c v/FAIL) (return-from :done -1))
+          (when (>= (v/number c) 0) (break))
+          (v/put-item! buf i item) (set! i parent)))
+      (v/put-item! buf i value) i)))
+(defn heapify! [(q u64)] (-> u64)
+  (block :done
+    (let [buf (jl/buffer q) (mut i) (/ (v/length buf) 2)]
+      (while (> i 0)
+        (set! i (- i 1))
+        (when (< (down! q i (v/item buf i)) 0) (return-from :done v/FAIL)))
+      q)))
+(defn offer! [(q u64) (val u64)] (-> u64)
+  (let [buf (jl/buffer q) n (v/length buf)]
+    (cond (= val 0) (jl/npe!)
+          (and (= 0 (v/b (v/d q))) (= v/FAIL (nav/comparable! val))) v/FAIL
+          :else (do (v/append! buf val) (jl/bump! buf)
+                    (if (< (up! q n val) 0)
+                        (do (v/set-length! buf n) (v/put-item! buf n 0) v/FAIL)
+                        v/TRUE)))))
+(defn delete! [(q u64) (idx i64)] (-> u64)
+  (let [buf (jl/buffer q) last (- (v/length buf) 1) item (v/item buf last)]
+    (jl/bump! buf)
+    (v/put-item! buf last 0) (v/set-length! buf last)
+    (if (= last idx) 0
+        (let [pos (down! q idx item)]
+          (cond (< pos 0) v/FAIL (> pos idx) 0
+                :else (let [dest (up! q idx item)]
+                        (cond (< dest 0) v/FAIL (< dest idx) item :else 0)))))))
+(defn iter-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [s (v/d (load argv)) q (v/a s) buf (jl/buffer q) pos (v/length s) nm (opname f)
+          later (v/d s) i (v/length later) owed (v/a later) more (< i (v/length owed))
+          last (v/number (v/c s))]
+      (cond (= nm "hasNext") (v/boolean (or (< pos (v/length buf)) more))
+            (!= (v/b s) (v/c buf)) (jl/cme!)
+            (= nm "next")
+            (cond (< pos (v/length buf))
+                  (do (v/set-length! s (+ 1 pos)) (v/put-c! s (v/small pos)) (v/item buf pos))
+                  more (do (v/set-length! later (+ 1 i)) (v/put-c! s (v/small -2)) (v/item owed i))
+                  :else (obj/exhausted!))
+            (= nm "forEachRemaining")
+            (let [it (load argv) a (load (index argv 1))]
+              (when (= a 0) (return-from :done (jl/npe!)))
+              (while (= v/TRUE (obj/invoke it "hasNext" []))
+                (let [el (obj/invoke it "next" [])]
+                  (when (or (= el v/FAIL) (= v/FAIL (obj/invoke a "accept" [el]))) (return-from :done v/FAIL))))
+              0)
+            (= last -1) (obj/state! "")
+            :else
+            (do (if (= last -2)
+                  (let [removed (v/item owed (- i 1))]
+                    (for [j (range 0 (v/length buf))]
+                      (when (= removed (v/item buf j))
+                        (when (= v/FAIL (delete! q j)) (return-from :done v/FAIL)) (break))))
+                  (let [moved (delete! q last)]
+                    (cond (= moved v/FAIL) (return-from :done moved)
+                          (= moved 0) (v/set-length! s (- pos 1))
+                          :else (v/append! owed moved))))
+                (v/put-c! s (v/small -1)) (v/put-b! s (v/c buf)) 0)))))
+(defn iterator [(q u64)] (-> u64)
+  (obj/make "java.util.PriorityQueue$Itr"
+            (v/make v/BOX 0 q (v/c (jl/buffer q)) (v/small -1) (v/one v/BOX (v/buffer 2)))
+            "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op))))
+(defn bulk! [(q u64) (nm String) (a u64)] (-> u64)
+  (block :done
+    (when (= a 0) (return-from :done (jl/npe!)))
+    (let [b (jl/buffer q) size (v/length b) version (v/c b)
+          arg (if (or (= nm "forEach") (= nm "removeIf")) 0 (col/collect a))
+          keep (v/buffer size)]
+      (when (= arg v/FAIL) (return-from :done arg))
+      (cond (or (= nm "containsAll") (= nm "addAll"))
+            (do (when (and (= nm "addAll") (= q a)) (return-from :done (v/illegal! "Can't add a queue to itself")))
+                (for [v (v/view arg)]
+                  (if (= nm "addAll")
+                    (when (= v/FAIL (offer! q v)) (return-from :done v/FAIL))
+                    (when (< (jl/find b v false) 0) (return-from :done v/FALSE))))
+                (v/boolean (or (= nm "containsAll") (> (v/length arg) 0))))
+            :else
+            (do (for [i (range 0 size)]
+                  (let [v (if (< i (v/length b)) (v/item b i) 0)
+                        remove (cond (= nm "forEach") (obj/invoke a "accept" [v])
+                                     (= nm "removeIf") (obj/invoke a "test" [v])
+                                     :else (v/boolean (= (= nm "retainAll") (< (jl/find arg v false) 0))))]
+                    (when (= remove v/FAIL) (return-from :done v/FAIL))
+                    (unless (v/truth? remove) (v/append! keep v))))
+                (cond (!= version (v/c b)) (jl/cme!) (= nm "forEach") 0
+                      :else
+                      (do (jl/bump! b)
+                        (if (= size (v/length keep)) v/FALSE
+                          (do (v/put-a! b (v/a keep)) (v/put-b! b (v/b keep)) (v/set-length! b (v/length keep))
+                              (if (= v/FAIL (heapify! q)) v/FAIL v/TRUE))))))))))
+(defn member :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname f) q (load argv) a (arg (slice::new argv n) 1)
+        b (jl/buffer q) size (v/length b)]
+    (cond
+      (= op "seq") (col/seq (col/iterator-seq (iterator q)))
+      (or (= op "size") (= op "count")) (v/small size)
+      (= op "isEmpty") (v/boolean (= size 0))
+      (= op "toString") (jl/text q)
+      (= op "toArray") (jl/array b a)
+      (= op "hashCode") (v/small (p/cast i64 (h/identity q)))
+      (= op "equals") (v/boolean (= q a))
+      (= op "comparator") (v/b (v/d q))
+      (= op "iterator") (iterator q)
+      (or (= op "add") (= op "offer")) (offer! q a)
+      (= op "contains") (v/boolean (>= (jl/find b a false) 0))
+      (and (= op "remove") (= n 2))
+      (let [idx (jl/find b a false)]
+        (cond (< idx 0) v/FALSE (= v/FAIL (delete! q idx)) v/FAIL :else v/TRUE))
+      (or (= op "remove") (= op "poll") (= op "peek") (= op "element"))
+      (if (= size 0) (if (or (= op "poll") (= op "peek")) 0 (obj/exhausted!))
+        (let [r (v/item b 0)]
+          (if (and (or (= op "remove") (= op "poll")) (= v/FAIL (delete! q 0))) v/FAIL r)))
+      (= op "clear") (do (for [i (range 0 size)] (v/put-item! b i 0)) (v/set-length! b 0) (jl/bump! b) 0)
+      :else (bulk! q op a))))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (block :done
+    (when (!= name "PriorityQueue") (return-from :done v/ABSENT))
+    (let [n (len args) a (arg args 0) capacity (v/is? a v/LONG)
+          ordered (or (ty/isa? (ty/of a) "java.util.SortedSet") (= (ty/cls-name (ty/of a)) "java.util.PriorityQueue"))
+          cmp (cond capacity (arg args 1) ordered (obj/invoke a "comparator" [])
+                    (ty/isa? (ty/of a) "java.util.Comparator") a :else 0)
+          buf (cond capacity (if (<= (v/number a) 0) (v/illegal! "Invalid queue capacity") (v/buffer (v/number a)))
+                    (or (= n 0) (= a cmp)) (v/buffer 11)
+                    :else (col/collect a))]
+      (when (or (= buf v/FAIL) (= cmp v/FAIL)) (return-from :done v/FAIL))
+      (for [x (v/view buf)] (when (= x 0) (return-from :done (jl/npe!))))
+      (let [q (obj/make "java.util.PriorityQueue" (v/two v/BOX buf cmp)
+                "add offer peek element poll remove contains size count isEmpty toString toArray hashCode equals seq iterator comparator addAll containsAll removeAll retainAll removeIf forEach clear"
+                (bind/address (fnptr-of member)))]
+        (v/set-length! q v/JCOLLECTION)
+        (if ordered q (heapify! q))))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.PriorityQueue" "java.util.Queue java.util.Collection java.lang.Iterable java.io.Serializable")
+  (obj/parents! "java.util.PriorityQueue$Itr" "java.util.Iterator"))
