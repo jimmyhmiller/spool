@@ -118,6 +118,14 @@
       (free! (mut params))
       (unbind! g base)
       r)))
+(defn loop! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [out (e/local! g) end (if (.specialized g) (none) (kernel/region! g node out))
+        generic (bindings! g node true)]
+    (if (= end (none)) generic
+      (do
+        (unless (e/done? g) (e/assign! g out generic) (e/jump! g end))
+        (e/at! g end)
+        (e/use! g out)))))
 (defn recur! [(g (ptr Gen)) (node u64)] (-> u32)
   (let [(mut vals) (args)]
     ; Recur operands all observe the previous iteration.
@@ -247,7 +255,8 @@
 
 (defn emit-arity! [(g (ptr Gen)) (name u64) (ar u64)] (-> void)
   (let [params (fld ar "params") n (count params) rest (fld ar "rest") (mut slots) (args)]
-    (unless (fast/enter! g name ar) (kernel/enter! g ar))
+    (set! (.specialized g) false)
+    (if (fast/enter! g name ar) (set! (.specialized g) true) (kernel/enter! g ar))
     (when (!= 0 name) (bind! g name (.self g) false))
     (for [i (range 0 n)]
       (let [param (nth params i) value (e/ld g (.argv g) (* 8 i))
@@ -297,6 +306,11 @@
         (let [r (expression! g node)] (unless (e/done? g) (e/ret! g r)))
         (function! g node))
     (let [template (finish! g) (mut captured) (args)]
+      ; Retain the body on a non-capturing template for speculative
+      ; inlining in later units. Images only serialize the source position.
+      (when (and (not once?) (= 0 (len (.captures g))) (!= v/FAIL template) (!= 0 name))
+        (let [pool (v/b template) pos (v/meta pool)]
+          (v/set-meta! pool (v/make v/BOX 0 (v/a pos) (v/b pos) template (fld node "arities")))))
       (for [x (.captures g)] (push! (mut captured) (read-binding! parent x)))
       (let [lit (e/lit parent template)
             value (apply! parent link/CLOSURE lit (slice captured))]
@@ -313,7 +327,7 @@
       (= op (v/kw "if")) (conditional! g node)
       (= op (v/kw "let")) (bindings! g node false)
       (= op (v/kw "fn")) (closure! g node false)
-      (= op (v/kw "loop")) (bindings! g node true)
+      (= op (v/kw "loop")) (loop! g node)
       (= op (v/kw "recur")) (recur! g node)
       (= op (v/kw "map")) (collection! g node link/MAP)
       (= op (v/kw "vector")) (collection! g node link/VECTOR)

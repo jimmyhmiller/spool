@@ -16,10 +16,10 @@
 (import "coil.fs" :as fs)
 (import "coil.alloc" :use [malloc-allocator])
 
-(defstruct Output [(stream (ArrayList u8)) (code (ArrayList u8)) (names u64) (bad u64)])
+(defstruct Output [(stream (ArrayList u8)) (code (ArrayList u8)) (names u64) (procedures u64) (bad u64)])
 (defn create [] (-> Output)
   (Output :stream (ArrayList::new [u8] (malloc-allocator)) :code (ArrayList::new [u8] (malloc-allocator))
-          :names (v/table) :bad 0))
+          :names (v/table) :procedures (col/map-new) :bad 0))
 (defn byte! [(w (ptr Output)) (n u64)] (-> void) (push! (mut (.stream w)) (p/cast u8 n)) (do))
 (defn unsigned! [(w (ptr Output)) (n u64)] (-> void)
   (let [(mut x) n]
@@ -39,7 +39,7 @@
 (defn invalid! [(w (ptr Output)) (x u64)] (-> void)
   (when (= (.bad w) 0)
     (set! (.bad w) (v/join "Cannot embed value of class " (ty/cls-name (ty/of x))))))
-(defn function! [(w (ptr Output)) (f u64)] (-> void)
+(defn write-function! [(w (ptr Output)) (f u64)] (-> void)
   (let [pool (v/b f) n (v/length f)]
     (when (!= 0 (v/c f)) (invalid! w f))
     (while (!= 0 (& (len (.code w)) 15)) (push! (mut (.code w)) 0))
@@ -51,6 +51,15 @@
       (value! w (if (= 0 pos) 0 (v/a pos))) (value! w (if (= 0 pos) 0 (v/b pos))))
     (size! w (- (v/length pool) 1))
     (for [i (range 1 (v/length pool))] (value! w (v/item pool i)))))
+; Templates used in a guard and in a closure must refer to the same
+; entry even after relocation. Both ends number completed functions in
+; post-order. References can only point backwards.
+(defn function! [(w (ptr Output)) (f u64)] (-> void)
+  (let [key (v/integer (p/cast i64 (v/a f))) id (col/lookup (.procedures w) key 0)]
+    (if (!= id 0)
+        (do (byte! w 29) (size! w (v/number id)))
+        (do (write-function! w f)
+            (set! (.procedures w) (col/assoc (.procedures w) key (v/small (col/count (.procedures w)))))))))
 (defn value! [(w (ptr Output)) (x u64)] (-> void)
   (let [t (v/tag x) md (v/meta x)]
     (when (and (!= md 0) (!= t v/VAR) (!= t v/CLASS) (!= t v/NS))

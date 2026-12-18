@@ -1,5 +1,5 @@
 ;;; The bootstrap format is a stream of typed Clojure forms. References
-;;; share text, never code or process addresses. Lengths are unsigned LEB128.
+;;; share text and relocatable templates. Lengths are unsigned LEB128.
 (module clj.wire)
 (import "clj.frames" :as frames)
 (import "clj.value" :as v)
@@ -15,7 +15,7 @@
 (import "coil.fs" :as fs)
 (import "coil.alloc" :use [malloc-allocator])
 
-(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8)) (functions i64)])
+(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8)) (functions i64) (refs u64)])
 (defn remaining [(in (ptr Input))] (-> i64) (- (len (.bytes in)) (.i in)))
 (defn byte! [(in (ptr Input))] (-> u64)
   (when (<= (remaining in) 0) (panic "unexpected end of input at byte {}" (.i in)))
@@ -76,6 +76,10 @@
       (= op 14) (num/parse-int (v/string (text! in)) 10 true)
       (= op 15) (v/one v/REGEX (text! in))
       (= op 28) (let [s (text! in)] (v/two v/REGEX s (unsigned! in)))
+      (= op 29)
+      (let [idx (size! in)]
+        (when (or (< idx 0) (>= idx (.functions in))) (panic "invalid native template reference"))
+        (v/item (.refs in) idx))
       (or (= op 16) (= op 27))
       (let [offset (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in))
             name (text! in) rest (unsigned! in) arity (unsigned! in)
@@ -88,7 +92,8 @@
         (v/put-c! pool rest) (v/put-d! pool arity)
         (set! (.functions in) (+ 1 (.functions in)))
         (v/set-meta! pool (v/two v/BOX file line))
-        (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name)))
+        (let [f (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name))]
+          (v/append! (.refs in) f) f))
       (= op 17) (let [ns (text! in) name (text! in)] (reg/declare! (v/string ns) (v/string name)))
       (= op 18) (ty/named (v/string (text! in)))
       (= op 19) (v/one v/BOX v/UNBOUND)
@@ -100,7 +105,7 @@
       (= op 26) (let [hi (word! in) lo (word! in)] (uuid/create hi lo))
       (= op 25) (let [ms (p/cast i64 (word! in)) cls (text! in) ns (value! in)] (v/make v/INSTANT ms 0 cls ns 0))
       :else (panic "unknown value tag {} at {}" op (.i in)))))
-(defn input [(b (slice u8))] (-> Input) (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0) :functions 0))
+(defn input [(b (slice u8))] (-> Input) (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0) :functions 0 :refs (v/buffer 32)))
 (defn file [(path String)] (-> (slice u8))
   (match (fs/read-file (malloc-allocator) path)
     (Ok [b] b)
