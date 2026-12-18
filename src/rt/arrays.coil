@@ -122,9 +122,14 @@
         :else (let [y (element (v/string (v/b x)) val)]
                 (when (!= v/FAIL y) (v/put-item! x (v/number idx) y)) y))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)
+        name (if (and (= op "bytes") (!= x 0)
+                      (not (and (v/is? x v/ARRAY) (= (v/string (v/b x)) "[B")))) "byte-array" op)]
     (cond
-      (!= "" (hint name)) (check (hint name) x)
+      ; In Jolt the core hint functions preserve their argument, except
+      ; bytes which materializes a byte-array. Typed boundaries still
+      ; call check to reject an incompatible array descriptor.
+      (!= "" (hint name)) (if (= n 1) x (v/arity! n name))
       (= name "bytes?") (v/boolean (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
       (or (= name "array-value?") (= name "array?")) (v/boolean (v/is? x v/ARRAY))
       (= name "make-array") (if (< n 2) (v/arity! n name) (create (descriptor x) (subslice xs 1 n)))
@@ -137,7 +142,14 @@
         (for [i (range 1 (- end 1))]
           (unless (= arr v/FAIL) (set! arr (read-write arr (get xs i) v/ABSENT))))
         (cond (= arr v/FAIL) v/FAIL (< end 2) (v/arity! n name)
-              :else (read-write arr (get xs (- end 1)) (if get? v/ABSENT (get xs end)))))
+              (or get? (= name "aset")) (read-write arr (get xs (- end 1)) (if get? v/ABSENT (get xs end)))
+              :else
+              (let [a (get xs end) value (nums/casts (sub name 5 (len name)) a)]
+                (cond (= value v/FAIL) v/FAIL
+                      (and (v/is? arr v/ARRAY) (> (len (v/string (v/b arr))) 2))
+                      (v/illegal! "Argument is not an array of primitive type")
+                      (= v/FAIL (read-write arr (get xs (- end 1)) value)) v/FAIL
+                      :else a))))
       :else
       (let [into? (= name "into-array") kind (if (and into? (= n 2)) (descriptor x) (array-type name))
             size? (and (not into?) (!= name "to-array") (number/number? x))
