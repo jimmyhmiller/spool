@@ -89,18 +89,7 @@
   ([s] (read-edn {:eof nil} s))
   ([opts s] (read-edn opts s)))
 
-(defn- drain-reader
-  "All remaining content of a reader as a string. Shim readers (StringReader,
-  PushbackReader, io/reader results) expose char-wise .read; a raw file
-  handle is read whole."
-  [reader]
-  (loop [acc (transient []) c (.read reader)]
-    (if (== -1 c)
-      (apply str (map char (persistent! acc)))
-      (recur (conj! acc c) (.read reader)))))
-
 (defn read
-  "Reads one EDN object from reader (a PushbackReader or any jolt reader).
-  Returns the :eof option value (default nil) at end of input."
+  "Reads one EDN object from reader. Pass :eof to return a value at end of input."
   ([reader] (read {} reader))
-  ([opts reader] (read-edn opts (drain-reader reader))))
+  ([opts reader] (__read-edn-stream reader opts)))

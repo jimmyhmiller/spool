@@ -1,6 +1,7 @@
 ;;; Incremental Clojure / EDN reader. One form is consumed at a time so
 ;;; earlier top-level definitions can affect the meaning of later forms.
 (module clj.reader)
+(import "clj.input" :as input)
 (import "clj.calendar" :as cal)
 
 (import "clj.value" :as v)
@@ -25,11 +26,25 @@
 
 (defstruct Reader [(s String) (i i64) (line i64) (col i64) (file u64)
                    (numbered bool) (edn bool) (opts u64) (depth i64)
-                   (params u64) (maxarg i64) (suppress bool) (discard u64)])
+                   (params u64) (maxarg i64) (suppress bool) (discard u64)
+                   (source u64) (chunk (ptr StringBuilder)) (eof bool) (io-error u64)])
 (defn begin [(s String) (file u64) (numbered bool)] (-> Reader)
   (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :edn false :opts 0
-          :depth 0 :params 0 :maxarg 0 :suppress false :discard 0))
+          :depth 0 :params 0 :maxarg 0 :suppress false :discard 0 :source 0 :chunk (p/cast (ptr StringBuilder) 0) :eof false :io-error 0))
+(defn refill! [(r (ptr Reader))] (-> void)
+  (let [c (input/read! (.source r))]
+    (cond (< c 0)
+          (do (set! (.eof r) true)
+              (when (= -2 c) (set! (.io-error r) (v/take-error!))))
+          :else
+          (let [code (if (and (>= c 55296) (< c 56320))
+                         (let [d (input/read! (.source r))]
+                           (if (and (>= d 56320) (< d 57344)) (+ 65536 (+ (<< (- c 55296) 10) (- d 56320)))
+                               (do (when (>= d 0) (input/undo! (.source r) d)) 65533)))
+                         c)]
+            (utf/write! (.chunk r) code) (set! (.s r) (as-str (load (.chunk r)))) (do)))))
 (defn peek [(r (ptr Reader))] (-> i64)
+  (when (and (>= (.i r) (len (.s r))) (!= 0 (.source r)) (not (.eof r))) (refill! r))
   (if (< (.i r) (len (.s r))) (p/cast i64 (get (.s r) (.i r))) -1))
 (defn take! [(r (ptr Reader))] (-> i64)
   (let [c (peek r)]
@@ -42,11 +57,21 @@
             (or (< c 128) (>= c 192)) (set! (.col r) (+ (.col r) (if (>= c 240) 2 1)))
             :else (do))) c))
 (defn fail! [(r (ptr Reader)) (message String)] (-> u64)
-  (if (not (.numbered r)) (v/error! "java.lang.RuntimeException" message)
+  (v/error! "java.lang.RuntimeException" message))
+(defn unclosed! [(r (ptr Reader)) (start i64)] (-> u64)
+  (if (not (.numbered r)) (fail! r "EOF while reading")
     (let [(mut sb) (utf/builder)]
-    (when (!= 0 (.file r)) (format! (mut sb) "{}:" (v/string (.file r))))
-    (format! (mut sb) "{}:{}: {}" (.line r) (.col r) message)
-    (v/error! "java.lang.RuntimeException" (as-str sb)))))
+      (format! (mut sb) "EOF while reading, starting at line {}" start)
+      (fail! r (v/string (v/finish! (mut sb)))))))
+(defn wrap-error! [(edn bool) (line i64) (col i64)] (-> u64)
+  (let [cause (v/take-error!)]
+    (if (not (v/is? cause v/ERROR)) (v/raise! cause)
+        (v/raise! (v/make v/ERROR 0
+                   (v/intern (if edn "clojure.lang.EdnReader$ReaderException" "clojure.lang.LispReader$ReaderException"))
+                   (pr/string cause)
+                   (if edn 0 (col/from-pairs [(v/keyword "clojure.error" "line") (v/small line)
+                                              (v/keyword "clojure.error" "column") (v/small col)] false))
+                   cause)))))
 (defn blank? [(c i64)] (-> bool)
   (or (= c 32) (= c 44) (and (>= c 9) (<= c 13)) (and (>= c 28) (< c 32))))
 (defn delimiter? [(c i64)] (-> bool)
@@ -76,8 +101,11 @@
           (= c 116) (push! (mut buf) 9) (= c 98) (push! (mut buf) 8) (= c 102) (push! (mut buf) 12)
           :else (do))
     (cond (= c 117)
-          (let [hi (unicode-escape! r)]
-            (cond (or (< hi 0) (and (>= hi 56320) (<= hi 57343))) (fail! r "Invalid unicode escape")
+          (let [start (.i r) hi (unicode-escape! r)]
+            (cond (< (- (.i r) start) 4)
+                  (let [(mut b) (utf/builder)] (format! (mut b) "Invalid character length: {}, should be: 4" (- (.i r) start))
+                    (v/illegal! (v/string (v/finish! (mut b)))))
+                  (or (< hi 0) (and (>= hi 56320) (<= hi 57343))) (fail! r "Invalid unicode escape")
                   (and (>= hi 55296) (< hi 56320))
                   (let [lo (if (and (= 92 (take! r)) (= 117 (take! r))) (unicode-escape! r) -1)]
                     (if (and (>= lo 56320) (<= lo 57343))
@@ -89,9 +117,9 @@
           (let [(mut n) (- c 48)]
             (for [i (range 0 2)]
               (when (and (>= (peek r) 48) (< (peek r) 56)) (set! n (+ (* n 8) (- (take! r) 48)))))
-            (if (> n 255) (fail! r "Octal escape out of range") (do (utf/write! (mut buf) n) 0)))
+            (if (> n 255) (fail! r "Octal escape sequence must be in range [0, 377].") (do (utf/write! (mut buf) n) 0)))
           (or (= c 34) (= c 92) (= c 110) (= c 114) (= c 116) (= c 98) (= c 102)) 0
-          :else (fail! r "Unsupported escape character"))))
+          :else (bad-char! r "Unsupported escape character: \\" c))))
 (defn string! [(r (ptr Reader)) (regex bool)] (-> u64)
   (block :end
     (let [(mut buf) (utf/builder)]
@@ -103,13 +131,14 @@
                     (do (push! (mut buf) 92) (when (>= (peek r) 0) (push! (mut buf) (p/cast u8 (take! r)))))
                     (when (= (escaped! r (mut buf)) v/FAIL) (return-from :end v/FAIL)))
                 :else (push! (mut buf) (p/cast u8 c)))))
-      (fail! r "EOF while reading string"))))
+      (fail! r (if regex "EOF while reading regex" "EOF while reading string")))))
 (defn character! [(r (ptr Reader))] (-> u64)
   (let [i (.i r) c (take! r) s (token! r i)]
     (cond (< c 0) (fail! r "EOF while reading character")
           (and (.edn r) (> (len s) 1) (invalid-edn-char? (p/cast i64 (get s 1))))
           (bad-char! r "Invalid constituent character: " (p/cast i64 (get s 1)))
           (= (next-boundary s 0) (len s)) (v/character (p/cast i64 (.value (rune-at s 0))))
+          (and (= c 117) (!= (len s) 5)) (v/illegal! (v/string (v/join "Invalid unicode character: \\" s)))
           (= s "space") (v/character 32) (= s "newline") (v/character 10)
           (= s "tab") (v/character 9) (= s "backspace") (v/character 8)
           (= s "return") (v/character 13) (= s "formfeed") (v/character 12)
@@ -117,7 +146,7 @@
           (let [val (num/parse-int (sub s 1 (len s)) (if (= c 117) 16 8) false)]
             (if (and (!= val 0) (<= (v/number val) (if (= c 111) 255 65535))) (v/character (v/number val))
                 (fail! r "Invalid character literal")))
-          :else (fail! r (v/string (v/join "Unsupported character " s))))))
+          :else (fail! r (v/string (v/join "Unsupported character: \\" s))))))
 (defn find [(s String) (ch u8)] (-> i64)
   (block :done
     (for [i (range 0 (len s))] (when (= ch (get s i)) (return-from :done i))) -1))
@@ -230,11 +259,11 @@
           (if (v/is? x v/KEY) (v/keyword scope nm) (v/symbol scope nm)))))))
 (defn collection! [(r (ptr Reader)) (kind i64) (space String)] (-> u64)
   (block :done
-    (let [close (cond (= kind v/LIST) 41 (= kind v/VECTOR) 93 :else 125) items (v/buffer 8)]
+    (let [start (.line r) close (cond (= kind v/LIST) 41 (= kind v/VECTOR) 93 :else 125) items (v/buffer 8)]
       (set! (.depth r) (+ 1 (.depth r)))
       (skip! r)
       (while (!= (peek r) close)
-        (when (< (peek r) 0) (return-from :done (fail! r "EOF while reading collection")))
+        (when (< (peek r) 0) (return-from :done (unclosed! r start)))
         (let [item (read-one! r)]
           (cond (= item v/FAIL) (return-from :done item)
                 (= item v/ABSENT) (do)
@@ -246,6 +275,7 @@
         (= kind v/VECTOR) (vec/from-buffer items)
         (= kind v/MAP)
         (do (when (!= "" space)
+              (when (!= 0 (& 1 (v/length items))) (return-from :done (fail! r "Namespaced map literal must contain an even number of forms")))
               (for [i (range 0 (/ (v/length items) 2))]
                 (v/put! (v/a items) (* 2 i) (add-ns space (v/item items (* i 2))))))
             (col/from-pairs (v/view items) true))
@@ -258,10 +288,10 @@
 (defn meta! [(r (ptr Reader))] (-> u64)
   (block :done
     (let [val (required! r) t (v/tag val)
-          md (cond (= t v/MAP) val (= t v/VECTOR) (col/field! (col/map-new) "param-tags" val) (= t v/KEY) (col/assoc (col/map-new) val v/TRUE)
+          md (cond (= t v/MAP) val (and (not (.edn r)) (= t v/VECTOR)) (col/field! (col/map-new) "param-tags" val) (= t v/KEY) (col/assoc (col/map-new) val v/TRUE)
                    (or (= t v/SYM) (= t v/STR)) (col/field! (col/map-new) "tag" val)
                    (= val v/FAIL) (return-from :done v/FAIL)
-                   :else (return-from :done (fail! r "Metadata must be Symbol, Keyword, String or Map")))
+                   :else (return-from :done (v/illegal! (if (.edn r) "Metadata must be Symbol,Keyword,String or Map" "Metadata must be Symbol,Keyword,String,Vector or Map"))))
           x (required! r)]
       (cond (= x v/FAIL) v/FAIL
             (or (v/is? x v/SYM) (col/sequential? x) (col/dict? x))
@@ -284,6 +314,7 @@
     (let [splice (= 64 (peek r)) mode (col/field-of (.opts r) "read-cond")
           keep (= mode (v/kw "preserve")) features (col/field-of (.opts r) "features")
           (mut result) v/ABSENT]
+      (when (= -1 (peek r)) (return-from :done (fail! r "EOF while reading character")))
       (when splice (take! r))
       (skip! r)
       (when (or (.edn r) (!= (take! r) 40)) (return-from :done (fail! r "Reader conditional body must be a list")))
@@ -300,6 +331,8 @@
           (unless (v/is? k v/KEY) (return-from :done (fail! r "Feature should be a keyword")))
           (let [ok (and (= result v/ABSENT) (or (= k (v/kw "jolt")) (= k (v/kw "clj")) (= k (v/kw "default"))
                          (!= 0 (col/get-key features k 0)))) old (.suppress r)]
+            (skip! r)
+            (when (= 41 (peek r)) (return-from :done (fail! r "read-cond requires an even number of forms.")))
             (set! (.suppress r) (or old (not ok)))
             (let [form (required! r)]
               (set! (.suppress r) old)
@@ -345,11 +378,12 @@
             (and auto (.edn r)) (fail! r "Namespaced map must specify a namespace")
             (and auto (= 0 alias) (= (len name) 0)) (v/error! "java.lang.NullPointerException" "currentNS returned nil")
             (and auto (= 0 alias)) (fail! r (v/string (v/join "Unknown auto-resolved namespace alias: " name)))
+            (= (peek r) -1) (fail! r "EOF while reading")
             (or (= space "") (!= (take! r) 123)) (fail! r "Invalid namespaced map")
             :else (collection! r v/MAP space)))))
 (defn dispatch! [(r (ptr Reader))] (-> u64)
   (let [i (.i r) c (take! r)]
-    (cond (< c 0) (fail! r "EOF while reading dispatch")
+    (cond (< c 0) (fail! r "EOF while reading character")
           (= c 123) (collection! r v/SET "")
           (= c 95) (let [v (required! r)]
                      (cond (= v/FAIL v) v/FAIL
@@ -362,7 +396,7 @@
           (= c 35)
           (let [s (token! r (.i r))]
             (cond (= s "Inf") (v/floating (/ 1.0 0.0)) (= s "-Inf") (v/floating (/ -1.0 0.0))
-                  (= s "NaN") (v/floating (/ 0.0 0.0)) :else (fail! r "Invalid symbolic value")))
+                  (= s "NaN") (v/floating (/ 0.0 0.0)) :else (if (= 0 (len s)) (fail! r "EOF while reading") (fail! r (v/string (v/join "Unknown symbolic value: ##" s))))))
           (and (not (.edn r)) (= c 34)) (string! r true)
           (and (not (.edn r)) (= c 40)) (anon! r)
           (and (not (.edn r)) (= c 39)) (wrap! r "var")
@@ -388,6 +422,7 @@
           (and (not (.edn r)) (= c 39)) (wrap! r "quote")
           (and (not (.edn r)) (= c 64)) (wrap! r "clojure.core/deref")
           (and (not (.edn r)) (= c 96)) (let [val (required! r)] (if (= val v/FAIL) val (sq/expand val)))
+          (and (not (.edn r)) (= c 126) (= -1 (peek r))) (fail! r "EOF while reading character")
           (and (not (.edn r)) (= c 126))
           (if (= 64 (peek r)) (do (take! r) (wrap! r "clojure.core/unquote-splicing"))
               (wrap! r "clojure.core/unquote"))
@@ -408,6 +443,81 @@
                 :else (let [eof (col/get-key opts (v/kw "eof") v/ABSENT)]
                         (if (= eof v/ABSENT) (fail! (mut r) "EOF while reading") eof)))))))
 (defn current-opts [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn reader-error! [(x u64) (edn bool)] (-> u64)
+  (if (!= (v/length x) input/NUMBERED) v/FAIL
+      (let [s (input/state x)] (wrap-error! edn (.line s) (.col s)))))
+(defn stream! [(x u64) (edn bool) (opts u64) (with-text bool) (eof-error bool) (eof u64)] (-> u64)
+  (block :done
+    (let [s (input/state x) numbered (= (v/length x) input/NUMBERED)
+          (mut r) (begin "" 0 numbered) (mut chunk) (utf/builder)]
+      (set! (.source r) x) (set! (.chunk r) (p/cast (ptr StringBuilder) (mut chunk)))
+      (set! (.line r) (.line s)) (set! (.col r) (.col s))
+      (set! (.suppress r) (and (not edn) (v/truth? (reg/core "*suppress-read*"))))
+      (set! (.opts r) opts) (set! (.edn r) edn)
+      (let [form (one! (mut r))]
+        (when (!= (.io-error r) 0) (return-from :done (v/raise! (.io-error r))))
+        ;; One ASCII delimiter at most can be beyond the end of a form.
+        (when (< (.i r) (len (.s r)))
+          (when (= v/FAIL (input/undo! x (p/cast i64 (get (.s r) (.i r))))) (return-from :done v/FAIL)))
+        (when (= v/FAIL form) (return-from :done (reader-error! x edn)))
+        (when (= v/END form)
+          (when eof-error
+            (fail! (mut r) "EOF while reading") (return-from :done (reader-error! x edn)))
+          (return-from :done (if with-text (vec/from [eof (v/text "")]) eof)))
+        (if with-text
+          (let [consumed (v/text (sub (.s r) 0 (.i r))) text (inv/one (reg/core "__jtrim") consumed)]
+            (if (= text v/FAIL) v/FAIL (vec/from [form text]))) form)))))
+(defn stream-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
+    (cond
+      (= op "read+string")
+      (if (> n 4) (v/arity! n op)
+        (let [opts (if (= n 2) x 0) reader (cond (= n 0) (reg/core "*in*") (= n 2) y :else x)
+              eof (if (>= n 3) z (col/get-key opts (v/kw "eof") v/ABSENT))
+              error (if (>= n 3) y (v/boolean (= eof v/ABSENT))) old (load (current-opts))]
+          (store! (current-opts) opts)
+          (let [result (inv/three (reg/core "-read+string") reader error eof)]
+            (store! (current-opts) old) result)))
+      (or (= op "__read-edn-stream") (= op "read"))
+      (let [native (= op "__read-edn-stream")
+            opts (cond native y (= n 2) x :else (col/map-new))
+            reader (if (or native (= n 1)) x y)
+            eof (col/get-key opts (v/kw "eof") v/ABSENT)]
+        (cond (or (< n 1) (> n 2)) (v/arity! n op)
+              (v/is? reader v/READER) (stream! reader true opts false (= eof v/ABSENT) eof)
+              :else (let [s (input/drain! reader false)]
+                      (if (= v/FAIL s) s (read-string s opts true)))))
+      (not (v/is? x v/READER)) (v/type-error! "Expected Reader")
+      (= op "-read-line") (input/drain! x true)
+      (= op "-read-form") (stream! x false (load (current-opts)) false false (v/keyword "jolt" "reader-eof"))
+      (= op "-read+string") (stream! x false (load (current-opts)) true (v/truth? y) z)
+      (= op "-read-eof") (do (v/error! "java.lang.RuntimeException" "EOF while reading") (reader-error! x false))
+      (= op "-read-char") (input/member x "read" [])
+      (= op "-unread-char") (input/undo! x (input/num y -1))
+      :else (input/member x "atLineStart" []))))
+(defn install-streams! [] (-> void)
+  (let [ext (v/a (ty/protocol "clojure.core/IReader")) methods (v/table)]
+    (for [nm ["-read-char" "-unread-char" "-read-line" "-read-form" "-read+string" "-read-eof" "-at-line-start?"]]
+      (v/add! methods (v/intern nm) (bind/builtin (bind/address (fnptr-of stream-op)) nm 0)))
+    (v/add! ext (v/intern "java.io.Reader") methods))
+  (bind/install! "clojure.edn" "read" (bind/address (fnptr-of stream-op)))
+  (bind/core! "read+string __read-edn-stream" (fnptr-of stream-op)))
+(defn string-line [(s String) (pos i64)] (-> u64)
+  (let [start (utf/byte-pos s pos)]
+    (if (or (< start 0) (>= start (len s))) 0
+        (let [(mut i) start]
+          (while (and (< i (len s)) (!= 10 (get s i)) (!= 13 (get s i))) (set! i (+ 1 i)))
+          (let [end (cond (= i (len s)) i
+                          (and (= 13 (get s i)) (< (+ 1 i) (len s)) (= 10 (get s (+ 1 i)))) (+ i 2)
+                          :else (+ i 1))]
+            (vec/from [(v/text (sub s start i)) (v/small (+ pos (utf/units (sub s start end))))]))))))
+(defn end-position! [(s String) (numbering u64)] (-> u64)
+  (v/error! "java.lang.RuntimeException" "EOF while reading")
+  (if (not (v/is? numbering v/BOX)) v/FAIL
+      (let [(mut r) (begin s 0 true)]
+        (set! (.line r) (v/number (v/a numbering))) (set! (.col r) (v/number (v/b numbering)))
+        (while (>= (peek (mut r)) 0) (take! (mut r)))
+        (wrap-error! false (+ (.line r) (if (> (.col r) 1) 1 0)) 1))))
 (defn read-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)]
     (cond
@@ -441,16 +551,21 @@
         (set! (.line r) (v/number (v/a x))) (set! (.col r) (v/number (v/b x)))
         (while (< (.i r) stop) (take! (mut r)))
         (v/put-a! x (v/small (.line r))) (v/put-b! x (v/small (.col r))) 0)
-      (= op "__read-eof") (v/error! "java.lang.RuntimeException" "EOF while reading")
+      (= op "__string-line-from") (string-line (v/string x) (input/num y 0))
+      (= op "__read-eof") (end-position! (v/string x) y)
       :else
       (let [s (v/string x) pos (if (v/is? y v/LONG) (utf/byte-pos s (v/number y)) 0)
             (mut r) (begin s 0 (!= z 0))]
         (set! (.opts r) (load (current-opts)))
+        (set! (.suppress r) (v/truth? (reg/core "*suppress-read*")))
         (when (v/is? z v/BOX) (set! (.line r) (v/number (v/a z))) (set! (.col r) (v/number (v/b z))))
         (while (< (.i r) pos) (take! (mut r)))
         (let [val (one! (mut r)) idx (v/small (utf/units (sub s 0 (.i r))))]
           (cond (= val v/END) 0
-                (= val v/FAIL) (do (when (!= 0 w) (inv/one w idx)) val)
+                (= val v/FAIL) (do (when (!= 0 w) (inv/one w idx))
+                    (if (not (.numbered r)) val
+                        (if (and (= (.i r) (len s)) (> (.col r) 1)) (wrap-error! false (+ 1 (.line r)) 1)
+                            (wrap-error! false (.line r) (.col r)))))
                 :else (vec/from [val idx])))))))
 (defn init! [] (-> void)
   (gc/root! (current-opts))
@@ -465,5 +580,5 @@
     (reg/root! "clojure.core" "default-data-readers" defs))
   (reg/dynamic! "*default-data-reader-fn*" 0)
   (reg/dynamic! "*read-eval*" v/TRUE)
-  (bind/core! "reader-conditional tagged-literal read-string __read-tagged __read-form-edn __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
+  (bind/core! "reader-conditional tagged-literal read-string __read-tagged __read-form-edn __string-line-from __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
   (bind/host! "call-with-read-opts" (fnptr-of read-op)))

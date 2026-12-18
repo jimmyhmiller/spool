@@ -1,0 +1,233 @@
+;;; UTF-16 Reader streams. The cursor, line state and pending CR are shared
+;;; by Java methods and Clojure form reads, including one-character lookahead.
+(module clj.input)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind :use [arg])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+
+(const TEXT 0)
+(const BUFFERED 1)
+(const PUSHBACK 2)
+(const NUMBERED 3)
+(const CHARS 4)
+(const DELEGATE 5)
+(const LINE-NUMBER 6)
+(defstruct State
+  [(data (ptr u16)) (cap i64) (pos i64) (end i64) (pushed u64) (limit i64)
+   (line i64) (col i64) (prev-line i64) (prev-col i64)
+   (at-start bool) (prev-start bool) (skip-lf bool) (closed bool)
+   (mark i64) (read-ahead i64) (mark-line i64) (mark-col i64) (mark-skip bool)
+   (capture u64)])
+(defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/b x)))
+(defn alloc [(n i64)] (-> (ptr u16)) (p/cast (ptr u16) (gc/bytes! (* 2 (max n 1)))))
+(defn is-chars? [(x u64)] (-> bool) (and (v/is? x v/ARRAY) (= (v/string (v/b x)) "[C")))
+(defn err! [(msg String)] (-> u64) (v/error! "java.io.IOException" msg))
+(defn bounds! [] (-> u64) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds"))
+(defn num [(v u64) (default i64)] (-> i64)
+  (cond (v/is? v v/LONG) (v/number v) (v/is? v v/CHAR) (v/code v) :else default))
+(defn valid? [(n i64) (off i64) (size i64)] (-> bool)
+  (and (>= off 0) (>= size 0) (<= off (- n size))))
+(defn instance [(kind i64) (name String) (parent u64)] (-> u64)
+  (let [x (v/make v/READER kind (ty/named name) (gc/allocate (sizeof State) false) parent 0)
+        s (state x)]
+    (set! (.at-start s) true) (set! (.prev-start s) true)
+    (set! (.line s) (if (= kind LINE-NUMBER) 0 1)) (set! (.col s) 1)
+    (set! (.limit s) 1)
+    (set! (.mark s) (if (or (= TEXT kind) (= CHARS kind)) 0 -1))
+    (set! (.pushed s) (v/buffer 2))
+    x))
+(defn text-reader [(name String) (text u64)] (-> u64)
+  (if (not (v/is? text v/STR)) (v/error! "java.lang.NullPointerException" "String is null")
+      (let [x (instance TEXT name text) s (state x)]
+        (set! (.data s) (utf/encode (v/string text)))
+        (set! (.end s) (utf/units (v/string text))) x)))
+(defn chars-reader [(chars u64) (off i64) (n i64)] (-> u64)
+  (if (or (not (is-chars? chars)) (< off 0) (> off (v/length chars)) (< n 0)) (v/illegal! "Invalid char array range")
+      (let [x (instance CHARS "java.io.CharArrayReader" chars) s (state x)]
+        (set! (.pos s) off) (set! (.mark s) off)
+        (set! (.end s) (+ off (min n (- (v/length chars) off)))) x)))
+(defn wrapper [(kind i64) (name String) (src u64) (cap i64)] (-> u64)
+  (cond (<= cap 0) (v/illegal! (if (= kind PUSHBACK) "size <= 0" "Buffer size <= 0"))
+        (> cap 2147483647) (v/error! "java.lang.OutOfMemoryError" "Reader buffer too large")
+        (= 0 src) (v/error! "java.lang.NullPointerException" "Reader is null")
+        (not (or (v/is? src v/READER) (ty/isa? (ty/of src) "java.io.Reader"))) (v/type-error! "Expected Reader")
+        :else
+        (let [x (instance kind name src) s (state x)]
+          (cond (or (= kind BUFFERED) (= kind LINE-NUMBER))
+                (do (set! (.data s) (alloc cap)) (set! (.cap s) cap))
+                (or (= kind NUMBERED) (= kind PUSHBACK)) (set! (.limit s) cap)
+                :else (do)) x)))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (let [nm (ty/bare name) x (arg args 0) y (arg args 1)]
+    (cond (= nm "StringReader") (text-reader "java.io.StringReader" x)
+          (= nm "CharArrayReader") (chars-reader x (num y 0) (num (arg args 2) (if (is-chars? x) (v/length x) 0)))
+          (= nm "BufferedReader") (wrapper BUFFERED "java.io.BufferedReader" x (num y 8192))
+          (= nm "PushbackReader") (wrapper PUSHBACK "java.io.PushbackReader" x (num y 1))
+          (= nm "LineNumberReader") (wrapper LINE-NUMBER "java.io.LineNumberReader" x (num y 8192))
+          (= nm "LineNumberingPushbackReader") (wrapper NUMBERED "clojure.lang.LineNumberingPushbackReader" x (num y 1))
+          :else v/ABSENT)))
+(defn delegate! [(x u64) (nm String)] (-> u64)
+  (let [m (ty/method x nm)]
+    (if (= 0 m) (v/illegal! (v/string (v/join "Missing reader method " nm))) (inv/one m x))))
+(defn ready? [(x u64)] (-> u64)
+  (if (not (v/is? x v/READER)) (delegate! x "ready")
+    (let [s (state x)]
+      (cond (.closed s) (err! "Stream closed")
+            (or (= (v/length x) TEXT) (< (.pos s) (.end s)) (> (v/length (.pushed s)) 0)) v/TRUE
+            (= (v/length x) CHARS) v/FALSE
+            :else (ready? (v/c x))))))
+(defn read-foreign! [(x u64)] (-> i64)
+  (let [c (delegate! x "read")]
+    (cond (= c v/FAIL) -2 (v/is? c v/LONG) (v/number c)
+          :else (do (v/type-error! "Reader.read must return an integer") -2))))
+(defn fill! [(x u64)] (-> i64)
+  (block :done
+    (let [s (state x) src (v/c x)]
+      ;; Preserve the marked region, growing only as far as the read-ahead limit.
+      (when (and (>= (.mark s) 0) (>= (- (.pos s) (.mark s)) (.read-ahead s))) (set! (.mark s) -2))
+      (if (< (.mark s) 0)
+          (do (set! (.pos s) 0) (set! (.end s) 0))
+          (let [k (- (.pos s) (.mark s)) cap (if (< k (.cap s)) (.cap s) (min (.read-ahead s) (* 2 (.cap s))))
+                dest (if (= cap (.cap s)) (.data s) (alloc cap))]
+            (for [i (range 0 k)] (store! (index dest i) (load (index (.data s) (+ (.mark s) i)))))
+            (set! (.data s) dest) (set! (.cap s) cap)
+            (set! (.mark s) 0) (set! (.pos s) k) (set! (.end s) k)))
+      (let [bulk (v/is? src v/READER)]
+        (while (< (.end s) (.cap s))
+          (let [c (read! src)]
+            (when (< c 0) (return-from :done (if (and (= -1 c) (> (.end s) (.pos s))) 0 c)))
+            (store! (index (.data s) (.end s)) (p/cast u16 c))
+            (set! (.end s) (+ 1 (.end s)))
+            (when (not bulk)
+              (let [ready (ready? src)]
+                (when (= v/FAIL ready) (return-from :done -2))
+                (when (= v/FALSE ready) (return-from :done 0))))))
+        0))))
+(defn pull! [(x u64)] (-> i64)
+  (let [s (state x) k (v/length x)]
+    (cond
+      (< (.pos s) (.end s))
+      (let [i (.pos s)]
+        (set! (.pos s) (+ 1 i))
+        (if (= k CHARS) (v/code (v/item (v/c x) i)) (p/cast i64 (load (index (.data s) i)))))
+      (or (= k TEXT) (= k CHARS)) -1
+      (or (= k BUFFERED) (= k LINE-NUMBER))
+      (let [status (fill! x)] (if (< status 0) status (pull! x)))
+      (= k DELEGATE) (let [c (inv/zero (v/c x))] (if (= c v/FAIL) -2 (v/number c)))
+      :else (read! (v/c x)))))
+(defn next! [(x u64)] (-> i64)
+  (let [s (state x) pushed (.pushed s)]
+    (if (> (v/length pushed) 0)
+        (let [i (- (v/length pushed) 1)] (v/set-length! pushed i) (v/number (v/item pushed i)))
+        (let [c (pull! x) skip (.skip-lf s)]
+          (set! (.skip-lf s) false)
+          (if (and skip (= c 10)) (pull! x) c)))))
+(defn read! [(x u64)] (-> i64)
+  (block :done
+    (when (not (v/is? x v/READER)) (return-from :done (read-foreign! x)))
+    (let [s (state x) k (v/length x) numbered (or (= k NUMBERED) (= k LINE-NUMBER))]
+      (when (.closed s) (err! "Stream closed") (return-from :done -2))
+      (let [raw (next! x) cr (and numbered (= 13 raw)) c (if cr 10 raw)]
+        (when (= -2 c) (return-from :done c))
+        (when cr (set! (.skip-lf s) true))
+        (set! (.prev-line s) (.line s)) (set! (.prev-col s) (.col s)) (set! (.prev-start s) (.at-start s))
+        (when (or (= c 10) (and (= c -1) (not (.at-start s))))
+          (set! (.line s) (+ 1 (.line s))) (set! (.col s) 1))
+        (set! (.at-start s) (or (= c 10) (= c -1)))
+        (when (not (.at-start s)) (set! (.col s) (+ 1 (.col s))))
+        (when (and (>= c 0) (!= (.capture s) 0)) (v/append! (.capture s) (v/character c)))
+        c))))
+(defn undo! [(x u64) (ch i64)] (-> u64)
+  (let [s (state x) stack (.pushed s) capture (.capture s)]
+    (cond (.closed s) (err! "Stream closed")
+          (>= (v/length stack) (.limit s)) (err! "Pushback buffer overflow")
+          :else
+          (do (v/append! stack (v/small (& ch 65535)))
+              (set! (.line s) (.prev-line s)) (set! (.col s) (.prev-col s)) (set! (.at-start s) (.prev-start s))
+              (when (and (!= capture 0) (> (v/length capture) 0)) (v/set-length! capture (- (v/length capture) 1))) 0))))
+(defn close! [(x u64)] (-> u64)
+  (if (not (v/is? x v/READER)) (delegate! x "close")
+      (let [s (state x) kind (v/length x)]
+        (cond (.closed s) 0
+              :else (do (set! (.closed s) true)
+                       (cond (or (= kind TEXT) (= kind CHARS)) 0
+                             (= kind DELEGATE) (if (= (v/d x) 0) 0 (inv/zero (v/d x)))
+                             :else (close! (v/c x))))))))
+(defn as-text [(items u64)] (-> u64)
+  (let [count (v/length items) ptr (alloc count)]
+    (for [i (range 0 count)] (store! (index ptr i) (p/cast u16 (v/code (v/item items i)))))
+    (utf/decode ptr count)))
+(defn drain! [(x u64) (line bool)] (-> u64)
+  (block :done
+    (let [b (v/buffer 80)]
+      (while true
+        (let [c (read! x)]
+          (cond (= c -2) (return-from :done v/FAIL)
+                (= c -1) (return-from :done (if (and line (= 0 (v/length b))) 0 (as-text b)))
+                (and line (or (= c 13) (= c 10)))
+                (do (when (= c 13) (set! (.skip-lf (state x)) true)) (return-from :done (as-text b)))
+                :else (v/append! b (v/character c))))) 0)))
+(defn transfer! [(x u64) (items u64) (off i64) (n i64) (unread bool)] (-> u64)
+  (block :done
+    (unless (is-chars? items) (return-from :done (v/type-error! "Expected a char array")))
+    (unless (valid? (v/length items) off n) (return-from :done (bounds!)))
+    (when unread
+      (let [s (state x)]
+        (when (> n (- (.limit s) (v/length (.pushed s)))) (return-from :done (err! "Pushback buffer overflow")))
+        (for [i (range 0 n)] (undo! x (v/code (v/item items (+ off (- (- n 1) i))))))
+        (return-from :done 0)))
+    (for [i (range 0 n)]
+      (let [c (read! x)]
+        (cond (= c -2) (return-from :done v/FAIL)
+              (= c -1) (return-from :done (v/small (if (= i 0) -1 i)))
+              :else (v/put! (v/a items) (+ off i) (v/character c)))))
+    (v/small n)))
+(defn skip! [(x u64) (n i64)] (-> u64)
+  (block :done
+    (when (and (= TEXT (v/length x)) (< n 0))
+      (let [s (state x) k (if (>= (.pos s) (.end s)) 0 (max (- 0 (.pos s)) n))]
+        (set! (.pos s) (+ k (.pos s))) (return-from :done (v/small k))))
+    (when (< n 0) (return-from :done (v/illegal! "skip value is negative")))
+    (for [i (range 0 n)]
+      (let [c (read! x)]
+        (when (= c -1) (return-from :done (v/small i)))
+        (when (= c -2) (return-from :done v/FAIL))))
+    (v/small n)))
+(defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [s (state x) kind (v/length x) a (arg xs 0) b (arg xs 1) c (arg xs 2)
+        mark (or (= kind TEXT) (= kind CHARS) (= kind BUFFERED) (= kind LINE-NUMBER))]
+    (cond (= nm "close") (close! x)
+          (= nm "getLineNumber") (v/small (.line s))
+          (= nm "setLineNumber") (do (set! (.line s) (num a 0)) 0)
+          (= nm "getColumnNumber") (v/small (.col s))
+          (= nm "atLineStart") (v/boolean (.at-start s))
+          (= nm "markSupported") (v/boolean mark)
+          (= nm "captureString") (do (set! (.capture s) (v/buffer 32)) 0)
+          (= nm "getString") (let [b (.capture s)] (set! (.capture s) 0) (if (= 0 b) 0 (as-text b)))
+          (.closed s) (err! "Stream closed")
+          (= nm "ready") (ready? x)
+          (= nm "readLine") (drain! x true)
+          (and (= nm "read") (= 0 (len xs))) (let [ch (read! x)] (if (= ch -2) v/FAIL (v/small ch)))
+          (and (= nm "unread") (not (v/is? a v/ARRAY))) (undo! x (num a -1))
+          (or (= nm "read") (= nm "unread"))
+          (transfer! x a (num b 0) (num c (if (is-chars? a) (v/length a) 0)) (= nm "unread"))
+          (= nm "skip") (skip! x (num a 0))
+          (= nm "mark")
+          (cond (not mark) (err! "mark/reset not supported")
+                (< (num a 0) 0) (v/illegal! "Read-ahead limit < 0")
+                :else (do (set! (.mark s) (.pos s)) (set! (.read-ahead s) (num a 0))
+                          (set! (.mark-line s) (.line s)) (set! (.mark-col s) (.col s))
+                          (set! (.mark-skip s) (.skip-lf s)) 0))
+          (= nm "reset")
+          (cond (not mark) (err! "mark/reset not supported")
+                (< (.mark s) 0) (err! (if (= -1 (.mark s)) "Stream not marked" "Mark invalid"))
+                :else (do (set! (.pos s) (.mark s)) (set! (.skip-lf s) (.mark-skip s))
+                          (set! (.line s) (max 1 (.mark-line s))) (set! (.col s) (max 1 (.mark-col s)))
+                          (v/set-length! (.pushed s) 0) 0))
+          :else v/ABSENT)))
