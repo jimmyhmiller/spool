@@ -118,3 +118,14 @@
 (let [j (doto (java.util.StringJoiner. " / " "[" "]") (.add "é") (.add "雪"))]
   (.merge j j)
   (assert (= "[é / 雪 / é / 雪]" (str j))))
+(let [m (java.util.EnumMap. java.util.concurrent.TimeUnit)
+      keys (.keySet m) entries (.entrySet m)
+      a java.util.concurrent.TimeUnit/HOURS b java.util.concurrent.TimeUnit/DAYS]
+  (.put m b 2)
+  (.put m a 1)
+  (assert (identical? keys (.keySet m)))
+  (assert (= [a b] (vec keys)))
+  (.setValue (first entries) 4)
+  (assert (= 4 (.get m a)))
+  (assert (= [a b] (vec (java.util.EnumSet/range a b))))
+  (assert (= 7 (count (java.util.EnumSet/allOf java.util.concurrent.TimeUnit)))))

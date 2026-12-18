@@ -1,0 +1,78 @@
+;;; The universe is retained even for an empty copy. Reads with foreign
+;;; keys miss normally. All insertion paths go through maps/write!.
+(module clj.enum-collections)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.enums" :as enums)
+(import "clj.maps" :as maps)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.bind" :use [arg])
+(import "clj.utf" :as utf)
+(import "coil.string" :use [format!])
+(defn enum? [(x u64) (set bool)] (-> bool)
+  (and (v/flavor? x (if set v/JSET v/JMAP)) (maps/has? x maps/ENUM)))
+(defn row [(cl u64) (set bool)] (-> u64)
+  (cond (= 0 cl) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
+        (not (v/is? cl v/CLASS)) (v/type-error! "Expected enum class")
+        :else (let [name (ty/cls-name cl) info (enums/info name)]
+                (cond (!= info 0) info
+                      set (v/type-error! (v/string (v/join (v/string (v/join "class " name)) " not an enum")))
+                      :else (v/error! "java.lang.NullPointerException" "Cannot read the array length because \"this.keyUniverse\" is null")))))
+(defn copy [(source u64) (set bool)] (-> u64)
+  (let [s (col/seq source)]
+    (cond (= s v/FAIL) v/FAIL
+          (enum? source set) (maps/enum-collection (v/d (maps/root source)) set source)
+          (= s 0) (v/illegal! (if set "Collection is empty" "Specified map is empty"))
+          :else (let [item (col/first-of s) x (if set item (col/nth item 0 0))]
+                  (maps/enum-collection (enums/type-of x set) set s)))))
+(defn construct [(name String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0)]
+    (cond (!= name "EnumMap") v/ABSENT
+          (or (= 0 a) (v/is? a v/CLASS)) (maps/enum-collection (row a false) false 0)
+          :else (copy a false))))
+(defn interval [(row u64) (start i64) (end i64) (except u64)] (-> u64)
+  (block :done
+    (when (= row v/FAIL) (return-from :done v/FAIL))
+    (let [s (maps/enum-collection row true 0) universe (v/a row)]
+      (for [i (range start (if (= end -1) (v/length universe) end))]
+        (let [x (v/item universe i)]
+          (when (and (or (= except 0) (= (maps/lookup except x v/ABSENT) v/ABSENT))
+                     (= (maps/change! s x x) v/FAIL))
+            (return-from :done v/FAIL))))
+      s)))
+(defn of [(args (slice u64))] (-> u64)
+  (block :done
+    (let [x (arg args 0) s (maps/enum-collection (enums/type-of x true) true 0)]
+      (when (= s v/FAIL) (return-from :done v/FAIL))
+      (for [i (range 0 (len args))]
+        (let [k (arg args i)]
+          (when (= v/FAIL (if (and (= 2 (len args)) (= 1 i) (v/is? k v/ARRAY))
+                               (maps/put-all! s k) (maps/change! s k k)))
+            (return-from :done v/FAIL))))
+      s)))
+(defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) b (arg xs 1)]
+    (cond (!= cl "EnumSet") v/ABSENT
+          (= nm "noneOf") (maps/enum-collection (row a true) true 0)
+          (= nm "allOf") (interval (row a true) 0 -1 0)
+          (= nm "of") (of xs)
+          (= nm "copyOf") (copy a true)
+          (= nm "range")
+          (let [r (enums/type-of a true)]
+            (cond (or (= r v/FAIL) (= v/FAIL (enums/check-key! r b true))) v/FAIL
+                  (> (v/length a) (v/length b))
+                  (let [(mut msg) (utf/builder)]
+                    (format! (mut msg) "{} > {}" (enums/name a) (enums/name b))
+                    (v/illegal! (v/string (v/finish! (mut msg)))))
+                  :else (interval r (v/length a) (+ 1 (v/length b)) 0)))
+          (= nm "complementOf")
+          (if (enum? a true) (interval (v/d (maps/root a)) 0 -1 a)
+              (v/raise! (v/two v/ERROR (v/intern "java.lang.ClassCastException") 0)))
+          :else v/ABSENT)))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.EnumMap" "java.util.AbstractMap java.util.Map java.lang.Cloneable java.io.Serializable")
+  (obj/parents! "java.util.EnumMap$EntryIterator$Entry" "java.util.Map$Entry")
+  (obj/parents! "java.util.EnumSet" "java.util.AbstractSet java.util.Set java.util.Collection java.lang.Iterable java.lang.Cloneable java.io.Serializable")
+  (for [name ["java.util.RegularEnumSet" "java.util.JumboEnumSet"]]
+    (obj/parents! name "java.util.EnumSet java.util.Set java.util.Collection java.lang.Iterable")))

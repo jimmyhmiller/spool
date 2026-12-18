@@ -4,6 +4,7 @@
 (module clj.maps)
 (import "clj.monitors" :as mon)
 (import "clj.bridge" :as bridge)
+(import "clj.enums" :as enums)
 (import "clj.heap" :as gc)
 (import "clj.hash" :as h)
 (import "clj.scheduler" :as sched)
@@ -43,6 +44,7 @@
 (const REVERSED 8192)
 (const ORDERED 16384)
 (const WEAK 32768)
+(const ENUM 65536)
 (defn flags [(x u64)] (-> i64) (v/length (v/d x)))
 (defn has? [(x u64) (flag i64)] (-> bool) (!= 0 (& flag (flags x))))
 (defn root [(x u64)] (-> u64) (v/a (v/d x)))
@@ -126,6 +128,9 @@
     (when (has? x READONLY) (return-from :done (obj/unsupported!)))
     (when (and (has? x CONCURRENT) (!= 0 (v/d (root x))) (= v/FAIL (available! (root x) key)))
       (return-from :done v/FAIL))
+    (when (and (has? x ENUM) (!= val v/ABSENT)
+               (= v/FAIL (enums/check-key! (v/d (root x)) key (has? x SET))))
+      (return-from :done v/FAIL))
     (when (and (has? x NONNULL) (or (= key 0) (= val 0))) (return-from :done (jl/npe!)))
     (when (has? x SORTED)
       (let [m (v/a (root x)) win (window x)]
@@ -163,6 +168,13 @@
 (defn seq-items [(x u64) (mode i64)] (-> u64)
   (let [b (backing x)]
     (cond (= b v/FAIL) v/FAIL
+          (has? x ENUM)
+          (let [universe (v/a (v/d (root x))) out (v/buffer (v/length b))]
+            (for [i (range 0 (v/length universe))]
+              (let [key (v/item universe i) val (col/lookup b key v/ABSENT)]
+                (unless (= val v/ABSENT)
+                  (v/append! out (cond (= mode 1) key (= mode 2) val :else (vec/entry key val))))))
+            (col/seq out))
           (has? x SORTED) (tree/walk (v/a b) mode (ascending? x))
           (has? x (| IDENTITY WEAK))
           (let [ps (col/pairs b) out (v/buffer (v/length b))]
@@ -233,7 +245,8 @@
           :else
           (let [nodes (if (= 0 (v/c cell)) (col/map-new) (v/c cell)) old (col/lookup nodes k 0)]
             (if (!= 0 old) old
-              (let [name (cond (has? x SORTED) "java.util.TreeMap$Entry"
+              (let [name (cond (has? x ENUM) "java.util.EnumMap$EntryIterator$Entry"
+                               (has? x SORTED) "java.util.TreeMap$Entry"
                                (has? x LINKED) "java.util.LinkedHashMap$Entry"
                                (= cls "java.util.Hashtable") "java.util.Hashtable$Entry"
                                :else "java.util.HashMap$Node")
@@ -290,7 +303,8 @@
       (make-view x (cond (= op "sequencedKeySet") 1 (= op "sequencedValues") 2 :else 0) true)
       (= op "comparator") (descriptor x)
       (= op "navigableKeySet") (view x 1)
-      sub (let [out (narrower x op xs)]
+      sub (let [out (if (and (not (has? x SET)) (utf/starts? op "descending"))
+                        (descending-view x xs) (narrower x op xs))]
             (cond (= out v/FAIL) out (= op "descendingIterator") (iterator out 1)
                   (or keys (= op "descendingKeySet")) (view out 1) :else out))
       :else
@@ -334,7 +348,7 @@
           (and (= nm "remove") (has? x (| READONLY COPY))) (obj/unsupported!)
           (and (= nm "remove") (= (v/d st) v/ABSENT)) (obj/state! "")
           (and (= p 0) (has? x SORTED) (= nm "next")) (obj/exhausted!)
-          (and (not (has? x (| COPY CONCURRENT))) (!= (v/length st) (v/length cell))) (jl/cme!)
+          (and (not (has? x (| ENUM (| COPY CONCURRENT)))) (!= (v/length st) (v/length cell))) (jl/cme!)
           (= nm "forEachRemaining")
           (block :done
             (let [f (load (index argv 1)) it (load argv)]
@@ -352,7 +366,8 @@
                   (v/put-d! st k) (v/put-b! st (col/next-of p))
                   (cond (= mode 1) k (= mode 2) val :else (exported-entry x k val))))))
 (defn iterator-class [(x u64) (mode i64)] (-> String)
-  (cond (has? x (| IDENTITY WEAK))
+  (cond (and (has? x ENUM) (has? x SET)) (v/string (v/join (ty/cls-name (v/a x)) "$EnumSetIterator"))
+        (has? x (| ENUM (| IDENTITY WEAK)))
         (v/string (v/join (ty/cls-name (v/a x))
                           (cond (= mode 1) "$KeyIterator" (= mode 2) "$ValueIterator" :else "$EntryIterator")))
         (has? x IMMUTABLE) (cond (has? x SET) (if (= "java.util.ImmutableCollections$SetN" (ty/cls-name (v/a x)))
@@ -396,6 +411,8 @@
         (obj/make cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))))))
 (defn view-class [(x u64) (mode i64)] (-> String)
   (cond
+    (has? x ENUM)
+    (cond (= mode 1) "java.util.EnumMap$KeySet" (= mode 2) "java.util.EnumMap$Values" :else "java.util.EnumMap$EntrySet")
     (has? x IMMUTABLE)
     (cond (= mode 1) "java.util.AbstractMap$1"
           (= mode 2) "java.util.AbstractMap$2" :else "java.util.ImmutableCollections$MapN$1")
@@ -561,7 +578,24 @@
               (if (and (or (utf/starts? nm "remove") (utf/starts? nm "poll"))
                        (= v/FAIL (change! x key v/ABSENT))) v/FAIL item)))))
 
-(defn view [(x u64) (mode i64)] (-> u64) (make-view x mode false))
+; Each map object owns its view cache. Separate range objects may
+; share a backing tree but have different bounds and encounter order.
+(defn views [(x u64)] (-> u64)
+  (let [s (v/d x)]
+    (when (= 0 (v/meta s)) (v/set-meta! s (v/slots 4)))
+    (v/meta s)))
+(defn descending-view [(x u64) (xs (slice u64))] (-> u64)
+  (let [cache (views x) prev (v/at cache 3)]
+    (if (!= 0 prev) prev
+      (let [result (narrower x "descendingMap" xs)]
+        (unless (= result v/FAIL) (v/put! cache 3 result))
+        result))))
+(defn view [(x u64) (mode i64)] (-> u64)
+  (if (= "java.util.Properties" (ty/cls-name (v/a x))) (make-view x mode false)
+    (let [cache (views x) prev (v/at cache mode)]
+      (if (!= 0 prev) prev
+        (let [result (make-view x mode false)]
+          (v/put! cache mode result) result)))))
 (defn make-view [(x u64) (mode i64) (sequenced bool)] (-> u64)
   (let [cls (cond (not sequenced) (view-class x mode)
                   (= mode 1) "java.util.SequencedMap$1SeqKeySet"
@@ -773,8 +807,9 @@
       (= nm "toArray") (jl/array (col/collect (seq-items x mode)) k)
       (= nm "mappingCount") (v/integer (v/length b))
       (= nm "keySet")
-      (let [out (view x 1)]
-        (if (and (has? x CONCURRENT) (= n 2)) (if (= 0 k) (jl/npe!) (do (v/put-b! (v/d out) k) out)) out))
+      (if (and (has? x CONCURRENT) (= n 2))
+        (if (= 0 k) (jl/npe!) (let [out (make-view x 1 false)] (v/put-b! (v/d out) k) out))
+        (view x 1))
       (= nm "values") (view x 2)
       (= nm "entrySet")
       (if (and (has? x IMMUTABLE) (= 1 (v/length b)))
@@ -796,6 +831,8 @@
       (and (= nm "clone") (= "java.util.Properties" (ty/cls-name (v/a x))))
       (let [y (new "java.util.Properties" (flags x) x)]
         (if (= v/FAIL y) y (do (v/put-b! (v/d y) (v/b (v/d x))) y)))
+      (and (= nm "clone") (has? x ENUM))
+      (enum-collection (v/d (root x)) set x)
       (and (= nm "clone") (has? x SORTED)) (sorted-ctor set x (has? x SKIP))
       (= nm "clone") (new (ty/cls-name (v/a x)) (flags x) x)
       :else (update! x nm xs))))
@@ -826,6 +863,13 @@
   (let [set (!= 0 (& flags SET)) cell (v/two v/BOX (if set (col/set-new) (col/map-new)) (v/buffer 4))
         x (wrap name cell (& flags -2))]
     (if (and (!= items 0) (= v/FAIL (put-all! x items))) v/FAIL (do (v/set-length! (v/d x) flags) x))))
+(defn enum-collection [(row u64) (set bool) (items u64)] (-> u64)
+  (if (= row v/FAIL) row
+    (let [name (cond (not set) "java.util.EnumMap" (<= (v/length (v/a row)) 64) "java.util.RegularEnumSet"
+                     :else "java.util.JumboEnumSet")
+          x (new name (if set (| SET ENUM) ENUM) 0)]
+      (v/put-d! (root x) row)
+      (if (and (!= items 0) (= (put-all! x items) v/FAIL)) v/FAIL x))))
 (defn map-of [(items u64)] (-> u64) (new "java.util.HashMap" ORDERED items))
 (defn set-of [(items u64)] (-> u64) (new "java.util.HashSet" (| SET ORDERED) items))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
