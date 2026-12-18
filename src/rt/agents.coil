@@ -1,0 +1,163 @@
+;;; A single action is scheduled at a time on each Agent. Sends made
+;;; during an action are staged locally until that action succeeds.
+;;; Sends within a transaction are queued only after a successful commit.
+(module clj.agents)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.monitors" :as mon)
+(import "clj.pool" :as pool)
+(import "clj.waiters" :as w)
+(import "clj.objects" :as obj)
+(import "clj.registry" :as reg)
+(import "clj.refs" :as refs)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+(defstruct Agent [(mode u64) (handler u64) (error u64) (queue u64) (active bool)])
+(defn state [(x u64)] (-> (ptr Agent)) (p/cast (ptr Agent) (v/d x)))
+(defn pending [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn mode! [(s (ptr Agent)) (k u64)] (-> u64)
+  (if (or (= k (v/kw "fail")) (= k (v/kw "continue"))) (do (set! (.mode s) k) 0)
+    (v/illegal! "Invalid error mode")))
+(defn make [(value u64) (opts (slice u64))] (-> u64)
+  (let [a (refs/make-ref v/AGENT value opts) handler (refs/option opts "error-handler" 0)
+        mode (refs/option opts "error-mode" (v/kw (if (= 0 handler) "fail" "continue")))
+        s (p/cast (ptr Agent) (gc/allocate (sizeof Agent) false))]
+    (cond (= v/FAIL a) v/FAIL (= v/FAIL (mode! s mode)) v/FAIL
+          :else (do (set! (.handler s) handler) (set! (.queue s) (w/queue)) (v/put-d! a (p/cast u64 s)) a))))
+(defn failed! [(x u64)] (-> u64)
+  (v/raise! (v/make v/ERROR err/CAUSE-SET (v/intern "java.lang.RuntimeException")
+    (v/intern "Agent is failed, needs restart") 0 (.error (state x)))))
+(defn handle! [(a u64) (error u64)] (-> void)
+  (let [s (state a) handler (.handler s)]
+    (when (and (!= 0 handler) (= v/FAIL (inv/two handler a error))) (v/take-error!))))
+(defn release! [] (-> u64)
+  (let [b (load (pending))]
+    (if (= b 0) (v/small 0)
+      (block :done
+        (store! (pending) (v/buffer 2))
+        (for [act (v/view b)] (when (= v/FAIL (enqueue! act)) (return-from :done v/FAIL)))
+        (v/small (v/length b))))))
+(defn run-action! [(act u64)] (-> void)
+  (let [a (v/a act) s (state a) old-stack (load (reg/stack)) old-ns (load (reg/current)) outer (load (pending))]
+    (reg/convey! (v/meta act))
+    (store! (pending) (v/buffer 2))
+    (let [value (refs/transform (v/c act) (v/a a) (v/view (v/d act)))
+          ok (and (!= value v/FAIL) (!= v/FAIL (refs/validate-ref! a value))
+                  (!= v/FAIL (refs/publish! a value)) (!= v/FAIL (release!)))]
+      (unless ok
+        (let [ex (v/take-error!)]
+          (store! (pending) 0)
+          (handle! a ex)
+          (when (= (.mode s) (v/kw "fail")) (set! (.error s) ex)))))
+    (store! (pending) outer) (store! (reg/current) old-ns) (store! (reg/stack) old-stack)))
+(defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [act (v/c self) a (v/a act) s (state a) q (.queue s)]
+    (w/remove! q (v/a q))
+    (run-action! act)
+    (set! (.active s) false) (sched/signal!)
+    (schedule! a)))
+(defn schedule! [(a u64)] (-> u64)
+  (let [s (state a) q (.queue s)]
+    (block :done
+      (while (and (not (.active s)) (= 0 (.error s)) (!= 0 (v/a q)))
+        (let [node (v/a q) act (v/d node) run (bind/builtin (bind/address (fnptr-of worker)) "agent-action" act)]
+          (set! (.active s) true)
+          (when (!= v/FAIL (pool/dispatch! (v/b act) run)) (return-from :done 0))
+          ;; A rejected send is delivered to the action's error handler.
+          (when (= node (v/a q)) (w/remove! q node))
+          (handle! a (v/take-error!))
+          (set! (.active s) false) (sched/signal!)))
+      0)))
+(defn enqueue! [(act u64)] (-> u64)
+  (let [a (v/a act) s (state a) item (w/add! (.queue s) act)]
+    (v/put-a! item 0) (schedule! a)))
+(defn defer! [(act u64)] (-> u64)
+  (if (= 0 (load (pending))) (enqueue! act)
+    (do (v/append! (load (pending)) act) 0)))
+(defn committed :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (defer! (v/c self)))
+(defn send! [(executor u64) (a u64) (f u64) (args (slice u64))] (-> u64)
+  (cond (not (v/is? a v/AGENT)) (err/cast-error! a "clojure.lang.Agent")
+        (!= 0 (.error (state a))) (failed! a)
+        (= 0 executor) (th/exception! "java.lang.NullPointerException")
+        :else
+        (let [bindings (col/assoc (reg/bindings) (reg/find-var "clojure.core" "*agent*") a)
+              buf (v/buffer (len args)) act (v/make v/BOX 0 a executor f buf)]
+          (for [arg args] (v/append! buf arg))
+          (v/set-meta! act bindings)
+          (if (= 0 (load (refs/txn))) (defer! act)
+            (do (refs/after-commit! (bind/builtin (bind/address (fnptr-of committed)) "commit-send" act)) 0))
+          a)))
+(defn restart! [(a u64) (value u64) (clear bool)] (-> u64)
+  (let [s (state a) q (.queue s)]
+    (mon/enter! a)
+    (let [result (cond (= 0 (.error s)) (v/error! "java.lang.RuntimeException" "Agent does not need a restart")
+                       (= v/FAIL (refs/validate-ref! a value)) v/FAIL
+                       :else (do (when clear (set! (.queue s) (w/queue)))
+                                 (set! (.error s) 0) (v/put-a! a value) (sched/signal!) value))]
+      (mon/exit! a)
+      (when (!= v/FAIL result) (schedule! a)) result)))
+(defn await! [(args (slice u64)) (timed bool)] (-> u64)
+  (block :done
+    (when (!= 0 (load (refs/txn)))
+      (return-from :done (refs/illegal-state! (if timed "await-for in transaction" "await in transaction"))))
+    (when (!= 0 (load (pending))) (return-from :done (v/error! "java.lang.Exception" "Can't await in agent action")))
+    (let [ms (if timed (ub/integer (arg args 0) false) (v/small 0))]
+      (when (= v/FAIL ms) (return-from :done v/FAIL))
+      (let [until (if timed (sched/ms (v/number ms)) sched/FOREVER)]
+        (for [i (range (if timed 1 0) (len args))]
+          (let [a (get args i)]
+            (unless (v/is? a v/AGENT) (return-from :done (err/cast-error! a "clojure.lang.Agent")))
+            (let [s (state a)]
+              (while (or (.active s) (> (v/length (.queue s)) 0))
+                (when (!= 0 (.error s)) (return-from :done (failed! a)))
+                (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
+                (when (sched/expired? until) (return-from :done v/FALSE))
+                (th/await! until))
+              (when (!= 0 (.error s)) (return-from :done (failed! a))))))))
+    (if timed v/TRUE 0)))
+(defn member [(a u64) (nm String) (args (slice u64))] (-> u64)
+  (let [s (state a) y (arg args 0) z (arg args 1) n (len args)]
+    (cond (or (= nm "agent-error") (= nm "getError")) (.error s)
+          (= nm "agent-errors") (if (= 0 (.error s)) 0 (col/cons (.error s) 0))
+          (= nm "getQueueCount") (v/small (v/length (.queue s)))
+          (or (= nm "error-mode") (= nm "getErrorMode")) (.mode s)
+          (or (= nm "error-handler") (= nm "getErrorHandler")) (.handler s)
+          (or (= nm "set-error-mode!") (= nm "setErrorMode")) (mode! s y)
+          (or (= nm "set-error-handler!") (= nm "setErrorHandler")) (do (set! (.handler s) y) 0)
+          (= nm "clear-agent-errors") (restart! a (v/a a) false)
+          (= nm "restart") (restart! a y (v/truth? z))
+          (= nm "restart-agent") (restart! a y (v/truth? (refs/option (subslice args 1 n) "clear-actions" 0)))
+          (and (= nm "dispatch") (= n 3))
+          (let [b (col/collect z)] (if (= b v/FAIL) b (send! (arg args 2) a y (v/view b))))
+          :else v/ABSENT)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) a (arg xs 0) nm (opname self) via (= nm "send-via")]
+    (cond (= nm "release-pending-sends") (release!)
+          (= nm "await") (await! xs false)
+          (= n 0) (v/arity! n nm)
+          (= nm "await-for") (await! xs true)
+          (= nm "agent") (make a (subslice xs 1 n))
+          (or via (= nm "send") (= nm "send-off"))
+          (let [k (if via 3 2)]
+            (if (< n k) (v/arity! n nm)
+              (send! (cond via a (= nm "send") (load (pool/sends)) :else (load (pool/offs)))
+                     (arg xs (- k 2)) (arg xs (- k 1)) (subslice xs k n))))
+          (not (v/is? a v/AGENT)) (err/cast-error! a "clojure.lang.Agent")
+          (and (< n 2) (or (= nm "restart-agent") (= nm "set-error-mode!") (= nm "set-error-handler!"))) (v/arity! n nm)
+          :else (member a nm (subslice xs 1 n)))))
+(defn install! [] (-> void)
+  (bind/core! "agent agent-error agent-errors clear-agent-errors send send-off send-via error-mode error-handler set-error-mode! set-error-handler! restart-agent release-pending-sends await await-for" (fnptr-of op)))
+(defn init! [] (-> void)
+  (gc/root! (pending))
+  (reg/dynamic! "*agent*" 0)
+  (install!))
