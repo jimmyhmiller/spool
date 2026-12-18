@@ -1,5 +1,6 @@
 ;;; Darwin-side NIO options, descriptor lifetime and file metadata.
 (module clj.nio-os)
+(import "clj.digits" :as digits)
 (import "clj.paths" :as path)
 (import "clj.files" :as files)
 (import "clj.enums" :as en)
@@ -104,18 +105,28 @@
     (cond (< n 0) (if (= 22 (os/errno)) (v/error! "java.nio.file.NotLinkException" (path/text x))
                       (path/nio-error! (path/raw x)))
           :else (do (store! (index buf (p/cast i64 n)) 0) (path/path (from-cstr buf))))))
-(defn file-time [(ms i64)] (-> u64)
-  (let [timestamp (cal/pattern ms (cal/zone "UTC") "yyyy-MM-dd'T'HH:mm:ss.SSS")
-        s (v/string timestamp) (mut i) (len s)]
-    (while (and (> i 20) (= (get s (- i 1)) 48)) (set! i (- i 1)))
-    (v/make v/FILE-TIME ms (v/join (sub s 0 (if (= i 20) 19 i)) "Z") 0 0 0)))
+(defn unit-time [(amount i64) (unit i64)] (-> u64)
+  (let [ms (en/convert amount unit 2)
+        rem (cond (= unit 0) (% amount 1000000) (= unit 1) (* 1000 (% amount 1000)) :else 0)
+        floor (if (< rem 0) (- ms 1) ms)
+        ns (+ (* (cal/offset floor) 1000000) (if (< rem 0) (+ rem 1000000) rem))
+        stamp (cal/pattern floor (cal/zone "UTC") "yyyy-MM-dd'T'HH:mm:ss")
+        (mut b) (utf/builder)]
+    (push-str! (mut b) (v/string stamp))
+    (when (!= ns 0)
+      (let [s (v/string (digits/unsigned (cast u64 ns) 10 9)) (mut i) 9]
+        (while (and (> i 0) (= 48 (get s (- i 1)))) (set! i (- i 1)))
+        (push! (mut b) 46) (push-str! (mut b) (sub s 0 i))))
+    (push! (mut b) 90)
+    (v/make v/FILE-TIME ms (v/finish! (mut b)) (p/cast u64 rem) (v/integer amount) (v/small unit))))
+(defn file-time [(ms i64)] (-> u64) (unit-time ms 2))
 (defn time-member [(x u64) (nm String) (other u64)] (-> u64)
   (let [ms (v/length x)]
     (cond (= nm "toMillis") (v/integer ms)
           (= nm "toString") (v/a x)
-          (and (= nm "to") (v/is? other v/ENUM)) (v/integer (en/convert ms 2 (v/length other)))
+          (and (= nm "to") (v/is? other v/ENUM)) (v/integer (en/convert (v/number (v/c x)) (v/number (v/d x)) (v/length other)))
           (and (= nm "compareTo") (v/is? other v/FILE-TIME))
-          (v/small (cond (= ms (v/length other)) 0 (< ms (v/length other)) -1 :else 1))
+          (v/small (v/time-compare x other))
           :else v/ABSENT)))
 (defn perm-set [(mode i64)] (-> u64)
   (let [b (v/buffer 9)]

@@ -1,0 +1,190 @@
+;;; JAR manifests. Attribute names compare case-insensitively, while the
+;;; original spelling and insertion order survive replacements. Continuations
+;;; are unfolded as bytes before UTF-8 decoding and folded at 72 bytes.
+(module clj.manifest)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.java-string" :as js)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.digits" :as digits)
+(import "clj.hash" :as h)
+(import "clj.hashcode" :as hc)
+(import "clj.collections" :as col)
+(import "clj.maps" :as maps)
+(import "clj.streams" :as io)
+(import "clj.input" :as input)
+(import "clj.compression" :as filter)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.string" :use [format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+(defn constants [] (-> (ptr u64)) (p/alloc-static u64))
+(defn named? [(x u64) (cls String)] (-> bool) (and (v/is? x v/OBJECT) (= (ty/cls-name (v/a x)) cls)))
+(defn attr? [(x u64)] (-> bool) (named? x "java.util.jar.Attributes$Name"))
+(defn manifest? [(x u64)] (-> bool) (named? x "java.util.jar.Manifest"))
+(defn name-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) key (v/d x) nm (opname self)]
+    (cond (= nm "toString") (v/a key)
+          (= nm "hashCode") (v/small (cast i64 (p/cast i32 (h/java (v/string (v/b key))))))
+          :else (v/boolean (and (attr? a) (col/equal? (v/b key) (v/b (v/d a))))))))
+(defn valid? [(s String)] (-> bool)
+  (block :done
+    (when (or (= (len s) 0) (> (len s) 70)) (return-from :done false))
+    (for [i (range 0 (len s))]
+      (let [c (get s i)]
+        (unless (or (= c 45) (= c 95) (and (>= c 48) (<= c 57))
+                    (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)))
+          (return-from :done false)))) true))
+(defn name [(x u64)] (-> u64)
+  (cond (= 0 x) (filter/null!)
+        (not (v/is? x v/STR)) (err/cast-error! x "java.lang.String")
+        (not (valid? (v/string x))) (v/illegal! (v/string x))
+        :else (obj/make "java.util.jar.Attributes$Name" (v/two v/BOX x (utf/change-case (v/string x) true))
+                        "toString hashCode equals equiv" (bind/address (fnptr-of name-op)))))
+(defn init! [] (-> void)
+  (gc/root! (constants)) (store! (constants) (v/table))
+  (for [s (split "Manifest-Version Signature-Version Content-Type Class-Path Main-Class Sealed Extension-List Extension-Name Extension-Installation Implementation-Title Implementation-Version Implementation-Vendor Implementation-Vendor-Id Implementation-URL Specification-Title Specification-Version Specification-Vendor Multi-Release" " ")]
+    (let [c (name (v/intern s)) upper (v/string (v/b (v/d c))) (mut b) (utf/builder)]
+      (for [i (range 0 (len upper))] (let [ch (get upper i)] (push! (mut b) (if (= ch 45) 95 ch))))
+      (v/add! (load (constants)) (v/finish! (mut b)) c))))
+(defn constant [(nm String)] (-> u64)
+  (let [a (v/lookup (load (constants)) nm)] (if (= 0 a) v/ABSENT a)))
+(defn object-text [(x u64) (hash u32)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}@{}" (ty/cls-name (v/a x)) (v/string (digits/unsigned (cast u64 hash) 16 1)))
+    (v/finish! (mut b))))
+(defn lookup [(attrs u64) (key u64)] (-> u64) (col/lookup (maps/backing attrs) key 0))
+(defn value [(attrs u64) (key String)] (-> u64)
+  (if (= 0 attrs) 0 (lookup attrs (name (v/text key)))))
+(defn attr-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) b (arg xs 2) nm (opname self)]
+    (cond (= nm "toString") (object-text x (hc/hash (maps/backing x)))
+          (= nm "clone") (attributes x)
+          (= nm "getValue") (let [k (if (attr? a) a (name a))] (if (= k v/FAIL) v/FAIL (lookup x k)))
+          (= nm "putAll") (if (named? a "java.util.jar.Attributes") (maps/put-all! x a)
+                              (err/cast-error! a "java.util.jar.Attributes"))
+          :else
+          (let [key (if (= nm "putValue") (name a) a)]
+            (cond (= key v/FAIL) v/FAIL
+                  (and (!= key 0) (not (attr? key))) (err/cast-error! key "java.util.jar.Attributes$Name")
+                  (and (!= b 0) (not (v/is? b v/STR))) (err/cast-error! b "java.lang.String")
+                  :else (maps/present (maps/change! x key b)))))))
+(defn attributes [(source u64)] (-> u64)
+  (let [x (maps/new "java.util.jar.Attributes" maps/LINKED 0)]
+    (when (= 0 (ty/method x "putValue"))
+      (obj/methods! (v/a x) "getValue putValue put putAll toString clone" (bind/address (fnptr-of attr-op))))
+    (if (and (!= 0 source) (= v/FAIL (maps/put-all! x source))) v/FAIL x)))
+(defn main [(m u64)] (-> u64) (v/a (v/d m)))
+(defn entries [(m u64)] (-> u64) (v/b (v/d m)))
+(defn section [(m u64) (nm u64)] (-> u64) (if (= m 0) 0 (lookup (entries m) nm)))
+(defn create [(source u64)] (-> u64)
+  (let [attrs (attributes (if (= source 0) 0 (main source)))
+        sections (maps/map-of (if (= source 0) 0 (entries source)))]
+    (if (or (= attrs v/FAIL) (= sections v/FAIL)) v/FAIL
+        (obj/make "java.util.jar.Manifest" (v/two v/BOX attrs sections)
+                  "getMainAttributes getEntries getAttributes write read clear clone equals equiv hashCode toString"
+                  (bind/address (fnptr-of op))))))
+(defn line! [(out u64) (key String) (value u64)] (-> void)
+  (let [b (bs/raw-string key)]
+    (bs/push! b 58) (bs/push! b 32)
+    (bs/extend! b (bs/raw-string (if (= 0 value) "null" (v/string value))))
+    (let [(mut at) 0]
+      (while (< at (v/length b))
+        (when (> at 0) (bs/push! out 32))
+        (let [n (min (- (v/length b) at) (if (= at 0) 72 71))]
+          (bs/append! out b at n) (bs/push-uint! out 2 false 0x0d0a)
+          (set! at (+ at n)))))))
+(defn block! [(b u64) (attrs u64) (main bool)] (-> void)
+  (let [version (constant "MANIFEST_VERSION")
+        first (if main (if (= 0 (lookup attrs version)) (constant "SIGNATURE_VERSION") version) 0)]
+    (when (or (not main) (!= 0 (lookup attrs first)))
+      (when main (line! b (v/string (v/a (v/d first))) (lookup attrs first)))
+      (for [k (v/view (v/b (maps/root attrs)))]
+        (when (and (attr? k) (not (col/equal? k first)))
+          (line! b (v/string (v/a (v/d k))) (lookup attrs k)))))
+    (bs/push-uint! b 2 false 0x0d0a)))
+(defn write! [(m u64) (out u64)] (-> u64)
+  (block :done
+    (let [b (bs/buffer 512) entries (maps/backing (entries m)) pairs (col/pairs entries)]
+      (block! b (main m) true)
+      (for [i (range 0 (v/length entries))]
+        (let [nm (v/at pairs (* 2 i)) a (v/at pairs (+ 1 (* 2 i)))]
+          (when (or (= nm 0) (= a 0)) (return-from :done (filter/null!)))
+          (unless (v/is? nm v/STR) (return-from :done (err/cast-error! nm "java.lang.String")))
+          (unless (named? a "java.util.jar.Attributes") (return-from :done (err/cast-error! a "java.util.jar.Attributes")))
+          (line! b "Name" nm) (block! b a false)))
+      (if (= v/FAIL (io/put! out b)) v/FAIL (io/flush! out)))))
+(defn invalid! [(msg String) (line i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{} (line {})" msg line)
+    (input/err! (v/string (v/finish! (mut b))))))
+(defn field! [(m u64) (attrs u64) (line u64) (number i64)] (-> u64)
+  (block :done
+    (let [n (v/length line) (mut i) 0]
+      (when (= n 0) (return-from :done 0))
+      (while (and (< i n) (!= 58 (bs/at line i))) (set! i (+ i 1)))
+      (when (or (>= (+ i 1) n) (!= 32 (bs/at line (+ i 1))))
+        (return-from :done (invalid! "invalid header field" number)))
+      (let [key (bs/string (bs/part line 0 i))
+            value (cs/decode (bs/part line (+ i 2) (- n (+ i 2))) 0 false)]
+        (unless (valid? key) (return-from :done (invalid! "invalid header field name" number)))
+        (if (= attrs 0)
+            (let [existing (section m value)]
+              (unless (= "NAME" (v/string (utf/change-case key true))) (return-from :done (invalid! "invalid manifest format" number)))
+              (if (!= existing 0) existing
+                 (let [a (attributes 0)] (maps/change! (entries m) value a) a)))
+            (if (= v/FAIL (maps/change! attrs (name (v/text key)) value)) v/FAIL attrs))))))
+(defn read! [(m u64) (input u64)] (-> u64)
+  (block :done
+    (let [data (io/all! input) (mut at) 0 (mut line) 0 (mut attrs) (main m)]
+      (when (= data v/FAIL) (return-from :done v/FAIL))
+      (let [end (v/length data)]
+        (while (< at end)
+          (let [buf (bs/buffer 80) (mut more) true]
+            (when (= 32 (bs/at data at)) (return-from :done (invalid! "misplaced continuation line" (+ line 1))))
+            (while more
+              (let [start at]
+                (set! line (+ line 1))
+                (while (and (< at end) (!= 10 (bs/at data at)) (!= 13 (bs/at data at))) (set! at (+ at 1)))
+                (when (>= (- at start) 512) (return-from :done (invalid! "line too long" line)))
+                (bs/append! buf data start (- at start))
+                (when (and (< at end) (= 13 (bs/at data at))) (set! at (+ 1 at)))
+                (when (and (< at end) (= 10 (bs/at data at))) (set! at (+ 1 at)))
+                (set! more (and (> (v/length buf) 0) (< at end) (= 32 (bs/at data at))))
+                (when more (set! at (+ at 1)))))
+            (set! attrs (field! m attrs buf line))
+            (when (= attrs v/FAIL) (return-from :done v/FAIL))))) 0)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) nm (opname self)]
+    (cond (= nm "getMainAttributes") (main x)
+          (= nm "getEntries") (entries x)
+          (= nm "getAttributes") (section x a)
+          (= nm "clone") (create x)
+          (= nm "clear") (do (maps/clear! (main x)) (maps/clear! (entries x)))
+          (= nm "write") (write! x a)
+          (= nm "read") (read! x a)
+          (or (= nm "equals") (= nm "equiv"))
+          (v/boolean (and (manifest? a) (col/equal? (main x) (main a)) (col/equal? (entries x) (entries a))))
+          :else (let [code (p/iadd (hc/hash (main x)) (hc/hash (entries x)))]
+                  (if (= nm "toString") (object-text x code) (v/small (cast i64 (p/cast i32 code))))))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [a (arg xs 0) n (len xs)]
+    (cond (= cl "Attributes$Name") (if (= n 1) (name a) (filter/bad-ctor! "java.util.jar.Attributes$Name"))
+          (= cl "Attributes")
+          (cond (or (= n 0) (and (= n 1) (v/is? a v/LONG))) (attributes 0)
+                (and (= n 1) (named? a "java.util.jar.Attributes")) (attributes a)
+                :else (filter/bad-ctor! "java.util.jar.Attributes"))
+          (= cl "Manifest")
+          (cond (= n 0) (create 0)
+                (!= n 1) (filter/bad-ctor! "java.util.jar.Manifest")
+                (manifest? a) (create a)
+                (io/in? a) (let [m (create 0)] (if (= v/FAIL (read! m a)) v/FAIL m))
+                :else (filter/bad-ctor! "java.util.jar.Manifest"))
+          :else v/ABSENT)))
