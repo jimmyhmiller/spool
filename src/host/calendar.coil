@@ -1,0 +1,180 @@
+;;; Millisecond instants, Gregorian civil fields and time-zone rules.
+;;; ICU handles the platform zone database. No global process time zone
+;;; is changed by TimeZone.setDefault.
+(module clj.calendar)
+(import "clj.zones" :as zones)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.numeric" :as num)
+(import "clj.digits" :as dg)
+(import "clj.utf" :as utf)
+(import "coil.time" :as time)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.math" :use [min max])
+
+(extern ucal_open :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr i8) i32 (ptr i32)] (-> (ptr i8)))
+(extern ucal_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern ucal_getDefaultTimeZone :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr i32)] (-> i32))
+(extern ucal_setMillis :cc (cc/NativeCc::C) [(ptr i8) f64 (ptr i32)] (-> void))
+(extern ucal_getMillis :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> f64))
+(extern ucal_get :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i32))
+(extern ucal_set :cc (cc/NativeCc::C) [(ptr i8) i32 i32] (-> void))
+(extern ucal_clear :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern udat_open :cc (cc/NativeCc::C) [i32 i32 (ptr i8) (ptr u16) i32 (ptr u16) i32 (ptr i32)] (-> (ptr i8)))
+(extern udat_format :cc (cc/NativeCc::C) [(ptr i8) f64 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+(extern udat_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+
+(defn now [] (-> i64)
+  (let [t (time/SystemTime::now)] (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
+(defn offset [(ms i64)] (-> i64) (% (+ (% ms 1000) 1000) 1000))
+(defn default-zone [] (-> (ptr u64)) (p/alloc-static u64))
+(defn zone [(id String)] (-> u64) (v/one v/ZONE (v/intern id)))
+(defn reset-zone! [] (-> void)
+  (let [(mut error) (: 0 i32) buf (p/cast (ptr u16) (gc/bytes! 1024))
+        n (ucal_getDefaultTimeZone buf 512 (mut error))]
+    (when (> error 0) (panic "could not resolve platform time zone"))
+    (store! (default-zone) (v/one v/ZONE (utf/decode buf (p/cast i64 n))))))
+(defn init! [] (-> void) (zones/init!) (gc/root! (default-zone)) (reset-zone!))
+(defn zone-id [(z u64)] (-> String)
+  (v/string (v/a (if (v/is? z v/ZONE) z (load (default-zone))))))
+(defn open [(z u64) (ms i64)] (-> (ptr i8))
+  (let [zone (zone-id z) (mut err) (: 0 i32)
+        cal (ucal_open (utf/encode zone) (p/cast i32 (utf/units zone)) c"en_US" 1 (mut err))]
+    (when (> err 0) (panic "cannot open ICU calendar"))
+    (ucal_setMillis cal (cast f64 ms) (mut err))
+    cal))
+(defn field-at [(cal (ptr i8)) (field i64)] (-> i64)
+  (let [(mut err) (: 0 i32)] (p/cast i64 (ucal_get cal (p/cast i32 field) (mut err)))))
+(defn part [(ms i64) (z u64) (field i64)] (-> i64)
+  (let [cal (open z ms) result (field-at cal field)] (ucal_close cal) result))
+(defn time-from [(cal (ptr i8))] (-> i64)
+  (let [(mut err) (: 0 i32) time (ucal_getMillis cal (mut err))] (ucal_close cal) (cast i64 time)))
+(defn get-ms [(x u64)] (-> i64)
+  (when (and (v/is? x v/CALENDAR) (!= 0 (v/b x)))
+    (let [cal (open (v/a x) (v/length x)) fs (v/b x)]
+      (when (= (v/c x) 0) (ucal_clear cal))
+      (for [i (range 0 (/ (v/length fs) 2))]
+        (ucal_set cal (p/cast i32 (v/item fs (* 2 i))) (p/cast i32 (v/item fs (+ 1 (* 2 i))))))
+      (v/set-length! x (time-from cal)) (v/put-b! x 0) (v/put-c! x v/TRUE)))
+  (if (v/is? x v/LONG) (v/number x) (v/length x)))
+(defn set!field [(x u64) (field i64) (value i64)] (-> void)
+  (when (= 0 (v/b x)) (v/put-b! x (v/buffer 12)))
+  (v/append! (v/b x) (p/cast u64 field)) (v/append! (v/b x) (p/cast u64 value)))
+(defn icu-pattern [(ms i64) (z u64) (fmt String)] (-> u64)
+  (let [zone (zone-id z) (mut status) (: 0 i32)
+        h (udat_open -2 -2 c"en_US" (utf/encode zone) (p/cast i32 (utf/units zone))
+                     (utf/encode fmt) (p/cast i32 (utf/units fmt)) (mut status))]
+    (if (> status 0) (v/illegal! "Invalid date pattern")
+        (let [(mut buf) (p/cast (ptr u16) (gc/bytes! 512))
+              (mut n) (udat_format h (cast f64 ms) buf 256 (p/cast (ptr i8) 0) (mut status))]
+          (when (and (= status 15) (> n 0))
+            (set! status 0)
+            (set! buf (p/cast (ptr u16) (gc/bytes! (* 2 (+ 1 (p/cast i64 n))))))
+            (set! n (udat_format h (cast f64 ms) buf (+ n 1) (p/cast (ptr i8) 0) (mut status))))
+          (udat_close h)
+          (if (> status 0) (v/illegal! "Invalid date") (utf/decode buf (p/cast i64 n)))))))
+(defn printf-date [(x u64) (c u8)] (-> u64)
+  (let [ms (get-ms x) z (if (v/is? x v/CALENDAR) (v/a x) 0)]
+    (cond (= c 81) (num/radix-text (v/integer ms) 10)
+          (= c 115) (num/radix-text (v/integer (/ ms 1000)) 10)
+          (= c 78) (dg/unsigned (p/cast u64 (* 1000000 (offset ms))) 10 9)
+          (= c 67) (dg/unsigned (p/cast u64 (/ (part ms z 1) 100)) 10 2)
+          (= c 112) (v/intern (if (< (part ms z 11) 12) "am" "pm"))
+          :else
+          (pattern ms z
+            (cond (= c 72) "HH" (= c 73) "hh" (= c 107) "H" (= c 108) "h"
+                  (= c 77) "mm" (= c 83) "ss" (= c 76) "SSS" (= c 122) "Z" (= c 90) "z"
+                  (= c 66) "MMMM" (or (= c 98) (= c 104)) "MMM" (= c 65) "EEEE" (= c 97) "EEE"
+                  (= c 89) "yyyy" (= c 121) "yy" (= c 106) "DDD" (= c 109) "MM"
+                  (= c 100) "dd" (= c 101) "d" (= c 82) "HH:mm" (= c 84) "HH:mm:ss"
+                  (= c 114) "hh:mm:ss a" (= c 68) "MM/dd/yy" (= c 70) "yyyy-MM-dd"
+                  :else "EEE MMM dd HH:mm:ss z yyyy")))))
+(defn stamp [(ms i64) (name String)] (-> u64)
+  (v/make v/INSTANT ms 0 (v/intern name) (v/small (* (offset ms) 1000000)) 0))
+(defn timestamp? [(x u64)] (-> bool) (= (v/string (v/b x)) "java.sql.Timestamp"))
+(defn literal [(x u64)] (-> u64)
+  (if (!= 0 (v/a x)) (v/a x)
+      (let [time (v/string (pattern (v/length x) (zone "UTC") "yyyy-MM-dd'T'HH:mm:ss."))
+            nanos (v/number (v/c x)) fraction (if (timestamp? x) (dg/unsigned (p/cast u64 nanos) 10 9)
+                                                 (dg/unsigned (p/cast u64 (/ nanos 1000000)) 10 3))
+            result (v/join time (v/string (v/join (v/string fraction) "-00:00")))]
+        (v/put-a! x result) result)))
+(defn string [(x u64)] (-> u64)
+  (let [ms (v/length x)]
+    (cond (timestamp? x)
+          (let [s (v/string (dg/unsigned (p/cast u64 (v/number (v/c x))) 10 9)) (mut end) 9]
+            (while (and (> end 1) (= (get s (- end 1)) 48)) (set! end (- end 1)))
+            (v/join (v/string (pattern ms 0 "yyyy-MM-dd HH:mm:ss.")) (sub s 0 end)))
+          (= (v/string (v/b x)) "java.sql.Date") (pattern ms 0 "yyyy-MM-dd")
+          :else (pattern ms 0 "EEE MMM dd HH:mm:ss z yyyy"))))
+
+(defn decimal-char? [(c u8)] (-> bool) (and (>= c 48) (<= c 57)))
+(defn read-digits! [(s String) (index (ptr i64)) (count i64)] (-> i64)
+  (block :done
+    (let [(mut n) 0]
+      (for [j (range 0 count)]
+        (let [i (load index)]
+          (when (or (>= i (len s)) (not (decimal-char? (get s i)))) (return-from :done -1))
+          (set! n (+ (* n 10) (- (p/cast i64 (get s i)) 48)))
+          (store! index (+ 1 i)))) n)))
+(defn invalid [(s String)] (-> u64) (v/illegal! (v/string (v/join "Invalid instant: " s))))
+(defn read-instant [(s String)] (-> u64)
+  (block :done
+    (let [(mut i) 0 year (read-digits! s (mut i) 4) (mut fields) [1 1 0 0 0]
+          (mut level) 0 (mut ms) 0 (mut tz) 0 (mut scanning) true]
+      (when (< year 0) (return-from :done (invalid s)))
+      (while (and scanning (< level 5) (< i (len s)))
+        (let [c (get s i)]
+          (if (or (= c (get "--T::" level)) (and (= level 2) (= c 116)))
+              (do (set! i (+ i 1))
+                (let [v (read-digits! s (mut i) 2)]
+                  (when (< v 0) (return-from :done (invalid s)))
+                  (set! (mut fields) level v))
+                (set! level (+ level 1)))
+              (set! scanning false))))
+      (when (and (= level 5) (< i (len s)) (= 46 (get s i)))
+        (set! i (+ 1 i))
+        (let [start i (mut factor) 100]
+          (while (and (< i (len s)) (decimal-char? (get s i)))
+            (set! ms (+ ms (* factor (- (p/cast i64 (get s i)) 48))))
+            (set! factor (/ factor 10)) (set! i (+ 1 i)))
+          (when (or (= i start) (> (- i start) 9)) (return-from :done (invalid s)))))
+      (when (< i (len s))
+        (let [c (get s i)]
+          (set! i (+ 1 i))
+          (cond
+            (or (= c 90) (= c 122)) (do)
+            (or (= c 43) (= c 45))
+            (let [h (read-digits! s (mut i) 2)]
+              (when (or (< h 0) (> h 23) (>= i (len s)) (!= 58 (get s i))) (return-from :done (invalid s)))
+              (set! i (+ 1 i))
+              (let [m (read-digits! s (mut i) 2)]
+                (when (or (< m 0) (> m 59)) (return-from :done (invalid s)))
+                (set! tz (* (if (= c 45) -60000 60000) (+ (* h 60) m)))))
+            :else (return-from :done (invalid s)))))
+      (let [m (get fields 0) day (get fields 1) h (get fields 2) min (get fields 3) sec (get fields 4)
+            leap (and (= 0 (% year 4)) (or (!= 0 (% year 100)) (= 0 (% year 400))))
+            lengths [31 (if leap 29 28) 31 30 31 30 31 31 30 31 30 31]]
+        (when (or (!= i (len s)) (< m 1) (> m 12) (< day 1) (> day (get lengths (- m 1))) (> h 23) (> min 59)
+                  (> sec (if (= min 59) 60 59))) (return-from :done (invalid s)))
+        (let [y (if (<= m 2) (- year 1) year) era (/ (if (< y 0) (- y 399) y) 400)
+              yoe (- y (* era 400)) mp (if (> m 2) (- m 3) (+ 9 m))
+              doy (+ (/ (+ (* 153 mp) 2) 5) (- day 1))
+              days (- (+ (* era 146097) (+ (* yoe 365) (+ (- (/ yoe 4) (/ yoe 100)) doy))) 719468)
+              instant (- (+ (* days 86400000) (+ (* 3600000 h) (+ (* 60000 min) (+ (* 1000 sec) ms)))) tz)]
+          (stamp instant "java.util.Date"))))))
+(defn pattern [(ms i64) (z u64) (fmt String)] (-> u64)
+  (let [index (utf/search fmt "z" 0 false)]
+    (if (< index 0) (icu-pattern ms z fmt)
+        (let [abbr (zones/abbreviation (zone-id z) ms) (mut b) (utf/builder) (mut quote) false (mut i) 0]
+          (while (< i (len fmt))
+            (let [c (get fmt i)]
+              (if (and (not quote) (= c 122) (!= abbr ""))
+                  (let [start i]
+                    (while (and (< i (len fmt)) (= 122 (get fmt i))) (set! i (+ i 1)))
+                    (if (> (- i start) 3) (push-str! (mut b) (sub fmt start i))
+                        (do (push! (mut b) 39) (push-str! (mut b) abbr) (push! (mut b) 39) (do))))
+                  (do (when (= c 39) (set! quote (not quote))) (push! (mut b) c) (set! i (+ i 1))))))
+          (icu-pattern ms z (v/string (v/finish! (mut b))))))))

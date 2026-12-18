@@ -1,0 +1,133 @@
+;;; Decimal formatting works on the shortest decimal representation, with
+;;; half-up rounding at the requested decimal place. Hexadecimal formatting
+;;; instead rounds the binary mantissa to an even last hexadecimal digit.
+(module clj.digits)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "clj.host-math" :as jm)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.math" :use [min max])
+
+(defn repeat! [(b (mut StringBuilder)) (c u8) (n i64)] (-> void)
+  (for [i (range 0 n)] (push! (mut b) c)))
+(defn padded [(x String) (width i64) (c u8) (left bool)] (-> u64)
+  (let [n (- width (utf/units x)) (mut b) (utf/builder)]
+    (when (not left) (repeat! (mut b) c n))
+    (push-str! (mut b) x)
+    (when left (repeat! (mut b) c n))
+    (v/finish! (mut b))))
+(defn integer! [(b (mut StringBuilder)) (x i64) (width i64)] (-> void)
+  (let [s (v/string (num/radix-text (v/integer x) 10))]
+    (repeat! (mut b) 48 (- width (len s)))
+    (push-str! (mut b) s)))
+(defn unsigned [(x u64) (radix u64) (width i64)] (-> u64)
+  (let [(mut b) (utf/builder) (mut digits) (zeroed (array u8 64)) (mut n) 0 (mut v) x]
+    (while (or (= n 0) (> v 0))
+      (set! (mut digits) n (get "0123456789abcdef" (p/cast i64 (% v radix))))
+      (set! n (+ n 1)) (set! v (/ v radix)))
+    (repeat! (mut b) 48 (- width n))
+    (for [i (range 0 n)] (push! (mut b) (get digits (- (- n 1) i))))
+    (v/finish! (mut b))))
+(defn group [(s String) (sep String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (for [i (range 0 (len s))]
+      (when (and (> i 0) (= 0 (% (- (len s) i) 3))) (push-str! (mut b) sep))
+      (push! (mut b) (get s i)))
+    (v/finish! (mut b))))
+
+(defstruct Decimal [(negative bool) (digits u64) (exponent i64)])
+(defn normalize [(raw String) (scale i64) (negative bool) (zero-exp i64)] (-> Decimal)
+  (let [(mut i) 0 (mut end) (len raw)]
+    (while (and (< i end) (= (get raw i) 48)) (set! i (+ i 1)))
+    (while (and (> end i) (= (get raw (- end 1)) 48)) (set! end (- end 1)))
+    (if (= i end) (Decimal :negative negative :digits (v/intern "0") :exponent zero-exp)
+        (Decimal :negative negative :digits (v/text (sub raw i end)) :exponent (- (- (- (len raw) i) 1) scale)))))
+(defn decimal [(x u64)] (-> Decimal)
+  (if (v/is? x v/DECIMAL)
+      (let [s (v/string (num/radix-text (v/a x) 10)) neg (= (get s 0) 45) scale (v/length x)]
+        (normalize (sub s (if neg 1 0) (len s)) scale neg (- 0 scale)))
+      (let [f (num/real x) negative (!= 0 (>> (v/bits f) 63))
+            (mut b) (utf/builder) (mut digits) (utf/builder)
+            (mut scale) 0 (mut dot) false (mut exponent) 0 (mut sign) 1]
+        (format! (mut b) "{:?}" f)
+        (let [s (v/string (v/finish! (mut b))) (mut i) (if negative 1 0)]
+          (while (and (< i (len s)) (!= (get s i) 101) (!= (get s i) 69))
+            (if (= (get s i) 46) (set! dot true)
+                (do (push! (mut digits) (get s i)) (when dot (set! scale (+ 1 scale)))))
+            (set! i (+ i 1)))
+          (when (< i (len s))
+            (set! i (+ i 1))
+            (when (and (< i (len s)) (or (= (get s i) 45) (= (get s i) 43)))
+              (when (= (get s i) 45) (set! sign -1))
+              (set! i (+ i 1)))
+            (while (< i (len s))
+              (set! exponent (+ (* exponent 10) (- (p/cast i64 (get s i)) 48)))
+              (set! i (+ i 1)))))
+        (normalize (v/string (v/finish! (mut digits))) (- scale (* exponent sign)) negative 0))))
+(defn rounded [(d Decimal) (n i64)] (-> Decimal)
+  (let [s (v/string (.digits d)) e (.exponent d)]
+    (cond
+      (>= n (len s)) d
+      (or (< n 0) (and (= n 0) (< (get s 0) 53))) (Decimal :negative (.negative d) :digits (v/intern "0") :exponent 0)
+      (< (get s n) 53) (Decimal :negative (.negative d) :digits (v/text (sub s 0 n)) :exponent e)
+      :else
+      (let [(mut i) n (mut b) (utf/builder)]
+        (while (and (> i 0) (= 57 (get s (- i 1)))) (set! i (- i 1)))
+        (if (= 0 i) (Decimal :negative (.negative d) :digits (v/intern "1") :exponent (+ e 1))
+            (do (push-str! (mut b) (sub s 0 (- i 1))) (push! (mut b) (+ (get s (- i 1)) 1))
+                (Decimal :negative (.negative d) :digits (v/finish! (mut b)) :exponent e)))))))
+(defn digit [(s String) (i i64)] (-> u8)
+  (if (or (< i 0) (>= i (len s))) 48 (get s i)))
+(defn fixed! [(b (mut StringBuilder)) (d Decimal) (prec i64) (alt bool) (sep String) (point String)] (-> void)
+  (let [s (v/string (.digits d)) e (if (= s "0") 0 (.exponent d))]
+    (if (< e 0) (do (push! (mut b) 48) (do))
+        (for [i (range 0 (+ 1 e))]
+          (when (and (> i 0) (= 0 (% (+ 1 (- e i)) 3))) (push-str! (mut b) sep))
+          (push! (mut b) (digit s i))))
+    (when (or (> prec 0) alt) (push-str! (mut b) point))
+    (for [i (range 0 prec)] (push! (mut b) (digit s (+ 1 (+ e i)))))))
+(defn scientific! [(b (mut StringBuilder)) (d Decimal) (prec i64) (alt bool) (point String)] (-> void)
+  (let [s (v/string (.digits d)) e (.exponent d)]
+    (push! (mut b) (digit s 0))
+    (when (or (> prec 0) alt) (push-str! (mut b) point))
+    (for [i (range 0 prec)] (push! (mut b) (digit s (+ i 1))))
+    (push! (mut b) 101) (push! (mut b) (if (< e 0) 45 43))
+    (integer! (mut b) (if (< e 0) (- 0 e) e) 2)))
+(defn real [(x u64) (op u8) (p i64) (alt bool) (sep String) (point String)] (-> u64)
+  (let [(mut b) (utf/builder) d (decimal x) prec (if (= p -1) 6 p) significant (max 1 prec)]
+    (cond (= op 102)
+          (fixed! (mut b) (rounded d (+ (+ 1 (.exponent d)) prec)) prec alt sep point)
+          (= op 101)
+          (scientific! (mut b) (rounded d (+ 1 prec)) prec alt point)
+          :else
+          (let [r (rounded d significant) e (.exponent r)]
+            (if (or (< e -4) (>= e significant)
+                    (and (= (v/string (.digits r)) "0") (!= e 0)))
+                (scientific! (mut b) r (- significant 1) false point)
+                (fixed! (mut b) r (- (- significant e) 1) false sep point))))
+    (v/finish! (mut b))))
+(defn hex-float [(f f64) (precision i64)] (-> u64)
+  (let [raw (& (v/bits f) 0x7fffffffffffffff) p (if (< precision 0) -1 (max 1 precision))
+        (mut exp) (- (p/cast i64 (>> raw 52)) 1023) (mut frac) (& raw 0xfffffffffffff)
+        (mut leading) (: 49 u8) (mut b) (utf/builder)]
+    (cond (= raw 0) (do (set! exp 0) (set! leading 48))
+          (= exp -1023)
+          (do (set! exp -1022)
+              (if (or (< p 0) (>= p 13)) (set! leading 48)
+                  (do (while (< frac 0x10000000000000) (set! frac (<< frac 1)) (set! exp (- exp 1)))
+                      (set! frac (& frac 0xfffffffffffff)))))
+          :else (do))
+    (when (and (> p 0) (< p 13))
+      (let [bits (p/cast u64 (- 52 (* p 4))) half (<< (: 1 u64) (- bits 1))
+            lower (& frac (- (<< half 1) 1)) mant (>> frac bits)
+            up (or (> lower half) (and (= lower half) (!= 0 (& 1 mant))))]
+        (set! frac (<< (+ mant (if up 1 0)) bits))
+        (when (>= frac 0x10000000000000) (set! frac 0) (set! exp (+ exp 1)))))
+    (let [s (v/string (unsigned frac 16 13)) (mut n) (if (< p 0) 13 (min 13 p))]
+      (when (< p 0) (while (and (> n 1) (= 48 (get s (- n 1)))) (set! n (- n 1))))
+      (push! (mut b) leading) (push! (mut b) 46)
+      (push-str! (mut b) (sub s 0 n)) (repeat! (mut b) 48 (- p n))
+      (push! (mut b) 112) (format! (mut b) "{}" exp)
+      (v/finish! (mut b)))))

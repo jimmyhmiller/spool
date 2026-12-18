@@ -1,0 +1,233 @@
+;;; Formatter validates the complete pattern before reading arguments.
+;;; Explicit indices, implicit indices and reuse of the previous argument
+;;; have independent state. Width and truncation count UTF-16 units.
+(module clj.format)
+(import "clj.calendar" :as cal)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.digits" :as dg)
+(import "clj.print" :as pr)
+(import "clj.numeric" :as num)
+(import "clj.host-math" :as jm)
+(import "clj.hashcode" :as hc)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :as math)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.slice" :use [subslice])
+
+(defstruct Spec [(index i64) (width i64) (prec i64) (flags String) (conv u8) (date u8) (end i64)])
+(defn has? [(flags String) (c u8)] (-> bool)
+  (block :done (for [f flags] (when (= f c) (return-from :done true))) false))
+(defn digit? [(c u8)] (-> bool) (and (>= c 48) (<= c 57)))
+(defn upper? [(c u8)] (-> bool) (and (>= c 65) (<= c 90)))
+(defn lower [(c u8)] (-> u8) (if (upper? c) (+ c 32) c))
+(defn message [(a String) (b String) (c String)] (-> String)
+  (v/string (v/join a (v/string (v/join b c)))))
+(defn err! [(kind String) (msg String)] (-> u64)
+  (v/error! (v/string (v/join "java.util." kind)) msg))
+(defn unknown! [(msg String)] (-> u64)
+  (err! "UnknownFormatConversionException" (message "Conversion = '" msg "'")))
+(defn conversion! [(c u8) (x u64)] (-> u64)
+  (err! "IllegalFormatConversionException" (message (v/string (utf/single (p/cast i64 c))) " != " (ty/cls-name (ty/of x)))))
+(defn precision! [(p i64)] (-> u64) (err! "IllegalFormatPrecisionException" (v/string (num/radix-text (v/integer p) 10))))
+(defn width! [(p i64)] (-> u64) (err! "IllegalFormatWidthException" (v/string (num/radix-text (v/integer p) 10))))
+(defn canonical [(flags String) (upper bool) (only String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (for [c "-^#+ 0,(<"]
+      (when (if (= c 94) upper (and (has? flags c) (or (= only "") (has? only c)))) (push! (mut b) c)))
+    (v/finish! (mut b))))
+(defn label [(s Spec)] (-> String)
+  (let [(mut b) (utf/builder)]
+    (push! (mut b) 37)
+    (push-str! (mut b) (v/string (canonical (.flags s) false "")))
+    (when (> (.index s) 0) (format! (mut b) "{}$" (.index s)))
+    (when (>= (.width s) 0) (format! (mut b) "{}" (.width s)))
+    (when (>= (.prec s) 0) (format! (mut b) ".{}" (.prec s)))
+    (push! (mut b) (.conv s))
+    (when (!= 0 (.date s))
+      (let [c (.date s)] (push! (mut b) (if (and (= 84 (.conv s)) (>= c 97) (<= c 122)) (- c 32) c))))
+    (v/string (v/finish! (mut b)))))
+(defn bad-flags! [(s Spec)] (-> u64)
+  (let [fs (v/string (canonical (.flags s) (upper? (.conv s)) ""))]
+    (err! "IllegalFormatFlagsException" (message "Flags = '" fs "'"))))
+(defn mismatch! [(s Spec) (disallowed String)] (-> u64)
+  (block :done
+    (for [f (.flags s)]
+      (when (has? disallowed f)
+        (let [conv (if (!= 0 (.date s)) (.date s) (lower (.conv s))) (mut b) (utf/builder)]
+          (push-str! (mut b) "Conversion = ") (push! (mut b) conv) (push-str! (mut b) ", Flags = ")
+          (push-str! (mut b) (v/string (canonical (.flags s) false disallowed)))
+          (return-from :done (err! "FormatFlagsConversionMismatchException" (v/string (v/finish! (mut b))))))))
+    0))
+(defn validate! [(s Spec)] (-> u64)
+  (let [d (.conv s) op (lower d) date (.date s) f (.flags s)
+        p (.prec s) w (.width s) missing (and (< w 0) (has? f 45))]
+    (cond
+      (!= date 0)
+      (cond (>= p 0) (precision! p)
+            (not (has? "HIklMNLQpsSTzZaAbBCdehjmyYrRcDF" date))
+            (unknown! (v/string (v/join "t" (v/string (utf/single (p/cast i64 date))))))
+            (= v/FAIL (mismatch! s "#+ 0,(")) v/FAIL
+            missing (err! "MissingFormatWidthException" (label s)) :else 0)
+      (has? "sbh" op)
+      (cond (and (!= op 115) (has? f 35)) (mismatch! s "#")
+            missing (err! "MissingFormatWidthException" (label s))
+            :else (mismatch! s "+ 0,("))
+      (= op 99)
+      (cond (>= p 0) (precision! p)
+            (= v/FAIL (mismatch! s "#+ 0,(")) v/FAIL
+            missing (err! "MissingFormatWidthException" (label s)) :else 0)
+      (has? "doxXeEfgGaA" d)
+      (cond (or missing (and (< w 0) (has? f 48))) (err! "MissingFormatWidthException" (label s))
+            (or (and (has? f 43) (has? f 32)) (and (has? f 45) (has? f 48))) (bad-flags! s)
+            (and (>= p 0) (has? "dox" op)) (precision! p)
+            (or (= op 100) (= op 103)) (mismatch! s "#")
+            (= op 97) (mismatch! s "(,")
+            (= op 102) 0
+            :else (mismatch! s ","))
+      (= d 37)
+      (cond (>= p 0) (precision! p)
+            (and (!= f "") (!= f "-")) (bad-flags! s)
+            missing (err! "MissingFormatWidthException" (label s)) :else 0)
+      (= d 110) (cond (>= p 0) (precision! p) (>= w 0) (width! w) (!= f "") (bad-flags! s) :else 0)
+      :else (unknown! (v/string (utf/single (p/cast i64 d)))))))
+(defn digits! [(fmt String) (i (ptr i64))] (-> i64)
+  (let [(mut n) 0]
+    (while (and (< (load i) (len fmt)) (digit? (get fmt (load i))))
+      (when (<= n 2147483647)
+        (set! n (+ (* 10 n) (- (p/cast i64 (get fmt (load i))) 48))))
+      (store! i (+ 1 (load i))))
+    n))
+(defn parse! [(fmt String) (start i64) (out (ptr Spec))] (-> u64)
+  (block :done
+    (let [n (len fmt) (mut i) start (mut index) -1 (mut width) -1 (mut prec) -1 (mut date) (: 0 u8)]
+      (when (= i n) (return-from :done (unknown! "%")))
+      (when (digit? (get fmt i))
+        (let [number (digits! fmt (mut i))]
+          (if (and (< i n) (= 36 (get fmt i)))
+              (do
+                (when (or (= number 0) (> number 2147483647))
+                  (return-from :done (err! "IllegalFormatArgumentIndexException"
+                                           (if (= number 0) "Illegal format argument index = 0"
+                                               "Format argument index: (not representable as int)"))))
+                (set! index number) (set! i (+ 1 i)))
+              (set! i start))))
+      (let [base i]
+        (while (and (< i n) (has? "-#+ 0,(<" (get fmt i)))
+          (when (has? (sub fmt base i) (get fmt i))
+            (return-from :done (err! "DuplicateFormatFlagsException" (message "Flags = '" (sub fmt i (+ 1 i)) "'"))))
+          (set! i (+ i 1)))
+        (let [flags (sub fmt base i)]
+          (when (and (< i n) (digit? (get fmt i)))
+            (set! width (digits! fmt (mut i)))
+            (when (> width 2147483647) (return-from :done (width! -2147483648))))
+          (when (and (< i n) (= 46 (get fmt i)))
+            (set! i (+ 1 i))
+            (when (or (= i n) (not (digit? (get fmt i)))) (return-from :done (unknown! ".")))
+            (set! prec (digits! fmt (mut i)))
+            (when (> prec 2147483647) (return-from :done (precision! -2147483648))))
+          (when (>= i n) (return-from :done (unknown! (sub fmt start (+ start 1)))))
+          (let [conv (get fmt i)]
+            (set! i (+ 1 i))
+            (when (= (lower conv) 116)
+              (when (= i n) (return-from :done (unknown! (sub fmt (- i 1) i))))
+              (set! date (get fmt i)) (set! i (+ 1 i)))
+            (store! out (Spec :index index :width width :prec prec :flags flags :conv conv :date date :end i))
+            (validate! (load out))))))))
+
+(defn sign-pad [(s Spec) (negative bool) (prefix String) (body String) (special bool)] (-> u64)
+  (let [flags (.flags s) parens (and negative (has? flags 40)) left (has? flags 45)
+        sign (cond parens "(" negative "-" (has? flags 43) "+" (has? flags 32) " " :else "")
+        width (- (.width s) (+ (+ (len sign) (len prefix)) (if parens 1 0)))
+        (mut b) (utf/builder)]
+    (push-str! (mut b) sign) (push-str! (mut b) prefix)
+    (when (and (not special) (has? flags 48)) (dg/repeat! (mut b) 48 (- width (utf/units body))))
+    (push-str! (mut b) body) (when parens (push! (mut b) 41))
+    (dg/padded (v/string (v/finish! (mut b))) (.width s) 32 left)))
+(defn text [(s Spec) (body String)] (-> u64)
+  (let [p (.prec s) short (if (or (< p 0) (>= p (utf/units body))) body (v/string (utf/subs body 0 p)))]
+    (dg/padded short (.width s) 32 (has? (.flags s) 45))))
+(defn integer [(s Spec) (x u64) (sep String)] (-> u64)
+  (let [op (lower (.conv s)) flags (.flags s) alt (has? flags 35)]
+    (cond (not (num/int? x)) (conversion! op x)
+          (= op 100)
+          (let [digits (v/string (num/radix-text x 10)) neg (= (get digits 0) 45)
+                raw (sub digits (if neg 1 0) (len digits))]
+            (sign-pad s neg "" (if (has? flags 44) (v/string (dg/group raw sep)) raw) false))
+          (= v/FAIL (mismatch! s "+ (")) v/FAIL
+          :else
+          (let [base (if (= op 120) 16 8) prefix (if alt (if (= op 120) "0x" "0") "")
+                digits (if (v/is? x v/LONG)
+                           (let [n (v/number x) mask (cond (>= n 0) (: 0xffffffffffffffff u64) (>= n -128) 255
+                                                           (>= n -32768) 65535 (>= n -2147483648) 4294967295
+                                                           :else 0xffffffffffffffff)]
+                             (dg/unsigned (& (p/cast u64 n) mask) (p/cast u64 base) 0))
+                           (num/radix-text x base))]
+            (sign-pad s false prefix (v/string digits) false)))))
+(defn floating [(s Spec) (x u64) (sep String) (point String)] (-> u64)
+  (let [d (lower (.conv s)) hex (= d 97) flags (.flags s) dec (v/is? x v/DECIMAL)]
+    (if (not (or (num/float? x) (and dec (not hex)))) (conversion! d x)
+        (let [f (if dec 0.0 (v/as-float x))
+              negative (if dec (< (num/cmp (v/a x) (v/small 0)) 0) (!= 0 (>> (v/bits f) 63)))]
+          (cond (!= f f) (dg/padded "NaN" (.width s) 32 (has? flags 45))
+                (= (math/abs f) (jm/infinity)) (sign-pad s negative "" "Infinity" true)
+                hex (sign-pad s negative "0x" (v/string (dg/hex-float f (.prec s))) false)
+                :else (let [body (dg/real x d (.prec s) (has? flags 35) (if (has? flags 44) sep "") point)]
+                        (sign-pad s negative "" (v/string body) false)))))))
+(defn date-text [(s Spec) (x u64)] (-> u64)
+  (if (or (v/is? x v/INSTANT) (v/is? x v/CALENDAR) (v/is? x v/LONG))
+      (let [part (cal/printf-date x (.date s))] (if (= v/FAIL part) part (text s (v/string part))))
+      (conversion! (.date s) x)))
+(defn render [(s Spec) (x u64) (sep String) (point String)] (-> u64)
+  (let [op (lower (.conv s))
+        result
+        (cond (= op 37) (text s "%")
+              (= op 110) (v/intern "\n")
+              (= op 98) (text s (if (v/truth? x) "true" "false"))
+              (and (= op 115) (has? (.flags s) 35)) (mismatch! s "#")
+              (= x 0) (text s "null")
+              (= op 115) (let [str (pr/string x)] (if (= str v/FAIL) str (text s (v/string str))))
+              (= op 104) (text s (v/string (dg/unsigned (p/cast u64 (hc/hash x)) 16 0)))
+              (= op 99)
+              (cond (v/is? x v/CHAR) (text s (v/string (utf/single (v/code x))))
+                    (not (v/is? x v/LONG)) (conversion! op x)
+                    (or (< (v/number x) 0) (> (v/number x) 1114111))
+                    (err! "IllegalFormatCodePointException" (message "Code point = 0x" (v/string (dg/unsigned (p/cast u64 (v/number x)) 16 0)) ""))
+                    :else (text s (v/string (utf/single (v/number x)))))
+              (has? "dox" op) (integer s x sep)
+              (= op 116) (date-text s x)
+              :else (floating s x sep point))]
+    (if (or (= result v/FAIL) (not (upper? (.conv s)))) result (utf/change-case (v/string result) true))))
+(defn format-args [(fmt u64) (args (slice u64)) (sep String) (point String)] (-> u64)
+  (block :done
+    (when (= 0 fmt) (return-from :done (v/error! "java.lang.NullPointerException" "Format string is nil")))
+    (unless (v/is? fmt v/STR) (return-from :done (v/type-error! "Expected format string")))
+    (let [s (v/string fmt) n (len s) (mut b) (utf/builder) (mut next) 0 (mut previous) -1]
+      (for [pass (range 0 2)]
+        (let [(mut i) 0]
+          (while (< i n)
+            (let [start i]
+              (while (and (< i n) (!= 37 (get s i))) (set! i (+ i 1)))
+              (when (and (= pass 1) (> i start)) (push-str! (mut b) (sub s start i))))
+            (when (< i n)
+              (let [(mut spec) (zeroed Spec)]
+                (when (= v/FAIL (parse! s (+ i 1) (mut spec))) (return-from :done v/FAIL))
+                (set! i (.end spec))
+                (when (= pass 1)
+                  (let [use (not (has? "%n" (.conv spec))) reuse (has? (.flags spec) 60)
+                        pos (cond (not use) -1 reuse previous (>= (.index spec) 1) (- (.index spec) 1)
+                                  :else (do (set! next (+ 1 next)) (- next 1)))]
+                    (when use
+                      (when (or (< pos 0) (>= pos (len args)))
+                        (return-from :done (err! "MissingFormatArgumentException" (message "Format specifier '" (label spec) "'"))))
+                      (set! previous pos))
+                    (let [part (render spec (if use (get args pos) 0) sep point)]
+                      (when (= v/FAIL part) (return-from :done v/FAIL))
+                      (push-str! (mut b) (v/string part))))))))))
+      (v/finish! (mut b)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= 0 n) (v/arity! n "format") (format-args (load argv) (subslice (slice::new argv n) 1 n) "," ".")))
+(defn init! [] (-> void) (bind/core! "format" (fnptr-of op)))

@@ -1,7 +1,10 @@
 ;;; Incremental Clojure / EDN reader. One form is consumed at a time so
 ;;; earlier top-level definitions can affect the meaning of later forms.
 (module clj.reader)
+(import "clj.calendar" :as cal)
+
 (import "clj.value" :as v)
+(import "clj.uuid" :as uuid)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
@@ -22,10 +25,10 @@
 
 (defstruct Reader [(s String) (i i64) (line i64) (col i64) (file u64)
                    (numbered bool) (edn bool) (opts u64) (depth i64)
-                   (params u64) (maxarg i64) (suppress bool)])
+                   (params u64) (maxarg i64) (suppress bool) (discard u64)])
 (defn begin [(s String) (file u64) (numbered bool)] (-> Reader)
   (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :edn false :opts 0
-          :depth 0 :params 0 :maxarg 0 :suppress false))
+          :depth 0 :params 0 :maxarg 0 :suppress false :discard 0))
 (defn peek [(r (ptr Reader))] (-> i64)
   (if (< (.i r) (len (.s r))) (p/cast i64 (get (.s r) (.i r))) -1))
 (defn take! [(r (ptr Reader))] (-> i64)
@@ -39,10 +42,11 @@
             (or (< c 128) (>= c 192)) (set! (.col r) (+ (.col r) (if (>= c 240) 2 1)))
             :else (do))) c))
 (defn fail! [(r (ptr Reader)) (message String)] (-> u64)
-  (let [(mut sb) (utf/builder)]
+  (if (not (.numbered r)) (v/error! "java.lang.RuntimeException" message)
+    (let [(mut sb) (utf/builder)]
     (when (!= 0 (.file r)) (format! (mut sb) "{}:" (v/string (.file r))))
     (format! (mut sb) "{}:{}: {}" (.line r) (.col r) message)
-    (v/error! "java.lang.RuntimeException" (as-str sb))))
+    (v/error! "java.lang.RuntimeException" (as-str sb)))))
 (defn blank? [(c i64)] (-> bool)
   (or (= c 32) (= c 44) (and (>= c 9) (<= c 13)) (and (>= c 28) (< c 32))))
 (defn delimiter? [(c i64)] (-> bool)
@@ -252,10 +256,14 @@
         default (if (.edn r) (col/field-of (.opts r) "default") (reg/core "*default-data-reader-fn*"))]
     (cond (= form v/FAIL) v/FAIL
           (.suppress r) (v/two v/TAGGED tag form)
+          (and (.edn r) (!= 0 (.discard r)))
+          (col/from-pairs [(v/keyword "jolt" "type") (v/keyword "jolt" "tagged")
+                           (v/kw "tag") (v/keyword "" (v/string (v/join "#" s))) (v/kw "form") form] false)
           (!= f 0) (inv/one f form)
-          (= s "uuid") (if (and (v/is? form v/STR) (= (len (v/string form)) 36)) (v/one v/UUID (utf/change-case (v/string form) false))
-                         (fail! r "Invalid UUID"))
-          (= s "inst") (if (v/is? form v/STR) (v/one v/INSTANT form) (fail! r "Expected string after #inst"))
+          (= s "uuid") (uuid/from-string form)
+          (= s "bigdec") (let [d (num/parse-decimal (v/string form))]
+                             (if (= 0 d) (fail! r "Invalid big decimal literal") d))
+          (= s "inst") (if (v/is? form v/STR) (cal/read-instant (v/string form)) (fail! r "Expected string after #inst"))
           (!= default 0) (inv/two default tag form)
           :else
           (let [cl (ty/resolve (reg/active) s)]
@@ -278,7 +286,10 @@
   (let [i (.i r) c (take! r)]
     (cond (< c 0) (fail! r "EOF while reading dispatch")
           (= c 123) (collection! r v/SET "")
-          (= c 95) (let [v (required! r)] (if (= v/FAIL v) v/FAIL v/ABSENT))
+          (= c 95) (let [v (required! r)]
+                     (cond (= v/FAIL v) v/FAIL
+                           (and (!= 0 (.discard r)) (= v/FAIL (inv/one (.discard r) v))) v/FAIL
+                           :else v/ABSENT))
           (= c 33) (do (comment! r) v/ABSENT)
           (= c 58) (ns-map! r)
           (= c 63) (conditional! r)
@@ -333,9 +344,20 @@
 (defn read-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)]
     (cond
-      (or (= op "read-string") (= op "__read-form-edn"))
-      (cond (= n 1) (read-string x 0 (= op "__read-form-edn"))
-            (= n 2) (read-string y x (= op "__read-form-edn"))
+      (= op "__read-form-edn")
+      (cond (and (!= 1 n) (!= 2 n)) (v/arity! n op)
+            (and (!= 0 x) (not (v/is? x v/STR))) (v/type-error! "Expected source string")
+            :else (let [(mut r) (begin (v/string x) 0 false)]
+                    (set! (.edn r) true) (set! (.discard r) y)
+                    (let [val (one! (mut r))] (if (= val v/END) (v/keyword "jolt" "reader-eof") val))))
+      (= op "__read-tagged")
+      (let [s (v/string x) tag (if (and (> (len s) 0) (= 35 (get s 0))) (sub s 1 (len s)) s)
+            (mut r) (begin "" 0 false)]
+        (set! (.edn r) true)
+        (tagged! (mut r) (v/named v/SYM tag) y))
+      (= op "read-string")
+      (cond (= n 1) (read-string x 0 false)
+            (= n 2) (read-string y x false)
             :else (v/arity! n op))
       (= op "call-with-read-opts")
       (let [old (load (current-opts))]
@@ -364,5 +386,5 @@
   (reg/dynamic! "*data-readers*" (col/map-new))
   (reg/dynamic! "*default-data-reader-fn*" 0)
   (reg/dynamic! "*read-eval*" v/TRUE)
-  (bind/core! "read-string __read-form-edn __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
+  (bind/core! "read-string __read-tagged __read-form-edn __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
   (bind/host! "call-with-read-opts" (fnptr-of read-op)))
