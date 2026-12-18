@@ -1,0 +1,187 @@
+;;; The generated class is shared by a namespace and ordered set of
+;;; supers. Each instance owns its overrides and, for a concrete class,
+;;; a base instance with independent constructor state.
+(module clj.proxy)
+(import "clj.bridge" :as bridge)
+(import "clj.objects" :as obj)
+(import "clj.lists" :as lists)
+(import "clj.maps" :as maps)
+(import "clj.streams" :as io)
+(import "clj.bytes" :as bs)
+(import "clj.input" :as input :use [num])
+(import "clj.textio" :as txt)
+(import "clj.arrays" :as ar)
+(import "clj.signatures" :as sig)
+(import "clj.reflect" :as reflect)
+(import "clj.print" :as pr)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.utf" :as utf)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.slice" :use [subslice])
+(defn full [(sym u64)] (-> u64)
+  (if (v/is? sym v/CLASS) (v/a sym)
+    (let [name (v/string sym) cl (ty/resolve (reg/active) name)]
+      (if (= 0 cl) (v/intern name) (v/a cl)))))
+(defn sorted-names [(names u64) (start i64)] (-> u64)
+  (let [b (v/buffer 4)]
+    (for [i (range start (col/count names))]
+      (let [item (full (col/nth names i 0)) (mut j) 0]
+        (while (and (< j (v/length b)) (< (utf/cmp (v/string (v/item b j)) (v/string item)) 0)) (set! j (+ 1 j)))
+        (when (or (= j (v/length b)) (!= item (v/item b j)))
+          (v/append! b 0)
+          (let [(mut k) (- (v/length b) 1)]
+            (while (> k j) (v/put! (v/a b) k (v/item b (- k 1))) (set! k (- k 1))))
+          (v/put! (v/a b) j item))))
+    b))
+(defn proxy-class [(ns String) (names u64)] (-> u64)
+  (let [first (if (= 0 (col/count names)) 0 (ty/named (v/string (full (col/nth names 0 0)))))
+        concrete (and (!= 0 first) (not (ty/interface? first)))
+        super (if concrete first (ty/named "java.lang.Object"))
+        ifaces (sorted-names names (if concrete 1 0)) (mut nm) (utf/builder)]
+    (for [byte ns] (push! (mut nm) (if (= byte 45) 95 byte)))
+    (format! (mut nm) ".proxy${}" (ty/cls-name super))
+    (for [itf (v/view ifaces)] (format! (mut nm) "${}" (ty/bare (v/string itf))))
+    (format! (mut nm) "${:x}" (col/hasheq (col/from-set (v/view ifaces) false)))
+    (let [cl (ty/named (as-str nm))]
+      (when (= 0 (v/lookup (load (ty/direct)) (ty/cls-name cl)))
+        (let [ps (v/buffer 4)]
+          (v/append! ps (v/a super)) (v/append! ps (v/intern "clojure.lang.IProxy"))
+          (for [itf (v/view ifaces)] (v/append! ps itf))
+          (ty/bases! cl (vec/from-buffer ps))))
+      cl)))
+(defn missing! [(name String)] (-> u64) (v/error! "java.lang.UnsupportedOperationException" name))
+(defn abstract-io [(x u64) (super String) (name String) (args (slice u64))] (-> u64)
+  (let [a (arg args 0) b (arg args 1) c (arg args 2) reader (= super "Reader") writer (= super "Writer")]
+    (cond
+      (or (= name "close") (= name "flush")) 0
+      (or (= name "ready") (= name "markSupported")) v/FALSE
+      (= name "available") (v/small 0)
+      (= name "reset") (input/err! (if reader "reset() not supported" "mark/reset not supported"))
+      (= name "mark") (if reader (input/err! "mark() not supported") 0)
+      (= name "read") (missing! name)
+      (= name "readAllBytes") (bs/to-array (io/all! x))
+      (= name "readNBytes")
+      (if (= 1 (len args)) (if (< (num a -1) 0) (v/illegal! "len < 0") (bs/to-array (io/drain! x (v/number a))))
+          (io/array-read! x a (num b 0) (num c 0) true))
+      (or (= name "skip") (= name "skipNBytes"))
+      (let [count (num a 0) r (if reader (input/skip! x count) (io/skip! x count))]
+        (cond (or (= name "skip") (= r v/FAIL)) r
+              (< (num r 0) count) (v/raise! (v/two v/ERROR (v/intern "java.io.EOFException") 0))
+              :else 0))
+      (= name "transferTo")
+      (if reader
+        (block :done
+          (let [arr (ar/allocate (v/intern "[C") 8192 (v/character 0)) (mut total) 0]
+            (while true
+              (let [r (obj/invoke x "read" [arr (v/small 0) (v/small 8192)])]
+                (when (= v/FAIL r) (return-from :done r))
+                (when (<= (num r -1) 0) (break))
+                (when (= v/FAIL (bridge/member a "write" [arr (v/small 0) r])) (return-from :done v/FAIL))
+                (set! total (+ total (v/number r))))) (v/integer total)))
+        (io/transfer! x a))
+      (and writer (= name "append"))
+      (let [s (txt/write-value args true)]
+        (if (or (= s v/FAIL) (= v/FAIL (obj/invoke x "write" [s]))) v/FAIL x))
+      :else (missing! name))))
+(defn pull-index :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [state (v/c f) x (v/a state) i (v/length state) size (obj/invoke x "size" [])]
+    (cond (= size v/FAIL) size (>= i (num size 0)) v/END
+          :else (do (v/set-length! state (+ 1 i)) (obj/invoke x "get" [(v/small i)])))))
+(defn abstract-items [(x u64) (map bool)] (-> u64)
+  (let [xs (if map (obj/invoke x "entrySet" []) (obj/invoke x "iterator" []))]
+    (if (= xs v/FAIL) v/FAIL (if map (col/seq xs) (col/iterator-seq xs)))))
+(defn abstract-collection [(x u64) (kind String) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [list (= kind "AbstractList") map (= kind "AbstractMap") set (= kind "AbstractSet")]
+      (cond
+        (and list (= name "iterator")) (obj/cursor (bind/builtin (bind/address (fnptr-of pull-index)) "get" (v/one v/BOX x)))
+        (or (= name "iterator") (= name "entrySet") (and list (= name "get")) (and (not map) (= name "size"))) (missing! name)
+        (= name "seq") (abstract-items x map)
+        (or (= name "add") (= name "put") (= name "set") (= name "remove") (= name "clear")) (missing! name)
+        :else
+        (let [items (abstract-items x map)]
+          (when (= items v/FAIL) (return-from :done items))
+          (let [buf (col/collect items)]
+            (when (= v/FAIL buf) (return-from :done buf))
+            (let [snapshot (cond map (maps/map-of buf) set (maps/set-of buf) :else (lists/immutable buf))]
+              (if (= v/FAIL snapshot) v/FAIL (bridge/member snapshot name args)))))))))
+(defn super-call [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [delegate (v/base x) parent (v/b (v/b x)) kind (ty/bare (ty/cls-name parent))]
+    (cond
+      (!= delegate 0) (bridge/member delegate name args)
+      (or (= kind "Reader") (= kind "Writer") (= kind "InputStream") (= kind "OutputStream")) (abstract-io x kind name args)
+      (or (= kind "AbstractList") (= kind "AbstractMap") (= kind "AbstractSet") (= kind "AbstractCollection"))
+      (abstract-collection x kind name args)
+      :else (missing! name))))
+(defn forward :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) name (opname f)]
+    (if (and (v/is? (v/base x) v/ERROR) (= name "toString"))
+        (let [msg (obj/invoke x "getMessage" []) nm (ty/cls-name (ty/of x))]
+          (cond (= msg v/FAIL) msg (= msg 0) (v/text nm)
+                :else (v/join (v/string (v/join nm ": ")) (v/string msg))))
+        (super-call x name (subslice xs 1 n)))))
+(defn install! [(cl u64) (methods String)] (-> void)
+  (obj/methods! cl methods (bind/address (fnptr-of forward))))
+(defn inherit! [(x u64) (cl u64) (name String) (base u64)] (-> void)
+  (cond
+    (v/is? base v/OBJECT)
+    (let [tab (v/b (v/a base))]
+      (v/set-length! x (v/length base)) (v/put-d! x (v/d base))
+      (for [i (range 0 (p/cast i64 (v/b tab)))]
+        (let [k (v/item tab (* 2 i))]
+          (when (!= 0 k) (v/add! (v/b cl) k (v/item tab (+ 1 (* 2 i))))))))
+    (v/is? base v/ERROR) (install! cl "getMessage getLocalizedMessage getCause addSuppressed getSuppressed toString")
+    (io/stream? base) (install! cl (if (io/in? base) "read available close" "write flush close toString"))
+    (v/is? base v/WRITER) (install! cl "write append flush close")
+    (v/is? base v/READER) (install! cl "read ready close")
+    (or (= name "InputStream") (= name "OutputStream") (= name "Reader") (= name "Writer"))
+    (cond (= name "InputStream") (install! cl "read available mark markSupported reset close skip skipNBytes readAllBytes readNBytes transferTo")
+          (= name "OutputStream") (install! cl "write flush close")
+          (= name "Reader") (install! cl "read ready mark markSupported reset close skip transferTo")
+          :else (install! cl "write append flush close"))
+    (or (= name "AbstractList") (= name "AbstractSet") (= name "AbstractCollection") (= name "AbstractMap"))
+    (do (v/set-length! x (cond (= name "AbstractList") v/JLIST (= name "AbstractMap") v/JMAP
+                               (= name "AbstractSet") v/JSET :else v/JCOLLECTION))
+        (install! cl "seq size count isEmpty contains containsAll iterator toString toArray add clear remove hashCode forEach")
+        (cond (= name "AbstractList") (install! cl "get set indexOf lastIndexOf subList listIterator")
+              (= name "AbstractSet") (install! cl "snapshot valAt")
+              (= name "AbstractMap") (install! cl "entrySet keySet values get put containsKey containsValue valAt snapshot")
+              :else (do)))
+    :else (do)))
+(defn make [(ns String) (methods u64) (ctor u64) (names u64)] (-> u64)
+  (block :done
+    (let [cl (proxy-class ns names) parent (reflect/super cl) nm (ty/cls-name parent)
+          args (col/collect ctor)]
+      (when (= v/FAIL args) (return-from :done args))
+      (let [base (if (and (= 0 (& 1024 (ty/modifiers parent))) (!= nm "java.lang.Object")
+                          (or (!= 0 (sig/constructor-mask nm)) (!= 0 (v/d parent))))
+                     (bridge/construct parent (v/view args)) 0)]
+        (when (= base v/FAIL) (return-from :done v/FAIL))
+        (let [table (v/table) x (v/make v/OBJECT 0 cl (v/two v/BOX base parent) table 0) pairs (col/pairs methods)]
+          (inherit! x cl (ty/bare nm) base)
+          (for [i (range 0 (v/length methods))]
+            (let [key (v/at pairs (* 2 i)) f (v/at pairs (+ 1 (* 2 i)))]
+              (v/add! table (v/intern (v/string key)) f)
+              (when (= (v/string key) "equals") (v/add! table (v/intern "equiv") f))))
+          x)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) name (opname self)
+        site (= name "make-proxy-in") start (if site 3 2)]
+    (cond
+      (= name "proxy-super-call")
+      (if (v/proxy? x) (super-call x (v/string y) (subslice xs 2 n)) (v/illegal! "Expected proxy"))
+      (< n start) (v/arity! n name)
+      :else (make (if site (v/string x) (reg/active)) (if site y x) (arg xs (- start 1))
+                  (if (and (= n (+ start 1)) (vec/vector? (arg xs start))) (arg xs start)
+                      (vec/from (subslice xs start n)))))))
+(defn init! [] (-> void)
+  (bind/host! "make-proxy-in proxy-super-call" (fnptr-of op))
+  (bind/core! "make-proxy" (fnptr-of op)))

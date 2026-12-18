@@ -23,11 +23,20 @@
 (const NONNULL 4)
 (const SET 8)
 (const IDENTITY 16)
+(const ACCESS 32)
 (defn flags [(x u64)] (-> i64) (v/length (v/d x)))
 (defn has? [(x u64) (flag i64)] (-> bool) (!= 0 (& flag (flags x))))
 (defn root [(x u64)] (-> u64) (v/a (v/d x)))
 (defn backing [(x u64)] (-> u64) (v/a (root x)))
 (defn bump! [(cell u64)] (-> void) (v/set-length! cell (+ 1 (v/length cell))))
+(defn accessed! [(x u64) (key u64)] (-> void)
+  (when (has? x ACCESS)
+    (let [cell (root x) order (v/b cell) i (jl/find order key false) n (v/length order)]
+      (when (and (>= i 0) (< i (- n 1)))
+        (let [k (v/item order i)]
+          (for [j (range (+ i 1) n)] (v/put! (v/a order) (- j 1) (v/item order j)))
+          (v/put! (v/a order) (- n 1) k)
+          (bump! cell))))))
 (defn change! [(x u64) (key u64) (val u64)] (-> u64)
   (block :done
     (when (has? x READONLY) (return-from :done (obj/unsupported!)))
@@ -47,6 +56,13 @@
                     (when (>= i 0)
                       (for [j (range (+ i 1) n)] (v/put! (v/a order) (- j 1) (v/item order j)))
                       (v/put! (v/a order) (- n 1) 0) (v/set-length! order (- n 1))))))))
+        (unless remove
+          (if (!= prev v/ABSENT) (accessed! x key)
+              (when (and (has? x LINKED) (!= 0 (ty/method x "removeEldestEntry")))
+                (let [eldest (v/item (v/b cell) 0)
+                      r (obj/invoke x "removeEldestEntry" [(vec/entry eldest (col/lookup m eldest 0))])]
+                  (when (= r v/FAIL) (return-from :done v/FAIL))
+                  (when (v/truth? r) (change! x eldest v/ABSENT))))))
         prev))))
 (defn present [(r u64)] (-> u64) (if (= r v/ABSENT) 0 r))
 (defn seq-items [(x u64) (mode i64)] (-> u64)
@@ -155,7 +171,7 @@
       (= nm "replaceAll") (each! x a true)
       (= nm "add") (let [r (change! x a a)] (if (= r v/FAIL) r (v/boolean (= r v/ABSENT))))
       (or (= nm "put") (= nm "setProperty")) (present (change! x a b))
-      (= nm "putIfAbsent") (if (= 0 value) (present (change! x a b)) value)
+      (= nm "putIfAbsent") (if (= 0 value) (present (change! x a b)) (do (accessed! x a) value))
       (= nm "replace")
       (cond (= n 3) (if empty 0 (change! x a b))
             (or empty (not (col/equal? old b))) v/FALSE
@@ -207,7 +223,8 @@
       (or (= nm "containsKey") (and set (= nm "contains"))) (v/boolean (!= (col/lookup b k v/ABSENT) v/ABSENT))
       (or (= nm "containsValue") (= nm "contains"))
       (v/boolean (>= (jl/find (col/collect (seq-items x 2)) k false) 0))
-      (or (= nm "get") (= nm "valAt") (= nm "getOrDefault")) (col/lookup b k d)
+      (or (= nm "get") (= nm "valAt") (= nm "getOrDefault"))
+      (do (accessed! x k) (col/lookup b k d))
       (= nm "getProperty")
       (let [val (col/lookup b k 0) defaults (v/b (v/d x))]
         (cond (v/is? val v/STR) val (= defaults 0) d :else (obj/invoke defaults "getProperty" [k d])))
@@ -230,7 +247,7 @@
   (let [a (arg xs 0) items (if (v/is? a v/LONG) 0 a)]
     (cond (= cl "HashMap") (map-of items)
           (= cl "HashSet") (set-of items)
-          (= cl "LinkedHashMap") (new "java.util.LinkedHashMap" LINKED items)
+          (= cl "LinkedHashMap") (new "java.util.LinkedHashMap" (if (v/truth? (arg xs 2)) (| LINKED ACCESS) LINKED) items)
           (= cl "LinkedHashSet") (new "java.util.LinkedHashSet" (| LINKED SET) items)
           (= cl "Hashtable") (new "java.util.Hashtable" NONNULL items)
           (= cl "Properties")
