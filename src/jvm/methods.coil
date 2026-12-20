@@ -13,6 +13,7 @@
 (import "clj.jvm-install" :as jvm)
 (import "clj.enums" :as enums)
 (import "clj.proxy" :as proxy)
+(import "clj.maps" :as maps)
 (import "clj.unbox" :as ub)
 (import "clj.monitors" :as monitor)
 (import "clj.invoke" :as inv)
@@ -80,12 +81,28 @@
             (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.ExceptionInInitializerError") 0 0 ex))))))))
 (defn compatible? [(cell u64) (static bool)] (-> bool)
   (and (!= cell 0) (= static (cf/has? (v/length cell) cf/STATIC))))
+; A linked field's offset is fixed in every subclass. Check the actual
+; superclass chain the first time, then guard by the receiver's class
+; handle. A field uses the cell word reserved for code on method cells.
+(defn receiver? [(cell u64) (x u64)] (-> bool)
+  (block :done
+    (unless (v/is? x v/OBJECT) (return-from :done false))
+    (when (= (v/a x) (v/d cell)) (return-from :done true))
+    (let [(mut owner) (l/owner-of x)]
+      (when (or (= owner 0) (not (v/is? (v/d x) v/BOX)) (!= (v/b (v/d x)) owner))
+        (return-from :done false))
+      (while (!= owner 0)
+        (when (= owner (v/a cell))
+          (when (= 0 (v/d cell)) (v/put-d! cell (v/a x)))
+          (return-from :done true))
+        (set! owner (.parent (l/class owner))))
+      false)))
 (defn access [(cell u64) (x u64) (write bool) (value u64)] (-> u64)
   (block :done
     (let [m (l/info cell) i (.slot m) owner (v/a cell) static (cf/has? (.flags m) cf/STATIC)
           type (v/string (.result (.sig m)))]
       (when (and static (= v/FAIL (l/initialize! owner))) (return-from :done v/FAIL))
-      (when (and (not static) (or (= 0 (l/owner-of x)) (not (ty/isa? (v/a x) (l/name owner)))))
+      (when (and (not static) (not (receiver? cell x)))
         (return-from :done (v/error! "java.lang.IncompatibleClassChangeError" (v/string (qualified cell)))))
       (let [slots (if static (v/a (.statics (l/class owner))) (v/a (v/d x)))]
         (if write (do (v/put! slots i (val/narrow type value)) 0) (v/at slots i))))))
@@ -124,6 +141,9 @@
           (when (and (compatible? s static) (cf/has? (v/length s) cf/PUBLIC))
             (return-from :done (val/output (v/string (.result (.sig (l/info s)))) (access s x false 0))))))
       (let [s (.cell best)]
+        (when (and (= s 0) (not static) (ty/isa? (v/a x) "java.util.Map"))
+          (let [r (maps/default-call x nm args)]
+            (when (!= r v/ABSENT) (return-from :done r))))
         (when (and (= s 0) (v/proxy? x) (= nm "listIterator") (= (len args) 0)
                    (= "java.util.AbstractSequentialList" (ty/cls-name (v/b (v/b x)))))
           (return-from :done (proxy/super-call x nm args)))

@@ -851,6 +851,60 @@
     (cond (= nm "computeIfAbsent") (obj/invoke b "apply" [a])
           (= nm "merge") (if (= value 0) b (obj/invoke (arg xs 3) "apply" [value b]))
           :else (obj/invoke b "apply" [a value]))))
+; Map's default methods must call the implementation's virtual get, put
+; and remove. A subclass may store entries in a completely different map.
+(defn defaults [] (-> String)
+  "getOrDefault putIfAbsent remove replace replaceAll forEach computeIfAbsent computeIfPresent compute merge")
+(defn default-each! [(x u64) (f u64) (replace bool)] (-> u64)
+  (block :done
+    (when (= f 0) (return-from :done (jl/npe!)))
+    (let [entries (bridge/member x "entrySet" [])]
+      (when (= entries v/FAIL) (return-from :done v/FAIL))
+      (let [(mut s) (col/seq entries)]
+        (while (!= 0 s)
+          (when (= s v/FAIL) (return-from :done v/FAIL))
+          (let [entry (col/first-of s) key (bridge/member entry "getKey" [])]
+            (when (= key v/FAIL) (return-from :done v/FAIL))
+            (let [value (bridge/member entry "getValue" [])]
+              (when (= value v/FAIL) (return-from :done v/FAIL))
+              (let [r (obj/invoke f (if replace "apply" "accept") [key value])]
+                (when (or (= r v/FAIL) (and replace (= v/FAIL (bridge/member entry "setValue" [r]))))
+                  (return-from :done v/FAIL)))))
+          (set! s (col/next-of s)))))
+    0))
+(defn default-call [(x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) key (arg args 0) a (arg args 1) b (arg args 2)
+          compute (or (= name "compute") (= name "computeIfPresent") (= name "computeIfAbsent"))]
+      (when (and (= n 1) (or (= name "forEach") (= name "replaceAll")))
+        (return-from :done (default-each! x key (= name "replaceAll"))))
+      (unless (or (and (= n 2) (or compute (= name "getOrDefault") (= name "putIfAbsent")
+                                    (= name "remove") (= name "replace")))
+                  (and (= n 3) (or (= name "replace") (= name "merge"))))
+        (return-from :done v/ABSENT))
+      (when (or (and compute (= 0 a)) (and (= name "merge") (or (= 0 a) (= 0 b))))
+        (return-from :done (jl/npe!)))
+      (let [old (bridge/member x "get" [key])]
+        (when (= old v/FAIL) (return-from :done v/FAIL))
+        (cond
+          (= name "putIfAbsent") (if (= old 0) (bridge/member x "put" [key a]) old)
+          (and (= name "computeIfAbsent") (!= old 0)) old
+          (and (= name "computeIfPresent") (= old 0)) 0
+          (or compute (= name "merge"))
+          (let [r (computed name [x key a b] old)]
+            (cond (= r v/FAIL) v/FAIL
+                  (!= r 0) (if (= v/FAIL (bridge/member x "put" [key r])) v/FAIL r)
+                  (= name "computeIfAbsent") 0
+                  :else (let [has (if (!= old 0) v/TRUE (bridge/member x "containsKey" [key]))]
+                          (if (or (= has v/FAIL) (and (= has v/TRUE) (= v/FAIL (bridge/member x "remove" [key])))) v/FAIL 0))))
+          :else
+          (let [has (if (!= old 0) v/TRUE (bridge/member x "containsKey" [key]))]
+            (cond (= has v/FAIL) v/FAIL
+                  (= name "getOrDefault") (if (= has v/TRUE) old a)
+                  (and (= name "replace") (= n 2)) (if (= has v/TRUE) (bridge/member x "put" [key a]) 0)
+                  (or (= has v/FALSE) (not (col/equal? old a))) v/FALSE
+                  :else (let [r (if (= name "remove") (bridge/member x "remove" [key]) (bridge/member x "put" [key b]))]
+                          (if (= r v/FAIL) r v/TRUE)))))))))
 ; The key is reserved from before its value is read until the new one is
 ; stored. A map with a reservation does not split, but it can do so while
 ; the first one is made, which may call the key's own equals method.
@@ -1226,6 +1280,8 @@
         :else v/ABSENT))
 (defn init! [] (-> void)
   (nav/init!)
+  (obj/parents! "java.util.AbstractMap" "java.util.Map")
+  (obj/parents! "java.util.AbstractSet" "java.util.AbstractCollection java.util.Set java.util.Collection java.lang.Iterable")
   (obj/parents! "java.util.Collections$SetFromMap" "java.util.Set java.util.Collection java.lang.Iterable java.io.Serializable")
   (for [name ["java.util.IdentityHashMap" "java.util.WeakHashMap"]]
     (obj/parents! name "java.util.Map java.util.AbstractMap"))

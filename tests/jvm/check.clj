@@ -41,6 +41,11 @@
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
 (assert (Example/referenceIdentity (Object.)))
+(let [m (Example/defaultMap)]
+  (assert (= "done" (.putIfAbsent m "a" "other")))
+  (assert (= "done" (.get m "a")))
+  (assert (nil? (.putIfAbsent m "b" "new")))
+  (assert (= "new" (.get m "b"))))
 (assert (= 1 (java.util.Collections/binarySearch [1 3 3 5] 3)))
 (assert (= -3 (java.util.Collections/binarySearch [1 3 5] 4)))
 (assert (= -1 (java.util.Collections/binarySearch [] 4)))

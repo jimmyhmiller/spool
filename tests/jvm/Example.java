@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collector;
@@ -39,6 +40,35 @@ public final class Example extends Base implements Scale {
     }
     public interface Child extends Scale {}
     public static int run(Scale f, int x) { return f.apply(x); }
+    public static Map<String,String> defaultMap() {
+        final Map<String,String> storage = new LinkedHashMap<>();
+        Map<String,String> view = new AbstractMap<String,String>() {
+            @Override public Set<Entry<String,String>> entrySet() { return storage.entrySet(); }
+            @Override public String put(String key, String value) { return storage.put(key, value); }
+            @Override public String get(Object key) { return storage.get(key); }
+            @Override public boolean containsKey(Object key) { return storage.containsKey(key); }
+            @Override public String remove(Object key) { return storage.remove(key); }
+        };
+        view.put("nullable", null);
+        if (view.getOrDefault("nullable", "absent") != null) throw new AssertionError();
+        if (!view.getOrDefault("missing", "absent").equals("absent")) throw new AssertionError();
+        view.putIfAbsent("nullable", "yes");
+        view.computeIfAbsent("a", key -> key + "b");
+        view.computeIfPresent("a", (key, value) -> value + "c");
+        view.merge("a", "d", String::concat);
+        if (!view.replace("a", "abcd", "done")) throw new AssertionError();
+        if (!view.remove("nullable", "yes")) throw new AssertionError();
+        if (!"done".equals(storage.get("a"))) throw new AssertionError();
+        view.compute("more", (key, old) -> key);
+        view.replaceAll((key, value) -> key.equals("a") ? value : value + "!");
+        StringBuilder joined = new StringBuilder();
+        view.forEach((key, value) -> joined.append(key).append(value));
+        if (!"adonemoremore!".equals(joined.toString())) throw new AssertionError();
+        if (!"more!".equals(view.replace("more", "updated"))) throw new AssertionError();
+        view.compute("more", (key, old) -> null);
+        if (storage.containsKey("more")) throw new AssertionError();
+        return view;
+    }
     public static List<String> sequential() {
         final List<String> storage = new ArrayList<>();
         List<String> view = new AbstractSequentialList<String>() {
