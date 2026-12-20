@@ -1,0 +1,274 @@
+;;; One loop for a reduction and the transducers it goes through. A function
+;;; literal becomes part of the loop, and so do the core functions that have
+;;; an inline form. Any other function is called. Each item passes all the
+;;; stages before the next one is looked at, as with the closures that the
+;;; library would make. Only a change of one of the library functions, or a
+;;; collection with its own way to reduce, leads to the original call.
+(module clj.folds)
+(import "clj.cir" :as e :use [Gen Binding])
+(import "clj.fast" :as fast :use [bin fld nm nth guard!])
+(import "clj.fusion" :as fusion)
+(import "clj.longs" :as longs)
+(import "clj.links" :as link)
+(import "clj.spans" :as spans)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+
+; The lowering of an expression, and of a call without a special form.
+(defstruct Hooks [(expression (fnptr (cc/NativeCc::C) [(ptr Gen) u64] u32)) (call (fnptr (cc/NativeCc::C) [(ptr Gen) u64] u32))])
+(defn hooks [] (-> (ptr Hooks)) (p/alloc-static Hooks))
+; How many of these loops are being emitted around this one. Both the loop
+; and the original call contain the function literals.
+(defn nesting [] (-> (ptr i64)) (p/alloc-static i64))
+(const DEPTH 2)
+(defn names [] (-> (ptr i64)) (p/alloc-static i64))
+(defn expression! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [f (.expression (hooks))] (f g node)))
+
+;;; The arity of a literal that can become part of the loop.
+(defn literal-arity [(f u64) (n i64)] (-> u64)
+  (block :found
+    (unless (and (= (fld f "op") (v/kw "fn")) (= 0 (nm f)) (not (v/truth? (fld f "once")))) (return-from :found 0))
+    (for [i (range 0 (col/count (fld f "arities")))]
+      (let [ar (nth (fld f "arities") i)]
+        (when (and (= 0 (fld ar "rest")) (= n (col/count (fld ar "params")))) (return-from :found ar))))
+    0))
+(defn literal? [(f u64)] (-> bool) (= (fld f "op") (v/kw "fn")))
+(const MAP 0)
+(const FILTER 1)
+(const REMOVE 2)
+(const KEEP 3)
+(const TAKE 4)
+(defn stage-kind [(name String)] (-> i64)
+  (cond (= name "map") MAP (= name "filter") FILTER (= name "remove") REMOVE (= name "keep") KEEP (= name "take") TAKE :else -1))
+(defn usable? [(f u64) (n i64)] (-> bool) (or (not (literal? f)) (!= 0 (literal-arity f n))))
+(defn transformer? [(x u64)] (-> bool)
+  (block :out
+    (let [name (fusion/called x) xs (fld x "args") n (col/count xs)]
+      (when (and (= name "comp") (> n 0))
+        (for [i (range 0 n)] (unless (transformer? (nth xs i)) (return-from :out false)))
+        (return-from :out true))
+      (let [kind (stage-kind name)]
+        (and (>= kind 0) (= n 1) (or (= kind TAKE) (usable? (nth xs 0) 1)))))))
+(const REDUCE 0)
+(const TRANSDUCE 1)
+(const INTO 2)
+(const MAPV 3)
+(const FILTERV 4)
+(const RUN 5)
+(defn form [(node u64)] (-> i64)
+  (let [name (fusion/called node) xs (fld node "args") n (col/count xs) f (nth xs 0)]
+    (cond (and (= name "reduce") (= n 3) (literal? f) (!= 0 (literal-arity f 2))) REDUCE
+          (and (= name "transduce") (or (= n 3) (= n 4)) (transformer? f)
+               (or (not (literal? (nth xs 1)))
+                   (and (!= 0 (literal-arity (nth xs 1) 2)) (!= 0 (literal-arity (nth xs 1) 1))
+                        (or (= n 4) (!= 0 (literal-arity (nth xs 1) 0)))))) TRANSDUCE
+          (and (= name "into") (= n 3) (transformer? (nth xs 1))) INTO
+          (and (= name "mapv") (= n 2) (usable? f 1)) MAPV
+          (and (= name "filterv") (= n 2) (usable? f 1)) FILTERV
+          (and (= name "run!") (= n 2) (usable? f 1)) RUN
+          :else -1)))
+(defn applies? [(g (ptr Gen)) (node u64)] (-> bool)
+  (and (not (.specialized g)) (< (load (nesting)) DEPTH) (>= (form node) 0)))
+
+; A name that no program can use for a local.
+(defn numbered [(i i64)] (-> u64)
+  (let [(mut text) (utf/builder)]
+    (push-str! (mut text) "operand ") (let [(mut k) i] (while (> k 0) (push! (mut text) (cast u8 (+ 48 (% k 10)))) (set! k (/ k 10))))
+    (v/intern (v/string (v/finish! (mut text))))))
+;;; Evaluate an operand now, and refer to its value from here on. Literals
+;;; stay: making a closure has no effect that could be noticed.
+(defn settle! [(g (ptr Gen)) (node u64)] (-> u64)
+  (if (or (e/done? g) (literal? node) (= (fld node "op") (v/kw "const"))) node
+    (let [value (expression! g node)]
+      (if (e/done? g) node
+        (let [slot (e/local! g) i (+ 1 (load (names))) name (numbered i)]
+          (store! (names) i)
+          (e/assign! g slot value)
+          (push! (mut (.locals g)) (Binding :name name :local slot :free -1 :boxed false :form e/TAGGED :source 0))
+          (let [x (col/field! (col/field! (col/map-new) "op" (v/kw "local")) "name" name)]
+            ; The function that a Var held is still known by its name.
+            (if (= (fld node "op") (v/kw "var")) (col/field! x "source" node) x)))))))
+(defn settle-args! [(g (ptr Gen)) (node u64)] (-> u64)
+  (let [xs (fld node "args") out (v/buffer 4)]
+    (for [i (range 0 (col/count xs))]
+      (let [x (nth xs i)] (v/append! out (if (transformer? x) (settle-args! g x) (settle! g x)))))
+    (col/field! node "args" (vec/from-buffer out))))
+(defn source [(f u64)] (-> i64) (fast/index-of (fusion/core-name (fld f "source"))))
+(defn inline-core? [(f u64) (n i64)] (-> bool)
+  (let [i (source f)]
+    (and (>= i 0) (fast/inline? i n) (!= i 58) (!= i 59) (!= i 53) (!= i 51))))
+
+(defn require! [(g (ptr Gen)) (name String) (slow u32)] (-> void)
+  (guard! g (fast/original? g (fast/index-of name)) slow))
+(defn requirements! [(g (ptr Gen)) (x u64) (slow u32)] (-> void)
+  (require! g (fusion/called x) slow)
+  (for [i (range 0 (col/count (fld x "args")))]
+    (let [y (nth (fld x "args") i)] (if (transformer? y) (requirements! g y slow) (core-guard! g y 1 slow)))))
+(defn core-guard! [(g (ptr Gen)) (f u64) (n i64) (slow u32)] (-> void)
+  (when (inline-core? f n) (guard! g (fast/original? g (source f)) slow)))
+
+(defn inline! [(g (ptr Gen)) (ar u64) (vals (slice u32))] (-> u32)
+  (let [base (len (.locals g)) params (fld ar "params") old-target (.target g) old-params (.params g)
+        (mut slots) (fast/args) ret (fld ar "ret-nhint") form (if (longs/restarts? (fld ar "body")) e/RAW e/KNOWN)]
+    (for [i (range 0 (len vals))]
+      (let [name (nth params i) hint (fast/hint (fld ar "nhints") name) slot (e/local! g)]
+        (let [x (if (= 0 hint) (get vals i) (fast/coerce! g "param" (v/string hint) (get vals i)))]
+          (e/assign! g slot (if (and (= hint (v/kw "long")) (= form e/RAW)) (fast/unlong! g x) x)))
+        (when (= 0 hint) (e/shape! g slot))
+        (push! (mut slots) slot)))
+    (for [i (range 0 (len vals))]
+      (push! (mut (.locals g)) (Binding :name (nth params i) :local (get slots i) :free -1 :boxed false
+        :form (if (= (v/kw "long") (fast/hint (fld ar "nhints") (nth params i))) form e/TAGGED) :source 0)))
+    (let [head (e/block! g)]
+      (e/jump! g head) (e/at! g head)
+      (set! (.target g) head) (set! (.params g) (slice slots)))
+    (let [r (expression! g (fld ar "body"))
+          out (if (or (e/done? g) (= 0 ret)) r (fast/coerce! g "result" (v/string ret) r))]
+      (set! (.target g) old-target) (set! (.params g) old-params)
+      (while (> (len (.locals g)) base) (pop! (mut (.locals g))))
+      (free! (mut slots))
+      out)))
+(defn apply! [(g (ptr Gen)) (f u64) (vals (slice u32))] (-> u32)
+  (if (literal? f) (inline! g (literal-arity f (len vals)) vals)
+    (let [x (expression! g f) n (len vals)]
+      (cond (and (= (fld f "op") (v/kw "const")) (v/is? (fld f "val") v/KEY) (or (= n 1) (= n 2)))
+        (e/checked! g (e/raw-call! g (if (= n 1) link/LOOKUP link/LOOKUP-OR) x (get vals 0) (if (= n 1) (e/iconst g 0) (get vals 1))))
+        (inline-core? f n) (fast/dispatch! g (source f) (fast/Callee :var 0 :value x :slot link/CALL) vals false)
+        :else (e/invoke! g link/CALL x vals)))))
+(defn spans! [(g (ptr Gen)) (what i64) (x u32) (y u32)] (-> u32) (e/raw-call! g link/SPANS x (e/iconst g what) y))
+
+;;; What happens to an item, and where to go afterwards.
+(defstruct Loop [(kind i64) (reducer u64) (stages u64) (acc u32) (finish u32)])
+(defn stages! [(x u64) (out u64)] (-> void)
+  (if (= (fusion/called x) "comp")
+    (for [i (range 0 (col/count (fld x "args")))] (stages! (nth (fld x "args") i) out))
+    (v/append! out (v/make v/BOX (stage-kind (fusion/called x)) (nth (fld x "args") 0) 0 0 0))))
+; A result that is marked as reduced ends the loop.
+(defn settle-result! [(g (ptr Gen)) (l (ptr Loop)) (r u32) (next u32)] (-> void)
+  (let [object (e/block! g) reduced (e/block! g) plain (e/block! g) zero (e/iconst g 0)]
+    (e/reference! g r object plain)
+    (e/at! g object) (e/branch! g (fast/is-tag g (e/ld g r 0) v/REDUCED) reduced plain)
+    (e/at! g reduced) (e/assign! g (.acc l) (if (= (.kind l) RUN) zero (e/ld g r 24))) (e/jump! g (.finish l))
+    (e/at! g plain) (e/assign! g (.acc l) (if (= (.kind l) RUN) zero r)) (e/jump! g next)))
+(defn step! [(g (ptr Gen)) (l (ptr Loop)) (x u32) (next u32)] (-> void)
+  (let [acc (e/use! g (.acc l)) k (.kind l)]
+    (if (or (= k INTO) (= k MAPV) (= k FILTERV))
+      (do (e/assign! g (.acc l) (e/checked! g (e/raw-call! g link/GATHER acc x x))) (e/jump! g next))
+      (let [r (if (= k RUN) (apply! g (.reducer l) [x]) (apply! g (.reducer l) [acc x]))]
+        (unless (e/done? g) (settle-result! g l r next))))))
+(defn pass! [(g (ptr Gen)) (l (ptr Loop)) (i i64) (x u32) (next u32)] (-> void)
+  (if (= i (v/length (.stages l))) (step! g l x next)
+    (let [stage (v/item (.stages l) i) kind (v/length stage) f (v/a stage) zero (e/iconst g 0)]
+      (if (= kind TAKE)
+        (let [left (cast u32 (v/b stage)) some (e/block! g) after (e/block! g) n (e/use! g left)]
+          (e/assign! g left (e/add g n -1))
+          (e/branch! g (e/cmp g cir/P-SGT n zero) some after)
+          (e/at! g some) (pass! g l (+ i 1) x after)
+          (e/at! g after) (e/branch! g (e/cmp g cir/P-SGT (e/use! g left) zero) next (.finish l)))
+        (let [y (apply! g f [x])]
+          (unless (e/done? g)
+            (if (= kind MAP) (pass! g l (+ i 1) y next)
+              (let [on (e/block! g)]
+                (cond (= kind KEEP) (e/branch! g (e/cmp g cir/P-NE y zero) on next)
+                      (= kind FILTER) (e/truth! g y on next)
+                      :else (e/truth! g y next on))
+                (e/at! g on) (pass! g l (+ i 1) (if (= kind KEEP) y x) next)))))))))
+(defn counters! [(g (ptr Gen)) (l (ptr Loop)) (slow u32)] (-> void)
+  (for [stage (v/view (.stages l))]
+    (when (= TAKE (v/length stage))
+      (let [n (expression! g (v/a stage)) left (e/local! g)]
+        (guard! g (bin g op/OP-AND n (e/iconst g 1)) slow)
+        (e/assign! g left (bin g op/OP-ASHR n (e/iconst g 1)))
+        (v/put-b! stage (cast u64 left))))))
+;;; How many calls that return a new lazy sequence make the collection, one
+;;; around the other. See open-stream in clj.spans.
+(defn streams [(node u64)] (-> i64)
+  (let [kind (stage-kind (fusion/called node)) xs (fld node "args") n (col/count xs)]
+    (cond (or (< kind 0) (= kind TAKE)) 0
+          (= n 2) (+ 1 (streams (nth xs 1)))
+          (and (= kind MAP) (= n 3)) 1
+          :else 0)))
+(defn stream-guards! [(g (ptr Gen)) (node u64) (depth i64) (slow u32)] (-> void)
+  (when (> depth 0)
+    (require! g (fusion/called node) slow)
+    (when (= "remove" (fusion/called node)) (require! g "filter" slow))
+    (stream-guards! g (nth (fld node "args") 1) (- depth 1) slow)))
+(defn emit! :cc (cc/NativeCc::C) [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [base (len (.locals g)) kind (form node) out (e/local! g) args (fld node "args") source (nth args (- (col/count args) 1))
+        call (settle-args! g node)]
+    (if (e/done? g) (do (while (> (len (.locals g)) base) (pop! (mut (.locals g)))) (cir/none))
+      (let [slow (e/block! g) done (e/block! g)]
+        (store! (nesting) (+ 1 (load (nesting))))
+        (fast! g call kind source out slow done)
+        (e/at! g slow)
+        (let [general (.call (hooks)) r (general g call)]
+          (unless (e/done? g) (e/assign! g out r) (e/jump! g done)))
+        (store! (nesting) (- (load (nesting)) 1))
+        (while (> (len (.locals g)) base) (pop! (mut (.locals g))))
+        (e/at! g done) (e/use! g out)))))
+(defn fast! [(g (ptr Gen)) (node u64) (kind i64) (source u64) (out u32) (slow u32) (done u32)] (-> void)
+  (let [xs (fld node "args") n (col/count xs) zero (e/iconst g 0) f (nth xs 0)
+        xf (cond (= kind TRANSDUCE) f (= kind INTO) (nth xs 1) :else 0)
+        reducer (cond (= kind TRANSDUCE) (nth xs 1) (or (= kind REDUCE) (= kind RUN)) f :else 0)
+        (mut l) (Loop :kind kind :reducer reducer :stages (v/buffer 4) :acc (e/local! g) :finish (e/block! g))]
+    (require! g (fusion/called node) slow)
+    (if (= xf 0)
+      (when (or (= kind MAPV) (= kind FILTERV))
+        (v/append! (.stages l) (v/make v/BOX (if (= kind MAPV) MAP FILTER) f 0 0 0))
+        (core-guard! g f 1 slow))
+      (do (requirements! g xf slow) (stages! xf (.stages l))))
+    (when (= kind INTO) (require! g "conj!" slow))
+    (when (!= reducer 0) (core-guard! g reducer (if (= kind RUN) 1 2) slow))
+    (counters! g (mut l) slow)
+    (stream-guards! g source (streams source) slow)
+    (let [coll (expression! g (nth xs (- n 1))) depth (streams source)
+          cursor (e/checked! g (if (= depth 0) (spans! g spans/OPEN coll zero) (spans! g spans/STREAM coll (e/iconst g depth)))) absent (e/lit g v/ABSENT)]
+      (guard! g (e/cmp g cir/P-NE cursor absent) slow)
+      (let [to (if (= kind INTO) (expression! g f) zero)
+            ; The first value is made before the first item is asked for.
+            first (cond (= kind INTO) (spans! g spans/BEGIN to zero)
+                        (or (= kind MAPV) (= kind FILTERV)) (spans! g spans/BUFFER zero zero)
+                        (= kind RUN) zero
+                        (= kind REDUCE) (expression! g (nth xs 1))
+                        (= n 4) (expression! g (nth xs 2))
+                        :else (apply! g reducer []))]
+        (unless (e/done? g)
+          (when (= kind INTO) (guard! g (e/cmp g cir/P-NE first absent) slow))
+          (e/assign! g (.acc l) first)
+          (iterate! g (mut l) cursor)
+          (e/at! g (.finish l))
+          (let [acc (e/use! g (.acc l))
+                r (cond (= kind INTO) (e/checked! g (spans! g spans/END acc to))
+                        (or (= kind MAPV) (= kind FILTERV)) (spans! g spans/FINISH acc zero)
+                        (= kind TRANSDUCE) (apply! g reducer [acc])
+                        :else acc)]
+            (unless (e/done? g) (e/assign! g out r) (e/jump! g done))))))))
+(defn iterate! [(g (ptr Gen)) (l (ptr Loop)) (cursor u32)] (-> void)
+  (let [zero (e/iconst g 0) i (e/local! g) n (e/local! g) items (e/local! g)
+        outer (e/block! g) some (e/block! g) inner (e/block! g) body (e/block! g) next (e/block! g)]
+    (e/jump! g outer) (e/at! g outer)
+    (e/poll! g) (e/count! g)
+    (let [at (e/checked! g (spans! g spans/NEXT cursor zero))]
+      (e/assign! g items at)
+      (e/branch! g (e/cmp g cir/P-NE at zero) some (.finish l)))
+    (e/at! g some)
+    (e/assign! g i zero) (e/assign! g n (e/ld g cursor 8)) (e/jump! g inner)
+    (e/at! g inner)
+    (let [at (e/use! g items) x (e/ld g at 0)]
+      (e/assign! g items (e/add g at 8)) (e/assign! g i (e/add g (e/use! g i) 1))
+      ; END is never an item. This keeps the rest of the loop reachable if
+      ; some function always throws.
+      (e/branch! g (e/cmp g cir/P-EQ x (e/lit g v/END)) next body)
+      (e/at! g body)
+      (pass! g l 0 x next))
+    (e/at! g next)
+    (e/branch! g (e/cmp g cir/P-SLT (e/use! g i) (e/use! g n)) inner outer)))

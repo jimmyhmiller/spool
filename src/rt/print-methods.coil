@@ -1,0 +1,48 @@
+;;; The methods that clojure.core has for print-method. The printer writes
+;;; those values itself, so all of them are the one function for :default.
+;;; They are in the table as on the JVM, because they can be closer to a class
+;;; than a method of the program: one for java.util.Map is not for a hash map,
+;;; but one for IDeref is for an atom.
+(module clj.print-methods)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.multi" :as multi)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(def CLASSES
+  ["java.lang.Object" "clojure.lang.IRecord" "clojure.lang.ISeq" "clojure.lang.IPersistentVector" "clojure.lang.IPersistentMap"
+   "clojure.lang.IPersistentSet" "clojure.lang.IDeref" "java.lang.Number" "java.lang.Throwable"
+   "java.util.Map" "java.util.Set" "java.util.RandomAccess" "java.util.List" "java.util.Date" "java.util.Calendar"
+   "java.util.regex.Pattern" "java.lang.Class" "java.lang.StackTraceElement" "clojure.core.Eduction"
+   "clojure.lang.TaggedLiteral" "clojure.lang.ReaderConditional" "clojure.lang.Var"
+   "clojure.lang.Keyword" "clojure.lang.Symbol" "java.lang.String" "java.lang.Character" "java.lang.Boolean" "java.util.UUID"
+   "java.lang.Double" "java.lang.Float" "clojure.lang.BigInt" "java.math.BigDecimal"])
+; Pairs of a class and one that it is preferred to.
+(def PREFERENCES
+  ["clojure.lang.ISeq" "java.util.Collection" "clojure.lang.ISeq" "clojure.lang.IPersistentCollection"
+   "clojure.lang.IRecord" "java.util.Map" "clojure.lang.IRecord" "clojure.lang.IPersistentMap"
+   "java.util.RandomAccess" "java.util.List" "clojure.lang.IPersistentCollection" "java.util.Map"
+   "clojure.lang.IPersistentCollection" "java.util.Collection" "clojure.lang.IPersistentCollection" "java.util.RandomAccess"])
+;;; The function of clojure.core, and the table that only has its methods.
+(defn own [] (-> (ptr u64)) (p/alloc-static u64))
+(defn plain [] (-> (ptr u64)) (p/alloc-static u64))
+(defn fill! :cc (cc/NativeCc::C) [(mf u64) (f u64)] (-> void)
+  (when (and (= 0 (load (own))) (= mf (reg/core "print-method")))
+    (let [(mut table) (col/assoc (v/b mf) 0 f)]
+      (for [i (range 0 (len CLASSES))] (set! table (col/assoc table (ty/named (get CLASSES i)) f)))
+      (for [i (range 0 (/ (len PREFERENCES) 2))]
+        (multi/add-preference! mf (ty/named (get PREFERENCES (* 2 i))) (ty/named (get PREFERENCES (+ 1 (* 2 i))))))
+      (v/put-b! mf table) (gc/publish! (plain) table) (gc/publish! (own) f))))
+;;; The method that the program has for a value, or 0. It can have a
+;;; type of its own in its metadata.
+(defn custom [(x u64)] (-> u64)
+  (let [mf (reg/core "print-method")]
+    (if (or (not (v/is? mf v/MULTI)) (= (v/b mf) (load (plain)))) 0
+      (let [t (col/field-of (v/meta x) "type") f (multi/method mf (if (v/is? t v/KEY) t (class-of x)))]
+        (if (= f (load (own))) 0 f)))))
+(defn class-of [(x u64)] (-> u64) (if (= x 0) 0 (ty/of x)))
+(defn init! [] (-> void) (gc/root! (own)) (gc/root! (plain)) (store! (multi/on-default) (p/cast u64 (p/cast (ptr i8) (fnptr-of fill!)))))

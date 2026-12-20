@@ -3,9 +3,15 @@
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "coil.primitive" :as p)
+(import "coil.libc" :as c)
 (import "coil.string" :use [StringBuilder format!])
 (import "coil.math" :use [min max])
-(defn builder [] (-> StringBuilder) (StringBuilder::new (gc/byte-allocator)))
+; Most texts are short. Begin with room for them, since a builder grows by
+; doubling its size.
+(defn builder [] (-> StringBuilder) (builder-for 56))
+(defn builder-for [(n i64)] (-> StringBuilder)
+  (let [(mut b) (StringBuilder::new (gc/byte-allocator))]
+    (reserve! (mut (.bytes b)) n) b))
 (defn write! [(out (mut StringBuilder)) (c i64)] (-> void)
   (cond (< c 128) (push! (mut out) (p/cast u8 c))
         (< c 2048) (do (push! (mut out) (p/cast u8 (| 192 (>> c 6))))
@@ -20,7 +26,8 @@
 (defn single [(c i64)] (-> u64)
   (let [(mut b) (builder)] (write! (mut b) c) (v/finish! (mut b))))
 (defn units [(s String)] (-> i64)
-  (let [(mut n) 0] (for [r (runes s)] (set! n (+ n (if (> (.value r) 65535) 2 1)))) n))
+  (if (ascii-bytes? (data s) (len s)) (len s)
+    (let [(mut n) 0] (for [r (runes s)] (set! n (+ n (if (> (.value r) 65535) 2 1)))) n)))
 (defn nth [(s String) (k i64) (d u64)] (-> u64)
   (block :done
     (let [(mut i) 0]
@@ -57,8 +64,66 @@
     (for [j (range 0 (len needle))]
       (unless (= (get s (+ i j)) (get needle j)) (return-from :done false)))
     true))
+;;; Exact UTF-8 searches can skip to the next occurrence of the first
+;;; byte. No continuation byte can start a nonempty UTF-8 needle. These
+;;; helpers take byte offsets, including an exclusive region boundary.
+;;; A short text is searched a word at a time, the last one overlapping.
+(defn marks :inline (Always) [(at u64) (pattern u64)] (-> u64)
+  (let [w (^ (v/word-at at) pattern)]
+    (& (p/isub w (: 0x0101010101010101 u64)) (^ w (: 0xffffffffffffffff u64)) (: 0x8080808080808080 u64))))
+(defn find-near :inline (Always) [(base u64) (c u8) (start i64) (end i64)] (-> i64)
+  (let [pattern (p/imul (cast u64 c) (: 0x0101010101010101 u64)) (mut i) start (mut hit) -1]
+    (if (< (- end start) 8)
+      (while (and (< hit 0) (< i end))
+        (when (= (cast u64 c) (v/byte-at (+ base (cast u64 i)))) (set! hit i)) (set! i (+ i 1)))
+      (while (< i end)
+        (let [at (min i (- end 8)) m (marks (+ base (cast u64 at)) pattern)]
+          (if (= m 0) (set! i (+ at 8))
+              (do (set! hit (+ at (>> (p/cast i64 (p/ctz m)) 3))) (set! i end))))))
+    hit))
+;;; The place of a byte in a string value, or -1. The words that hold the
+;;; text can be read whole.
+(defn find-in :inline (Always) [(x u64) (c u8)] (-> i64)
+  (let [n (v/length x)]
+    (if (> n 64) (find-byte (v/string x) c 0 n)
+      (let [pattern (p/imul (cast u64 c) (: 0x0101010101010101 u64)) (mut i) 0 (mut hit) -1]
+        (while (< i n)
+          (let [m (marks (+ (+ x 16) (cast u64 i)) pattern)]
+            (if (= m 0) (set! i (+ i 8))
+                (do (set! hit (+ i (>> (p/cast i64 (p/ctz m)) 3))) (set! i n)))))
+        (if (< hit n) hit -1)))))
+(defn find-byte [(s String) (c u8) (start i64) (end i64)] (-> i64)
+  (if (< (- end start) 48) (find-near (p/cast u64 (data s)) c start end)
+    (let [pos (p/cast u64 (c/memchr (p/cast (ptr i8) (index (data s) start))
+                                      (cast i32 c) (cast isize (- end start))))]
+      (if (= pos 0) -1 (cast i64 (- pos (p/cast u64 (data s))))))))
+(defn find-bytes [(s String) (needle String) (start i64) (end i64)] (-> i64)
+  (block :done
+    (when (= (len needle) 0) (return-from :done (if (<= start end) start -1)))
+    (let [n (len needle) stop (+ 1 (- end n)) first (get needle 0) (mut i) start]
+      (while (< i stop)
+        (let [at (find-byte s first i stop)]
+          (when (or (< at 0) (= n 1)
+                    (= 0 (c/memcmp (p/cast (ptr i8) (index (data s) at))
+                                   (p/cast (ptr i8) (data needle)) (cast isize n))))
+            (return-from :done at))
+          (set! i (+ 1 at))))
+      -1)))
 (defn search [(s String) (needle String) (start i64) (last bool)] (-> i64)
   (block :found
+    ; If the whole input is in range, walk backwards to the first byte
+    ; of the last match. Calculate its code point offset only once.
+    (when (and last (>= start (len s)) (> (len needle) 0))
+      (let [(mut i) (- (len s) (len needle)) first (get needle 0)]
+        (while (>= i 0)
+          (when (and (= (get s i) first) (bytes-at? s i needle))
+            (return-from :found (if (or (= i 0) (ascii-bytes? (data s) i)) i (points (sub s 0 i)))))
+          (set! i (- i 1)))
+        (return-from :found -1)))
+    (when (and (not last) (<= start 0) (> (len needle) 0))
+      (let [at (find-bytes s needle 0 (len s))]
+        (return-from :found
+          (if (or (<= at 0) (ascii-bytes? (data s) at)) at (points (sub s 0 at))))))
     (let [(mut i) 0 (mut n) 0 (mut result) -1]
       (while (<= (+ i (len needle)) (len s))
         (when (and (if last (<= n start) (>= n start)) (bytes-at? s i needle))
@@ -91,14 +156,27 @@
 (import "coil.cc" :as cc)
 (extern u_strToUpper :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
 (extern u_strToLower :cc (cc/NativeCc::C) [(ptr u16) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
+; The last word overlaps the one before it. A loop over the last bytes would
+; become vector code that has to save most registers.
 (defn ascii-bytes? [(src (ptr u8)) (n i64)] (-> bool)
-  (let [(mut i) 0 (mut mask) (: 0 u64)]
-    (while (<= (+ i 8) n)
-      (set! mask (| mask (load (p/cast (ptr u64) (index src i)))))
-      (set! i (+ i 8)))
-    (while (< i n)
-      (set! mask (| mask (p/cast u64 (load (index src i))))) (set! i (+ i 1)))
+  (let [from (p/cast u64 src) end (+ from (cast u64 n)) (mut at) from (mut mask) (: 0 u64)]
+    (cond (>= n 8) (do (while (< (+ at 8) end) (set! mask (| mask (v/word-at at))) (set! at (+ at 8)))
+                       (set! mask (| mask (v/word-at (- end 8)))))
+          (>= n 4) (set! mask (| (v/half-at from) (v/half-at (- end 4))))
+          (> n 0) (set! mask (| (v/byte-at from) (v/byte-at (+ from (cast u64 (>> n 1)))) (v/byte-at (- end 1))))
+          :else (do))
     (= 0 (& 0x8080808080808080 mask))))
+;;; The text in the memory of a byte array, or 0 if it is not all ASCII. The
+;;; memory extends to the end of a word.
+(defn ascii-text [(from u64) (n i64)] (-> u64)
+  (let [x (v/text-space n) to (+ x 16) whole (cast u64 (& n -8)) rest (cast u64 (& n 7)) (mut i) (: 0 u64) (mut mask) (: 0 u64)]
+    (while (< i whole)
+      (let [w (load (p/cast (ptr u64) (+ from i)))]
+        (store! (p/cast (ptr u64) (+ to i)) w) (set! mask (| mask w)) (set! i (+ i 8))))
+    (when (!= 0 rest)
+      (let [w (& (load (p/cast (ptr u64) (+ from i))) (- (<< (: 1 u64) (* 8 rest)) 1))]
+        (store! (p/cast (ptr u64) (+ to i)) w) (set! mask (| mask w))))
+    (if (!= 0 (& 0x8080808080808080 mask)) 0 (do (v/cache-count! x n) x))))
 ; Widen four adjacent ASCII bytes into four UTF-16 units. Both the
 ; managed byte storage and the target's native words are little endian.
 (defn widen-ascii! [(out (ptr u16)) (src (ptr u8)) (n i64)] (-> void)
@@ -136,7 +214,7 @@
       (set! i (+ 4 i)))
     (while (< i n)
       (store! (index out i) (p/cast u8 (load (index src i)))) (set! i (+ 1 i)))
-    (when (< n 4294967295) (store! (v/text-cache text) (p/cast u32 (+ n 1)))) text))
+    (v/cache-count! text n) text))
 (defn decode [(p (ptr u16)) (n i64)] (-> u64)
   (if (ascii-chars? p n) (decode-ascii p n)
   (let [(mut i) 0 (mut b) (builder)]
@@ -146,12 +224,22 @@
             (do (write! (mut b) (+ 65536 (+ (<< (- x 55296) 10) (- y 56320)))) (set! i (+ 2 i)))
             (do (write! (mut b) x) (set! i (+ 1 i))))))
     (v/finish! (mut b)))))
-(defn change-case [(s String) (upper bool)] (-> u64)
+; The language is empty but for those with letters of their own.
+(defn unicode-case [(s String) (upper bool) (lang (ptr i8))] (-> u64)
   (let [size (units s) cap (+ 2 (* 3 size)) dest (p/cast (ptr u16) (gc/bytes! (* 2 cap)))
         src (encode s) (mut status) (: 0 i32)
-        n (if upper (u_strToUpper dest (p/cast i32 cap) src (p/cast i32 size) c"" (mut status))
-                    (u_strToLower dest (p/cast i32 cap) src (p/cast i32 size) c"" (mut status)))]
+        n (if upper (u_strToUpper dest (p/cast i32 cap) src (p/cast i32 size) lang (mut status))
+                    (u_strToLower dest (p/cast i32 cap) src (p/cast i32 size) lang (mut status)))]
     (if (> status 0) (v/illegal! "Invalid case conversion") (decode dest (p/cast i64 n)))))
+(defn ascii-case [(s String) (upper bool)] (-> u64)
+  (let [n (len s) out (v/text-space n) ptr (p/cast (ptr u8) (+ out 16))
+        lo (if upper (: 97 u8) (: 65 u8)) hi (+ lo 25)]
+    (for [i (range 0 n)]
+      (let [c (get s i)]
+        (store! (index ptr i) (if (and (>= c lo) (<= c hi)) (^ c 32) c))))
+    (v/cache-count! out n) out))
+(defn change-case [(s String) (upper bool)] (-> u64)
+  (if (ascii-bytes? (data s) (len s)) (ascii-case s upper) (unicode-case s upper c"")))
 
 ;;; Jolt indexes Clojure strings by Unicode code point. Keep the UTF-16
 ;;; helpers separate for Java arrays, buffers, codecs and regular expressions.
@@ -161,19 +249,77 @@
 ; Count ASCII in machine words. Only the first non-ASCII chunk needs
 ; scalar decoding. The pointer is aligned because STR data is inline.
 (defn size [(text u64)] (-> i64)
-  (let [slot (v/text-cache text) cached (load slot)]
+  (let [cached (& (load (v/text-cache text)) v/COUNT-MASK)]
     (if (!= cached 0) (- (p/cast i64 cached) 1)
       (let [s (v/string text) n (len s) (mut i) 0]
         (while (and (<= (+ i 8) n) (= 0 (& 0x8080808080808080 (v/at (+ text 16) (>> i 3)))))
           (set! i (+ 8 i)))
         (let [k (+ i (points (sub s i n)))]
-          (when (< k 4294967295) (store! slot (p/cast u32 (+ k 1))))
+          (v/cache-count! text k)
           k)))))
-(defn ascii? [(x u64)] (-> bool) (= (v/length x) (size x)))
+(defn ascii? :inline (Always) [(x u64)] (-> bool)
+  (let [count (& (load (v/text-cache x)) v/COUNT-MASK)]
+    (= (v/length x) (if (= 0 count) (size x) (- (p/cast i64 count) 1)))))
 (defn point-index [(s String) (i i64)] (-> i64)
   (let [(mut k) 0 (mut j) 0]
     (while (and (< k i) (< j (len s))) (set! j (next-boundary s j)) (set! k (+ 1 k)))
     (if (= k i) j -1)))
+; A long non-ASCII string keeps the byte offset of every 32nd code point,
+; so indexing does not rescan the string. The table is not a GC root. A
+; collection can free the offsets, or reuse the string's address, and an
+; entry is only valid in the cycle that made it.
+(const CRUMB-SLOTS 256)
+(const CRUMB-MIN 96)
+(defstruct Crumbs [(text u64) (cycle i64) (offsets (ptr u32))])
+(defstruct CrumbTable [(slots (array Crumbs 256))])
+(defn crumb-table [] (-> (ptr CrumbTable)) (p/alloc-thread-local CrumbTable))
+(defn crumbs [(x u64)] (-> (ptr u32))
+  (let [slots (p/cast (ptr Crumbs) (crumb-table)) h (^ (>> x 4) (>> x 13))
+        e (index slots (cast i64 (& h (cast u64 (- CRUMB-SLOTS 1)))))]
+    (if (and (= x (.text e)) (= (.cycle e) (gc/cycles))) (.offsets e)
+      (let [k (size x) n (v/length x) src (p/cast (ptr u8) (+ x 16))
+            out (p/cast (ptr u32) (gc/uninitialized-bytes! (* 4 (+ 1 (>> k 5))))) (mut i) 0 (mut c) 0]
+        (while (< i n)
+          (when (!= 128 (& 192 (load (index src i))))
+            (when (= 0 (& c 31)) (store! (index out (>> c 5)) (cast u32 i)))
+            (set! c (+ 1 c)))
+          (set! i (+ 1 i)))
+        (when (= 0 (& c 31)) (store! (index out (>> c 5)) (cast u32 n)))
+        (store! e (Crumbs :text x :cycle (gc/cycles) :offsets out))
+        out))))
+; The caller has checked 0 <= i <= size.
+; Text is mostly read in order, so start from the last position found.
+(defstruct Cursor [(text u64) (cycle i64) (i i64) (j i64)])
+(defn cursor [] (-> (ptr Cursor)) (p/alloc-thread-local Cursor))
+(defn byte-index [(x u64) (i i64)] (-> i64)
+  (let [c (cursor) ahead (- i (.i c))]
+    (if (and (= x (.text c)) (= (.cycle c) (gc/cycles)) (>= ahead 0) (<= ahead 8))
+      (let [n (v/length x) src (p/cast (ptr u8) (+ x 16)) (mut j) (.j c)]
+        (for [k (range 0 ahead)]
+          (set! j (+ 1 j))
+          (while (and (< j n) (= 128 (& 192 (load (index src j))))) (set! j (+ 1 j))))
+        (set! (.i c) i) (set! (.j c) j) j)
+      (let [j (locate x i)]
+        (store! c (Cursor :text x :cycle (gc/cycles) :i i :j j)) j))))
+(defn locate [(x u64) (i i64)] (-> i64)
+  (let [n (v/length x) src (p/cast (ptr u8) (+ x 16)) near (< n CRUMB-MIN)
+        (mut j) (if near 0 (cast i64 (load (index (crumbs x) (>> i 5)))))
+        (mut k) (if near i (& i 31))]
+    (while (> k 0)
+      (set! j (+ 1 j))
+      (while (and (< j n) (= 128 (& 192 (load (index src j))))) (set! j (+ 1 j)))
+      (set! k (- k 1)))
+    j))
+; The number of code points before a byte offset on a character boundary.
+(defn point-offset [(x u64) (at i64)] (-> i64)
+  (cond (ascii? x) at
+        (< at CRUMB-MIN) (points (sub (v/string x) 0 at))
+        :else
+        (let [cs (crumbs x) (mut lo) 0 (mut hi) (>> (size x) 5)]
+          (while (< lo hi)
+            (let [mid (>> (+ 1 (+ lo hi)) 1)]
+              (if (<= (cast i64 (load (index cs mid))) at) (set! lo mid) (set! hi (- mid 1)))))
+          (+ (<< lo 5) (points (sub (v/string x) (cast i64 (load (index cs lo))) at))))))
 (defn point-at [(s String) (i i64) (d u64)] (-> u64)
   (let [pos (point-index s i)]
     (if (or (< pos 0) (>= pos (len s))) d (v/character (p/cast i64 (.value (rune-at s pos)))))))
@@ -184,15 +330,16 @@
 (defn at [(x u64) (i i64) (d u64)] (-> u64)
   (cond (or (< i 0) (>= i (size x))) d
         (ascii? x) (v/character (p/cast i64 (get (v/string x) i)))
-        :else (point-at (v/string x) i d)))
+        :else (v/character (p/cast i64 (.value (rune-at (v/string x) (byte-index x i)))))))
 (defn part [(x u64) (i i64) (j i64)] (-> u64)
   (let [k (size x)]
     (cond (or (< i 0) (< j i) (> j k)) (range! i j k true)
           (and (= i 0) (= j k)) x
-          (= k (v/length x))
-          (let [v (v/text (sub (v/string x) i j))]
-            (when (< (- j i) 4294967295) (store! (v/text-cache v) (p/cast u32 (+ 1 (- j i))))) v)
-          :else (point-subs (v/string x) i j))))
+          :else
+          (let [ascii (= k (v/length x)) a (if ascii i (byte-index x i))
+                b (cond ascii j (= j k) (v/length x) :else (byte-index x j))
+                v (v/text (sub (v/string x) a b))]
+            (v/cache-count! v (- j i)) v))))
 (defn byte-cmp [(x String) (y String)] (-> i64)
   (block :done
     (for [i (range 0 (min (len x) (len y)))]

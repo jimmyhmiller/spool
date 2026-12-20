@@ -1,13 +1,19 @@
-;;; A Pattern retains one immutable ICU template and a native automaton
-;;; when representable. A Matcher owns its cursor, region and captures.
+;;; A Pattern runs on the native matcher if that supports its syntax, and
+;;; otherwise on ICU, whose immutable template it retains. Equal patterns
+;;; share what has been compiled. A Matcher owns its cursor, region and
+;;; captures.
 (module clj.regex)
-(import "clj.nfa" :as nfa)
+(import "clj.scheduler" :as sched)
+(import "clj.backtrack" :as bt)
+(import "clj.regex-tree" :as tree)
+(import "clj.hash" :as h)
 (import "clj.pattern" :as pat)
 (import "clj.look" :as look)
 (import "clj.print" :as pr)
 (import "clj.input" :use [num])
 (import "coil.string" :use [StringBuilder format!])
 (import "clj.value" :as v)
+(import "clj.registry" :as reg)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
 (import "clj.bind" :as bind :use [opname arg])
@@ -16,8 +22,7 @@
 (import "clj.invoke" :as inv)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
-(extern uregex_open :cc (cc/NativeCc::C) [(ptr u16) i32 u32 (ptr i8) (ptr i32)] (-> (ptr i8)))
-(extern uregex_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(import "clj.pattern" :use [uregex_open uregex_close])
 (extern uregex_setText :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> void))
 (extern uregex_matches :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i8))
 (extern uregex_find :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr i32)] (-> i8))
@@ -36,44 +41,85 @@
 (extern uregex_useAnchoringBounds :cc (cc/NativeCc::C) [(ptr i8) i8 (ptr i32)] (-> void))
 (extern uregex_groupNumberFromName :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
 (defstruct State
-  [(re (ptr i8)) (text (ptr u16)) (size i64) (lo i64) (hi i64) (copied i64) (previous i64) (ascii bool)
-   (explicit bool) (continuing bool) (transparent bool) (anchor bool) (hit bool) (require bool)])
+  [(re (ptr i8)) (text (ptr u16)) (slots u64) (unit i64) (byte i64) (size i64) (lo i64) (hi i64) (copied i64) (previous i64) (ascii bool) (bytes bool)
+   (explicit bool) (continuing bool) (transparent bool) (anchor bool) (hit bool) (require bool) (owner bool)])
+; The state follows the header of a matcher in the same block.
 (defn state [(m u64)] (-> (ptr State)) (p/cast (ptr State) (v/d m)))
 (defn release :cc (cc/NativeCc::C) [(owner u64)] (-> void)
   (uregex_close (p/cast (ptr i8) (v/a owner))))
-(defn dispose :cc (cc/NativeCc::C) [(p u64)] (-> void)
-  (let [s (p/cast (ptr State) p)]
+(defn dispose :cc (cc/NativeCc::C) [(m u64)] (-> void)
+  (let [s (state m)]
     (when (!= 0 (p/cast u64 (.re s))) (uregex_close (.re s)))))
-(defn error! [(status i32)] (-> u64)
-  (let [s (str/from-cstr (u_errorName status))]
-    (pat/syntax! (cond (= s "U_REGEX_INVALID_RANGE") "Illegal character range"
-                       (= s "U_REGEX_MISMATCHED_PAREN") "Unclosed group"
-                       (= s "U_REGEX_MISSING_CLOSE_BRACKET") "Unclosed character class" :else s))))
+; The syntax is checked before, so this is something that ICU cannot do.
+(defn error! [(status i32) (source u64)] (-> u64)
+  (pat/syntax! (str/from-cstr (u_errorName status)) (v/string source) -1))
 (defn npe! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
 (defn bounded [(source u64) (flags i64) (previous i64) (limit i64) (dynamic (ptr bool))] (-> u64)
   (let [translated (pat/translate (v/string source) flags previous)]
-    (if (or (= translated v/FAIL) (!= 0 (& flags pat/LITERAL))) translated
+    (if (= translated v/FAIL) translated
         (let [special (look/rewrite (v/string translated) limit)]
           (if (= 0 special) translated (do (store! dynamic true) special))))))
 (defn prepare! [(re u64)] (-> u64)
+  (if (!= (v/c re) 0) re
+    (let [took (sched/take!) r (compile! re)] (sched/drop! took) r)))
+; Patterns are often made again and again from the same text. The table has
+; room for a fixed number. An entry is complete before it goes in, and may
+; be replaced at any time: n = groups, a = source, b = flags, c = holder,
+; d = program. The holder keeps the ICU template.
+(const SHARED 512)
+(const SHARED-SOURCE 2048)
+(defn shared [] (-> (ptr u64)) (p/alloc-static u64))
+(defn shared-index [(source u64) (flags u64)] (-> i64)
+  (let [x (p/cast u64 (h/java (v/string source)))]
+    (p/cast i64 (& (^ (^ x (>> x 15)) (* flags 31)) (: 511 u64)))))
+(defn recall [(source u64) (flags u64)] (-> u64)
+  (let [e (gc/acquire (index (v/raw (load (shared))) (shared-index source flags)))]
+    (if (and (!= e 0) (= flags (v/b e)) (= (v/string source) (v/string (v/a e)))) e 0)))
+; The program goes into the pattern before its holder. From then on it is
+; complete for other threads.
+(defn compile! [(re u64)] (-> u64)
   (block :done
     (when (!= (v/c re) 0) (return-from :done re))
-    (let [flags (p/cast i64 (v/b re)) (mut dynamic) false translated (bounded (v/a re) flags -1 1 (mut dynamic))]
-      (when (= v/FAIL translated) (return-from :done v/FAIL))
+    (let [source (v/a re) flags (v/b re) short (<= (v/length source) SHARED-SOURCE) old (if short (recall source flags) 0)]
+      (if (!= old 0)
+        (do (v/set-length! re (v/length old)) (v/put-d! re (v/d old)) (v/put-c! re (v/c old)))
+        (let [holder (v/make v/BOX 0 0 0 0 0) prog (bt/compile (v/string source) (p/cast i64 flags))]
+          (if (!= prog 0) (v/set-length! re (.groups (bt/program-of prog)))
+            (let [groups (open! holder source (p/cast i64 flags))]
+              (when (< groups 0) (return-from :done v/FAIL))
+              (v/set-length! re groups)))
+          (v/put-d! re prog) (v/put-c! re holder)
+          (when short
+            (v/put! (load (shared)) (shared-index source flags) (v/make v/BOX (v/length re) source flags holder prog)))))
+      re)))
+; Compile for ICU into a holder: n = its flags, a = the template, b = whether
+; the source depends on the size of the text, c = whether it has a \G. The
+; result is the number of groups, or -1 after an error.
+(defn open! [(holder u64) (source u64) (flags i64)] (-> i64)
+  (block :done
+    (let [(mut dynamic) false translated (bounded source flags -1 1 (mut dynamic))]
+      (when (= v/FAIL translated) (return-from :done -1))
       (let [raw (v/string translated) s (if (= (len raw) 0) "(?:)" raw)
-            (mut status) (: 0 i32) mask (p/cast u32 (& flags (if (= (len raw) 0) 43 59)))
+            (mut status) (: 0 i32) mask (p/cast u32 (pat/mask flags))
             template (uregex_open (utf/encode s) (p/cast i32 (utf/units s)) mask (p/cast (ptr i8) 0) (mut status))]
-        (when (> status 0) (return-from :done (error! status)))
-        (let [groups (p/cast i64 (uregex_groupCount template (mut status))) holder (v/make v/BOX (p/cast i64 mask) (p/cast u64 template) (v/boolean dynamic)
-                 (v/boolean (>= (utf/search raw "\\G" 0 false) 0)) 0)]
-          (v/set-length! re groups) (v/put-c! re holder) (gc/on-free! holder (fnptr-of release))
-          (when (= mask 0) (v/put-d! re (nfa/compile raw groups)))
-          re)))))
+        (when (> status 0) (error! status source) (return-from :done -1))
+        (gc/on-free! holder (fnptr-of release))
+        (v/set-length! holder (p/cast i64 mask)) (v/put-b! holder (v/boolean dynamic))
+        (v/put-c! holder (v/boolean (>= (utf/search raw "\\G" 0 false) 0)))
+        (v/put-a! holder (p/cast u64 template))
+        (p/cast i64 (uregex_groupCount template (mut status)))))))
+; A pattern with a native program gets a template when one is needed.
+(defn template! [(re u64)] (-> u64)
+  (let [holder (v/c re) cell (p/cast (ptr u64) (+ holder 24)) old (gc/acquire cell)]
+    (if (!= old 0) old
+      (let [took (sched/take!) groups (if (= 0 (v/a holder)) (open! holder (v/a re) (p/cast i64 (v/b re))) 0)]
+        (sched/drop! took) (if (< groups 0) v/FAIL (v/a holder))))))
 (defn compile [(x u64) (flags i64)] (-> u64)
   (cond (= x 0) (npe!)
         (not (v/is? x v/STR)) (v/type-error! "Expected pattern string")
         (or (< flags 0) (> flags 511)) (v/illegal! "Unknown flag")
-        :else (prepare! (v/two v/REGEX x (p/cast u64 (if (= 0 (& flags 256)) flags (| flags 64)))))))
+        ; Nobody else has this pattern yet.
+        :else (compile! (v/two v/REGEX x (p/cast u64 (if (= 0 (& flags 256)) flags (| flags 64)))))))
 (defn pattern [(x u64)] (-> u64) (if (v/is? x v/REGEX) x (compile x 0)))
 (defn region! [(m u64) (lo i64) (hi i64)] (-> u64)
   (let [st (state m)]
@@ -95,28 +141,52 @@
       (when (!= text (v/b m))
         (let [s (v/string text)]
           (v/put-b! m text)
-          (set! (.size st) (utf/units s))
-          (set! (.ascii st) (= (.size st) (len s)))
-          (set! (.text st) (p/cast (ptr u16) 0))
+          (set! (.ascii st) (utf/ascii? text))
+          (set! (.size st) (if (or (.ascii st) (.bytes st)) (len s) (utf/units s)))
+          (set! (.text st) (p/cast (ptr u16) 0)) (set! (.unit st) 0) (set! (.byte st) 0)
           (when (!= 0 (p/cast u64 (.re st)))
             (uregex_close (.re st)) (set! (.re st) (p/cast (ptr i8) 0)))))
       (region! m 0 (.size st)))))
-(defn matcher [(re u64) (text u64)] (-> u64)
+(defn matcher [(re u64) (text u64)] (-> u64) (matcher-of re text false))
+; A matcher that is not exposed can count in bytes, as the native program
+; does, instead of UTF-16 code units.
+(defn scan [(re u64) (text u64)] (-> u64) (matcher-of re text true))
+(defn matcher-of [(re u64) (text u64) (bytes bool)] (-> u64)
   (cond (or (= re v/FAIL) (= text v/FAIL)) v/FAIL
         (or (= re 0) (= text 0)) (npe!)
         (not (v/is? re v/REGEX)) (v/type-error! "Expected Pattern")
         (= (prepare! re) v/FAIL) v/FAIL
-        :else (let [m (v/make v/MATCHER 0 re 0 0 (gc/allocate (sizeof State) false))]
-                (set! (.anchor (state m)) true) (gc/on-free! (v/d m) (fnptr-of dispose)) (reset! m text))))
+        :else
+        (let [m (gc/overwrite! (+ (sizeof v/Obj) (sizeof State))) st (+ m (cast u64 (sizeof v/Obj))) plain (v/is? text v/STR)
+              native (and bytes (!= 0 (v/d re))) ascii (and plain (utf/ascii? text))
+              n (cond (not plain) 0 (or ascii native) (v/length text) :else (utf/units (v/string text)))]
+          (store! (v/obj m) (v/Obj :tag v/MATCHER :n 0 :meta v/NIL :a re :b (if plain text 0) :c 0 :d st))
+          (store! (p/cast (ptr State) st)
+            (State :re (p/cast (ptr i8) 0) :text (p/cast (ptr u16) 0) :slots 0 :unit 0 :byte 0 :size n :lo 0 :hi n :copied 0 :previous 0
+                   :ascii ascii :bytes native :explicit false :continuing false :transparent false :anchor true :hit false :require false :owner false))
+          (if plain m (reset! m text)))))
+(defn portion [(s String) (a i64) (b i64) (ascii bool)] (-> u64)
+  (let [x (v/text (sub s a b))] (when ascii (v/cache-count! x (- b a))) x))
 (defn subtext [(m u64) (a i64) (b i64)] (-> u64)
   (let [s (state m)]
-    (if (.ascii s) (v/text (sub (v/string (v/b m)) a b))
-        (utf/decode (index (.text s) a) (- b a)))))
+    (if (or (.ascii s) (.bytes s)) (portion (v/string (v/b m)) a b (.ascii s))
+        (let [text (v/string (v/b m)) from (locate! s text a true) whole (= a (.unit s)) to (locate! s text b true)]
+          (if (and whole (= b (.unit s))) (portion text from to false)
+              (utf/decode (index (units! m) a) (- b a)))))))
+; The text in UTF-16, for ICU and for a part that begins or ends in the
+; middle of a surrogate pair.
+(defn units! [(m u64)] (-> (ptr u16))
+  (let [s (state m)]
+    (when (= 0 (p/cast u64 (.text s)))
+      (gc/write! m)
+      (set! (.text s) (utf/encode (v/string (v/b m)))))
+    (.text s)))
 (defn group-id [(m u64) (name String)] (-> i64)
-  (let [(mut status) (: 0 i32)
-        number (uregex_groupNumberFromName (p/cast (ptr i8) (v/a (v/c (v/a m))))
-                        (utf/encode name) (p/cast i32 (utf/units name)) (mut status))]
-    (if (> status 0) -1 (p/cast i64 number))))
+  (if (!= 0 (v/d (v/a m))) (tree/number-of (.names (bt/program-of (v/d (v/a m)))) name)
+    (let [(mut status) (: 0 i32)
+          number (uregex_groupNumberFromName (p/cast (ptr i8) (v/a (v/c (v/a m))))
+                          (utf/encode name) (p/cast i32 (utf/units name)) (mut status))]
+      (if (> status 0) -1 (p/cast i64 number)))))
 (defn offset [(m u64) (i i64) (end bool)] (-> i64)
   (v/number (v/item (v/c m) (+ (* 2 i) (if end 1 0)))))
 (defn group [(m u64) (i i64) (op String)] (-> u64)
@@ -133,14 +203,25 @@
         (= 2 (v/length (v/c m))) (group m 0 "group")
         :else (let [n (/ (v/length (v/c m)) 2) b (v/buffer n)]
                 (for [i (range 0 n)] (v/append! b (group m i "group"))) (vec/from-buffer b))))
-(defn icu! [(m u64) (start i64) (mode i64)] (-> u64)
+(defn absolute-offset [(base i64) (offset i32)] (-> u64)
+  (v/small (if (< offset 0) -1 (+ base (p/cast i64 offset)))))
+(defn icu! :inline (Never) [(m u64) (start i64) (mode i64)] (-> u64)
   (block :done
-    (let [s (state m) (mut status) (: 0 i32)]
+    ;; ICU lookbehind can inspect the prefix before a region, including
+    ;; in the word-boundary assertions produced by pattern/translate.
+    ;; With opaque, anchoring bounds the region is the entire visible
+    ;; input. Keep the original buffer and report absolute UTF-16 offsets.
+    (let [s (state m) (mut status) (: 0 i32)
+          window (and (.anchor s) (not (.transparent s)))
+          base (if window (.lo s) 0)]
+      (when (= v/FAIL (template! (v/a m))) (return-from :done v/FAIL))
       (let [pattern (v/a m) holder (v/c pattern)
             anchored (and (= v/TRUE (v/c holder)) (.explicit s))]
         (when (and anchored (!= 0 (p/cast u64 (.re s))))
           (uregex_close (.re s)) (set! (.re s) (p/cast (ptr i8) 0)) (set! (.continuing s) false))
         (when (= 0 (p/cast u64 (.re s)))
+          ; Only a matcher that uses ICU has anything to release.
+          (unless (.owner s) (gc/on-free! m (fnptr-of dispose)) (set! (.owner s) true))
           (if (or anchored (= v/TRUE (v/b holder)))
               (let [(mut dynamic) false
                     pos (if anchored (if (.ascii s) (.previous s) (let [(mut k) 0]
@@ -151,50 +232,113 @@
                   (set! (.re s) (uregex_open (utf/encode source) (p/cast i32 (utf/units source))
                                       (p/cast u32 (v/length holder)) (p/cast (ptr i8) 0) (mut status)))))
                 (set! (.re s) (uregex_clone (p/cast (ptr i8) (v/a holder)) (mut status))))
-          (when (> status 0) (return-from :done (error! status)))
-          (when (= 0 (p/cast u64 (.text s)))
-            (set! (.text s) (utf/encode (v/string (v/b m)))))
-          (uregex_setText (.re s) (.text s) (p/cast i32 (.size s)) (mut status))))
+          (when (> status 0) (return-from :done (error! status (v/a pattern))))))
       (let [re (.re s)]
+        (unless (.continuing s)
+          (uregex_setText re (index (units! m) base)
+                          (p/cast i32 (if window (- (.hi s) base) (.size s))) (mut status)))
         (uregex_useAnchoringBounds re (if (.anchor s) 1 0) (mut status))
         (uregex_useTransparentBounds re (if (.transparent s) 1 0) (mut status))
         (unless (and (.continuing s) (= mode 0))
-          (uregex_setRegionAndStart re (.lo s) (.hi s) start (mut status)))
+          (uregex_setRegionAndStart re (- (.lo s) base) (- (.hi s) base) (- start base) (mut status)))
         (let [ok (cond (= mode 1) (uregex_matches re -1 (mut status))
                        (= mode 2) (uregex_lookingAt re -1 (mut status))
                        :else (uregex_findNext re (mut status)))]
           (set! (.continuing s) (and (!= ok 0) (= mode 0)))
           (set! (.hit s) (!= 0 (uregex_hitEnd re (mut status))))
           (set! (.require s) (!= 0 (uregex_requireEnd re (mut status))))
-          (cond (> status 0) (error! status) (= ok 0) 0
+          (cond (> status 0) (error! status (v/a (v/a m))) (= ok 0) 0
                 :else (let [count (+ 1 (v/length (v/a m))) slots (v/buffer (* 2 count))]
                         (for [i (range 0 count)]
-                          (v/append! slots (v/small (p/cast i64 (uregex_start re (p/cast i32 i) (mut status)))))
-                          (v/append! slots (v/small (p/cast i64 (uregex_end re (p/cast i32 i) (mut status))))))
-                        (if (> status 0) (error! status) slots))))))))
+                          (v/append! slots (absolute-offset base (uregex_start re (p/cast i32 i) (mut status))))
+                          (v/append! slots (absolute-offset base (uregex_end re (p/cast i32 i) (mut status)))))
+                        (if (> status 0) (error! status (v/a (v/a m))) slots))))))))
+(defn native-run! :inline (Never) [(m u64) (start i64) (mode i64) (edges (ptr bt/Edges))] (-> u64)
+  (let [caps (p/cast (ptr i64) (p/alloc-stack (array i64 192)))] (if (native! m start mode caps edges) (native-slots m caps) 0)))
 (defn run! [(m u64) (mode i64)] (-> u64)
   (block :done
     (when (= m v/FAIL) (return-from :done m))
     (unless (v/is? m v/MATCHER) (return-from :done (v/type-error! "Expected Matcher")))
     (v/put-c! m 0)
     (let [st (state m) start (if (= mode 0) (v/length m) (.lo st)) prog (v/d (v/a m))
-          fast (and (!= prog 0) (.ascii st) (.anchor st) (not (.transparent st)))]
-      (when (> start (.hi st)) (set! (.hit st) true) (return-from :done v/FALSE))
-      (let [slots (if fast (nfa/search prog (v/string (v/b m)) (.lo st) (.hi st) start mode) (icu! m start mode))]
+          (mut edges) (bt/Edges :hit false :require false)]
+      (when (> start (.hi st)) (return-from :done v/FALSE))
+      (when (and (!= prog 0) (!= mode 0) (or (.ascii st) (.bytes st)) (.anchor st) (not (.transparent st))
+                 (bt/refuses? prog (v/string (v/b m)) start (.hi st)))
+        (set! (.hit st) false) (set! (.require st) false) (return-from :done v/FALSE))
+      (let [native (and (!= prog 0) (.anchor st) (not (.transparent st)))
+            slots (if native (native-run! m start mode (mut edges)) (icu! m start mode))]
+        (when native (set! (.hit st) (.hit edges)) (set! (.require st) (.require edges)))
         (cond (= slots v/FAIL) v/FAIL
-              (= slots 0) (do (when fast (set! (.hit st) true))
-                              (when (= mode 0) (v/set-length! m (+ 1 (.hi st)))) v/FALSE)
-              :else (do (v/put-c! m slots)
-                        (let [a (offset m 0 false) b (offset m 0 true)]
-                          (set! (.previous st) b)
-                          (v/set-length! m (if (= a b) (+ b 1) b))
-                          (when fast (set! (.hit st) (= b (.hi st)))) v/TRUE)))))))
+              (= slots 0) (do (when (= mode 0) (v/set-length! m (+ 1 (.hi st)))) v/FALSE)
+              :else (do (matched! m slots) v/TRUE))))))
+; The native program counts in bytes, and an exposed matcher in UTF-16 code
+; units. The offsets in use are close together, so walk from the last position.
+; There is no byte offset within a surrogate pair: take the end of it.
+(defn locate! [(st (ptr State)) (s String) (target i64) (units bool)] (-> i64)
+  (while (< target (if units (.unit st) (.byte st)))
+    (set! (.byte st) (- (.byte st) 1))
+    (while (= 128 (& 192 (p/cast i64 (get s (.byte st))))) (set! (.byte st) (- (.byte st) 1)))
+    (set! (.unit st) (- (.unit st) (if (>= (get s (.byte st)) 240) 2 1))))
+  (while (and (< (.byte st) (len s)) (< (if units (.unit st) (.byte st)) target))
+    (set! (.unit st) (+ (.unit st) (if (>= (get s (.byte st)) 240) 2 1)))
+    (set! (.byte st) (next-boundary s (.byte st))))
+  (if units (.byte st) (.unit st)))
+(defn native! [(m u64) (start i64) (mode i64) (caps (ptr i64)) (edges (ptr bt/Edges))] (-> bool)
+  (let [st (state m) s (v/string (v/b m)) prog (v/d (v/a m))]
+    (if (or (.ascii st) (.bytes st)) (bt/search prog s (.lo st) (.hi st) start mode caps edges)
+      (let [lo (locate! st s (.lo st) true) from (locate! st s start true) hi (if (= (.hi st) (.size st)) (len s) (locate! st s (.hi st) true))
+            found (bt/search prog s lo hi from mode caps edges)]
+        (when found
+          (locate! st s from false)
+          (for [i (range 0 (* 2 (+ 1 (v/length (v/a m)))))]
+            (let [cell (index caps i)] (when (> (load cell) 0) (store! cell (locate! st s (load cell) false))))))
+        found))))
+; A matcher keeps one buffer for the results of the native program.
+(defn native-slots [(m u64) (caps (ptr i64))] (-> u64)
+  (let [st (state m) n (* 2 (+ 1 (v/length (v/a m))))]
+    (when (or (= 0 (.slots st)) (!= n (v/length (.slots st))))
+      (let [b (v/buffer n)] (v/set-length! b n) (gc/write! m) (set! (.slots st) b)))
+    (for [i (range 0 n)] (v/put! (v/a (.slots st)) i (v/small (load (index caps i)))))
+    (.slots st)))
+;;; What (.matches (re-matcher re text)) does, or lookingAt, without a matcher
+;;; for a text that does not match: FALSE, or the matcher after the match.
+;;; ABSENT leaves it to the general path. MAKER is what re-matcher is now.
+(defn maker [] (-> (ptr u64)) (p/alloc-static u64))
+(defn attempt [(re u64) (text u64) (maker-now u64) (mode i64)] (-> u64)
+  (if (not (and (= maker-now (load (maker))) (v/is? re v/REGEX) (!= 0 (v/d re)) (v/is? text v/STR) (utf/ascii? text))) v/ABSENT
+    (let [s (v/string text) prog (v/d re)]
+      (if (bt/refuses? prog s 0 (len s)) v/FALSE (searched re text mode)))))
+(defn searched :inline (Never) [(re u64) (text u64) (mode i64)] (-> u64)
+  (let [s (v/string text) caps (p/cast (ptr i64) (p/alloc-stack (array i64 192))) (mut edges) (bt/Edges :hit false :require false)]
+    (if (not (bt/search (v/d re) s 0 (len s) 0 mode caps (mut edges))) v/FALSE
+      (let [m (matcher-of re text false)]
+        (if (= m v/FAIL) m (do (set! (.hit (state m)) (.hit edges)) (set! (.require (state m)) (.require edges)) (matched! m (native-slots m caps)) m))))))
+; Keep the places of the groups. The next search goes on behind them.
+(defn matched! [(m u64) (slots u64)] (-> void)
+  (v/put-c! m slots)
+  (let [a (offset m 0 false) b (offset m 0 true)]
+    (set! (.previous (state m)) b)
+    (v/set-length! m (if (= a b) (+ b 1) b))))
 (defn search! [(m u64) (full bool)] (-> u64)
   (let [r (run! m (if full 1 0))] (cond (= r v/FAIL) r (= r v/FALSE) 0 :else (groups m))))
+;;; A two-argument search never exposes its Matcher, and needs none when the
+;;; native program finds the answer.
+(defn text-search [(re u64) (text u64) (full bool)] (-> u64)
+  (let [s (v/string text) ascii (utf/ascii? text) n (+ 1 (v/length re))
+        caps (p/cast (ptr i64) (p/alloc-stack (array i64 192))) (mut edges) (bt/Edges :hit false :require false)
+        found (bt/search (v/d re) s 0 (len s) 0 (if full bt/FULL bt/FIND) caps (mut edges))]
+    (cond (not found) 0
+          (= n 1) (text-group text s caps 0 ascii)
+          :else (let [b (v/buffer n)] (for [i (range 0 n)] (v/append! b (text-group text s caps i ascii))) (vec/from-buffer b)))))
+(defn text-group [(text u64) (s String) (caps (ptr i64)) (i i64) (ascii bool)] (-> u64)
+  (let [a (load (index caps (* 2 i))) b (load (index caps (+ 1 (* 2 i))))]
+    ; As String.substring does, give the text itself if that is all of it.
+    (cond (< a 0) 0 (and (= a 0) (= b (len s))) text :else (portion s a b ascii))))
 (defn more [(m u64)] (-> u64)
   (let [result (search! m false)]
     (if (or (= 0 result) (= v/FAIL result)) result
-      (col/cons result (v/one v/LAZY (bind/builtin (bind/address (fnptr-of next-match)) "re-seq" m))))))
+      (col/cons result (v/one v/LAZY (bind/parallel (bind/address (fnptr-of next-match)) "re-seq" m))))))
 (defn next-match :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (more (v/c self)))
 (defn absent-name [(name String) (replacement bool)] (-> u64)
   (let [(mut b) (utf/builder)]
@@ -243,32 +387,87 @@
                 (push-str! (mut out) (v/string part))))
             :else (push! (mut out) c))))
       (v/finish! (mut out)))))
+; The text that replaces every match, or 0 if it depends on the match.
+(defn constant [(r u64) (literal bool)] (-> u64)
+  (cond (= r 0) (npe!) literal (pr/string r)
+        (not (or (v/is? r v/STR) (v/is? r v/STRING-BUILDER))) 0
+        :else (let [x (pr/string r) s (v/string x)]
+                (if (and (< (utf/find-byte s 36 0 (len s)) 0) (< (utf/find-byte s 92 0 (len s)) 0)) x 0))))
 (defn replacement [(m u64) (r u64) (literal bool)] (-> u64)
   (cond (= r 0) (npe!) literal (pr/string r)
         (v/is? r v/STR) (expand m (v/string r))
         (v/is? r v/STRING-BUILDER) (expand m (v/string (pr/string r)))
         :else (let [x (inv/one r (groups m))] (if (= x v/FAIL) v/FAIL (pr/string x)))))
-(defn replace! [(m u64) (r u64) (all bool) (literal bool)] (-> u64)
+(defn append-span! [(out (mut StringBuilder)) (m u64) (a i64) (b i64)] (-> void)
+  (when (< a b)
+    (push-str! (mut out) (if (or (.ascii (state m)) (.bytes (state m))) (sub (v/string (v/b m)) a b)
+                           (v/string (subtext m a b))))))
+;;; FROM is the place of the first match if that is known, or 0.
+(defn replace! [(m u64) (r u64) (all bool) (literal bool) (from i64)] (-> u64)
   (block :done
     (when (= m v/FAIL) (return-from :done m))
-    (reset! m (v/b m))
-    (let [(mut b) (utf/builder) st (state m)]
+    (reset! m (v/b m)) (v/set-length! m from)
+    (let [(mut b) (utf/builder) st (state m) (mut found) false (mut fixed) (: 0 u64)]
       (block :stop
         (while true
           (let [ok (run! m 0)]
             (when (= ok v/FAIL) (return-from :done ok))
             (when (= ok v/FALSE) (return-from :stop (do)))
-            (let [part (replacement m r literal)]
+            (unless found (set! found true) (set! fixed (constant r literal)))
+            (let [part (if (= fixed 0) (replacement m r literal) fixed)]
               (when (= part v/FAIL) (return-from :done v/FAIL))
-              (push-str! (mut b) (v/string (subtext m (.copied st) (offset m 0 false))))
+              (append-span! (mut b) m (.copied st) (offset m 0 false))
               (push-str! (mut b) (v/string part))
               (set! (.copied st) (offset m 0 true))
               (unless all (return-from :stop (do)))))))
-      (push-str! (mut b) (v/string (subtext m (.copied st) (.size st))))
+      (unless found (return-from :done (v/b m)))
+      (append-span! (mut b) m (.copied st) (.size st))
       (v/finish! (mut b)))))
+;;; A nonempty literal and an uninterpreted replacement need no matcher
+;;; state. Count only when the byte lengths differ, then write directly
+;;; into the final UTF-8 string. Empty patterns still use Matcher.find's
+;;; zero-width progression.
+;;; FIRST is the place of the first occurrence, or -1.
+(defn literal-replace [(text u64) (needle String) (r String) (all bool) (first i64)] (-> u64)
+  (block :done
+    (let [s (v/string text) n (len needle) (mut hits) 1 (mut at) first (mut from) 0 (mut to) 0]
+      (when (< first 0) (return-from :done text))
+      (let [ascii (and (utf/ascii? text) (utf/ascii-bytes? (data r) (len r)))]
+      (when (and all (!= n (len r)))
+        (while (>= at 0)
+          (set! at (utf/find-bytes s needle (+ at n) (len s)))
+          (when (>= at 0) (set! hits (+ hits 1))))
+        (set! at first))
+      (let [out (v/text-space (+ (len s) (* hits (- (len r) n))))]
+        (while (>= at 0)
+          (v/copy-text! out to (sub s from at))
+          (set! to (+ to (- at from)))
+          (v/copy-text! out to r)
+          (set! to (+ to (len r))) (set! from (+ at n))
+          (set! at (if all (utf/find-bytes s needle from (len s)) -1)))
+        (v/copy-text! out to (sub s from (len s)))
+        (when ascii (v/cache-count! out (v/length out))) out)))))
+(defn string-replace [(x u64) (y u64) (text u64) (all bool)] (-> u64)
+  (block :done
+    (let [literal (not (v/is? x v/REGEX))]
+      (when (and literal (not (or (v/is? x v/STR) (v/is? x v/CHAR))))
+        (return-from :done (v/illegal! "Invalid match arg")))
+      (when (and (not literal) (= v/FAIL (prepare! x))) (return-from :done v/FAIL))
+      (let [needle (if literal (pr/string x) (bt/literal (v/d x)))]
+        (when (and (!= 0 needle) (> (v/length needle) 0) (v/is? text v/STR) (v/is? y v/STR))
+          (let [r (v/string y)]
+            (when (or literal (and (< (utf/find-byte r 36 0 (len r)) 0) (< (utf/find-byte r 92 0 (len r)) 0)))
+              (return-from :done (literal-replace text (v/string needle) r all (utf/find-bytes (v/string text) (v/string needle) 0 (v/length text)))))))
+        (let [from (if (and (not literal) (v/is? text v/STR) (!= 0 (v/d x))) (first-place x text) 0)]
+          (if (< from 0) text
+            (replace! (scan (if literal (compile needle pat/LITERAL) x) text) y all literal from)))))))
+; Where the native program finds the pattern first, in bytes, or -1.
+(defn first-place [(re u64) (text u64)] (-> i64)
+  (let [s (v/string text) caps (p/cast (ptr i64) (p/alloc-stack (array i64 192))) (mut edges) (bt/Edges :hit false :require false)]
+    (if (bt/search (v/d re) s 0 (len s) 0 bt/FIND caps (mut edges)) (load caps) -1)))
 (defn split [(re u64) (s u64) (limit i64) (array bool)] (-> u64)
   (block :done
-    (let [m (matcher (if (v/is? re v/STR) (compile re pat/LITERAL) re) s)
+    (let [m (scan (if (v/is? re v/STR) (compile re pat/LITERAL) re) s)
           parts (v/buffer 8) (mut pos) 0]
       (when (= m v/FAIL) (return-from :done m))
       (block :stop
@@ -290,16 +489,16 @@
           (= name "compile") (compile x (num y 0))
           (or (= name "quote") (= name "quoteReplacement"))
           (if (= x 0) (npe!) (pat/quote (v/string x) (= name "quoteReplacement")))
-          (= name "matches") (run! (matcher (compile x 0) y) 1)
+          (= name "matches") (run! (scan (compile x 0) y) 1)
           :else v/ABSENT)))
 (defn string-member [(x u64) (name String) (args (slice u64))] (-> u64)
   (let [y (arg args 0) z (arg args 1)]
-    (cond (= name "matches") (run! (matcher (compile y 0) x) 1)
+    (cond (= name "matches") (run! (scan (compile y 0) x) 1)
           (= name "split") (split (compile y 0) x (num z 0) true)
           (= name "replace") (if (or (= 0 y) (= 0 z)) (npe!)
-                               (replace! (matcher (compile (pr/string y) pat/LITERAL) x) z true true))
+                               (string-replace (pr/string y) z x true))
           (or (= name "replaceFirst") (= name "replaceAll"))
-          (replace! (matcher (compile y 0) x) z (= name "replaceAll") false)
+          (replace! (scan (compile y 0) x) z (= name "replaceAll") false 0)
           :else v/ABSENT)))
 (defn member [(x u64) (name String) (args (slice u64))] (-> u64)
   (let [y (arg args 0) z (arg args 1)]
@@ -329,9 +528,9 @@
           (= name "region") (region! x (num y -1) (num z -1))
           (= name "regionStart") (v/small (.lo st))
           (= name "regionEnd") (v/small (.hi st))
-          (= name "useTransparentBounds") (do (set! (.transparent st) (v/truth? y)) x)
+          (= name "useTransparentBounds") (do (set! (.transparent st) (v/truth? y)) (set! (.continuing st) false) x)
           (= name "hasTransparentBounds") (v/boolean (.transparent st))
-          (= name "useAnchoringBounds") (do (set! (.anchor st) (v/truth? y)) x)
+          (= name "useAnchoringBounds") (do (set! (.anchor st) (v/truth? y)) (set! (.continuing st) false) x)
           (= name "hasAnchoringBounds") (v/boolean (.anchor st))
           (= name "hitEnd") (v/boolean (.hit st))
           (= name "requireEnd") (v/boolean (.require st))
@@ -341,7 +540,7 @@
                 (= v/FAIL (prepare! y)) v/FAIL
                 :else (do (v/put-a! x y) (v/put-c! x 0) (set! (.continuing st) false)
                           (when (!= 0 (p/cast u64 (.re st))) (uregex_close (.re st)) (set! (.re st) (p/cast (ptr i8) 0))) x))
-          (or (= name "replaceFirst") (= name "replaceAll")) (replace! x y (= name "replaceAll") false)
+          (or (= name "replaceFirst") (= name "replaceAll")) (replace! x y (= name "replaceAll") false 0)
           (= name "appendReplacement")
           (if (= 0 (v/c x)) (v/error! "java.lang.IllegalStateException" "No match available")
             (let [part (replacement x z false)]
@@ -352,20 +551,25 @@
           (= name "appendTail")
           (if (= v/FAIL (pr/append! y (if (= 0 (.copied st)) (v/b x) (subtext x (.copied st) (.size st))))) v/FAIL y)
           :else v/ABSENT)))))
-(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
-    (cond (= name "re-pattern") (pattern x)
-          (= name "re-matcher") (matcher x y)
+(defn replace-all :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n)] (string-replace (arg xs 0) (arg xs 1) (arg xs 2) true)))
+(defn op-as :inline (Always) [(name String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond (and (= n 2) (v/is? x v/REGEX) (!= 0 (v/d x)) (v/is? y v/STR) (or (= name "re-find") (= name "re-matches")))
+          (text-search x y (= name "re-matches"))
+          (= name "re-pattern") (pattern x)
           (= name "re-groups") (groups x)
           (= name "regex?") (v/boolean (v/is? x v/REGEX))
           (= name "str-split") (split x y (num (arg xs 2) -1) false)
-          (or (= name "str-replace") (= name "str-replace-all"))
-          (let [literal (not (v/is? x v/REGEX))]
-            (if (and literal (not (or (v/is? x v/STR) (v/is? x v/CHAR))))
-                (v/illegal! "Invalid match arg")
-                (replace! (matcher (if literal (compile (pr/string x) pat/LITERAL) x) (arg xs 2))
-                          y (= name "str-replace-all") literal)))
-          (= name "re-seq") (more (matcher x y))
-          :else (search! (if (= n 1) x (matcher x y)) (= name "re-matches")))))
+          (= name "str-replace") (string-replace x y (arg xs 2) false)
+          (= name "re-seq") (more (scan x y))
+          :else (search! (if (= n 1) x (scan x y)) (= name "re-matches")))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (op-as (opname self) self n argv))
+(bind/each-name install-searches! "clojure.core" op op-as "re-find" "re-matches")
+(defn matcher-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (matcher (load argv) (load (index argv 1))) (v/arity! n "re-matcher")))
 (defn init! [] (-> void)
-  (bind/core! "regex? str-replace str-replace-all str-split re-pattern re-matcher re-groups re-seq re-matches re-find" (fnptr-of op)))
+  (gc/root! (shared)) (store! (shared) (v/slots SHARED))
+  (bind/parallel-core! "regex? str-replace str-split re-pattern re-groups re-seq" (fnptr-of op)) (install-searches!) (bind/parallel-core! "re-matcher" (fnptr-of matcher-op))
+  (gc/root! (maker)) (store! (maker) (reg/core "re-matcher"))
+  (bind/parallel-core! "str-replace-all" (fnptr-of replace-all)))

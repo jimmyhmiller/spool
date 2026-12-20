@@ -1,0 +1,163 @@
+(ns jolt.deps.git
+  "Git coordinates for jolt.deps: the sha a coordinate pins, the checkouts that
+  Jolt has cached, reuse of an existing tools.gitlibs checkout, the tools.deps
+  host-prefix URL inference, and commit ancestry for version comparison."
+  (:require [clojure.string :as str]
+            [jolt.deps.io :refer [getenv home-dir file-exists? sh-out* sanitize]]))
+
+;; --- git cache --------------------------------------------------------------
+;; jolt's own clone cache. $GITLIBS (the tools.gitlibs location knob) is
+;; respected for WHERE the cache lives — under a jolt/ subdir so tools.gitlibs'
+;; own _repos/ and libs/ namespaces are never written to. JOLT_GITLIBS_DIR
+;; pins an exact directory.
+(defn gitlibs-dir
+  ([] (gitlibs-dir (getenv "JOLT_GITLIBS_DIR")
+                   (getenv "GRENADINE_GITLIBS_DIR")
+                   (getenv "GITLIBS")
+                   (home-dir)))
+  ([jolt-cache grenadine-cache gitlibs home]
+   (or jolt-cache
+       (when grenadine-cache (str grenadine-cache "/jolt"))
+       (when gitlibs (str gitlibs "/jolt"))
+       (str (or home ".") "/.jolt/gitlibs"))))
+
+(defn shared-checkout-dir
+  "Where tools.gitlibs keeps its checkout of lib@sha."
+  [lib sha]
+  (when (and lib (namespace lib))
+    (str (or (getenv "GRENADINE_GITLIBS_DIR") (getenv "GITLIBS") (str (or (home-dir) ".") "/.gitlibs"))
+         "/libs/" (namespace lib) "/" (name lib) "/" sha)))
+
+(defn gitlibs-shared-checkout
+  "An existing tools.gitlibs checkout for lib@sha ($GITLIBS or ~/.gitlibs,
+  layout libs/<group>/<name>/<sha>) — reused read-only when the JVM toolchain
+  already fetched this dep. jolt never writes there: tools.gitlibs keeps its
+  own bookkeeping (_repos bare clones + worktrees) that a foreign writer could
+  corrupt, so jolt's own fetches go to its cache below."
+  [lib sha]
+  (when (and lib (namespace lib))
+    (let [base (or (getenv "GRENADINE_GITLIBS_DIR")
+                   (getenv "GITLIBS")
+                   (str (or (home-dir) ".") "/.gitlibs"))
+          dir (str base "/libs/" (namespace lib) "/" (name lib) "/" sha)]
+      (when (file-exists? dir) dir))))
+
+(defn- full-sha? [s] (and (string? s) (= 40 (count s)) (re-matches #"[0-9a-f]+" s)))
+
+(defn git-coord
+  "A git coordinate with tools.deps' legacy spellings folded into the namespaced
+  keys. deps.edn files in the wild still write :sha and :tag — malli pins
+  spec-alpha2 as {:git/url … :sha …} — and tools.deps accepts both, so a
+  coordinate that resolves there has to resolve here. The namespaced key wins if
+  both are somehow present."
+  [coord]
+  (cond-> coord
+    (and (:sha coord) (not (:git/sha coord))) (assoc :git/sha (:sha coord))
+    (and (:tag coord) (not (:git/tag coord))) (assoc :git/tag (:tag coord))))
+
+(defn- read-tag-cache
+  "The [commit tag-object] pair a tag cache file records, or nil when there is
+  no file or it holds the single token an older jolt wrote (see
+  resolve-git-tag)."
+  [cache]
+  (when (file-exists? cache)
+    (let [[commit obj] (str/split (str/trim (slurp cache)) #"\s+")]
+      (when obj [commit (when (not= obj "-") obj)]))))
+
+(defn- cached-shas
+  "The commits of LIB at URL that the local caches have checked out."
+  [lib url]
+  (let [shared (shared-checkout-dir lib "")
+        dirs [(str (gitlibs-dir) "/" (sanitize url)) (when shared (subs shared 0 (dec (count shared))))]]
+    (distinct (filter full-sha? (mapcat #(when % (jolt.host/list-dir %)) dirs)))))
+
+(defn- resolve-git-tag
+  "The [commit-sha tag-object-sha] that TAG is known to name: what Jolt has
+  recorded, or else the one commit in the local caches that SHA abbreviates.
+  Jolt asks the repository itself, and this runtime does not."
+  [lib url tag sha]
+  (or (read-tag-cache (str (gitlibs-dir) "/tags/" (sanitize url) "/" (sanitize tag)))
+      (let [found (filter #(str/starts-with? % sha) (cached-shas lib url))]
+        (when (= 1 (count found)) [(first found) nil]))))
+
+(defn resolve-git-sha
+  "The full commit sha a git coordinate pins: a full :git/sha as-is; with a
+  :git/tag, a short (prefix) sha is completed from the tag's commit and a full
+  sha is verified against it — like tools.deps, a tag alone doesn't pin."
+  [coord url {:git/keys [sha tag] :as spec}]
+  (cond
+    (and sha (full-sha? sha) (not tag)) sha
+    (and tag sha)
+    (let [[tag-sha obj-sha]
+          (or (resolve-git-tag coord url tag sha)
+              (throw (ex-info (str "git dep " coord ": " url " at tag " tag " (" sha
+                                   ") is in no local cache. This runtime does not download dependencies.")
+                              {:type :jolt.deps/git-not-cached :coord coord :spec spec})))]
+      ;; Either sha an annotated tag carries pins it, as in tools.deps. What gets
+      ;; checked out is always the commit.
+      (if (or (str/starts-with? tag-sha sha)
+              (and obj-sha (str/starts-with? obj-sha sha)))
+        tag-sha
+        (throw (ex-info (str "git dep " coord ": :git/sha " sha " does not match tag "
+                             tag " (" tag-sha
+                             (when obj-sha (str ", tag object " obj-sha)) ")")
+                        {:coord coord :spec spec :tag-sha tag-sha
+                         :tag-object-sha obj-sha}))))
+    (full-sha? sha) sha
+    :else
+    (throw (ex-info
+             (str "git dep " coord " needs :git/sha — the full commit sha, or a "
+                  "prefix of it alongside :git/tag"
+                  (when (and tag (not sha)) " (a :git/tag alone doesn't pin a commit)") ".")
+             {:coord coord :spec spec}))))
+
+(defn checkout-complete?
+  "Does `dir` hold a finished checkout? jolt publishes a checkout by moving a
+  fully populated staging dir into place and marks it with `.jolt-git-ok`, so
+  anything jolt wrote there is complete. A checkout an older jolt cloned in
+  place carries no marker, and its `.git` stands in — which still rejects the
+  empty directory an interrupted in-place clone left behind. That leftover is
+  why this check exists: git only cleans up a clone directory it created itself,
+  the in-place clone pre-created it with mkdir -p, and a plain existence test
+  then read the empty remains as a valid checkout. The dep resolved to nothing
+  on every later run, and the failure surfaced much later as `Could not locate`
+  on one of its namespaces."
+  [dir]
+  (or (file-exists? (str dir "/.jolt-git-ok"))
+      (file-exists? (str dir "/.git"))))
+
+;; --- git URL inference ------------------------------------------------------
+;; tools.deps lets a git coordinate omit :git/url when the lib name encodes a
+;; known host: `io.github.OWNER/REPO` resolves to https://github.com/OWNER/REPO.git,
+;; and similarly for GitLab, Bitbucket, and Sourcehut. jolt honors the same
+;; convention so a deps.edn copied from a tools.deps project resolves unchanged.
+;; See https://clojure.org/reference/deps_edn#deps_git.
+(def ^:private git-url-hosts
+  ;; [namespace-prefix  url-prefix  url-suffix] — the URL is
+  ;; url-prefix + OWNER + "/" + REPO + url-suffix, where OWNER is the coordinate
+  ;; namespace with its host prefix stripped and REPO is the coordinate name.
+  [["io.github."    "https://github.com/"    ".git"]
+   ["com.github."   "https://github.com/"    ".git"]
+   ["io.gitlab."    "https://gitlab.com/"    ".git"]
+   ["com.gitlab."   "https://gitlab.com/"    ".git"]
+   ["io.bitbucket."  "https://bitbucket.org/" ".git"]
+   ["org.bitbucket." "https://bitbucket.org/" ".git"]
+   ;; Sourcehut lib names carry the leading ~ in the owner, e.g. ht.sr.~owner/repo,
+   ;; so stripping "ht.sr." leaves "~owner" and no .git suffix is used.
+   ["ht.sr."        "https://git.sr.ht/"     ""]])
+
+(defn infer-git-url
+  "The git clone URL a coordinate's lib name implies via the tools.deps host
+  convention (io.github.OWNER/REPO -> https://github.com/OWNER/REPO.git), or nil
+  when the namespace names no known host."
+  [coord]
+  (when-let [ns (namespace coord)]
+    (some (fn [[prefix url-prefix url-suffix]]
+            (when (str/starts-with? ns prefix)
+              (str url-prefix (subs ns (count prefix)) "/" (name coord) url-suffix)))
+          git-url-hosts)))
+
+;; sh-out* rather than sh: this asks a question whose "no" arrives as both a
+;; non-zero exit and a message on stderr, which is captured, not printed.
+(defn git-ancestor? [dir a b]
+  (zero? (:exit (sh-out* ["git" "-C" dir "merge-base" "--is-ancestor" a b]))))

@@ -3,6 +3,7 @@
 ;;; have independent state. Width and truncation count UTF-16 units.
 (module clj.format)
 (import "clj.calendar" :as cal)
+(import "clj.locale" :as locale)
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [arg])
 (import "clj.types" :as ty)
@@ -138,25 +139,28 @@
             (store! out (Spec :index index :width width :prec prec :flags flags :conv conv :date date :end i))
             (validate! (load out))))))))
 
-(defn sign-pad [(s Spec) (negative bool) (prefix String) (body String) (special bool)] (-> u64)
+(defn sign-pad [(s Spec) (negative bool) (prefix String) (body String) (special bool) (loc u64)] (-> u64)
   (let [flags (.flags s) parens (and negative (has? flags 40)) left (has? flags 45)
         sign (cond parens "(" negative "-" (has? flags 43) "+" (has? flags 32) " " :else "")
         width (- (.width s) (+ (+ (len sign) (len prefix)) (if parens 1 0)))
         (mut b) (utf/builder)]
     (push-str! (mut b) sign) (push-str! (mut b) prefix)
-    (when (and (not special) (has? flags 48)) (dg/repeat! (mut b) 48 (- width (utf/units body))))
+    (when (and (not special) (has? flags 48)) 
+      (let [zero (if (= loc 0) 48 (v/number (v/d loc)))] (for [i (range 0 (- width (utf/units body)))] (utf/write! (mut b) zero))))
     (push-str! (mut b) body) (when parens (push! (mut b) 41))
     (dg/padded (v/string (v/finish! (mut b))) (.width s) 32 left)))
+;;; Whether a text is taken as it is, with no padding and not cut.
+(defn whole? [(s Spec)] (-> bool) (and (< (.width s) 0) (< (.prec s) 0)))
 (defn text [(s Spec) (body String)] (-> u64)
   (let [p (.prec s) short (if (or (< p 0) (>= p (utf/units body))) body (v/string (utf/subs body 0 p)))]
     (dg/padded short (.width s) 32 (has? (.flags s) 45))))
-(defn integer [(s Spec) (x u64) (sep String)] (-> u64)
+(defn integer [(s Spec) (x u64) (loc u64)] (-> u64)
   (let [op (lower (.conv s)) flags (.flags s) alt (has? flags 35)]
     (cond (not (num/int? x)) (conversion! op x)
           (= op 100)
           (let [digits (v/string (num/radix-text x 10)) neg (= (get digits 0) 45)
                 raw (sub digits (if neg 1 0) (len digits))]
-            (sign-pad s neg "" (if (has? flags 44) (v/string (dg/group raw sep)) raw) false))
+            (sign-pad s neg "" (v/string (cond (!= loc 0) (locale/number raw (has? flags 44) loc) (has? flags 44) (dg/group raw ",") :else (v/text raw))) false loc))
           (= v/FAIL (mismatch! s "+ (")) v/FAIL
           :else
           (let [base (if (= op 120) 16 8) prefix (if alt (if (= op 120) "0x" "0") "")
@@ -166,22 +170,22 @@
                                                            :else 0xffffffffffffffff)]
                              (dg/unsigned (& (p/cast u64 n) mask) (p/cast u64 base) 0))
                            (num/radix-text x base))]
-            (sign-pad s false prefix (v/string digits) false)))))
-(defn floating [(s Spec) (x u64) (sep String) (point String)] (-> u64)
+            (sign-pad s false prefix (v/string digits) false 0)))))
+(defn floating [(s Spec) (x u64) (loc u64)] (-> u64)
   (let [d (lower (.conv s)) hex (= d 97) flags (.flags s) dec (v/is? x v/DECIMAL)]
     (if (not (or (num/float? x) (and dec (not hex)))) (conversion! d x)
         (let [f (if dec 0.0 (v/as-float x))
               negative (if dec (< (num/cmp (v/a x) (v/small 0)) 0) (!= 0 (>> (v/bits f) 63)))]
           (cond (!= f f) (dg/padded "NaN" (.width s) 32 (has? flags 45))
-                (= (math/abs f) (jm/infinity)) (sign-pad s negative "" "Infinity" true)
-                hex (sign-pad s negative "0x" (v/string (dg/hex-float f (.prec s))) false)
-                :else (let [body (dg/real x d (.prec s) (has? flags 35) (if (has? flags 44) sep "") point)]
-                        (sign-pad s negative "" (v/string body) false)))))))
-(defn date-text [(s Spec) (x u64)] (-> u64)
+                (= (math/abs f) (jm/infinity)) (sign-pad s negative "" "Infinity" true 0)
+                hex (sign-pad s negative "0x" (v/string (dg/hex-float f (.prec s))) false 0)
+                :else (let [body (dg/real x d (.prec s) (has? flags 35) (if (and (= loc 0) (has? flags 44)) "," "") ".")]
+                        (sign-pad s negative "" (v/string (if (= loc 0) body (locale/number (v/string body) (has? flags 44) loc))) false loc)))))))
+(defn date-text [(s Spec) (x u64) (loc u64)] (-> u64)
   (if (or (v/is? x v/INSTANT) (v/is? x v/CALENDAR) (v/is? x v/LONG))
-      (let [part (cal/printf-date x (.date s))] (if (= v/FAIL part) part (text s (v/string part))))
+      (let [part (cal/printf-date x (.date s) loc)] (if (= v/FAIL part) part (text s (v/string part))))
       (conversion! (.date s) x)))
-(defn render [(s Spec) (x u64) (sep String) (point String)] (-> u64)
+(defn render [(s Spec) (x u64) (loc u64)] (-> u64)
   (let [op (lower (.conv s))
         result
         (cond (= op 37) (text s "%")
@@ -189,7 +193,7 @@
               (= op 98) (text s (if (v/truth? x) "true" "false"))
               (and (= op 115) (has? (.flags s) 35)) (mismatch! s "#")
               (= x 0) (text s "null")
-              (= op 115) (let [str (pr/string x)] (if (= str v/FAIL) str (text s (v/string str))))
+              (= op 115) (let [str (pr/string x)] (if (or (= str v/FAIL) (whole? s)) str (text s (v/string str))))
               (= op 104) (text s (v/string (dg/unsigned (p/cast u64 (hc/hash x)) 16 0)))
               (= op 99)
               (cond (v/is? x v/CHAR) (text s (v/string (utf/single (v/code x))))
@@ -197,11 +201,12 @@
                     (or (< (v/number x) 0) (> (v/number x) 1114111))
                     (err! "IllegalFormatCodePointException" (message "Code point = 0x" (v/string (dg/unsigned (p/cast u64 (v/number x)) 16 0)) ""))
                     :else (text s (v/string (utf/single (v/number x)))))
-              (has? "dox" op) (integer s x sep)
-              (= op 116) (date-text s x)
-              :else (floating s x sep point))]
-    (if (or (= result v/FAIL) (not (upper? (.conv s)))) result (utf/change-case (v/string result) true))))
-(defn format-to! [(writer u64) (fmt u64) (args (slice u64)) (sep String) (point String)] (-> u64)
+              (and (= op 100) (= loc 0) (v/is? x v/LONG) (whole? s) (= 0 (len (.flags s)))) (pr/string x)
+              (has? "dox" op) (integer s x loc)
+              (= op 116) (date-text s x loc)
+              :else (floating s x loc))]
+    (if (or (= result v/FAIL) (not (upper? (.conv s)))) result (locale/change-case (v/string result) true loc))))
+(defn format-to! [(writer u64) (fmt u64) (args (slice u64)) (loc u64)] (-> u64)
   (block :done
     (when (= 0 fmt) (return-from :done (v/error! "java.lang.NullPointerException" "Cannot invoke \"String.length()\" because \"s\" is null")))
     (unless (v/is? fmt v/STR) (return-from :done (v/type-error! "Expected format string")))
@@ -226,13 +231,13 @@
                       (when (or (< pos 0) (>= pos (len args)))
                         (return-from :done (err! "MissingFormatArgumentException" (message "Format specifier '" (label spec) "'"))))
                       (set! previous pos))
-                    (let [part (render spec (if use (get args pos) 0) sep point)]
+                    (let [part (render spec (if use (get args pos) 0) loc)]
                       (when (= v/FAIL part) (return-from :done v/FAIL))
                       (if (= writer 0) (push-str! (mut b) (v/string part))
                           (when (= v/FAIL (pr/append! writer part)) (return-from :done v/FAIL)))))))))))
       (if (= writer 0) (v/finish! (mut b)) writer))))
-(defn format-args [(fmt u64) (args (slice u64)) (sep String) (point String)] (-> u64)
-  (format-to! 0 fmt args sep point))
+(defn format-args [(fmt u64) (args (slice u64)) (loc u64)] (-> u64)
+  (format-to! 0 fmt args loc))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (if (= 0 n) (v/arity! n "format") (format-args (load argv) (subslice (slice::new argv n) 1 n) "," ".")))
-(defn init! [] (-> void) (bind/core! "format" (fnptr-of op)))
+  (if (= 0 n) (v/arity! n "format") (format-args (load argv) (subslice (slice::new argv n) 1 n) 0)))
+(defn init! [] (-> void) (bind/parallel-core! "format" (fnptr-of op)))

@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Time real Clojure libraries on Coil Clojure, optimized Jolt and the JVM.
+
+  tools/bench-apps [--rounds N] [--warm S] [--secs S] [APP ...]
+
+Apps: honeysql json-write json-read format compile http. Sources are in
+bench/apps. Pinned libraries are fetched into build/bench-apps/lib, patched
+identically for every runtime (see PATCHES), and built into one executable per
+runtime. Results must agree across runtimes before any time is reported.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+JOLT = Path(os.environ.get("JOLT_ROOT", ROOT.parent / "jolt")).resolve()
+SRC = ROOT / "bench/apps"
+WORK = ROOT / "build/bench-apps"
+LIB = WORK / "lib"
+RUNTIMES = ("coil", "jolt", "jvm")
+APPS = ("honeysql", "json-write", "json-read", "format", "compile", "http")
+NS = {"honeysql": "apps.honeysql", "json-write": "apps.json", "json-read": "apps.json",
+      "format": "apps.fmt", "compile": "apps.compile", "http": "apps.http"}
+ENV = dict(os.environ, COIL_CLOJURE_HOME=str(ROOT), COIL_CLOJURE_MAX_NATIVE_THREADS="32")
+if "JOLT_CHEZ" not in ENV and shutil.which("chez"):
+    ENV["JOLT_CHEZ"] = shutil.which("chez")
+
+GIT = {
+    "honeysql": ("https://github.com/seancorfield/honeysql",
+                 "308d5a741825cb13ded6d4766041306a61181acb"),
+    "standard-clojure-style": ("https://github.com/crimeminister/standard-clojure-style-jolt",
+                               "9c1afff22f270c1b0b85b8d65a28e61ad1b67aff"),
+}
+MAVEN = {
+    "data.json": ("central", "org/clojure/data.json/2.5.1/data.json-2.5.1.jar"),
+    "ring-core": ("clojars", "ring/ring-core/1.12.2/ring-core-1.12.2.jar"),
+    "ring-codec": ("clojars", "ring/ring-codec/1.2.0/ring-codec-1.2.0.jar"),
+    "hiccup": ("clojars", "hiccup/hiccup/1.0.5/hiccup-1.0.5.jar"),
+}
+REPOS = {"central": "https://repo1.maven.org/maven2/", "clojars": "https://repo.clojars.org/"}
+
+# Neither native runtime has java.util.Locale or a DateTimeFormatter here, and
+# jolt.continuations exists only on Jolt. Each replacement keeps the behavior
+# these workloads exercise and is used on all three runtimes.
+PATCHES = [
+    ("honeysql/src/honey/sql.cljc",
+     "(.. s toString (toUpperCase java.util.Locale/US))", "(.. s toString toUpperCase)"),
+    ("data.json/clojure/data/json.clj",
+     ":date-formatter java.time.format.DateTimeFormatter/ISO_INSTANT", ":date-formatter nil"),
+    # Both native runtimes bundle their own clojure.data.json, which wins over
+    # the project's. Rename the published one so all three run the same code.
+    ("data.json/clojure/data/json.clj", "  clojure.data.json\n", "  published.data.json\n"),
+    ("standard-clojure-style/src/standard_clojure_style/parser.clj",
+     "\n  (:require\n   [jolt.continuations :as c])", ""),
+    ("standard-clojure-style/src/standard_clojure_style/parser.clj",
+     "(c/letcc [escape]", "(do"),
+    ("standard-clojure-style/src/standard_clojure_style/parser.clj",
+     "(escape node)", "node"),
+]
+
+
+def fetch():
+    spec = hashlib.sha256(json.dumps([GIT, MAVEN, PATCHES]).encode()).hexdigest()
+    stamp = LIB / "stamp"
+    if stamp.exists() and stamp.read_text() == spec:
+        return
+    shutil.rmtree(LIB, ignore_errors=True)
+    LIB.mkdir(parents=True)
+    for name, (url, sha) in GIT.items():
+        subprocess.run(["git", "clone", "-q", url, LIB / name], check=True)
+        subprocess.run(["git", "-C", LIB / name, "checkout", "-q", sha], check=True)
+    for name, (repo, path) in MAVEN.items():
+        jar = Path.home() / ".m2/repository" / path
+        if not jar.exists():
+            jar = LIB / Path(path).name
+            urllib.request.urlretrieve(REPOS[repo] + path, jar)
+        with zipfile.ZipFile(jar) as z:
+            z.extractall(LIB / name, [n for n in z.namelist() if n.endswith((".clj", ".cljc"))
+                                      and not n.startswith("META-INF") and "/" in n])
+    # The corpus is formatted as published, so list it from unpatched copies.
+    corpus = LIB / "corpus"
+    for name in ("honeysql", "data.json", "ring-core", "ring-codec", "hiccup"):
+        for f in sorted((LIB / name).rglob("*.clj*")):
+            if f.is_file() and ".clj-kondo" not in f.parts and ".git" not in f.parts:
+                target = corpus / name / f.relative_to(LIB / name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, target)
+    (LIB / "corpus.txt").write_text(
+        "\n".join(str(f) for f in sorted(corpus.rglob("*.clj*")) if f.is_file()))
+    for path, old, new in PATCHES:
+        f = LIB / path
+        text = f.read_text()
+        if text.count(old) != 1:
+            raise RuntimeError(f"Patch does not match {path}: {old}")
+        f.write_text(text.replace(old, new))
+    (LIB / "data.json/published/data").mkdir(parents=True)
+    (LIB / "data.json/clojure/data/json.clj").rename(LIB / "data.json/published/data/json.clj")
+    stamp.write_text(spec)
+
+
+def build(runtime, app, out):
+    ns = NS[app]
+    cwd = WORK / runtime
+    cwd.mkdir(exist_ok=True)
+    net = SRC / ("net-jvm" if runtime == "jvm" else "net-ffi")
+    paths = [SRC / "src", net, LIB / "honeysql/src", LIB / "standard-clojure-style/src",
+             LIB / "data.json", LIB / "ring-core", LIB / "ring-codec", LIB / "hiccup"]
+    if runtime == "jvm":
+        base = subprocess.run(["clojure", "-Srepro", "-Sdeps", "{:paths []}", "-Spath"], cwd=cwd, env=ENV,
+                              check=True, capture_output=True, text=True).stdout.strip()
+        return ["java", "-cp", ":".join(map(str, paths)) + ":" + base, "clojure.main", "-m", ns]
+    (cwd / "deps.edn").write_text("{:paths [%s]}\n" % " ".join(json.dumps(str(p)) for p in paths))
+    exe = cwd / ns
+    tool = ([ROOT / "build/clj", "build", "-m", ns, "-o", exe] if runtime == "coil" else
+            [JOLT / "bin/jolt", "build", "-m", ns, "-o", exe, "--direct-link", "--opt"])
+    log = out / f"{app}-{runtime}-build.log"
+    with log.open("wb") as f:
+        if subprocess.run(tool, cwd=cwd, env=dict(ENV, JOLT_PWD=str(cwd)), stdout=f,
+                          stderr=subprocess.STDOUT).returncode:
+            raise RuntimeError(f"Cannot build {app} for {runtime}. See {log}")
+    return [exe]
+
+
+def arguments(app, warm, secs):
+    times = [str(warm), str(secs)]
+    return {"honeysql": times, "json-write": ["write", *times], "json-read": ["read", *times],
+            "format": [LIB / "corpus.txt", *times],
+            "compile": [LIB / "honeysql/src/honey/sql.cljc", *times]}[app]
+
+
+def measure(command, log):
+    with log.open("wb") as f:
+        code = subprocess.run(command, cwd=WORK, env=ENV, stdout=f, stderr=subprocess.STDOUT,
+                              timeout=900).returncode
+    text = log.read_text(errors="replace")
+    median = re.search(r"^median: ([\d.]+) ms$", text, re.M)
+    if code or not median:
+        raise RuntimeError(f"Run failed. See {log}")
+    answer = [line for line in text.splitlines() if not line.startswith(("samples:", "median:"))]
+    return float(median[1]), answer
+
+
+REQUESTS = ["/health", "/api/products?q=Product&max=25&page=1", "/products?q=%3C1&max=22", "/missing"]
+
+
+def request(port, target):
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(f"GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += s.recv(65536)
+        head, body = data.split(b"\r\n\r\n", 1)
+        size = int(re.search(rb"Content-Length: (\d+)", head)[1])
+        while len(body) < size:
+            body += s.recv(65536)
+        return [head.decode(), body.decode()]
+
+
+def wrk(port, target, connections, seconds):
+    text = subprocess.run(["wrk", "-t", str(min(connections, 4)), "-c", str(connections),
+                           "-d", f"{seconds}s", "--latency", f"http://127.0.0.1:{port}{target}"],
+                          check=True, capture_output=True, text=True).stdout
+    if "Non-2xx" in text or "Socket errors" in text:
+        raise RuntimeError(text)
+    return float(re.search(r"Requests/sec:\s+([\d.]+)", text)[1]), text
+
+
+def serve(command, log, warm, secs):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with log.open("wb") as f:
+        p = subprocess.Popen([*command, str(port)], cwd=WORK, env=ENV, stdout=f, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 30
+            while b"listening" not in log.read_bytes():
+                if p.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"Server did not start. See {log}")
+                time.sleep(0.05)
+            answer = [request(port, r) for r in REQUESTS]
+            rates = {}
+            for label, target in (("json", REQUESTS[1]), ("html", REQUESTS[2])):
+                wrk(port, target, 8, max(1, int(warm)))
+                for connections in (1, 8):
+                    rate, text = wrk(port, target, connections, max(1, int(secs)))
+                    f.write(text.encode())
+                    rates[f"http-{label}-c{connections}"] = rate
+            return rates, answer
+        finally:
+            p.kill()
+            p.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("apps", nargs="*")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--warm", type=float, default=20)
+    parser.add_argument("--secs", type=float, default=10)
+    args = parser.parse_args()
+    apps = args.apps or APPS
+    if unknown := set(apps) - set(APPS):
+        parser.error("Unknown app: " + " ".join(unknown))
+    out = WORK / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True)
+    fetch()
+    commands = {}
+    for app in apps:
+        for runtime in RUNTIMES:
+            commands[app, runtime] = build(runtime, app, out)
+    samples, answers, failed = {}, {}, False
+    for k in range(args.rounds):
+        for app in apps:
+            for i in range(3):
+                runtime = RUNTIMES[(i + k) % 3]
+                log = out / f"{app}-{runtime}-{k}.log"
+                try:
+                    if app == "http":
+                        values, answer = serve(commands[app, runtime], log, args.warm, args.secs)
+                    else:
+                        value, answer = measure([*commands[app, runtime],
+                                                 *arguments(app, args.warm, args.secs)], log)
+                        values = {app: value}
+                except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+                    print(f"{app} {runtime}: {error}", file=sys.stderr)
+                    failed = True
+                    continue
+                answers.setdefault(app, {}).setdefault(runtime, answer)
+                for row, value in values.items():
+                    samples.setdefault(row, {}).setdefault(runtime, []).append(value)
+                    print(f"{k} {row:14} {runtime:5} {value:12.2f}", flush=True)
+                if answer != answers[app][runtime]:
+                    raise RuntimeError(f"{app} on {runtime} changed its result. See {log}")
+    (out / "samples.json").write_text(json.dumps(samples, indent=1))
+    (out / "answers.json").write_text(json.dumps(answers, indent=1, ensure_ascii=False))
+    print(f"\n{'app':14} {'coil':>10} {'jolt':>10} {'jvm':>10} {'vs jolt':>8} {'vs jvm':>8}  result")
+    for row, by in samples.items():
+        app = "http" if row.startswith("http") else row
+        m = {r: statistics.median(by[r]) if by.get(r) else None for r in RUNTIMES}
+        agree = {json.dumps(a) for a in answers[app].values()}
+        same = "same" if len(agree) == 1 and len(answers[app]) == 3 else "DIFFERS"
+        failed |= same != "same"
+
+        def ratio(r):
+            if not (m["coil"] and m[r]):
+                return "-"
+            return f"{m['coil'] / m[r] if app == 'http' else m[r] / m['coil']:.2f}x"
+        cells = " ".join(f"{m[r]:10.2f}" if m[r] else f"{'-':>10}" for r in RUNTIMES)
+        print(f"{row:14} {cells} {ratio('jolt'):>8} {ratio('jvm'):>8}  {same}")
+    print(f"\nhttp rows are requests/s, others median ms. Logs: {out}")
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

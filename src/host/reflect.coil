@@ -2,7 +2,9 @@
 (module clj.reflect)
 (import "clj.throwable" :as err)
 (import "clj.value" :as v)
+(import "clj.input" :as input)
 (import "clj.types" :as ty)
+(import "clj.providers" :as prov)
 (import "clj.signatures" :as sig)
 (import "clj.collections" :as col)
 (import "clj.objects" :as obj)
@@ -10,15 +12,28 @@
 (import "clj.registry" :as reg)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.bridge" :as bridge)
+(import "clj.threads" :as th)
+(import "clj.java-io" :as jio)
 (import "clj.utf" :as utf)
 (import "clj.enums" :as enums)
+(import "clj.members" :as members)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.packages" :as packages)
+(import "clj.links" :as link)
+(import "clj.numeric" :as num)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.math" :use [max])
 (import "coil.slice" :use [subslice])
+(import "coil.string" :use [format!])
 (const CONSTRUCTOR 0)
 (const FIELD 1)
+; nREPL sets the column of the reader that it evaluates from, for which the
+; class has no public method.
+(const COLUMN "_columnNumber")
 (const METHOD 2)
+(const DYNAMIC "clojure.lang.DynamicClassLoader")
 (defn array [(b u64) (descriptor String)] (-> u64)
   (v/make v/ARRAY (v/length b) (v/a b) (v/intern descriptor) 0 0))
 (defn parents [(cl u64)] (-> u64)
@@ -90,6 +105,17 @@
       (= nm "getName") (v/b d)
       (= nm "getDeclaringClass") cl
       (= nm "getModifiers") (v/small (p/cast i64 (v/d d)))
+      (= nm "isSynthetic") v/FALSE
+      (= nm "isVarArgs") (v/boolean (!= 0 (& (v/d d) 128)))
+      (= nm "getExceptionTypes") (array (v/buffer 0) "[Ljava.lang.Class;")
+      (or (= nm "toString") (= nm "toGenericString")) (spelling d)
+      (= nm "getParameters")
+      (let [b (v/buffer (v/length params))]
+        (for [i (range 0 (v/length params))]
+          (v/append! b (obj/parallel "java.lang.reflect.Parameter" (v/make v/BOX i (vec/nth params i) 0 0 0) "getName getType toString" (bind/address (fnptr-of parameter)))))
+        (array b "[Ljava.lang.reflect.Parameter;"))
+      (or (= nm "canAccess") (= nm "trySetAccessible"))
+      (do (when (= nm "trySetAccessible") (v/set-length! ref 1)) (v/boolean (or (= nm "trySetAccessible") (= (v/length ref) 1) (!= 0 (& (v/d d) 1)))))
       (= nm "setAccessible") (do (v/set-length! ref (if (v/truth? x) 1 0)) 0)
       (= nm "isAccessible") (v/boolean (= (v/length ref) 1))
       (= nm "getParameterCount") (v/small (v/length params))
@@ -103,68 +129,234 @@
       (and (= kind FIELD) (= nm "get"))
       (cond (and (= name "table") (= (ty/cls-name cl) "clojure.lang.Keyword"))
             (if (= (v/length ref) 1) (keywords) (v/error! "java.lang.IllegalAccessException" name))
+            (and (= name "classCache") (= DYNAMIC (ty/cls-name cl)))
+            (if (= (v/length ref) 1) (bridge/construct (ty/named "java.util.concurrent.ConcurrentHashMap") [])
+              (v/error! "java.lang.IllegalAccessException" name))
+            (and (utf/starts? name LITERAL) (!= 0 (col/field-of (v/meta cl) "literals")))
+            (let [(mut i) 0 all (literals cl)]
+              (for [c (sub name (len LITERAL) (len name))] (set! i (+ (* 10 i) (- (p/cast i64 c) 48))))
+              (if (< i (v/length all)) (v/item all i) (v/error! "java.lang.IllegalAccessException" name)))
             (!= 0 (& (v/d d) 8)) (bridge/static cl name [])
+            (and (v/is? x v/READER) (= name COLUMN)) (v/small (.col (input/state x)))
             :else (ty/field! x (v/kw name) -1 v/ABSENT))
+      (and (= kind FIELD) (= nm "set") (v/is? x v/READER) (= name COLUMN))
+      (if (v/is? y v/LONG) (do (set! (.col (input/state x)) (v/number y)) 0)
+        (v/illegal! "Can not set int field clojure.lang.LineNumberingPushbackReader._columnNumber"))
       (and (= kind FIELD) (= nm "set")) (ty/field! x (v/kw name) -1 y)
       (and (= kind CONSTRUCTOR) (= nm "newInstance")) (invoke d 0 (arguments x))
       (and (= kind METHOD) (= nm "invoke")) (invoke d x (arguments y))
       :else (v/illegal! (v/string (v/join "No matching reflection member " nm))))))
+;;; The name of a class, with the brackets of Java for an array.
+(defn type-name [(name String)] (-> u64) (if (utf/starts? name "[") (class-name name false) (v/text name)))
+;;; A parameter has no name of its own, as without -parameters in a class file.
+(defn parameter :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) d (v/d (load argv)) name (v/join "arg" (v/string (num/radix-text (v/small (v/length d)) 10))) type (v/string (v/a d))]
+    (cond (= nm "getName") name
+          (= nm "getType") (ty/named type)
+          :else (v/join (v/string (type-name type)) (v/string (v/join " " (v/string name)))))))
+;;; A member as Java prints it, for instance
+;;; public static int java.lang.Math.abs(int).
+(defn spelling [(d u64)] (-> u64)
+  (let [kind (v/length d) cl (ty/cls-name (v/a d)) (mut out) (utf/builder)
+        mods (v/string (modifier "toString" (v/small (& (p/cast i64 (v/d d)) (if (= kind FIELD) 4319 3391)))))]
+    (when (!= mods "") (format! (mut out) "{} " mods))
+    (when (!= kind CONSTRUCTOR)
+      (format! (mut out) "{} " (v/string (type-name (ty/cls-name (declared-type d))))))
+    (push-str! (mut out) cl)
+    (when (!= kind CONSTRUCTOR) (format! (mut out) ".{}" (v/string (v/b d))))
+    (when (!= kind FIELD)
+      (push! (mut out) 40)
+      (for [i (range 0 (v/length (v/c d)))]
+        (when (> i 0) (push! (mut out) 44))
+        (push-str! (mut out) (v/string (type-name (v/string (vec/nth (v/c d) i))))))
+      (push! (mut out) 41))
+    (v/finish! (mut out))))
 (defn declared-type [(d u64)] (-> u64)
   (let [tag (v/meta d)] (ty/named (if (= 0 tag) "java.lang.Object" (v/string tag)))))
 (defn descriptor [(kind i64) (cl u64) (name u64) (params u64) (mods u64) (tag u64)] (-> u64)
   (let [d (v/set-meta! (v/make v/BOX kind cl name params mods) tag)
         key (cond (= kind FIELD) "java.lang.reflect.Field" (= kind CONSTRUCTOR) "java.lang.reflect.Constructor"
                   :else "java.lang.reflect.Method")]
-    (obj/make key d
-      "getName getDeclaringClass getModifiers getParameterTypes getParameterCount setAccessible isAccessible newInstance invoke get set getType getReturnType"
+    (obj/parallel key d
+      "getName getDeclaringClass getModifiers getParameterTypes getParameterCount setAccessible isAccessible newInstance invoke get set getType getReturnType isSynthetic isVarArgs getExceptionTypes toString toGenericString getParameters canAccess trySetAccessible"
       (bind/address (fnptr-of reflected)))))
 (defn object-params [(n i64)] (-> u64)
   (let [b (v/buffer n)] (for [i (range 0 n)] (v/append! b (v/intern "java.lang.Object"))) (vec/from-buffer b)))
 (defn constructor! [(b u64) (cl u64) (n i64)] (-> void)
   (v/append! b (descriptor CONSTRUCTOR cl (v/a cl) (object-params n) 1 0)))
+(defn constructs? [(cl u64)] (-> bool) (utf/starts? (members/line (ty/cls-name cl)) "K;"))
 (defn constructors [(cl u64)] (-> u64)
   (let [b (v/buffer 4) mask (sig/constructor-mask (ty/cls-name cl))]
     (cond (!= (v/d cl) 0)
           (let [n (v/length (v/d cl))] (constructor! b cl n) (when (= (v/length cl) 1) (constructor! b cl (+ n 2))))
+          (constructs? cl)
+          (for [part (split (members/line (ty/cls-name cl)) "|")]
+            (when (= 75 (get part 0))
+              (let [m (members/parse part)] (v/append! b (descriptor CONSTRUCTOR cl (v/a cl) (.params m) (p/cast u64 (.modifiers m)) 0)) (do))))
           (!= mask 0) (for [i (range 0 6)] (when (!= 0 (& (v/number mask) (<< 1 i))) (constructor! b cl i)))
           :else (do))
     (array b "[Ljava.lang.reflect.Constructor;")))
+;;; The Vars that a function refers to are fields of its class, as the JVM's
+;;; compiler makes them: const__0 and so on. No other class holds those of the
+;;; functions within it, so that they count as its own.
+(defn function-vars! [(out u64) (pool u64)] (-> void)
+  (for [i (range (+ 1 link/BRIDGES) (v/length pool))]
+    (let [x (v/item pool i)]
+      (cond (and (v/is? x v/VAR) (= 0 (& reg/HIDDEN (v/length x))) (!= "jolt.host" (reg/ns-name (v/b x))))
+            (block :known
+              (for [old (v/view out)] (when (= old x) (return-from :known (do))))
+              (v/append! out x) (do))
+            (and (v/is? x v/FN) (!= 0 (v/b x)) (!= pool (v/b x))) (function-vars! out (v/b x))
+            :else (do)))))
+(const LITERAL "const__")
+(defn literals [(cl u64)] (-> u64)
+  (let [pool (col/field-of (v/meta cl) "literals") out (v/buffer 4)]
+    (when (!= pool 0) (function-vars! out pool)) out))
 (defn fields [(cl u64)] (-> u64)
   (let [b (v/buffer 4) names (v/d cl) tags (col/field-of (v/meta cl) "field-tags")]
     (when (!= names 0)
       (for [i (range 0 (v/length names))]
-        (v/append! b (descriptor FIELD cl (v/text (v/string (vec/nth names i))) 0 1 (col/nth tags i 0)))))
+        (v/append! b (descriptor FIELD cl (v/text (v/string (vec/nth names i))) 0 (if (= 1 (v/length cl)) 17 1) (col/nth tags i 0)))))
+    (for [i (range 0 (v/length (literals cl)))]
+      (v/append! b (descriptor FIELD cl (v/join LITERAL (v/string (num/radix-text (v/small i) 10))) 0 25 (v/intern "clojure.lang.Var"))))
+    ; The JVM's loader keeps the classes of the functions that it compiled
+    ; here. These functions have no class files, so that it is empty.
+    (when (= DYNAMIC (ty/cls-name cl))
+      (v/append! b (descriptor FIELD cl (v/intern "classCache") 0 10 (v/intern "java.util.concurrent.ConcurrentHashMap"))))
     (when (= "java.lang.String" (ty/cls-name cl))
       (v/append! b (descriptor FIELD cl (v/intern "CASE_INSENSITIVE_ORDER") 0 25 (v/intern "java.util.Comparator"))))
+    (when (= "clojure.lang.LineNumberingPushbackReader" (ty/cls-name cl))
+      (v/append! b (descriptor FIELD cl (v/intern COLUMN) 0 2 (v/intern "int"))))
     (when (= "clojure.lang.Keyword" (ty/cls-name cl))
       (v/append! b (descriptor FIELD cl (v/intern "table") 0 26 (v/intern "java.util.concurrent.ConcurrentHashMap"))))
-    (array b "[Ljava.lang.reflect.Field;")))
+    (for [part (split (members/line (ty/cls-name cl)) "|")]
+      (when (and (!= part "") (= 70 (get part 0)))
+        (let [m (members/parse part) (mut known) false]
+          (for [old (v/view b)] (when (= (.name m) (v/string (v/b (v/d old)))) (set! known true)))
+          (unless known (v/append! b (descriptor FIELD cl (v/intern (.name m)) 0 (p/cast u64 (.modifiers m)) (v/intern (.type m)))) (do)))))
+    (let [row (enums/info (ty/cls-name cl))]
+      (unless (= row 0)
+        (for [x (v/view (v/a row))] (v/append! b (descriptor FIELD cl (v/text (enums/name x)) 0 16409 (v/a cl))))))
+    (let [own (registered cl true)]
+      (if (= own v/FAIL) own
+        (do (for [name (v/view own)] (v/append! b (descriptor FIELD cl name 0 25 0)))
+            (array b "[Ljava.lang.reflect.Field;"))))))
+;;; The signatures of methods by the class that has them: names and signatures
+;;; in turn. Made when somebody reflects for the first time.
+(defn owned [] (-> (ptr u64)) (p/alloc-static u64))
+(defn by-owner [] (-> u64)
+  (when (= 0 (load (owned)))
+    (let [took (sched/take!) all (v/table) index (load (sig/methods))]
+      (for [i (range 0 (v/rows index))]
+        (let [name (v/item index (* 2 i)) sigs (v/item index (+ 1 (* 2 i)))]
+          (when (!= sigs 0)
+            (for [sig (v/view sigs)]
+              (let [old (v/lookup all (v/string (v/a sig))) own (if (= old 0) (v/buffer 8) old)]
+                (when (= old 0) (v/add! all (v/a sig) own))
+                (v/append! own name) (v/append! own sig) (do))))))
+      (gc/publish! (owned) all) (sched/drop! took)))
+  (load (owned)))
+;;; The class and what it extends, its superclasses before the interfaces, and
+;;; each interface before those that it extends. The first that declares a
+;;; method is the one that a class has it from.
+(defn owners [(cl u64)] (-> u64)
+  (let [out (v/buffer 8) (mut c) cl all (sig/supers cl false)]
+    (while (!= c 0) (v/append! out c) (set! c (super c)))
+    (let [rest (col/collect all) done (v/buffer 8)]
+      (for [x (v/view rest)] (when (ty/interface? x) (v/append! done x) (do)))
+      ; Few interfaces each time, so that repeated selection is fine.
+      (for [i (range 0 (v/length done))]
+        (let [(mut best) i]
+          (for [j (range (+ i 1) (v/length done))]
+            (when (and (!= (v/item done j) (v/item done best)) (ty/isa? (v/item done j) (ty/cls-name (v/item done best)))) (set! best j)))
+          (let [x (v/item done best)]
+            (v/put! (v/a done) best (v/item done i)) (v/put! (v/a done) i x)
+            (v/append! out x) (do)))))
+    out))
+(defn method! [(b u64) (seen u64) (cl u64) (owner u64) (name u64) (params u64) (mods u64) (tag u64)] (-> void)
+  ; Nothing inherits the static methods of an interface.
+  (let [(mut key) (utf/builder) inherited (or (= cl owner) (= 0 (& mods 8)) (not (ty/interface? owner)))]
+    (push-str! (mut key) (v/string name))
+    (for [i (range 0 (v/length params))] (push! (mut key) 44) (push-str! (mut key) (v/string (vec/nth params i))))
+    (when (and inherited (= 0 (v/lookup seen (as-str key))))
+      (v/add! seen (v/finish! (mut key)) v/TRUE)
+      (v/append! b (descriptor METHOD owner name params mods tag)) (do))))
+(defn init! [] (-> void) (gc/root! (owned)))
+(defn guarded [(cl u64) (declared bool)] (-> u64)
+  (let [took (sched/take!) r (methods cl declared)] (sched/drop! took) r))
 (defn methods [(cl u64) (declared bool)] (-> u64)
-  (let [b (v/buffer 8) tab (v/b cl) nm (ty/cls-name cl)]
-    (for [i (range 0 (p/cast i64 (v/b tab)))]
+  (let [b (v/buffer 8) tab (v/rows-of (v/b cl)) nm (ty/cls-name cl)]
+    (for [i (range 0 (v/rows tab))]
       (let [name (v/item tab (* 2 i)) f (v/item tab (+ 1 (* 2 i)))]
         (when (v/is? f v/FN)
           (let [arity (max 0 (- (p/cast i64 (v/d (v/b f))) 1))]
             (v/append! b (descriptor METHOD cl (v/text (v/string name)) (object-params arity) 1 0))))))
-    (let [index (load (sig/methods))]
-      (for [i (range 0 (p/cast i64 (v/b index)))]
-        (let [name (v/item index (* 2 i)) sigs (v/item index (+ 1 (* 2 i)))]
-          (when (!= sigs 0)
-            (for [sig (v/view sigs)]
-              (let [owner (v/string (v/a sig))]
-                (when (if declared (= nm owner) (ty/isa? cl owner))
-                  (v/append! b (descriptor METHOD (ty/named owner) name (v/c sig) (if (v/truth? (v/b sig)) 9 1) (v/d sig))))))))))
+    (let [seen (v/table)]
+      ; A static field of Java is no method, though it can be listed as one.
+      (for [x (v/view (fields cl))] (v/add! seen (v/b (v/d x)) v/TRUE))
+      (for [owner (v/view (if declared (let [one (v/buffer 1)] (v/append! one cl) one) (owners cl)))]
+        (let [own (v/lookup (by-owner) (ty/cls-name owner))]
+          (when (!= own 0)
+            (for [i (range 0 (/ (v/length own) 2))]
+              (let [sig (v/item own (+ 1 (* 2 i)))]
+                (method! b seen cl owner (v/item own (* 2 i)) (v/c sig) (if (v/truth? (v/b sig)) 9 1) (v/d sig))))))
+        (for [part (split (members/line (ty/cls-name owner)) "|")]
+          (when (and (!= part "") (= 77 (get part 0)))
+            (let [m (members/parse part)]
+              (method! b seen cl owner (v/intern (.name m)) (.params m) (p/cast u64 (.modifiers m)) (v/intern (.type m))))))))
     (when (= v/TRUE (enums/reflect cl "isEnum"))
       (v/append! b (descriptor METHOD cl (v/intern "values") (vec/empty) 9 (v/join "[L" (v/string (v/join nm ";")))))
       (v/append! b (descriptor METHOD cl (v/intern "valueOf") (vec/from [(v/intern "java.lang.String")]) 9 (v/a cl))))
-    (array b "[Ljava.lang.reflect.Method;")))
-(defn find-member [(array u64) (name u64) (params u64) (field bool)] (-> u64)
+    (let [own (registered cl false)]
+      (if (= own v/FAIL) own
+        (do (for [name (v/view own)]
+              (let [f (v/a (v/lookup (prov/by-name (load (prov/statics)) nm) (v/string name)))
+                    arity (if (v/is? f v/FN) (max 0 (- (p/cast i64 (v/d (v/b f))) 1)) 0)]
+                (v/append! b (descriptor METHOD cl name (object-params arity) 9 0))))
+            (array b "[Ljava.lang.reflect.Method;"))))))
+;;; The static members that a library has registered for a class, as a buffer
+;;; of their names. Either the methods or the fields.
+(defn registered [(cl u64) (fields bool)] (-> u64)
+  (let [out (v/buffer 4) name (ty/cls-name cl)]
+    (cond (and (prov/pending? name) (= v/FAIL (prov/install! name))) v/FAIL
+          :else (let [members (prov/by-name (load (prov/statics)) name)]
+                  (when (!= members 0)
+                    (let [rows (v/rows-of members)]
+                      (for [i (range 0 (v/rows rows))]
+                        (let [k (v/item rows (* 2 i)) cell (v/item rows (+ 1 (* 2 i)))]
+                          (when (and (!= k 0) (!= cell 0) (!= fields (prov/method? (v/a cell)))) (v/append! out k) (do))))))
+                  out))))
+; A registered function takes the parameters that the caller asks for.
+(defn find-static [(cl u64) (name u64) (params u64) (field bool)] (-> u64)
   (block :found
-    (for [m (v/view array)]
-      (let [d (v/d m)]
-        (when (and (= (v/string name) (v/string (v/b d)))
-                   (or field (= (v/length (v/c d)) (if (= params 0) 0 (v/length params)))))
-          (return-from :found m))))
+    (let [names (registered cl field)]
+      (when (= names v/FAIL) (return-from :found names))
+      (for [nm (v/view names)]
+        (when (= (v/string nm) (v/string name))
+          (let [ps (v/buffer 2)]
+            (when (and (not field) (!= params 0)) (for [p (v/view params)] (v/append! ps (v/a p)) (do)))
+            (return-from :found (descriptor (if field FIELD METHOD) cl nm (vec/from-buffer ps) 9 0)))))
+      0)))
+(defn same-types? [(names u64) (params u64)] (-> bool)
+  (block :done
+    (for [i (range 0 (v/length names))]
+      (let [cl (v/item params i)]
+        (unless (and (v/is? cl v/CLASS) (= (ty/cls-name cl) (v/string (vec/nth names i)))) (return-from :done false))))
+    true))
+(defn find-member [(cl u64) (array u64) (name u64) (params u64) (field bool)] (-> u64)
+  (block :found
+    (let [own (if (or (= array v/FAIL) (not (v/is? name v/STR))) v/FAIL (find-static cl name params field))]
+      (cond (= array v/FAIL) (return-from :found array)
+            (= name 0) (return-from :found (v/error! "java.lang.NullPointerException" "name"))
+            (!= own 0) (return-from :found own) :else (do)))
+    ; A member with the very parameters comes before one with as many.
+    (for [exact [true false]]
+      (for [m (v/view array)]
+        (let [d (v/d m)]
+          (when (and (= (v/string name) (v/string (v/b d)))
+                     (or field (= (v/length (v/c d)) (if (= params 0) 0 (v/length params))))
+                     (or field (not exact) (same-types? (v/c d) params)))
+            (return-from :found m)))))
     (v/error! (if field "java.lang.NoSuchFieldException" "java.lang.NoSuchMethodException") (v/string name))))
 (defn component [(nm String)] (-> u64)
   (if (or (< (len nm) 2) (!= (get nm 0) 91)) 0
@@ -172,6 +364,17 @@
       (ty/named (cond (= c 76) (sub nm 2 (- (len nm) 1)) (= c 91) (sub nm 1 (len nm))
                       (= c 90) "boolean" (= c 67) "char" (= c 73) "int" (= c 66) "byte"
                       (= c 68) "double" (= c 74) "long" (= c 83) "short" :else "float")))))
+;;; The class that a nested one is declared in, or nil. The name of a function
+;;; has a dollar too, after that of its namespace.
+(defn outer [(name String)] (-> u64)
+  (block :found
+    (let [(mut i) (len name)]
+      (while (> i 0)
+        (set! i (- i 1))
+        (cond (= 46 (get name i)) (return-from :found 0)
+              (and (= 36 (get name i)) (!= 0 (v/lookup (load (ty/classes)) (sub name 0 i)))) (return-from :found (ty/named (sub name 0 i)))
+              :else (do))))
+    0))
 ; A dollar in a top-level function name is part of its simple name.
 ; A dollar after a class name denotes a member class. Array descriptors
 ; follow the JVM spelling only for getName.
@@ -195,6 +398,14 @@
       (!= e v/ABSENT) e
       (or (= nm "getSimpleName") (= nm "getCanonicalName")) (class-name name (= nm "getSimpleName"))
       (= nm "getSuperclass") (super cl)
+      (= nm "getPackage") (packages/package name)
+      (= nm "getPackageName") (v/text (packages/package-name name))
+      (= nm "getModule") (packages/module-of name)
+      (= nm "getTypeName") (type-name name)
+      (or (= nm "getDeclaringClass") (= nm "getEnclosingClass")) (outer name)
+      (= nm "isMemberClass") (v/boolean (!= 0 (outer name)))
+      (or (= nm "isLocalClass") (= nm "isAnonymousClass") (= nm "isSynthetic") (= nm "isHidden")) v/FALSE
+      (= nm "isAnnotation") (v/boolean (!= 0 (& 8192 (ty/modifiers cl))))
       (= nm "getInterfaces") (interfaces cl)
       (= nm "isInterface") (v/boolean (ty/interface? cl))
       (= nm "getModifiers") (v/small (ty/modifiers cl))
@@ -208,9 +419,12 @@
       (= nm "newInstance") (bridge/construct cl [])
       (or (= nm "getFields") (= nm "getDeclaredFields")) (fields cl)
       (or (= nm "getField") (= nm "getDeclaredField"))
-      (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (find-member (fields cl) x 0 true))
-      (or (= nm "getMethods") (= nm "getDeclaredMethods")) (methods cl (= nm "getDeclaredMethods"))
-      (or (= nm "getMethod") (= nm "getDeclaredMethod")) (find-member (methods cl (= nm "getDeclaredMethod")) x (arg xs 1) false)
+      (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (find-member cl (fields cl) x 0 true))
+      (or (= nm "getMethods") (= nm "getDeclaredMethods")) (guarded cl (= nm "getDeclaredMethods"))
+      (or (= nm "getMethod") (= nm "getDeclaredMethod")) (find-member cl (guarded cl (= nm "getDeclaredMethod")) x (arg xs 1) false)
+      (= nm "getClassLoader") (load (th/loader))
+      (or (= nm "getResource") (= nm "getResourceAsStream"))
+      (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (jio/class-resource name nm x))
       (or (= nm "getConstructors") (= nm "getDeclaredConstructors")) (constructors cl)
-      (or (= nm "getConstructor") (= nm "getDeclaredConstructor")) (find-member (constructors cl) (v/a cl) x false)
+      (or (= nm "getConstructor") (= nm "getDeclaredConstructor")) (find-member cl (constructors cl) (v/a cl) x false)
       :else v/ABSENT)))

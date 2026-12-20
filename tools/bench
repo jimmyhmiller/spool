@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Compare native Coil Clojure, optimized Jolt and warmed JVM Clojure.
+
+Use the workload list, inputs, warmups and timing boundaries in Jolt's
+portable suite. --rounds repeats each benchmark in fresh processes. Logs
+and a results table go in build/bench/. No executable is reused across
+invocations. The cached-thread-pool benchmark runs only on Coil after
+verifying its native thread ceiling, and is excluded from comparisons.
+"""
+import argparse
+import csv
+import ctypes
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+JOLT = Path(os.environ.get("JOLT_ROOT", ROOT.parent / "jolt")).resolve()
+SUITE = JOLT / "bench"
+JVM = ["clojure", "-Sdeps", '{:paths ["."]}']
+RUNTIMES = ("coil", "jolt", "jvm")
+SILENT = ("byte-arrays", "transients", "keyed-lookup", "hash-eq", "literals", "string-build",
+          "string-ops", "string-ops-unhinted", "char-scan", "char-scan-unhinted", "host-io",
+          "string-scan", "coll-dispatch", "metadata", "parallel-colls")
+ENV = dict(os.environ, COIL_CLOJURE_HOME=str(ROOT), COIL_CLOJURE_MAX_NATIVE_THREADS="32")
+if "JOLT_CHEZ" not in ENV and shutil.which("chez"):
+    ENV["JOLT_CHEZ"] = shutil.which("chez")
+
+
+def threads(pid):
+    # Darwin's proc_taskinfo (sys/proc_info.h): 6 uint64_t, then 12
+    # int32_t fields. pti_threadnum is the tenth of the latter.
+    info = (ctypes.c_int32 * 24)()
+    size = ctypes.sizeof(info)
+    if libproc.proc_pidinfo(pid, 4, 0, info, size) != size:
+        raise RuntimeError(f"Cannot read native thread count for pid {pid}")
+    return info[21]
+
+
+if sys.platform == "darwin":
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def command(args, cwd, log, *, monitor=False, admission=False, **env):
+    # The actual runtime ceiling is enforced before pthread_create. Monitor
+    # the process independently on Darwin as a second line of defense.
+    monitor = monitor and sys.platform == "darwin"
+    deadline = time.monotonic() + (5 if admission else 240)
+    with log.open("wb") as output:
+        p = subprocess.Popen(args, cwd=cwd, env={**ENV, "TMPDIR": str(cwd), **env}, start_new_session=True,
+                             stdout=output, stderr=subprocess.STDOUT)
+        try:
+            if monitor:
+                while p.poll() is None:
+                    try:
+                        count = threads(p.pid)
+                    except RuntimeError as error:
+                        # Darwin can drop task info just before waitpid
+                        # reports exit. Only accept a reaped process.
+                        try:
+                            p.wait(timeout=0.025)
+                        except subprocess.TimeoutExpired:
+                            raise error
+                        break
+                    if count > 192:
+                        raise RuntimeError(f"Stopping {log.stem} at {count} native threads")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(log)
+                    time.sleep(0.005)
+            else:
+                p.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    # The process group can already be exiting.
+                    p.wait(timeout=1)
+                else:
+                    p.wait()
+    text = log.read_text(errors="replace")
+    if admission:
+        if p.returncode != 1 or "OutOfMemoryError: native thread limit reached" not in text:
+            raise RuntimeError(f"Refusing to run executors without a working thread ceiling. See {log}")
+    elif p.returncode or "unexpected zero" in text or "unexpected nil" in text:
+        raise RuntimeError(f"Failed {log.stem}. See {log}")
+    return text
+
+
+def build(name, cwd, out):
+    coil, jolt = cwd / "coil-bin", cwd / "jolt-bin"
+    command([ROOT / "build/clj", "build", "-m", name, "-o", coil],
+            cwd, out / f"{name}-coil-build.log")
+    if name == "executors":
+        command([coil, "4"], cwd, out / "executors-admission.log", admission=True,
+                monitor=True, COIL_CLOJURE_MAX_NATIVE_THREADS="1")
+        # The other runtimes don't implement the Coil admission check.
+        # A sampling monitor by itself cannot bound native thread creation.
+        return {"coil": [coil]}
+    command([JOLT / "bin/jolt", "build", "-m", name, "-o", jolt, "--direct-link", "--opt"],
+            cwd, out / f"{name}-jolt-build.log")
+    return {"coil": [coil], "jolt": [jolt], "jvm": JVM + [f"-J-Djava.io.tmpdir={cwd}", "-M", "-m", name]}
+
+
+def stage(cwd):
+    for source in [SUITE / "deps.edn", *SUITE.glob("*.clj")]:
+        shutil.copyfile(source, cwd / source.name)
+
+
+def startup(out):
+    # Like bench/run.sh, time the actual executables, bypass the Clojure
+    # CLI, and keep all seven whole-process samples separate from throughput.
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        cwd = Path(tmp)
+        stage(cwd)
+        commands = build("hello", cwd, out)
+        env = {**ENV, "TMPDIR": str(cwd), "COIL_CLOJURE_STATS": "0"}
+        cp = subprocess.check_output(JVM + ["-Spath"], cwd=cwd, env=env, text=True, timeout=60).strip()
+        commands["jvm"] = ["java", "-cp", cp, "clojure.main", "-m", "hello"]
+        results = {key: [] for key in commands}
+        with (out / "startup.tsv").open("w") as stream:
+            table = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            table.writerow(["process", *RUNTIMES])
+            for i in range(7):
+                k = i % len(commands)
+                for key in RUNTIMES[k:] + RUNTIMES[:k]:
+                    start = time.perf_counter_ns()
+                    proc = subprocess.run(commands[key], cwd=cwd, env=env, capture_output=True,
+                                          check=True, timeout=30)
+                    results[key].append((time.perf_counter_ns() - start) / 1e6)
+                    if proc.stdout.strip() != b"hello":
+                        raise ValueError(f"{key} did not print hello")
+                table.writerow([i + 1, *(results[key][-1] for key in RUNTIMES)])
+        for label, fn in [("best", min), ("median", statistics.median)]:
+            print(f"startup {label} of 7 (ms)   " + " ".join(f"{fn(results[key]):10.2f}" for key in RUNTIMES),
+                  flush=True)
+
+
+def verify(suite, out, names):
+    print("Checking return values outside the timing runs...", flush=True)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        cwd = Path(tmp)
+        stage(cwd)
+        shutil.copyfile(ROOT / "tools/bench_check.clj", cwd / "bench_check.clj")
+        commands = build("bench-check", cwd, out)
+        args = [word for name in names for word in (name, suite[name])]
+        expected = set(names)
+        if "hash-eq" in names:
+            expected.add("hash-eq-rest")
+        results = {}
+        for key in RUNTIMES:
+            log = out / f"check-{key}.log"
+            text = command(commands[key] + args, cwd, log)
+            rows = re.findall(r"^check ([\w-]+) (-?\d+)$", text, re.M)
+            if len(rows) != len(expected) or set(dict(rows)) != expected:
+                raise ValueError(f"Missing result in {log}")
+            results[key] = dict(rows)
+    different = set()
+    for name in sorted(expected):
+        coil, jolt, jvm = (results[key][name] for key in RUNTIMES)
+        if coil != jvm or (coil != jolt and name != "hash-eq"):
+            raise ValueError(f"Mismatch on {name}: Coil {coil}, Jolt {jolt}, JVM {jvm}")
+        if coil != jolt:
+            print(f"{name}: Coil and JVM {coil}, Jolt {jolt} (record class symbol differs)", flush=True)
+            different.add(name)
+    print(f"Coil matched JVM on {len(names)} independent checks and Jolt on "
+          f"{len(names) - len(different)}.", flush=True)
+    return different
+
+
+def checksums(text):
+    # Some rows report several subtest results, some only the elapsed time.
+    return re.findall(r"(?:result|checksum) ([-+eE.\d]+)|verify: (\[[^\]]*\])", text)
+
+
+def agree(left, right):
+    if len(left) != len(right):
+        return False
+    for (x, a), (y, b) in zip(left, right):
+        if a != b:
+            return False
+        if x != y and (not x or not y or x.lstrip("+-").isdigit() and y.lstrip("+-").isdigit()
+                       or not math.isclose(float(x), float(y), rel_tol=1e-12, abs_tol=1e-12)):
+            return False
+    return True
+
+
+def measure(name, arg, rounds, out, samples):
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        cwd = Path(tmp)
+        stage(cwd)
+        commands = build(name, cwd, out)
+        results = {key: [] for key in commands}
+        order = list(commands)
+        reference = None
+        for i in range(rounds):
+            k = i % len(order)
+            for position, key in enumerate(order[k:] + order[:k], start=1):
+                log = out / f"{name}-{key}-{i + 1}.log"
+                text = command(commands[key] + [arg], cwd, log, monitor=name == "executors",
+                               COIL_CLOJURE_MAX_NATIVE_THREADS="72" if name == "executors" else "32",
+                               COIL_CLOJURE_STATS="1")
+                sample = re.search(r"^mean:\s+(\d+(?:\.\d+)?)\s+ms$", text, re.M)
+                if not sample or not math.isfinite(float(sample[1])):
+                    raise ValueError(f"Invalid timing in {log}")
+                if float(sample[1]) == 0:
+                    # Some means are rounded to tenths of a millisecond
+                    # and others truncated to whole milliseconds. Keep
+                    # the raw zero for a verified, sub-resolution run.
+                    runs = re.search(r"^runs:\s+\[([\d. ]+)\]$", text, re.M)
+                    unit = 10 ** -len(sample[1].partition(".")[2])
+                    if not runs or len(runs[1].split()) < 2 or statistics.fmean(map(float, runs[1].split())) >= unit:
+                        raise ValueError(f"Inconsistent zero timing in {log}")
+                current = checksums(text)
+                if not current and name not in SILENT and name != "gc-arrays":
+                    raise ValueError(f"No result in {log}")
+                if name == "gc-arrays" and "per-collect us:" not in text:
+                    raise ValueError(f"Missing GC control in {log}")
+                if name == "executors":
+                    peak = re.search(r"([0-9]+) peak registered native threads, limit 72", text)
+                    if not peak or not 65 <= int(peak[1]) <= 72:
+                        raise ValueError(f"Invalid thread count in {log}")
+                    # drain includes an initial task, as does contended.
+                    # The ramp must start 64 blocked workers plus main.
+                    n = int(arg)
+                    expected = n + 1 + n // 20 + 64 + 4 * (n // 4) + 1
+                    if current != [(str(expected), "")]:
+                        raise ValueError(f"Expected result {expected} in {log}, got {current}")
+                if reference is None:
+                    reference = current
+                elif not agree(reference, current):
+                    raise ValueError(f"Result mismatch in {log}: {current} vs {reference}")
+                results[key].append(float(sample[1]))
+                samples.writerow([name, arg, i + 1, position, key, sample[1]])
+        return [statistics.median(results[x]) if x in results else None for x in RUNTIMES], len(reference)
+
+
+def summary(rows):
+    times = [r for r in rows.values() if min(r) > 0]
+    below = [name for name, r in rows.items() if min(r) == 0]
+    if below:
+        print(f"Excluding {', '.join(below)} from ratios (below timer resolution). "
+              f"Speedups use {len(times)} rows.")
+    for i, label in enumerate(RUNTIMES[1:], start=1):
+        ratios = [r[i] / r[0] for r in times]
+        wins = sum(r[0] < r[i] for r in rows.values())
+        stats = (f", geometric mean speedup {statistics.geometric_mean(ratios):.3f}x, "
+                 f"median {statistics.median(ratios):.3f}x") if ratios else ""
+        print(f"vs {label}: {wins}/{len(rows)} faster{stats}")
+    print(f"Faster than both on {sum(c < min(j, v) for c, j, v in rows.values())}/{len(rows)}")
+    if times:
+        print(f"Geometric mean speedup vs faster reference per row "
+              f"{statistics.geometric_mean(min(j, v) / c for c, j, v in times):.3f}x")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--verify-only", action="store_true", help="run the full suite's independent return-value checks")
+    parser.add_argument("names", nargs="*", help="benchmark names, including startup, default all")
+    args = parser.parse_args()
+    suite = dict(line.split(":") for line in subprocess.check_output(
+        [SUITE / "run.sh", "--list"], cwd=SUITE, text=True).splitlines())
+    names = args.names or [*suite, "startup"]
+    if args.rounds < 1 or len(set(names)) != len(names) or set(names) - suite.keys() - {"startup"}:
+        parser.error("Use positive rounds and unique names from Jolt's bench/run.sh --list")
+    base = ROOT / "build" / "bench"
+    base.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=base))
+    print(f"Logging to {out} on {platform.platform()}", flush=True)
+    versions = {"coil": ["coil", "--version"], "chez": [ENV.get("JOLT_CHEZ", "scheme"), "--version"],
+                "clojure_and_java": JVM + ["-M", "-e", '(println (clojure-version) (System/getProperty "java.version"))']}
+    metadata = {"platform": platform.platform(), "rounds": args.rounds, "names": names,
+                "chez": ENV.get("JOLT_CHEZ"), "jolt_root": str(JOLT),
+                "versions": {name: subprocess.check_output(cmd, cwd=SUITE, env=ENV, text=True,
+                                                          stderr=subprocess.STDOUT, timeout=60).strip()
+                             for name, cmd in versions.items()},
+                "sha256": {path: hashlib.sha256((ROOT / "build" / path).read_bytes()).hexdigest()
+                           for path in ["clj", "kernel.data", "kernel.code", "libclj.a"]}}
+    for label, repo in (("coil_clojure", ROOT), ("jolt", JOLT)):
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True)
+        if revision.returncode == 0:
+            metadata[label] = revision.stdout.strip()
+            metadata[label + "_changes"] = subprocess.check_output(
+                ["git", "status", "--short"], cwd=repo, text=True).splitlines()
+    (out / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    checks = SILENT if args.verify_only else [n for n in names if n in SILENT]
+    different = verify(suite, out, checks) if checks else set()
+    if args.verify_only:
+        return
+    if "executors" in names:
+        print("executors runs on bounded Coil only and does not count toward speedups.")
+    rows = {}
+    with (out / "results.tsv").open("w") as stream, (out / "samples.tsv").open("w", buffering=1) as raw:
+        table = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        table.writerow(["benchmark", "arg", *RUNTIMES, "checksums"])
+        samples = csv.writer(raw, delimiter="\t", lineterminator="\n")
+        samples.writerow(["benchmark", "arg", "round", "position", "runtime", "mean_ms"])
+        print(f"{'milliseconds':24} {'coil':>10} {'jolt':>10} {'jvm':>10}")
+        for name in names:
+            if name == "startup":
+                startup(out)
+                continue
+            row, count = measure(name, suite[name], args.rounds, out, samples)
+            table.writerow([name, suite[name], *row, count])
+            stream.flush()
+            print(f"{name:24} " + " ".join(f"{x:10.2f}" if x is not None else "         -" for x in row), flush=True)
+            if None not in row:
+                rows[name] = row
+    if rows:
+        summary(rows)
+    matched = {n: row for n, row in rows.items() if n not in different}
+    if different and matched:
+        print("Restricting the comparison to matching results and the GC control:")
+        summary(matched)
+    core = {n: row for n, row in matched.items() if n != "gc-arrays" and not n.endswith("-unhinted")}
+    if core and len(core) < len(matched):
+        print("Also excluding the GC control and unhinted variants:")
+        summary(core)
+
+
+if __name__ == "__main__":
+    main()

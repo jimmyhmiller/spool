@@ -7,9 +7,9 @@
 ; Partial port from Clojure 1.12's clojure.repl: the special-form documentation
 ; data (special-doc-map / special-doc) and the metadata-driven interactive fns
 ; (doc, find-doc, apropos, dir) plus demunge, and the stack-trace fns (pst,
-; root-cause, stack-element-str). source-fn answers nil, the JVM's answer for a
-; var whose source file it cannot find, and source prints "Source not found":
-; image-baked vars carry no :file, so there is no source text to point at.
+; root-cause, stack-element-str). The functions of clojure.core have their place
+; in Clojure's own sources as :file, so that source shows these when the jar of
+; Clojure is on the classpath.
 
 (ns clojure.repl)
 
@@ -197,12 +197,23 @@ str-or-pattern."
   it can't find the source.  For most REPL usage, 'source' is more
   convenient.
 
-  Jolt keeps no source text for a var, so this always returns nil, the
-  answer the JVM gives when the source file cannot be found.
-
   Example: (source-fn 'filter)"
   [x]
-  nil)
+  (when-let [v (resolve x)]
+    (when-let [filepath (:file (meta v))]
+      (when-let [strm (.getResourceAsStream (clojure.lang.RT/baseLoader) filepath)]
+        (with-open [rdr (java.io.LineNumberReader. (java.io.InputStreamReader. strm))]
+          (dotimes [_ (dec (:line (meta v)))] (.readLine rdr))
+          (let [text (StringBuilder.)
+                pbr (proxy [java.io.PushbackReader] [rdr]
+                      (read [] (let [i (proxy-super read)]
+                                 (.append text (char i))
+                                 i)))
+                read-opts (if (.endsWith ^String filepath "cljc") {:read-cond :allow} {})]
+            (if (= :unknown *read-eval*)
+              (throw (IllegalStateException. "Unable to read source while *read-eval* is :unknown."))
+              (read read-opts (java.io.PushbackReader. pbr)))
+            (str text)))))))
 
 (defmacro source
   "Prints the source code for the given symbol, if it can find it.

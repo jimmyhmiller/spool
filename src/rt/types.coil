@@ -7,11 +7,14 @@
 (import "clj.numeric" :as num)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
+(import "clj.links" :as link)
 (import "clj.value" :as v)
 (import "clj.collections" :as col)
 (import "clj.invoke" :as inv)
 (import "clj.vector" :as vec)
 (import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.tables" :as tab)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "coil.slice" :use [subslice])
@@ -28,15 +31,29 @@
 (defn local-name [(ns String) (name String)] (-> u64)
   (v/join (v/string (v/join ns ".")) name))
 (defn new-class! [(name u64) (fields u64)] (-> u64)
+  (let [took (sched/take!) r (add-class! name fields)] (sched/drop! took) r))
+;;; A class that a namespace defines has its short name there, also if
+;;; ns-unmap took that away before.
+(defn remap! [(name String)] (-> void)
+  (let [short (bare name) n (- (len name) (len short))
+        space (if (= n 0) 0 (v/lookup (load (reg/namespaces)) (sub name 0 (- n 1))))]
+    (when (and (!= space 0) (= v/ABSENT (v/lookup (v/d space) short))) (v/add! (v/d space) (v/intern short) 0) (do))))
+(defn add-class! [(name u64) (fields u64)] (-> u64)
+  (remap! (v/string name))
   ; Store both the source namespace spelling and the JVM binary name.
   ; The two spellings identify the very same class, also after a redefinition.
   (let [binary (if (= 0 fields) name (strings/munge (v/string name)))
         cl (v/make v/CLASS 0 binary (v/table) (v/table) fields)]
+    (when (!= 0 (v/lookup (load (classes)) (v/string binary))) (gc/publish! (kinds) (v/slots KINDS)))
     (when (!= (v/string binary) (v/string name)) (v/add! (load (classes)) name cl))
-    (v/add! (load (classes)) binary cl)))
+    (v/add! (load (classes)) binary cl)
+    (when (!= 0 fields) (changed!)) cl))
 (defn named [(s String)] (-> u64)
   (let [old (v/lookup (load (classes)) s)]
-    (if (!= old 0) old (new-class! (v/intern s) 0))))
+    (if (!= old 0) old
+      (let [took (sched/take!) name (v/intern s) again (v/lookup (load (classes)) s)
+            r (if (!= 0 again) again (new-class! name 0))]
+        (sched/drop! took) r))))
 (defn primitive? [(nm String)] (-> bool)
   (or (= nm "boolean") (= nm "byte") (= nm "short") (= nm "char") (= nm "int")
       (= nm "long") (= nm "float") (= nm "double") (= nm "void")))
@@ -54,92 +71,121 @@
   (let [local (v/lookup (load (classes)) (v/string (local-name ns name)))
         space (v/lookup (load (reg/namespaces)) ns)
         imp (if (= space 0) 0 (v/lookup (v/d space) name))]
-    (cond (!= 0 local) local (v/is? imp v/CLASS) imp
+    ; ABSENT is what ns-unmap leaves.
+    (cond (= imp v/ABSENT) 0 (!= 0 local) local (v/is? imp v/CLASS) imp
           :else (v/lookup (load (classes)) name))))
-(defn builtin-name [(x u64)] (-> String)
-  (let [t (v/tag x)]
-    (cond
-      (= t v/LONG) "java.lang.Long" (= t v/BOOL) "java.lang.Boolean"
-      (= t v/CHAR) "java.lang.Character" (= t v/DOUBLE) "java.lang.Double"
-      (= t v/FLOAT) "java.lang.Float" (= t v/BIGINT) "clojure.lang.BigInt"
-      (= t v/RATIO) "clojure.lang.Ratio" (= t v/DECIMAL) "java.math.BigDecimal"
-      (= t v/STR) "java.lang.String" (= t v/KEY) "clojure.lang.Keyword"
-      (= t v/SYM) "clojure.lang.Symbol" (= t v/CLASS) "java.lang.Class"
-      (= t v/ENUM) (cls-name (v/b x))
-      (= t v/FILE-TIME) "java.nio.file.attribute.FileTime"
-      (= t v/FILE) "java.io.File" (= t v/PATH) "java.nio.file.Path"
-      (= t v/URL) "java.net.URL" (= t v/URI) "java.net.URI"
-      (= t v/FILE-SYSTEM) "java.nio.file.FileSystem" (= t v/PATH-MATCHER) "java.nio.file.PathMatcher"
-      (= t v/WRITER) (cond (!= 0 (v/b x)) (cls-name (v/b x))
-                           (= 0 (v/length x)) "java.io.StringWriter" :else "java.io.PrintStream")
-      (= t v/STRING-BUILDER) (if (= (v/length x) 1) "java.lang.StringBuffer" "java.lang.StringBuilder")
-      (= t v/CHARSET) "java.nio.charset.Charset"
-      (= t v/CODER) (if (= (v/length x) 0) "java.nio.charset.CharsetDecoder" "java.nio.charset.CharsetEncoder")
-      (or (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER)) (cls-name (v/a x))
-      (= t v/TAGGED) "clojure.lang.TaggedLiteral" (= t v/CONDITIONAL) "clojure.lang.ReaderConditional"
-      (= t v/UUID) "java.util.UUID"
-      (= t v/INSTANT) (v/string (v/b x))
-      (= t v/ZONE) "java.util.TimeZone" (= t v/CALENDAR) "java.util.GregorianCalendar"
-      (= t v/DATEFMT) "java.text.SimpleDateFormat"
-      (= t v/REGEX) "java.util.regex.Pattern" (= t v/MATCHER) "java.util.regex.Matcher"
-      (= t v/QUEUE) "clojure.lang.PersistentQueue" (= t v/QUEUE-SEQ) "clojure.lang.PersistentQueue$Seq"
-      (= t v/UNBOUND-VAR) "clojure.lang.Var$Unbound"
-      (= t v/VAR) "clojure.lang.Var" (= t v/NS) "clojure.lang.Namespace"
-      (= t v/REF) "clojure.lang.Ref" (= t v/AGENT) "clojure.lang.Agent"
-      (= t v/ATOM) "clojure.lang.Atom" (= t v/VOLATILE) "clojure.lang.Volatile"
-      (= t v/ERROR) (v/string (v/a x)) (= t v/REDUCED) "clojure.lang.Reduced"
-      (= t v/DELAY) "clojure.lang.Delay" (= t v/LAZY) "clojure.lang.LazySeq"
-      (= t v/ITER) "clojure.lang.Repeat" (= t v/CYCLE) "clojure.lang.Cycle"
-      (= t v/REAL-RANGE) "clojure.lang.Range"
-      (= t v/RANGE) "clojure.lang.LongRange" (= t v/ITERATE) "clojure.lang.Iterate"
-      (= t v/ENTRY) "clojure.lang.MapEntry" (= t v/VECTOR) (if (= 0 (v/c x)) "clojure.lang.PersistentVector" "clojure.lang.APersistentVector$SubVector")
-      (= t v/MAP) (cond (!= 0 (v/c x)) "clojure.lang.PersistentTreeMap"
-                        (!= 0 (v/b x)) "clojure.lang.PersistentHashMap"
-                        :else "clojure.lang.PersistentArrayMap")
-      (= t v/SET) (if (= 0 (v/c x)) "clojure.lang.PersistentHashSet" "clojure.lang.PersistentTreeSet")
-      (= t v/LIST) (if (= 0 (v/length x)) "clojure.lang.PersistentList$EmptyList" "clojure.lang.PersistentList")
-      (= t v/CONS) "clojure.lang.Cons" (= t v/SEQ)
-      (cond (= (v/c x) v/END) "clojure.lang.APersistentVector$RSeq"
-            (v/is? (v/a x) v/VECTOR) "clojure.lang.PersistentVector$ChunkedSeq"
-            (or (v/is? (v/a x) v/STR) (= (v/c x) v/TRUE)) "clojure.lang.StringSeq"
-            :else "clojure.lang.ArraySeq")
-      (or (= t v/TREE-SEQ) (= t v/NODE-SEQ))
-      (cond (= (v/c x) 1) "clojure.lang.APersistentMap$KeySeq" (= (v/c x) 2) "clojure.lang.APersistentMap$ValSeq"
-            (= t v/TREE-SEQ) "clojure.lang.PersistentTreeMap$Seq"
-            (= 0 (v/d x)) "clojure.lang.PersistentArrayMap$Seq"
-            :else "clojure.lang.PersistentHashMap$NodeSeq")
-      (= t v/MULTI) "clojure.lang.MultiFn"
-      (or (= t v/FN) (= t v/BUILTIN)) "clojure.lang.AFunction"
-      (= t v/TRANSIENT)
-      (let [a (v/a x)]
-        (cond (v/is? a v/SET) "clojure.lang.PersistentHashSet$TransientHashSet"
-              (v/is? a v/VECTOR) "clojure.lang.PersistentVector$TransientVector"
-              (!= 0 (v/b a)) "clojure.lang.PersistentHashMap$TransientHashMap"
-              :else "clojure.lang.PersistentArrayMap$TransientArrayMap"))
-      (= t v/ARRAY) (v/string (v/b x))
-      :else "java.lang.Object")))
+;;; The class of most values follows from their tag and a few of their words,
+;;; the variant. A kind is a number for both. The variant is -1 if the class
+;;; is stored in the value itself.
+(const KINDS 768)
+(defn variant [(x u64) (t i64)] (-> i64)
+  (cond
+    (= t v/MAP) (cond (!= 0 (v/c x)) 2 (!= 0 (v/b x)) 1 :else 0)
+    (or (= t v/VECTOR) (= t v/SET)) (if (= 0 (v/c x)) 0 1)
+    (or (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) (if (= 0 (v/length x)) 0 1)
+    (= t v/SEQ) (cond (= (v/c x) v/END) 1 (v/is? (v/a x) v/VECTOR) 2
+                      (or (v/is? (v/a x) v/STR) (= (v/c x) v/TRUE)) 3 :else 0)
+    (or (= t v/TREE-SEQ) (= t v/NODE-SEQ))
+    (cond (= (v/c x) 1) 1 (= (v/c x) 2) 2 (and (= t v/NODE-SEQ) (= 0 (v/d x))) 3 :else 0)
+    (= t v/TRANSIENT)
+    (let [a (v/a x)] (cond (v/is? a v/SET) 1 (v/is? a v/VECTOR) 2 (!= 0 (v/b a)) 3 :else 0))
+    (= t v/WRITER) (cond (!= 0 (v/b x)) -1 (= 0 (v/length x)) 0 :else 1)
+    (or (= t v/OBJECT) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
+        (= t v/INSTANT) (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER)) -1
+    :else 0))
+(defn kind-name [(t i64) (i i64)] (-> String)
+  (cond
+    (= t v/LONG) "java.lang.Long" (= t v/BOOL) "java.lang.Boolean"
+    (= t v/CHAR) "java.lang.Character" (= t v/DOUBLE) "java.lang.Double"
+    (= t v/FLOAT) "java.lang.Float" (= t v/BIGINT) "clojure.lang.BigInt"
+    (= t v/RATIO) "clojure.lang.Ratio" (= t v/DECIMAL) "java.math.BigDecimal"
+    (= t v/STR) "java.lang.String" (= t v/KEY) "clojure.lang.Keyword"
+    (= t v/SYM) "clojure.lang.Symbol" (= t v/CLASS) "java.lang.Class"
+    (= t v/FILE-TIME) "java.nio.file.attribute.FileTime"
+    (= t v/FILE) "java.io.File" (= t v/PATH) "java.nio.file.Path"
+    (= t v/URL) "java.net.URL" (= t v/URI) "java.net.URI"
+    (= t v/FILE-SYSTEM) "java.nio.file.FileSystem" (= t v/PATH-MATCHER) "java.nio.file.PathMatcher"
+    (= t v/WRITER) (if (= i 0) "java.io.StringWriter" "java.io.PrintStream")
+    (= t v/STRING-BUILDER) (if (= i 0) "java.lang.StringBuilder" "java.lang.StringBuffer")
+    (= t v/CHARSET) "java.nio.charset.Charset"
+    (= t v/CODER) (if (= i 0) "java.nio.charset.CharsetDecoder" "java.nio.charset.CharsetEncoder")
+    (= t v/TAGGED) "clojure.lang.TaggedLiteral" (= t v/CONDITIONAL) "clojure.lang.ReaderConditional"
+    (= t v/UUID) "java.util.UUID"
+    (= t v/ZONE) "java.util.TimeZone" (= t v/CALENDAR) "java.util.GregorianCalendar"
+    (= t v/DATEFMT) "java.text.SimpleDateFormat"
+    (= t v/REGEX) "java.util.regex.Pattern" (= t v/MATCHER) "java.util.regex.Matcher"
+    (= t v/QUEUE) "clojure.lang.PersistentQueue" (= t v/QUEUE-SEQ) "clojure.lang.PersistentQueue$Seq"
+    (= t v/UNBOUND-VAR) "clojure.lang.Var$Unbound"
+    (= t v/VAR) "clojure.lang.Var" (= t v/NS) "clojure.lang.Namespace"
+    (= t v/REF) "clojure.lang.Ref" (= t v/AGENT) "clojure.lang.Agent"
+    (= t v/ATOM) "clojure.lang.Atom" (= t v/VOLATILE) "clojure.lang.Volatile"
+    (= t v/REDUCED) "clojure.lang.Reduced"
+    (= t v/DELAY) "clojure.lang.Delay" (= t v/LAZY) "clojure.lang.LazySeq"
+    (= t v/ITER) "clojure.lang.Repeat" (= t v/CYCLE) "clojure.lang.Cycle"
+    (= t v/REAL-RANGE) "clojure.lang.Range"
+    (= t v/RANGE) "clojure.lang.LongRange" (= t v/ITERATE) "clojure.lang.Iterate"
+    (= t v/ENTRY) "clojure.lang.MapEntry"
+    (= t v/VECTOR) (if (= i 0) "clojure.lang.PersistentVector" "clojure.lang.APersistentVector$SubVector")
+    (= t v/MAP) (case i 0 "clojure.lang.PersistentArrayMap" 1 "clojure.lang.PersistentHashMap" "clojure.lang.PersistentTreeMap")
+    (= t v/SET) (if (= i 0) "clojure.lang.PersistentHashSet" "clojure.lang.PersistentTreeSet")
+    (= t v/LIST) (if (= i 0) "clojure.lang.PersistentList$EmptyList" "clojure.lang.PersistentList")
+    (= t v/CONS) "clojure.lang.Cons" (= t v/CHUNK) "clojure.lang.ChunkedCons"
+    (= t v/SEQ) (case i 0 "clojure.lang.ArraySeq" 1 "clojure.lang.APersistentVector$RSeq"
+                        2 "clojure.lang.PersistentVector$ChunkedSeq" "clojure.lang.StringSeq")
+    (or (= t v/TREE-SEQ) (= t v/NODE-SEQ))
+    (case i 0 (if (= t v/TREE-SEQ) "clojure.lang.PersistentTreeMap$Seq" "clojure.lang.PersistentHashMap$NodeSeq")
+            1 "clojure.lang.APersistentMap$KeySeq" 2 "clojure.lang.APersistentMap$ValSeq" "clojure.lang.PersistentArrayMap$Seq")
+    (= t v/MULTI) "clojure.lang.MultiFn"
+    (or (= t v/FN) (= t v/BUILTIN)) "clojure.lang.AFunction"
+    (= t v/TRANSIENT)
+    (case i 0 "clojure.lang.PersistentArrayMap$TransientArrayMap" 1 "clojure.lang.PersistentHashSet$TransientHashSet"
+            2 "clojure.lang.PersistentVector$TransientVector" "clojure.lang.PersistentHashMap$TransientHashMap")
+    :else "java.lang.Object"))
+;;; How many variants a tag has, or 0 if it does not determine the variant.
+(defn variants [(t i64)] (-> i64)
+  (cond (or (= t v/SEQ) (= t v/NODE-SEQ) (= t v/TRANSIENT)) 4 (or (= t v/MAP) (= t v/TREE-SEQ)) 3
+        (or (= t v/VECTOR) (= t v/SET) (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) 2
+        (or (= t v/OBJECT) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
+            (= t v/INSTANT) (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER) (= t v/WRITER)) 0
+        :else 1))
+;;; All classes of functions answer like AFunction, except for questions
+;;; about one of them, whose name has a dollar sign, or after somebody gave
+;;; one of them another parent.
+(defn strange [] (-> (ptr bool)) (p/alloc-static bool))
+(defn dollar? [(name String)] (-> bool)
+  (block :found (for [ch name] (when (= ch 36) (return-from :found true))) false))
+(defn alike? [(t i64)] (-> bool) (and (or (= t v/FN) (= t v/BUILTIN)) (not (load (strange)))))
+(defn kinds [] (-> (ptr u64)) (p/alloc-static u64))
+(defn kind-class [(t i64) (i i64)] (-> u64)
+  (let [k (+ (* 8 t) i) cl (v/at (load (kinds)) k)]
+    (if (!= 0 cl) cl
+      (let [took (sched/take!) cl (named (kind-name t i))]
+        (v/put! (load (kinds)) k cl) (sched/drop! took) cl))))
 (defn user-type? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT) (!= 0 (v/d (v/a x))) (!= 0 (v/meta (v/d (v/a x))))))
 (defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/is? x v/OBJECT)))
+(defn known-fields [(cl u64)] (-> u64) (if (= 0 (v/meta cl)) (col/map-new) (v/meta cl)))
 ; The binary name of a compiled function is set by the analyzer.
 ; Native core entries carry their defining namespace until first reflection.
 (defn function-class [(x u64)] (-> u64)
   (block :found
     (let [native (v/is? x v/BUILTIN) id (v/d x)]
       (when (and native (v/is? id v/CLASS)) (return-from :found id))
-      (unless (v/is? id v/STR) (return-from :found (named "clojure.lang.AFunction")))
+      (unless (v/is? id v/STR) (return-from :found (kind-class (v/tag x) 0)))
       (unless native
-        (let [(mut generated) false]
-          (for [ch (v/string id)] (when (= ch 36) (set! generated true)))
-          (unless generated (return-from :found (named "clojure.lang.AFunction")))))
-      (let [name (if native (strings/munge (v/string (v/join (v/string (v/join (v/string id) "$"))
+        (unless (dollar? (v/string id)) (return-from :found (kind-class v/FN 0))))
+      (let [took (sched/take!) name (if native (strings/munge (v/string (v/join (v/string (v/join (v/string id) "$"))
                                                                (v/string (v/b x))))) id)
             existing (v/lookup (load (classes)) (v/string name))
             cl (if (= existing 0) (new-class! name 0) existing)]
         (when (= existing 0) (bases! cl (vec/from [(v/intern "clojure.lang.AFunction")])))
-        (when (and (or native (= 0 (v/c x))) (= 0 (v/meta cl)))
-          (v/set-meta! cl (col/field! (col/map-new) "constructor" x)))
+        (when (and (or native (= 0 (v/c x))) (= 0 (col/field-of (v/meta cl) "constructor")))
+          (v/set-meta! cl (col/field! (known-fields cl) "constructor" x)))
+        ; The literal pool of the last version that was asked for its class.
+        (unless (or native (= (v/b x) (col/field-of (v/meta cl) "literals")))
+          (v/set-meta! cl (col/field! (known-fields cl) "literals" (v/b x))))
         (when native (v/put-d! x cl))
+        (sched/drop! took)
         cl))))
 ; A compiled, capture-free function class has a zero-argument constructor.
 ; Resolve a binary name from a namespace even if no previous reflection
@@ -159,15 +205,57 @@
                        (= name (cls-name (function-class f)))) (return-from :end f))
             (return-from :end 0))))
       0)))
+; Remember the class of a table together with the fields and the list of
+; registrations that it follows from. A change to either makes it void.
+(defn table-class [(x u64)] (-> u64)
+  (let [fields (v/b x) known (v/d x) list (tab/hooks-of tab/CLASS)]
+    (if (and (!= known 0) (= fields (v/a known)) (= list (v/b known))) (v/c known)
+      (let [cl (find-class x fields list)]
+        (if (= cl 0) (named "java.lang.Object")
+          (do (v/put-d! x (v/make v/BOX 0 fields list cl 0)) cl))))))
+(defn find-class [(x u64) (fields u64) (list u64)] (-> u64)
+  (block :found
+    (for [i (range 0 (/ (v/length list) 3))]
+      ; A predicate that fails for a value does not claim it.
+      (let [r (inv/one (v/item list (* 3 i)) x)]
+        (if (= r v/FAIL) (do (v/take-error!) (do))
+          (when (v/truth? r)
+            (let [name (inv/one (v/item list (+ 1 (* 3 i))) x)
+                  tags (if (= name v/FAIL) name (inv/one (v/item list (+ 2 (* 3 i))) x))
+                  supers (if (= tags v/FAIL) tags (col/collect tags))]
+              (if (or (= supers v/FAIL) (not (v/is? name v/STR))) (do (v/take-error!) (do))
+                (let [cl (named (v/string name))]
+                  (for [super (v/view supers)]
+                    (when (and (v/is? super v/STR) (= 0 (v/lookup (v/c cl) (v/string super))))
+                      (let [took (sched/take!)] (implement! cl (v/intern (v/string super))) (sched/drop! took))))
+                  (return-from :found cl))))))))
+    (let [name (col/get-key fields (v/kw "class") 0)]
+      (if (v/is? name v/STR) (named (v/string name)) 0))))
 (defn of [(x u64)] (-> u64)
-  (cond (= x 0) 0 (instance? x) (v/a x)
-        (or (v/is? x v/FN) (v/is? x v/BUILTIN)) (function-class x)
-        :else (named (builtin-name x))))
-(defn method [(x u64) (nm String)] (-> u64)
-  (if (v/is? x v/ENUM) (v/lookup (v/b (v/b x)) nm) (v/object-method x nm)))
+  (cond (= x 0) 0 (instance? x) (if (tab/table? x) (table-class x) (v/a x))
+        :else
+        (let [t (v/tag x) i (variant x t)]
+          (cond (>= i 0) (kind-class t i)
+                (or (= t v/FN) (= t v/BUILTIN)) (function-class x)
+                (or (= t v/ENUM) (= t v/WRITER)) (v/b x)
+                (or (= t v/ARRAY) (= t v/INSTANT)) (named (v/string (v/b x)))
+                (= t v/ERROR) (named (v/string (v/a x)))
+                ; A stream holds its class.
+                :else (if (v/is? (v/a x) v/CLASS) (v/a x) (named (cls-name (v/a x))))))))
+(defn method-named [(x u64) (nm String)] (-> u64)
+  (if (v/is? x v/ENUM) (v/lookup (v/b (v/b x)) nm) (v/method-named x nm)))
+(defn method-at [(x u64) (i i64)] (-> u64)
+  (if (v/is? x v/ENUM) (v/known-at (v/b (v/b x)) i false) (v/method-at x i)))
+(defn method [(x Code) (name Code)] (-> Code)
+  (let [i (if (p/code-string? name) (v/method-number (p/code-str name)) -1)]
+    (if (< i 0) `(method-named ~x ~name) `(method-at ~x ~i))))
 (defn call [(x u64) (f u64) (args (slice u64))] (-> u64)
-  (let [b (v/buffer (+ 1 (len args)))]
-    (v/append! b x) (for [a args] (v/append! b a)) (inv/apply f (v/view b))))
+  (cond (= (len args) 0) (inv/one f x)
+        (= (len args) 1) (inv/two f x (get args 0))
+        (= (len args) 2) (inv/three f x (get args 0) (get args 1))
+        (= (len args) 3) (inv/apply f [x (get args 0) (get args 1) (get args 2)])
+        :else (let [b (v/buffer (+ 1 (len args)))]
+                (v/append! b x) (for [a args] (v/append! b a)) (inv/apply f (v/view b)))))
 (defn suffix? [(name String) (tail String)] (-> bool)
   (and (>= (len name) (len tail)) (= tail (sub name (- (len name) (len tail)) (len name)))))
 (defn array-component [(kind String)] (-> String)
@@ -224,19 +312,24 @@
 (defn layout [(fields u64) (tags u64) (metas u64)] (-> u64)
   (let [ks (vec/from-buffer (col/collect fields)) n (v/length ks)
         basis (v/buffer n) (mut ms) (col/seq metas)
-        (mut index) (col/map-new) (mut conversions) v/NIL]
+        (mut index) (col/map-new) (mut conversions) v/NIL (mut mask) (: 0 u64)]
     (for [i (range 0 n)]
       (let [nm (v/symbol "" (v/string (vec/nth ks i))) md (if (= 0 ms) 0 (col/first-of ms))]
         (v/append! basis (if (= 0 md) nm (v/with-meta nm md)))
         (when (!= 0 ms) (set! ms (col/next-of ms))))
       (when (> n 8) (set! index (col/assoc index (vec/nth ks i) (v/small i))))
-      (when (= (v/string (col/nth tags i 0)) "double") (set! conversions tags)))
+      (when (= (v/string (col/nth tags i 0)) "double")
+        (set! conversions tags)
+        (when (< i 64) (set! mask (| mask (<< (: 1 u64) (cast u64 i)))))))
     ; This is an internal vector. Keep the layout on a private copy,
     ; including for the shared, empty vector.
-    (v/with-meta ks (v/make v/BOX 0 index conversions 0 (vec/from-buffer basis)))))
+    (v/with-meta ks (v/make v/BOX (p/cast i64 mask) index conversions 0 (vec/from-buffer basis)))))
+(defn to-double :inline (Always) [(x u64)] (-> u64)
+  (cond (v/small? x) (v/floating (cast f64 (v/number x)))
+        (or (= x 0) (v/is? x v/DOUBLE) (not (num/number? x))) x
+        :else (v/floating (num/real x))))
 (defn typed-value [(tags u64) (i i64) (x u64)] (-> u64)
-  (if (and (!= x 0) (not (v/is? x v/DOUBLE)) (= "double" (v/string (col/nth tags i 0))) (num/number? x))
-      (v/floating (num/real x)) x))
+  (if (and (!= tags 0) (= "double" (v/string (col/nth tags i 0)))) (to-double x) x))
 (defn member-index [(cl u64) (key u64) (hint i64)] (-> i64)
   (block :found
     (let [i (col/field-index cl key hint) ks (v/d cl) name (v/string key)]
@@ -254,29 +347,47 @@
                       (v/illegal! (v/string (v/join (v/string (v/join "No matching field found: " (v/string (strings/munge name))))
                                                     (v/string (v/join " for class " (cls-name cl))))))
                       (= val v/ABSENT) (if (v/is? x v/RECORD) (col/record-at x i)
-                                          (col/lookup (v/b x) (vec/nth (v/d cl) i) 0))
+                                          (v/at (v/d x) i))
                       (or (v/is? x v/RECORD) (not (v/truth? (col/nth (col/field-of (v/meta cl) "mutable") i 0))))
                       (v/illegal! (v/string (v/join "Cannot set immutable field: " name)))
                       :else (let [z (typed-value (col/field-of (v/meta cl) "field-tags") i val)]
-                              (v/put-b! x (col/assoc (v/b x) (vec/nth (v/d cl) i) z)) z)))))
+                              (v/put! (v/d x) i z) z)))))
 (defn create [(cl u64) (xs (slice u64))] (-> u64)
   (let [ks (v/d cl) n (v/length ks)]
     (cond
       (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
       (= 1 (v/length cl))
-      (let [tags (v/b (v/meta ks))]
+      (let [info (v/meta ks) tags (v/b info) mask (p/cast u64 (v/length info))]
         (if (<= n 2)
-            (if (= 0 tags)
-              (v/make v/RECORD n cl 0 (arg xs 0) (arg xs 1))
-              (v/make v/RECORD n cl 0 (typed-value tags 0 (arg xs 0)) (typed-value tags 1 (arg xs 1))))
-            (let [fields (v/duplicate (p/cast u64 (data xs)) n n)]
-              (when (!= tags 0)
-                (for [i (range 0 n)] (v/put! fields i (typed-value tags i (get xs i)))))
-              (v/make v/RECORD n cl 0 fields 0))))
+            (let [a (arg xs 0) b (arg xs 1)]
+              (v/make v/RECORD n cl 0 (if (= 0 (& mask 1)) a (to-double a))
+                                      (if (= 0 (& mask 2)) b (to-double b))))
+            (let [r (v/wide-record n cl 0 0 (p/cast u64 (data xs))) (mut todo) mask]
+              ; Only visit fields whose layout requires a conversion.
+              (while (!= 0 todo)
+                (let [i (cast i64 (p/ctz todo)) x (get xs i)]
+                  (unless (v/is? x v/DOUBLE) (v/put! (v/c r) i (to-double x)))
+                  (set! todo (& todo (- todo 1)))))
+              (when (and (> n 64) (!= tags 0))
+                (for [i (range 64 n)] (v/put! (v/c r) i (typed-value tags i (get xs i)))))
+              r)))
       :else
-      (let [(mut fields) (col/map-new) tags (col/field-of (v/meta cl) "field-tags")]
-        (for [i (range 0 n)] (set! fields (col/assoc fields (vec/nth ks i) (typed-value tags i (get xs i)))))
-        (v/two v/OBJECT cl fields)))))
+      (let [tags (v/b (v/meta ks)) vals (v/slots n)]
+        (for [i (range 0 n)] (v/put! vals i (typed-value tags i (get xs i))))
+        (v/typed-object n cl (!= 0 tags) vals)))))
+(defn call-ctor :cc (cc/NativeCc::C) [(target u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (and (v/is? target v/CLASS) (!= 0 (v/d target)))
+    (let [keys (v/d target)]
+      (if (and (<= n 3) (= 1 (v/length target)) (= n (v/length keys)))
+        (let [mask (v/length (v/meta keys))
+              a (if (> n 0) (load args) 0) b (if (> n 1) (load (index args 1)) 0)
+              x (if (= 0 (& mask 1)) a (to-double a)) y (if (= 0 (& mask 2)) b (to-double b))]
+          (if (<= n 2) (v/make v/RECORD n target 0 x y)
+            (let [c (load (index args 2)) z (if (= 0 (& mask 4)) c (to-double c))
+                  fields [x y z]]
+              (v/wide-record 3 target 0 0 (p/cast u64 (data fields))))))
+        (create target (slice::new args n))))
+    (inv/invoke target n args)))
 (defn construct [(cl u64) (xs (slice u64))] (-> u64)
   (let [n (v/length (v/d cl))]
     (if (and (= (v/length cl) 1) (= (+ 2 n) (len xs)))
@@ -302,38 +413,258 @@
         :else 0))
 (defn protocol [(nm String)] (-> u64)
   (let [t (load (protocols)) old (v/lookup t nm)]
-    (if (!= 0 old) old (v/add! t (v/intern nm) (v/make v/BOX 0 (v/table) 0 0 0)))))
+    (if (!= 0 old) old
+      (let [took (sched/take!) name (v/intern nm) again (v/lookup t nm)
+            r (if (!= 0 again) again (v/add! t name (v/make v/BOX 0 (v/table) 0 0 0)))]
+        (sched/drop! took) r))))
+;;; Compiled code and the runtime cache the outcome of class tests and
+;;; method lookups. Any change to a class or a protocol starts a new epoch,
+;;; which invalidates all of them.
+(defn epoch [] (-> u64) (v/at (load (link/entries)) link/EPOCH))
+; Call this after the change. A result that was computed from the old state
+; carries the epoch from before the change, so it is never used after it.
+(defn changed! [] (-> void)
+  (v/put! (load (link/entries)) link/EPOCH (v/small (+ 1 (v/number (epoch))))))
+; Replace the whole method table of a class.
+(defn methods! [(cl u64) (table u64)] (-> void)
+  (when (!= table (v/b cl))
+    (let [took (sched/take!)] (v/put-b! cl table) (changed!) (sched/drop! took))))
+; The classes of which some objects have a method table of their own.
+(defn varied [] (-> (ptr u64)) (p/alloc-static u64))
+(defn varied? [(name String)] (-> bool) (!= 0 (v/lookup (load (varied)) name)))
+(defn vary! [(name String)] (-> void)
+  (unless (varied? name)
+    (let [took (sched/take!)] (v/add! (load (varied)) (v/intern name) v/TRUE) (changed!) (sched/drop! took))))
+; A word that determines the class of a value: its class, its kind, or for
+; a compiled function an address inside of its name, which no other value has.
+(defn class-key [(x u64)] (-> u64)
+  (let [t (v/tag x)]
+    (if (or (= t v/RECORD) (= t v/OBJECT)) (if (tab/table? x) (table-class x) (v/a x))
+      (let [i (variant x t)]
+        (cond (>= i 0) (v/small (+ (* 8 t) i))
+              (= t v/FN) (if (v/is? (v/d x) v/STR) (+ 8 (v/d x)) (v/small (* 8 t)))
+              :else (of x))))))
+; A class that implements a protocol by itself goes ahead of metadata.
+(defn meta-method :cc (cc/NativeCc::C) [(cell u64) (obj i64) (names (ptr u64))] (-> u64)
+  (let [x (p/cast u64 obj) m (v/meta x) triple (p/cast u64 names) f (if (= m 0) 0 (col/get-key m (vec/nth triple 2) 0))]
+    (if (= f 0) (cached-method cell obj names)
+      (let [pn (v/string (vec/nth triple 0)) nm (v/string (vec/nth triple 1)) cl (of x)
+            own (if (= 0 (v/lookup (v/c cl) pn)) 0 (method x nm))]
+        (if (= own 0) f own)))))
+;;; The type names of an extension are as written, so a name may be imported.
+(defn extended-name [(x u64)] (-> u64)
+  (let [cl (resolve (reg/active) (v/string x))] (if (= cl 0) x (v/a cl))))
+;;; As in Clojure, an extension of a superclass wins over one of an interface,
+;;; and a more specific type over a more general one.
+(defn prefer? [(new u64) (old u64)] (-> bool)
+  (let [a (named (v/string new)) b (named (v/string old)) face (interface? a)]
+    (if (= face (interface? b)) (isa? a (v/string old)) (not face))))
 (defn lookup-extension [(proto u64) (cl u64)] (-> u64)
   (let [ext (v/a proto) name (cls-name cl) direct (v/lookup ext name) short (v/lookup ext (bare name))]
     (block :found
       (when (!= direct 0) (return-from :found direct))
       (when (!= short 0) (return-from :found short))
-      (for [i (range 0 (p/cast i64 (v/b ext)))]
-        (let [s (v/item ext (* i 2))]
-          (when (and (!= 0 s) (!= "Object" (bare (v/string s))) (isa? cl (v/string s)))
-            (return-from :found (v/item ext (+ 1 (* i 2)))))))
+      (let [entries (v/a ext) (mut best) (: 0 u64) (mut impl) (: 0 u64)]
+        (for [i (range 0 (v/capacity entries))]
+          (let [s (gc/acquire (index (v/raw entries) (* i 2)))]
+            (when (and (!= 0 s) (!= "Object" (bare (v/string s))) (isa? cl (v/string s))
+                       (or (= best 0) (prefer? s best)))
+              (set! best s) (set! impl (v/at entries (+ 1 (* i 2)))))))
+        (when (!= best 0) (return-from :found impl)))
       (if (= cl 0) 0 (let [ob (v/lookup ext "Object")] (if (= ob 0) (v/lookup ext "java.lang.Object") ob))))))
+;;; The name of the method of an object that is a function, or 0.
+(defn own-name [(x u64) (f u64)] (-> u64)
+  (block :found
+    (for [t [(if (and (v/is? x v/OBJECT) (v/is? (v/c x) v/ENV)) (v/c x) 0) (v/b (v/a x))]]
+      (when (v/is? t v/ENV)
+        (let [rows (v/rows-of t)]
+          (for [i (range 0 (v/rows rows))]
+            (when (= f (v/item rows (+ 1 (* 2 i)))) (return-from :found (v/item rows (* 2 i))))))))
+    0))
+; Whether a protocol declares the method with a number of parameters, which
+; include the object.
+(defn declared? [(pn String) (nm String) (n i64)] (-> bool)
+  (block :found
+    (let [full (v/named v/SYM pn) vr (if (= 0 (v/b full)) 0 (reg/find-var (v/string (v/b full)) (v/string (v/c full))))
+          value (if (= vr 0) 0 (v/a vr)) sigs (if (v/is? value v/MAP) (col/field-of value "sigs") 0)
+          sig (if (v/is? sigs v/MAP) (col/get-key sigs (v/kw nm) 0) 0)
+          (mut s) (if (v/is? sig v/MAP) (col/seq (col/field-of sig "arglists")) 0)]
+      (while (and (!= s 0) (!= s v/FAIL))
+        (when (= n (col/count (col/first-of s))) (return-from :found true))
+        (set! s (col/next-of s))) false)))
+;;; Compiled functions come here with a number of arguments that none of their
+;;; arities has. On the JVM the arities of a method in a class are methods of
+;;; their own, and calling one that the class lacks is another error.
+(defn wrong-arity :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (block :done
+    (let [x (if (= n 0) 0 (load args)) name (if (and (instance? x) (not (v/proxy? x))) (own-name x f) 0)]
+      (unless (= name 0)
+        (let [nm (v/string name) given (- n 1) face (col/interface-of nm given)]
+          (when (and (!= face "") (v/implements-named? x face))
+            (return-from :done
+              (if (col/declares? nm given) (col/abstract! x nm given)
+                (let [(mut out) (utf/builder)]
+                  (format! (mut out) "No matching method {} found taking {} args for class {}" nm given (cls-name (v/a x)))
+                  (v/illegal! (v/string (v/finish! (mut out))))))))
+          (let [faces (v/rows-of (v/c (v/a x)))]
+            (for [i (range 0 (v/rows faces))]
+              (let [pn (v/item faces (* 2 i))]
+                (when (and (!= pn 0) (declared? (v/string pn) nm n))
+                  (let [full (v/named v/SYM (v/string pn)) (mut params) (utf/builder)]
+                    (for [j (range 0 given)] (push-str! (mut params) (if (= j 0) "java.lang.Object" ", java.lang.Object")))
+                    (return-from :done
+                      (col/lacks! x (v/string (strings/munge nm)) (v/string (v/finish! (mut params)))
+                        (v/string (strings/munge (v/string (local-name (v/string (v/b full)) (v/string (v/c full))))))))))))))))
+      (v/arity! n (v/string (v/d f)))))
 (defn dispatch [(pn String) (nm String) (obj u64) (metakey u64)] (-> u64)
-  (let [cl (of obj) impl (if (and (!= cl 0) (!= 0 (v/lookup (v/c cl) pn))) (method obj nm) 0)
+  (let [cl (of obj) named (and (!= cl 0) (!= 0 (v/lookup (v/c cl) pn))) impl (if named (method obj nm) 0)
         meta (if (= metakey 0) 0 (col/get-key (v/meta obj) metakey 0))]
-    (cond (!= 0 impl) impl (!= 0 meta) meta
+    (cond (!= 0 impl) impl
+          ; A type that names the protocol implements its interface, so on the
+          ; JVM neither metadata nor an extension stands in for a method.
+          (and named (!= 0 (v/d cl)))
+          (let [(mut out) (utf/builder) full (v/named v/SYM pn) pn (v/string (strings/munge (v/string (local-name (v/string (v/b full)) (v/string (v/c full))))))]
+            (format! (mut out) "Receiver class {} does not define or inherit an implementation of the method '{}' of interface {}." (cls-name cl) nm pn)
+            (v/error! "java.lang.AbstractMethodError" (v/string (v/finish! (mut out)))))
+          (!= 0 meta) meta
           :else (let [f (v/lookup (lookup-extension (protocol pn) cl) nm)]
                   (if (!= 0 f) f
                       (let [(mut out) (utf/builder)]
                         (format! (mut out) "No implementation of method: :{} of protocol: #'{} found for class: {}" nm pn (cls-name cl))
                         (v/illegal! (v/string (v/finish! (mut out))))))))))
+; Each protocol function owns a small direct-mapped table of methods. All
+; caches that threads share hold references to immutable entries, so that
+; a reader finds a matching key and value.
+; An object with a method table of its own has another key than the other
+; objects of its class. The method can be in that table. Then n says where,
+; because all tables that a reify form makes have the same layout, which the
+; entry refers to. For another table it has the name at that place.
+(const OWN 8)
+; Behind the ways there is an entry for each tag whose values all have the
+; same method, which needs no key.
+(const WAYS 64)
+(const TAGS 96)
+; Classes are aligned, and those of one program close to each other. The top
+; bits of a product depend on all bits of the key. Compiled code has the same
+; computation. The shifts leave the bits for the pairs of WAYS and for CLASSES.
+(const MIX (: 0x9E3779B97F4A7C15 u64))
+(const WAY-SHIFT 59)
+(const CLASS-SHIFT 59)
+(const TEST-SHIFT 55)
+; The first of the two ways for a key.
+(defn way [(key u64)] (-> i64) (* 2 (cast i64 (>> (p/imul key MIX) WAY-SHIFT))))
+(defn extension [(pn String) (nm String) (cl u64)] (-> u64) (v/lookup (lookup-extension (protocol pn) cl) nm))
+(defn uniform? [(pn String) (nm String) (t i64) (f u64)] (-> bool)
+  (block :done
+    (let [n (variants t)]
+      (when (alike? t)
+        (let [ext (v/a (protocol pn))]
+          (for [i (range 0 (v/rows ext))]
+            (let [k (v/item ext (* 2 i))] (when (and (!= 0 k) (dollar? (v/string k))) (return-from :done false))))
+          (return-from :done (= f (extension pn nm (kind-class t 0))))))
+      (for [i (range 0 n)] (unless (= f (if (= t 0) (extension pn nm 0) (extension pn nm (kind-class t i)))) (return-from :done false)))
+      (> n 0))))
+;;; The latest class of a pair has its first way, and the one before it moves
+;;; to the second. Classes of a pair share that order, so that two which
+;;; alternate both stay, whatever else has been there.
+(defn keep! [(table u64) (i i64) (entry u64)] (-> void)
+  (let [old (v/at table i)]
+    (when (and (!= old 0) (!= (v/a old) (v/a entry)) (= (v/c old) (v/c entry))) (v/put! table (+ i 1) old))
+    (v/put! table i entry)))
+(defn cached-method :cc (cc/NativeCc::C) [(cell u64) (obj i64) (names (ptr u64))] (-> u64)
+  (let [x (p/cast u64 obj) own (and (v/is? x v/OBJECT) (!= 0 (v/c x))) key (+ (class-key x) (cast u64 (if own OWN 0))) now (epoch) i (way key)
+        table (if (= v/UNBOUND (v/a cell)) (let [t (v/slots (+ WAYS TAGS))] (v/put-a! cell t) t) (v/a cell))
+        first (v/at table i) e (if (and (!= first 0) (!= key (v/a first))) (v/at table (+ i 1)) first)
+        t (v/tag x) same (v/at table (+ WAYS t))]
+    (block :found
+      (when (and (!= same 0) (= now (v/c same))) (return-from :found (v/b same)))
+      (when (and (!= e 0) (= key (v/a e)) (= now (v/c e)))
+        (let [n (v/length e)]
+          (when (= n 0) (return-from :found (v/b e)))
+          (let [entries (v/a (v/c x)) layout (v/d (v/c x))]
+            (when (and (!= layout 0) (= layout (v/d e))) (return-from :found (v/at entries n)))
+            (when (and (< n (gc/words-in entries)) (= (v/d e) (gc/acquire (index (v/raw entries) (- n 1)))))
+              (return-from :found (v/at entries n))))))
+      (let [pair (p/cast u64 names) pn (v/string (vec/nth pair 0)) nm (v/string (vec/nth pair 1))
+            f (dispatch pn nm x 0) cl (of x)]
+        (cond (= f v/FAIL) (do)
+              (uniform? pn nm t f) (v/put! table (+ WAYS t) (v/make v/BOX 0 0 f now 0))
+              ; The class does not implement the protocol by itself.
+              (or (not own) (= 0 (v/lookup (v/c cl) pn))) (keep! table i (v/make v/BOX 0 key f now 0))
+              (!= 0 (v/lookup (v/c x) nm))
+              (let [entries (v/a (v/c x)) n (v/slot entries nm) layout (v/d (v/c x))]
+                (keep! table i (v/make v/BOX (+ n 1) key 0 now (if (= layout 0) (v/at entries n) layout))))
+              :else (do))
+        f))))
+; The method for instances of one class at a call site of the protocol
+; function. The method is a function that the site can enter by itself. The
+; instances of a reify form have their own methods, at the place that the
+; entry has for the layout that they share. The length of an entry for a class
+; is the tag of its instances.
+; For a value of another kind the site has one method by its tag. The length
+; of an entry is the tag, or -1 if not all values of that kind have the same
+; method or the site can't enter it.
+(const SITE-TAGS 16)
+(defn fill-tag! [(cell u64) (t i64) (f u64) (usable bool) (now u64)] (-> void)
+  (let [table (if (= v/UNBOUND (v/a cell)) (let [t (v/slots SITE-TAGS)] (v/put-a! cell t) t) (v/a cell))]
+    (v/put! table (& t (- SITE-TAGS 1)) (v/make v/BOX (if usable t -1) 0 f now 0))))
+(defn protocol-site :cc (cc/NativeCc::C) [(cell u64) (obj i64) (names (ptr u64))] (-> u64)
+  (let [x (p/cast u64 obj) pair (p/cast u64 names) now (epoch) old (v/b cell) t (v/tag x)
+        pn (v/string (vec/nth pair 0)) nm (v/string (vec/nth pair 1)) f (dispatch pn nm x 0)
+        enter (or (v/is? f v/FN) (v/is? f v/BUILTIN)) own (if (= t v/OBJECT) (v/c x) 0) layout (if (= own 0) 0 (v/d own))]
+    ; The call by the protocol function will give the error.
+    (when (= f v/FAIL) (v/take-error!))
+    (if (not (or (= t v/OBJECT) (= t v/RECORD)))
+      (fill-tag! cell t f (and enter (uniform? pn nm t f)) now)
+      (let [entry (cond (not enter) 0
+                        (= own 0) (v/make v/BOX t (v/a x) f now 0)
+                        (or (= layout 0) (= 0 (v/lookup (v/c (v/a x)) pn)) (= 0 (v/lookup own nm))) 0
+                        :else (v/make v/BOX (+ 1 (v/slot (v/a own) nm)) layout 0 now 0))]
+        ; The entry before this one stays as the second. Count what the site
+        ; cannot remember, so that it stops asking.
+        (let [keep (and (!= 0 old) (= (v/c old) now)) second (v/c cell)]
+          (when (or (= entry 0) (and keep (!= 0 second) (= (v/c second) now))) (v/set-length! cell (+ 1 (v/length cell))))
+          (when (!= entry 0) (when keep (v/put-c! cell old)) (v/put-b! cell entry)))))
+    0))
+; A compiler image can load before a defrecord initializer runs. Resolve
+; its class by name at a specialized loop's entry and check the actual
+; layout and closed method bodies. Redefining a class leaves its old
+; instances valid, so the loop still checks class identity per element.
+(defn checked-record :cc (cc/NativeCc::C) [(desc u64) (n i64) (args (ptr u64))] (-> u64)
+  (block :miss
+    (let [cl (v/lookup (load (classes)) (v/string (vec/nth desc 0))) fields (vec/nth desc 1)
+          methods (vec/nth desc 2)]
+      (when (or (= 0 cl) (!= 1 (v/length cl)) (= 0 (v/d cl)) (!= (v/length fields) (v/length (v/d cl))))
+        (return-from :miss 0))
+      (for [i (range 0 (v/length fields))]
+        (unless (= (vec/nth fields i) (vec/nth (v/d cl) i)) (return-from :miss 0)))
+      (for [i (range 0 (v/length methods))]
+        (let [m (vec/nth methods i) method (v/lookup (v/b cl) (v/string (vec/nth m 1)))]
+          (when (or (= 0 (v/lookup (v/c cl) (v/string (vec/nth m 0))))
+                    (not (v/is? method v/FN)) (!= (v/a method) (v/a (vec/nth m 2))))
+            (return-from :miss 0))))
+      cl)))
 (defn implement! [(cl u64) (iface u64)] (-> void)
   (let [name (v/string iface) supers (v/c cl) parent (v/lookup (load (classes)) name)]
+    (when (!= 0 (v/lookup supers "clojure.lang.AFunction")) (store! (strange) true))
     (v/add! supers iface v/TRUE)
     (when (and (!= 0 parent) (!= parent cl))
       (let [ps (v/c parent)]
-        (for [i (range 0 (p/cast i64 (v/b ps)))]
+        (for [i (range 0 (v/rows ps))]
           (let [k (v/item ps (* i 2))] (when (!= 0 k) (v/add! supers k v/TRUE))))))
     (when (= name "clojure.lang.IndexedSeq")
       (v/add! supers (v/intern "clojure.lang.Sequential") v/TRUE)
       (v/add! supers (v/intern "clojure.lang.ISeq") v/TRUE))
     (when (= name "clojure.lang.IPersistentVector")
-      (v/add! supers (v/intern "clojure.lang.Sequential") v/TRUE))))
+      (v/add! supers (v/intern "clojure.lang.Sequential") v/TRUE)))
+  (changed!))
+;;; An interface of the program: the same class after another definition. It is
+;;; known by the spelling of its namespace and by its binary name.
+(defn define-interface! [(name String)] (-> u64)
+  (let [took (sched/take!) source (local-name (reg/active) name) cl (named (v/string (strings/munge (v/string source))))]
+    (v/add! (load (classes)) source cl)
+    (v/add! (load (flags)) (v/a cl) (v/small 1537))
+    (changed!) (sched/drop! took) cl))
 (defn bases! [(cl u64) (names u64)] (-> void)
   (v/add! (load (direct)) (v/a cl) names)
   (for [i (range 0 (v/length names))]
@@ -348,21 +679,211 @@
       (v/add! direct-map (v/a cl) (vec/conj (if (= old 0) (vec/empty) old) full)))
     (implement! cl full)
     (when (!= full name) (implement! cl name))))
+;;; Functions of libraries that answer instance?. They get the name of the
+;;; class and the value, and nil means that they do not know. They can only
+;;; add to what the classes themselves say about a value of the runtime, and
+;;; are asked each time. About a table, they have the first say.
 (defn checks [] (-> (ptr u64)) (p/alloc-static u64))
 (defn checking [] (-> (ptr i64)) (p/alloc-thread-local i64 0))
+;;; Results of class tests, keyed by the type and the operand's key. The
+;;; type is a class or a literal that holds its qualified name.
+(const TESTS 1024)
+(defn tests [] (-> (ptr u64)) (p/alloc-static u64))
+(defn test-index [(type u64) (key u64)] (-> i64)
+  (* 2 (cast i64 (>> (p/imul (+ (p/imul type MIX) key) MIX) TEST-SHIFT))))
+; The meaning of a short name depends on the current namespace.
+(defn lasting? [(type u64)] (-> bool)
+  (or (v/is? type v/CLASS) (v/is? type v/MAP) (and (v/is? type v/BUILTIN) (v/is? (v/c type) v/CLASS))
+      (and (or (v/is? type v/STR) (v/is? type v/SYM))
+           (block :found
+             (for [ch (v/string type)] (when (or (= ch 46) (= ch 47)) (return-from :found true))) false))))
+;;; As with the methods of a protocol, the latest result of a pair of places is
+;;; in the first, and the one before it in the second.
+(defn remember-test! [(type u64) (key u64) (r u64) (now u64)] (-> void)
+  (when (lasting? type)
+    (let [table (load (tests)) i (test-index type key) old (v/at table i)]
+      (when (and (!= old 0) (= now (v/d old)) (not (and (= type (v/a old)) (= key (v/b old))))) (v/put! table (+ i 1) old))
+      (v/put! table i (v/make v/BOX 0 type key r now)))))
+(defn known-test [(type u64) (key u64)] (-> u64)
+  (let [table (load (tests)) i (test-index type key) now (epoch) e (v/at table i)]
+    (if (and (!= e 0) (= type (v/a e)) (= key (v/b e)) (= now (v/d e))) (v/c e)
+      (let [e (v/at table (+ i 1))]
+        (if (and (!= e 0) (= type (v/a e)) (= key (v/b e)) (= now (v/d e))) (v/c e) v/ABSENT)))))
 (defn instance-check [(type u64) (obj u64)] (-> u64)
-  (let [cl (as-class type) c (of obj) s (if (= cl 0) (v/string type) (cls-name cl))
-        hooks (load (checks)) from (load (checking))]
+  (cond (= obj 0) v/FALSE (tab/table? obj) (test-table type obj) :else
+    (let [key (class-key obj) known (known-test type key)
+          r (if (!= known v/ABSENT) known
+                (let [now (epoch) r (test-instance type obj)] (remember-test! type key r now) r))]
+      ; A library can claim its own values, as in Jolt. What the class of a
+      ; value declares holds in any case.
+      (if (or (= r v/TRUE) (= 0 (v/length (load (checks))))) r (ask-checks type obj)))))
+;;; Class literals in compiled code look their class up by name on each
+;;; use. Remember the qualified ones by the identity of the literal.
+(defn named-classes [] (-> (ptr u64)) (p/alloc-static u64))
+(defn class-for :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) i (literal-index x) now (epoch)
+        table (load (named-classes)) e (v/at table i)]
+    (if (and (!= e 0) (= x (v/a e)) (= now (v/c e))) (v/b e)
+      (let [s (v/string x) cl (resolve (reg/active) s)]
+        (if (= cl 0) (named s)
+          (do (when (>= (utf/find-byte s 46 0 (len s)) 0)
+                (v/put! table i (v/make v/BOX 0 x cl now 0)))
+              cl))))))
+; The name that the functions of libraries get for a type.
+(defn type-name [(type u64)] (-> u64)
+  (if (v/is? type v/CLASS) (v/a type)
+    (let [e (v/at (load (named-classes)) (literal-index type))]
+      (if (and (!= e 0) (= type (v/a e)) (= (epoch) (v/c e))) (v/a (v/b e))
+        (let [now (epoch) cl (as-class type)]
+          (when (and (!= cl 0) (qualified? type)) (v/put! (load (named-classes)) (literal-index type) (v/make v/BOX 0 type cl now 0)))
+          (if (= cl 0) (v/text (v/string type)) (v/a cl)))))))
+(defn literal-index [(x u64)] (-> i64) (cast i64 (& (^ (>> x 4) (>> x 12)) 255)))
+(defn qualified? [(x u64)] (-> bool)
+  (and (or (v/is? x v/STR) (v/is? x v/SYM)) (let [s (v/string x)] (>= (utf/find-byte s 46 0 (len s)) 0))))
+(defn instance-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (instance-check (load argv) (load (index argv 1))) (v/arity! n "instance?")))
+(defn test-instance [(type u64) (obj u64)] (-> u64) (test-class type (as-class type) (of obj)))
+; Whether instances of class c are instances of a type, which names class cl.
+(defn test-class [(type u64) (cl u64) (c u64)] (-> u64)
+  (v/boolean (if (= 0 cl) (isa? c (v/string type))
+                 (or (= c cl) (and (= 0 (v/d cl)) (isa? c (cls-name cl)))))))
+; About a table, the functions of libraries have the first say.
+(defn test-table [(type u64) (obj u64)] (-> u64)
+  (let [cl (as-class type)]
+    (if (= "Object" (bare (if (= cl 0) (v/string type) (cls-name cl)))) v/TRUE
+      (let [r (if (= 0 (v/length (load (checks)))) v/ABSENT (ask-checks type obj))]
+        (if (= r v/ABSENT) (test-instance type obj) r)))))
+; The answer for a table is ABSENT if no function knows.
+(defn ask-checks [(type u64) (obj u64)] (-> u64)
+  (let [name (type-name type) hooks (load (checks)) from (load (checking))]
     (block :done
       ;; A library predicate may itself call instance?. Continue after
       ;; that predicate on a nested query rather than recursing forever.
       (for [i (range from (v/length hooks))]
         (store! (checking) (+ i 1))
-        (let [r (inv/two (v/item hooks i) (v/text s) obj)]
+        (let [r (inv/two (v/item hooks i) name obj)]
           (store! (checking) from)
           (when (!= 0 r) (return-from :done (if (= r v/FAIL) r (v/boolean (v/truth? r)))))))
-      (v/boolean (and (!= obj 0) (if (= 0 cl) (isa? c s)
-                                 (or (= c cl) (and (= 0 (v/d cl)) (isa? c s)))))))))
+      (if (tab/table? obj) v/ABSENT v/FALSE))))
+;;; A class test in compiled code keeps the results for its latest type: one
+;;; byte for each tag whose values all have the same result, one that tells
+;;; which tags have different ones or the result for what has nothing in
+;;; its field c, and a few classes of instances. The word
+;;; for a class is its address, plus 8 if the result is true. All of it
+;;; belongs to one epoch. A site where the type keeps changing gives up.
+(const CLASSES 32)
+(defn class-slot [(cl u64)] (-> i64) (cast i64 (>> (p/imul cl MIX) CLASS-SHIFT)))
+(defn site-state [(type u64) (now u64)] (-> u64)
+  (let [bytes (gc/uninitialized-bytes! (* 2 TAGS))]
+    (for [i (range 0 (/ TAGS 4))] (store! (index (v/raw bytes) i) 0))
+    (v/make v/BOX 0 type bytes now (v/slots CLASSES))))
+(defn room-for? [(cell u64) (type u64) (now u64)] (-> bool)
+  (let [old (v/a cell)]
+    (cond (or (= old v/UNBOUND) (!= now (v/c old)) (= type (v/a old))) true
+          (>= (v/length cell) link/CHANGES) false
+          :else (do (v/set-length! cell (+ 1 (v/length cell))) true))))
+(defn instance-site :cc (cc/NativeCc::C) [(cell u64) (obj i64) (argument (ptr u64))] (-> u64)
+  (let [x (p/cast u64 obj) type (p/cast u64 argument) now (epoch) r (instance-check type x) t (v/tag x)]
+    ; A library may still claim what has no such class.
+    (when (and (lasting? type) (!= x 0) (room-for? cell type now) (or (= r v/TRUE) (and (= r v/FALSE) (= 0 (v/length (load (checks)))))))
+      (let [old (v/a cell) state (if (and (!= old v/UNBOUND) (= now (v/c old)) (= type (v/a old))) old (let [s (site-state type now)] (v/put-a! cell s) s))
+            bytes (p/cast (ptr u8) (v/b state))]
+        (cond
+          ; The word for the class of a table says nothing about it.
+          (tab/table? x) (do)
+          (or (= t v/OBJECT) (= t v/RECORD))
+          (v/put! (v/d state) (class-slot (v/a x)) (+ (v/a x) (if (= r v/TRUE) 8 0)))
+          (!= 0 (load (index bytes (+ TAGS t)))) (do)
+          :else
+          (let [cl (as-class type) fns (and (alike? t) (not (dollar? (if (= cl 0) (v/string type) (cls-name cl)))))
+                n (if fns 1 (variants t)) (mut same) (> n 0)]
+            (for [i (range 0 n)]
+              (let [c (kind-class t i)] (unless (= r (test-class type cl c)) (set! same false))))
+            (cond same (store! (index bytes t) (cast u8 r))
+                  (not (or (= t v/MAP) (= t v/VECTOR) (= t v/SET))) (store! (index bytes (+ TAGS t)) 1)
+                  (!= 0 (v/c x)) (do)
+                  ; At least the ones with nothing in their field c may be
+                  ; alike, which are the usual vectors, sets and maps.
+                  (and (= t v/MAP) (!= r (test-class type cl (kind-class t (- 1 (variant x t)))))) (store! (index bytes (+ TAGS t)) 1)
+                  :else (store! (index bytes (+ TAGS t)) (cast u8 r)))))))
+    r))
+(defn extends? [(proto u64) (x u64)] (-> u64)
+  (let [key (class-key x) known (known-test proto key)]
+    (if (!= known v/ABSENT) known
+      (let [now (epoch) pn (v/string (col/field-of proto "name")) cl (of x)
+            r (v/boolean (or (and (!= 0 cl) (!= 0 (v/lookup (v/c cl) pn))) (!= 0 (lookup-extension (protocol pn) cl))))]
+        (remember-test! proto key r now) r))))
+(defn extends-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (extends? (load argv) (load (index argv 1))) (v/arity! n "satisfies?")))
+;;; extends? of a class goes through the names of all types that extend the
+;;; protocol. The results are kept with those of class tests.
+(defn extends-general [] (-> (ptr u64)) (p/alloc-static u64))
+(defn extends-class :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "extends?")
+    (let [proto (load argv) cl (load (index argv 1))]
+      (if (not (and (v/is? proto v/MAP) (v/is? cl v/CLASS))) (inv/two (load (extends-general)) proto cl)
+        (let [key (+ cl 8) known (known-test proto key)]
+          (if (!= known v/ABSENT) known
+            (let [now (epoch) r (inv/two (load (extends-general)) proto cl)]
+              (unless (= r v/FAIL) (remember-test! proto key r now)) r)))))))
+; empty in the prelude takes every list? for a list, which a queue is as well.
+(defn empty-general [] (-> (ptr u64)) (p/alloc-static u64))
+(defn empty-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "empty")
+    (let [x (load argv) t (v/tag x)]
+      (if (or (= t v/QUEUE) (= t v/VECTOR) (and (= t v/MAP) (= 0 (| (v/b x) (v/c x)))))
+        (let [none (v/singleton t)] (if (= 0 (v/meta x)) none (v/with-meta none (v/meta x))))
+        (inv/one (load (empty-general)) x)))))
+; Call this when the prelude has been loaded.
+(defn install! [] (-> void)
+  (gc/root! (empty-general)) (store! (empty-general) (reg/core "empty"))
+  (bind/parallel-core! "empty" (fnptr-of empty-op))
+  (gc/root! (extends-general)) (store! (extends-general) (reg/core "extends?"))
+  (bind/parallel-core! "extends?" (fnptr-of extends-class)))
+(defn class-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (of (load argv)) (v/arity! n "class")))
+(defn type-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "type")
+    (let [x (load argv) m (v/meta x) md (if (= m 0) 0 (col/field-of m "type"))] (if (v/truth? md) md (of x)))))
+;;; What the instances of a reify form share: the class, and the method table
+;;; without its functions, with the places where these go.
+(defn reify-shape [(names u64) (ps u64) (key u64)] (-> u64)
+  (let [cl (new-class! key (vec/empty)) n (col/count names) (mut cap) 2 places (v/buffer n)]
+    (bases! cl (vec/from [(v/intern "java.lang.Object")]))
+    (for [i (range 0 (col/count ps))] (add-interface! cl (col/nth ps i 0)))
+    (add-interface! cl (v/intern "clojure.lang.IObj"))
+    (while (<= (* 2 cap) (* 3 n)) (set! cap (* 2 cap)))
+    (let [entries (v/slots (* 2 cap))]
+      (for [i (range 0 n)] (v/insert! entries (col/nth names i 0) v/NIL) (do))
+      (for [i (range 0 n)] (v/append! places (v/small (+ 1 (v/slot entries (v/string (col/nth names i 0)))))))
+      (v/make v/BOX n cl entries places (v/layout entries)))))
+; The method table and its entries follow the object. The word before the
+; entries has their size, as if they were allocated by themselves.
+(defn reified :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [shape (load argv) from (v/b shape) size (gc/words-in from)
+        x (gc/overwrite! (+ (* 2 (sizeof v/Obj)) (* 8 (+ 1 size)))) table (+ x (cast u64 (sizeof v/Obj))) entries (+ table (cast u64 (+ 8 (sizeof v/Obj))))]
+    (store! (v/obj x) (v/Obj :tag v/OBJECT :n 0 :meta 0 :a (v/a shape) :b (v/singleton v/MAP) :c table :d 0))
+    (store! (v/obj table) (v/Obj :tag v/ENV :n (v/length shape) :meta 0 :a entries :b 0 :c 0 :d (v/d shape)))
+    (store! (index (v/raw entries) -1) (<< (cast u64 (+ 1 size)) 8))
+    (for [i (range 0 size)] (store! (index (v/raw entries) i) (v/at from i)))
+    (for [i (range 1 n)] (store! (index (v/raw entries) (v/number (v/item (v/c shape) (- i 1)))) (load (index argv i))))
+    x))
+(defn subclass-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) y (load (index argv 1))]
+    (if (not (and (v/is? x v/CLASS) (v/is? y v/CLASS))) v/FALSE
+      ; The results for classes have another key than those for instances.
+      (let [known (known-test y (+ x 8))]
+        (if (!= known v/ABSENT) known
+          (let [now (epoch) r (v/boolean (isa? x (cls-name y)))] (remember-test! y (+ x 8) r now) r))))))
+(defn class-arg [(x u64)] (-> u64)
+  (cond (or (v/is? x v/CLASS) (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS))) x
+        (= x 0) (v/error! "java.lang.NullPointerException" "Cannot call isInstance on nil")
+        :else (bind/wrong-type! "Expected java.lang.Class" x)))
+(defn class-arg-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (class-arg (load argv)))
+; What instance? is as a value.
+(defn instance-of :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "instance?")
+    (let [type (class-arg (load argv))] (if (= type v/FAIL) type (instance-check type (load (index argv 1)))))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) w (arg xs 3)
         s (v/string x) t (v/string y)]
@@ -380,30 +901,26 @@
                   (set! result (named (v/string (local-name ns short)))) (v/add! aliases (v/intern short) result))
                 (set! names (col/next-of names))))))
         result)
-      (= name "class") (of x)
-      (= name "type") (let [md (col/field-of (v/meta x) "type")] (if (v/truth? md) md (of x)))
-      (= name "jolt-class-for") (let [cl (resolve (reg/active) s)] (if (= cl 0) (named s) cl))
       (= name "__catch-broad?")
       (let [nm (bare s)]
         (v/boolean (and (not (isa? (of y) "Throwable")) (or (= nm "Throwable") (= nm "Exception") (= nm "RuntimeException")))))
-      (= name "class-arg")
-      (cond (or (v/is? x v/CLASS) (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS))) x
-            (= x 0) (v/error! "java.lang.NullPointerException" "Cannot call isInstance on nil")
-            :else (bind/wrong-type! "Expected java.lang.Class" x))
       (= name "jrec-method?") (v/boolean (!= (method x t) 0))
       (= name "callable-host?") (v/boolean (or (v/is? x v/BUILTIN) (v/is? x v/MULTI) (v/is? x v/FN)))
       (= name "deftype-ctor-class") (if (and (v/is? x v/CLASS) (!= (v/d x) 0)) x 0)
       (= name "deftype-value-tag") (if (instance? x) (v/a (v/a x)) 0)
       (= name "record-value-tag") (if (v/is? x v/RECORD) (v/a (v/a x)) 0)
-      (= name "instance-check") (instance-check x y)
-      (= name "__register-instance-check!") (do (v/append! (load (checks)) x) 0)
+      (= name "__register-instance-check!")
+      ; Readers see the old list or the new one.
+      (let [old (load (checks)) buf (v/buffer (+ 1 (v/length old)))]
+        (for [f (v/view old)] (v/append! buf f))
+        (v/append! buf x) (gc/publish! (checks) buf) (changed!) 0)
       (= name "register-class-supers!")
       (let [cl (named s) parents (col/collect y)]
         (if (= v/FAIL parents) v/FAIL
             (do (bases! cl (vec/from (v/view parents))) 0)))
       (or (= name "class-object?") (= name "class-value?")) (v/boolean (v/is? x v/CLASS))
       (= name "retired-class?") (v/boolean (and (v/is? x v/CLASS) (!= x (v/lookup (load (classes)) (cls-name x)))))
-      (= name "class-isa?") (v/boolean (and (v/is? x v/CLASS) (v/is? y v/CLASS) (isa? x (cls-name y))))
+      (= name "__define-interface") (define-interface! s)
       (= name "make-deftype-ctor")
       (let [cl (new-class! (local-name (reg/active) s) (layout y z (arg xs 4)))]
         (v/put-c! (v/meta (v/d cl)) (v/symbol "" (cls-name cl)))
@@ -421,7 +938,7 @@
         (if (= w 0) m2 (col/field! m2 "doc" w)))
       (= name "protocol-fresh-def!")
       (do (when (= (reg/value (reg/find-var (reg/active) t)) v/UNBOUND)
-            (v/put-a! (protocol s) (v/table))) 0)
+            (v/put-a! (protocol s) (v/table)) (changed!)) 0)
       (= name "register-protocol-methods!")
       (let [pr (protocol s)]
         (v/put-b! pr y)
@@ -436,35 +953,23 @@
       (let [cl (local s)]
         (if (= cl 0) (v/illegal! (v/string (v/join "Unknown type " s)))
           (do (add-interface! cl y)
-              (when (= name "register-inline-method") (v/add! (v/b cl) z w)) 0)))
+              (when (= name "register-inline-method") (v/add! (v/b cl) z w)) (changed!) 0)))
       (= name "register-method")
-      (let [ext (v/a (protocol t)) impl (v/lookup ext s)
-            table (if (= impl 0) (v/add! ext x (v/table)) impl)]
-        (v/add! table z w) 0)
+      (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key))
+            table (if (= impl 0) (v/add! ext key (v/table)) impl)]
+        (v/add! table z w) (changed!) 0)
       (= name "protocol-resolve-meta") (dispatch s t w z)
       (or (= name "protocol-dispatch1") (= name "protocol-dispatch2") (= name "protocol-dispatch3"))
       (inv/apply (dispatch s t z 0) (subslice xs 2 n))
       (= name "protocol-dispatch")
       (let [buf (v/buffer 4)] (v/append! buf z)
         (if (= v/FAIL (col/append-all! buf w)) v/FAIL (inv/apply (dispatch s t z 0) (v/view buf))))
-      (= name "reify-site-shape")
-      (let [ps (col/nth x 1 0) key (col/nth x 2 0) cl (new-class! key (vec/empty))]
-        (bases! cl (vec/from [(v/intern "java.lang.Object")]))
-        (for [i (range 0 (col/count ps))] (add-interface! cl (col/nth ps i 0)))
-        (add-interface! cl (v/intern "clojure.lang.IObj"))
-        (v/two v/BOX cl (col/nth x 0 0)))
-      (= name "make-reified-at")
-      (let [methods (v/table)]
-        (for [i (range 1 n)] (v/add! methods (col/nth (v/b x) (- i 1) 0) (get xs i)))
-        (v/make v/OBJECT 0 (v/a x) (col/map-new) methods 0))
-      (= name "satisfies?")
-      (let [pn (v/string (col/field-of x "name")) cl (of y)]
-        (v/boolean (or (and (!= 0 cl) (!= 0 (v/lookup (v/c cl) pn))) (!= 0 (lookup-extension (protocol pn) cl)))))
+      (= name "reify-site-shape") (reify-shape (col/nth x 0 0) (col/nth x 1 0) (col/nth x 2 0))
       (= name "type-satisfies?")
       (let [cl (as-class x)] (v/boolean (and (!= 0 cl) (!= 0 (v/lookup (v/c cl) t)))))
       (= name "extenders")
-      (let [ext (v/a (protocol (v/string (col/field-of x "name")))) buf (v/buffer 4)]
-        (for [i (range 0 (p/cast i64 (v/b ext)))]
+      (let [ext (v/rows-of (v/a (protocol (v/string (col/field-of x "name"))))) buf (v/buffer 4)]
+        (for [i (range 0 (v/rows ext))]
           (let [k (v/item ext (* 2 i))] (when (!= 0 k) (v/append! buf (v/symbol "" (v/string k))))))
         (col/seq (vec/from-buffer buf)))
       :else (panic "unknown type operation {}" name))))
@@ -475,9 +980,13 @@
       (reg/root! "clojure.core" (v/string full) cl)
       (when implicit (reg/root! "clojure.core" s cl)))))
 (defn init! [] (-> void)
-  (gc/root! (checks)) (store! (checks) (v/buffer 2))
+  (link/install! link/ARITY (fnptr-of wrong-arity))
+  (tab/init!)
+  (gc/root! (checks)) (store! (checks) (v/buffer 2)) (gc/root! (tests)) (gc/root! (named-classes))
+  (gc/root! (kinds)) (store! (kinds) (v/slots KINDS)) (store! (tests) (v/slots TESTS)) (store! (named-classes) (v/slots 256))
+  (gc/root! (varied)) (store! (varied) (v/table))
   (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
-  (store! (classes) (v/table)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
+  (store! (classes) (v/table)) (store! (tab/untyped) (v/make v/CLASS 0 (v/intern "java.lang.Object") (v/table) (v/table) 0)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
   (install-classes! "java.lang" "Object Class Long Short Double Byte Integer Boolean Float Character Void String StringBuilder StringBuffer CharSequence Number Comparable Iterable Runnable Thread Math System Runtime Throwable Error AssertionError Exception RuntimeException NullPointerException IndexOutOfBoundsException ArrayIndexOutOfBoundsException StringIndexOutOfBoundsException UnsupportedOperationException IllegalArgumentException ClassCastException IllegalStateException ArithmeticException NumberFormatException ClassNotFoundException StackOverflowError" true)
   (install-classes! "java.math" "BigDecimal BigInteger" true)
   (install-classes! "java.util" "Map List Set UUID Date Calendar Collection Iterator ArrayList HashMap HashSet" false)
@@ -485,8 +994,20 @@
   (install-classes! "java.util.regex" "Pattern Matcher" false)
   (install-classes! "java.sql" "Timestamp" false)
   (install-classes! "clojure.lang" "LispReader LispReader$ReaderException EdnReader EdnReader$ReaderException Compiler$CompilerException PersistentQueue Var$Unbound Var$TBox IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
-  (bind/core! "__register-instance-check! __deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? class type __import instance-check make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol! protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta make-reified-at satisfies? extenders" (fnptr-of op))
-  (bind/host! "register-class-supers! class-arg jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class jolt-class-for reify-site-shape type-satisfies? class-isa? class-object? class-value? retired-class?" (fnptr-of op)))
+  (bind/core! "__register-instance-check! __import __define-interface make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol!" (fnptr-of op))
+  (bind/parallel-core! "__deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta extenders" (fnptr-of op))
+  (bind/parallel-core! "satisfies?" (fnptr-of extends-op)) (bind/parallel-core! "class" (fnptr-of class-op)) (bind/parallel-core! "type" (fnptr-of type-op))
+  (bind/parallel-core! "instance-check" (fnptr-of instance-op))
+  (bind/parallel-core! "make-reified-at" (fnptr-of reified))
+  (bind/parallel-host! "class-isa?" (fnptr-of subclass-op)) (bind/parallel-host! "class-arg" (fnptr-of class-arg-op))
+  (bind/parallel-host! "instance-of" (fnptr-of instance-of))
+  (bind/parallel-host! "jolt-class-for" (fnptr-of class-for))
+  (link/install! link/PROTOCOL (fnptr-of cached-method))
+  (link/install! link/PROTOCOL-SITE (fnptr-of protocol-site))
+  (link/install! link/DISPATCH-META (fnptr-of meta-method))
+  (link/install! link/INSTANCE-SITE (fnptr-of instance-site))
+  (bind/host! "register-class-supers! reify-site-shape" (fnptr-of op))
+  (bind/parallel-host! "jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class type-satisfies? class-object? class-value? retired-class?" (fnptr-of op)))
 (defn class-cell? [(vr u64)] (-> bool)
   (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)
        (let [name (v/string (v/c vr)) full (cls-name (v/a vr))]

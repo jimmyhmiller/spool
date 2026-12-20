@@ -2,6 +2,7 @@
 ;;; keeps the input alive across calls. Only pin contiguous byte spans for
 ;;; the duration of a call so an array or a ByteBuffer can change in place.
 (module clj.zlib)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -51,13 +52,15 @@
                     (= code -4) "java.lang.OutOfMemoryError"
                     :else "java.lang.InternalError")
               (if (= 0 (p/cast u64 msg)) "zlib error" (from-cstr msg)))))
-(defn end! [(x u64)] (-> void)
+(defn end! [(x u64)] (-> void) (sched/owning (v/d x) (do (finish! x) 0)) (do))
+(defn finish! [(x u64)] (-> void)
   (let [s (state x)]
     (unless (.ended s)
       (set! (.ended s) true)
       (set! (.input s) 0) (set! (.len s) 0)
       (if (.deflater s) (deflateEnd (.z s)) (inflateEnd (.z s))))))
-(defn release :cc (cc/NativeCc::C) [(x u64)] (-> void) (end! x))
+; The collector has stopped all other threads.
+(defn release :cc (cc/NativeCc::C) [(x u64)] (-> void) (finish! x))
 (defn codec [(compress bool) (level i64) (raw bool)] (-> u64)
   (let [s (p/cast (ptr State) (gc/allocate (sizeof State) false))
         z (p/cast (ptr ZStream) (gc/allocate (sizeof ZStream) true))
@@ -68,18 +71,23 @@
       (cond (= rc -2) (illegal!)
             (!= rc 0) (fail! s rc)
             :else
-            (let [x (obj/make (if compress "java.util.zip.Deflater" "java.util.zip.Inflater")
+            (let [x (obj/owned (if compress "java.util.zip.Deflater" "java.util.zip.Inflater")
                          (p/cast u64 s)
                          (if compress
                            "setInput setDictionary setStrategy setLevel needsInput finish finished deflate getAdler getTotalIn getBytesRead getTotalOut getBytesWritten reset end"
                            "setInput setDictionary getRemaining needsInput needsDictionary finished inflate getAdler getTotalIn getBytesRead getTotalOut getBytesWritten reset end")
                          (bind/address (fnptr-of op)))]
               (gc/on-free! x (fnptr-of release)) x)))))
+;;; Streams call these functions directly, and the methods of a codec have
+;;; its lock already.
 (defn feed! [(x u64) (source u64) (off i64) (n i64)] (-> void)
+  (sched/owning (v/d x) (do (supply! x source off n) 0)) (do))
+(defn supply! [(x u64) (source u64) (off i64) (n i64)] (-> void)
   (let [s (state x)] (set! (.input s) source) (set! (.off s) off) (set! (.len s) n)))
 (defn remaining [(x u64)] (-> i64)
   (let [s (state x)] (if (nb/byte? (.input s)) (nb/remaining (.input s)) (.len s))))
-(defn reset! [(x u64)] (-> u64)
+(defn reset! [(x u64)] (-> u64) (sched/owning (v/d x) (restart! x)))
+(defn restart! [(x u64)] (-> u64)
   (let [s (state x)]
     (if (.ended s) (closed! s)
       (let [rc (if (.deflater s) (deflateReset (.z s)) (inflateReset (.z s)))]
@@ -105,6 +113,8 @@
 ;;; Account for partially consumed input and output even on a bad trailer.
 ;;; getBytesRead excludes preset dictionaries and getTotalIn wraps at 32 bits.
 (defn pump! [(x u64) (dest u64) (off i64) (n i64) (flush i64)] (-> i64)
+  (sched/owning (v/d x) (run! x dest off n flush)))
+(defn run! [(x u64) (dest u64) (off i64) (n i64) (flush i64)] (-> i64)
   (block :done
     (let [s (state x) z (.z s) input (.input s) count (remaining x)]
       (set! (.produced s) 0)
@@ -217,7 +227,7 @@
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (let [n (len xs) d (= cl "Deflater")]
     (cond (and (= n 0) (or (= cl "CRC32") (= cl "Adler32")))
-          (obj/make (if (= cl "CRC32") "java.util.zip.CRC32" "java.util.zip.Adler32")
+          (obj/single (if (= cl "CRC32") "java.util.zip.CRC32" "java.util.zip.Adler32")
                     (if (= cl "CRC32") 0 1) "update reset getValue" (bind/address (fnptr-of checksum-op)))
           (and (or d (= cl "Inflater")) (<= n (if d 2 1)))
           (let [level (if (and d (> n 0)) (ub/integer (arg xs 0) true) (v/small -1))

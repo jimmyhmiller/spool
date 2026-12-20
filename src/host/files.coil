@@ -18,6 +18,10 @@
 (import "coil.cc" :as cc)
 (import "coil.math" :use [min])
 (import "coil.string" :use [format!])
+(import "coil.slice" :use [subslice])
+(import "clj.throwable" :as err)
+(import "clj.objects" :as obj)
+(import "clj.vector" :as vec)
 
 (defn create! [(name u64) (nio bool)] (-> u64)
   (if (path/has-nul? (v/string name)) (input/err! "Invalid file path")
@@ -103,33 +107,52 @@
               (for [j (range 0 (v/length a))] (set! s (path/join (v/string s) (text (v/item a j)))))
               (set! s (path/join (v/string s) (text a))))))
       (path/path (v/string s)))))
-(defn resolve [(s String) (y String)] (-> u64)
-  (path/path (if (path/absolute? y) y (v/string (path/join s y)))))
-(defn relative [(s String) (y String)] (-> u64)
+(defn resolve [(x u64) (s String) (y String)] (-> u64)
+  (let [r (path/path (if (path/absolute? y) y (v/string (path/join s y))))]
+    (if (or (= r v/FAIL) (= 0 (path/system x))) r (path/like x (v/a r)))))
+; Further names of resolve, each in the path of those before it.
+(defn resolve-all [(x u64) (xs (slice u64))] (-> u64)
+  (block :done
+    (when (= x v/FAIL) (return-from :done x))
+    (let [(mut at) x]
+      (for [y xs]
+        (for [z (v/view (if (v/is? y v/ARRAY) y (vec/from [y])))]
+          (set! at (resolve at (text at) (text z)))
+          (when (= at v/FAIL) (return-from :done at))))
+      at)))
+(defn relative [(x u64) (s String) (y String)] (-> u64)
   (cond (!= (path/absolute? s) (path/absolute? y)) (v/illegal! "'other' is different type of Path")
-        (= s "") (path/path y)
+        (= s "") (path/like x (v/text y))
         :else
         (let [a (path/components (v/string (path/normalize s))) b (path/components (v/string (path/normalize y)))
               n (v/length a) m (v/length b) (mut i) 0 out (v/buffer (+ n m))]
           (while (and (< i n) (< i m) (col/equal? (v/item a i) (v/item b i))) (set! i (+ i 1)))
           (for [k (range i n)] (v/append! out (v/text "..")))
           (for [k (range i m)] (v/append! out (v/item b k)))
-          (v/one v/PATH (path/build out 0 (v/length out) false)))))
+          (path/like x (path/build out 0 (v/length out) false)))))
 (defn path-member [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [s (text x) y (arg xs 0) other (text y) absolute (path/absolute? s)]
-    (cond (= nm "toString") (raw x) (= nm "toFile") (v/one v/FILE (raw x))
+    (cond (and (= nm "compareTo") (!= y 0) (not (v/is? y v/PATH))) (err/cast-error! y "java.nio.file.Path")
+          (and (v/is? y v/PATH) (!= (path/system x) (path/system y)) (or (= nm "relativize") (utf/starts? nm "resolve")))
+          (v/raise! (v/two v/ERROR (v/intern "java.nio.file.ProviderMismatchException") 0))
+          (and (v/is? y v/PATH) (!= (path/system x) (path/system y)) (or (= nm "startsWith") (= nm "endsWith"))) v/FALSE
+          (= nm "iterator")
+          (let [out (v/buffer 4)]
+            (for [part (v/view (path/components s))] (v/append! out (path/like x part)))
+            (obj/cursor (obj/source (vec/from-buffer out))))
+          (= nm "toString") (raw x) (= nm "toFile") (v/one v/FILE (raw x))
           (= nm "toUri") (uri/from-file x false)
-          (= nm "getFileSystem") (load (path/fs-cell))
-          (= nm "getRoot") (if absolute (path/path "/") 0)
+          (= nm "getFileSystem") (if (= 0 (path/system x)) (load (path/fs-cell)) (path/system x))
+          (= nm "getRoot") (if absolute (path/like x (v/text "/")) 0)
           (= nm "isAbsolute") (v/boolean absolute)
           (= nm "toAbsolutePath") (v/one v/PATH (path/absolute s))
           (= nm "toRealPath") (let [r (path/canonical s true)] (if (= v/FAIL r) r (v/one v/PATH r)))
-          (= nm "normalize") (v/one v/PATH (path/normalize s))
-          (= nm "getParent") (let [p (path/parent s)] (if (= p 0) 0 (v/one v/PATH p)))
-          (= nm "getFileName") (if (= s "/") 0 (path/path (path/basename s)))
-          (= nm "relativize") (relative s other)
-          (= nm "resolve") (resolve s other)
-          (= nm "resolveSibling") (resolve (v/string (path/parent s)) other)
+          (= nm "normalize") (path/like x (path/normalize s))
+          (= nm "getParent") (let [p (path/parent s)] (if (= p 0) 0 (path/like x p)))
+          (= nm "getFileName") (if (= s "/") 0 (path/like x (v/text (path/basename s))))
+          (= nm "relativize") (relative x s other)
+          (= nm "resolve") (resolve-all (resolve x s other) (subslice xs (min 1 (len xs)) (len xs)))
+          (= nm "resolveSibling") (resolve x (let [p (path/parent s)] (if (= p 0) "" (v/string p))) other)
           (= nm "startsWith")
           (v/boolean (or (= s other) (and absolute (= other "/"))
                          (and (!= "" other) (utf/starts? s (v/string (v/join other "/"))))))
@@ -141,7 +164,7 @@
           (or (= nm "getName") (= nm "subpath"))
           (let [parts (path/components s) i (num y -1) j (if (= nm "getName") (+ i 1) (num (arg xs 1) -1))]
             (if (or (< i 0) (<= j i) (> j (v/length parts))) (v/illegal! "Invalid path range")
-              (v/one v/PATH (path/build parts i j false))))
+              (path/like x (path/build parts i j false))))
           :else v/ABSENT)))
 (defn glob [(pattern String)] (-> u64)
   (block :done

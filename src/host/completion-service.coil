@@ -1,0 +1,41 @@
+;;; ExecutorCompletionService. The executor gets a job that runs the task
+;;; and then puts it in the queue, so cancelled tasks arrive there as well.
+(module clj.completion-service)
+(import "clj.value" :as v)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.queues" :as q)
+(import "clj.bridge" :as bridge)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.throwable" :as err)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+
+(defn run :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [job (v/a (v/c self)) queue (v/b (v/c self))]
+    (cond (= v/FAIL (task/run! job)) v/FAIL
+          (= v/FAIL (bridge/member queue "add" [job])) v/FAIL :else 0)))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) s (v/d (arg xs 0)) nm (opname self) f (arg xs 1)]
+    (cond (= nm "take") (if (= n 1) (bridge/member (v/b s) "take" []) (v/arity! (- n 1) nm))
+          (= nm "poll") (cond (= n 1) (bridge/member (v/b s) "poll" []) (= n 3) (bridge/member (v/b s) "poll" [f (arg xs 2)])
+                              :else (v/arity! (- n 1) nm))
+          (not (or (= n 2) (= n 3))) (v/arity! (- n 1) nm)
+          (= f 0) (th/exception! "java.lang.NullPointerException")
+          :else
+          (let [job (task/task f (= n 3) (arg xs 2))
+                wrapped (bind/parallel (bind/address (fnptr-of run)) "completion" (v/two v/BOX job (v/b s)))]
+            (if (= v/FAIL (bridge/member (v/a s) "execute" [wrapped])) v/FAIL job)))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [n (len args) executor (arg args 0) queue (if (= n 2) (arg args 1) v/ABSENT)]
+    (cond (!= cl "ExecutorCompletionService") v/ABSENT
+          (not (or (= n 1) (= n 2))) (v/arity! n cl)
+          (or (= executor 0) (= queue 0)) (th/exception! "java.lang.NullPointerException")
+          (not (ty/isa? (ty/of executor) "java.util.concurrent.Executor")) (err/cast-error! executor "java.util.concurrent.Executor")
+          (and (= n 2) (not (ty/isa? (ty/of queue) "java.util.concurrent.BlockingQueue"))) (err/cast-error! queue "java.util.concurrent.BlockingQueue")
+          :else (obj/parallel "java.util.concurrent.ExecutorCompletionService"
+                  (v/two v/BOX executor (if (= n 2) queue (q/make "LinkedBlockingQueue" q/UNBOUNDED false)))
+                  "submit take poll" (bind/address (fnptr-of method))))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.concurrent.ExecutorCompletionService" "java.util.concurrent.CompletionService"))

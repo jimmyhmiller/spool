@@ -3,7 +3,9 @@
 ;;; close the reader or writer they acquire even after errors.
 (module clj.java-io)
 (import "clj.paths" :as path)
+(import "clj.archive-files" :as archive)
 (import "clj.address" :as uri)
+(import "clj.classpath" :as cp)
 (import "clj.textio" :as txt)
 (import "clj.streams" :as io)
 (import "clj.input" :as input)
@@ -12,11 +14,20 @@
 (import "clj.files" :as files)
 (import "clj.registry" :as reg)
 (import "clj.namespace" :as ns)
+(import "clj.image" :as im)
+(import "clj.providers" :as prov)
+(import "clj.scheduler" :as sched)
+(import "clj.objects" :as obj)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.java-string" :as js)
+(import "clj.zip-file" :as zf)
 (import "clj.print" :as pr)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
 (import "clj.types" :as ty)
+(import "clj.bridge" :as bridge)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.invoke" :as inv)
 (import "clj.collections" :as col)
@@ -59,16 +70,84 @@
           (when (or (= part v/FAIL) (= result v/FAIL)) (return-from :done v/FAIL))
           (set! result (files/file [result part]))))
       result)))
+;;; Resources, as a class loader finds them: first what the executable
+;;; contains and then the roots, in their order. Every class has the same
+;;; loader, which has no parent.
 (defn resource [(name u64) (loader u64)] (-> u64)
+  (let [own (if (= 0 loader) (prov/find-static "clojure.lang.RT" "baseLoader") 0)
+        loader (cond (!= 0 loader) loader (or (= own 0) (= own v/FAIL)) own :else (inv/zero (v/a own)))
+        f (if (or (= loader 0) (= loader v/FAIL)) 0 (ty/method loader "getResource"))]
+    (cond (= loader v/FAIL) loader (!= f 0) (inv/two f loader name) :else (find-resource name))))
+(defn resource-name [(x u64)] (-> u64)
+  (cond (= x 0) (ub/npe! "resource name is nil") (v/is? x v/STR) x :else (err/cast-error! x "java.lang.String")))
+(defn find-resource [(x u64)] (-> u64)
   (block :done
-    (when (!= 0 loader)
-      (let [f (ty/method loader "getResource")]
-        (when (!= 0 f) (return-from :done (inv/two f loader name)))))
-    (let [s (v/string name)]
-      (when (path/absolute? s) (return-from :done 0))
-      (for [root (v/view (load (ns/roots)))]
-        (let [file (path/join (v/string root) s)]
-          (when (path/exists? file) (return-from :done (uri/from-file (path/file (v/string file)) true))))) 0)))
+    (let [x (resource-name x)]
+      (when (= x v/FAIL) (return-from :done x))
+      (let [s (v/string x) own (embedded-url s)]
+        (when (!= own 0) (return-from :done own))
+        (for [last [false true]]
+          (for [root (v/view (load (ns/roots)))]
+            (when (= last (ns/reference? (v/string root)))
+              (let [url (url-in (v/string root) s)]
+                (when (!= url 0)
+                  (when (load (im/recording)) (note-read! x root))
+                  (return-from :done url))))))
+        0))))
+(defn find-resources [(x u64)] (-> u64)
+  (block :done
+    (let [x (resource-name x) all (v/buffer 2)]
+      (when (= x v/FAIL) (return-from :done x))
+      (let [s (v/string x) own (embedded-url s)]
+        (when (= own v/FAIL) (return-from :done own))
+        (when (!= own 0) (v/append! all own))
+        (for [last [false true]]
+          (for [root (v/view (load (ns/roots)))]
+            (when (= last (ns/reference? (v/string root)))
+              (let [url (url-in (v/string root) s)]
+                (when (= url v/FAIL) (return-from :done url))
+                (when (!= url 0) (v/append! all url))))))
+        (obj/enumeration "java.util.Enumeration" (obj/source (vec/from-buffer all)))))))
+(defn embedded-url [(name String)] (-> u64)
+  (let [x (cp/embedded-name name)]
+    (if (or (= x 0) (= x v/FAIL)) x (entry-url (v/string (v/join "file:" zf/EMBEDDED)) (v/string x)))))
+(defn url-in [(root String) (name String)] (-> u64)
+  (let [file (if (path/absolute? name) 0 (cp/find-in root name))]
+    (cond (or (= file 0) (= file v/FAIL)) file
+          (cp/jar? root) (entry-url (v/string (v/a (uri/from-file (path/file root) true))) name)
+          :else (uri/from-file (path/file (v/string file)) true))))
+; A class loader writes the escapes of an entry in lower case, and more of them.
+(defn entry-url [(archive String) (name String)] (-> u64)
+  (let [(mut b) (utf/builder) digits "0123456789abcdef"]
+    (format! (mut b) "jar:{}!/" archive)
+    (for [ch name]
+      (if (or (<= ch 32) (>= ch 127) (uri/contains? "\"#%;<=>?[\\]^`{|}" ch))
+          (do (push! (mut b) 37) (push! (mut b) (get digits (p/cast i64 (>> ch 4)))) (push! (mut b) (get digits (p/cast i64 (& ch 15)))))
+          (push! (mut b) ch)))
+    (uri/parse (v/string (v/finish! (mut b))) true false)))
+;;; What the program that is being compiled has read so far, with the roots.
+(defn read-names [] (-> (ptr u64)) (p/alloc-static u64))
+(defn note-read! [(name u64) (root u64)] (-> void)
+  (let [took (sched/take!)] (v/add! (load (read-names)) name root) (sched/drop! took)))
+(const LOADER "jdk.internal.loader.ClassLoaders$AppClassLoader")
+(defn stream-of [(url u64)] (-> u64) (if (or (= url 0) (= url v/FAIL)) url (url-stream! url)))
+(defn loader-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (arg (slice::new argv n) 1)]
+    (cond (and (!= n (if (= nm "getParent") 1 2)) (not (and (= nm "loadClass") (= n 3)))) (js/bad-call! (load argv) nm (- n 1))
+          (= nm "loadClass") (bridge/static (ty/named "java.lang.Class") "forName" [x])
+          (= nm "getParent") 0
+          (= nm "getResources") (find-resources x)
+          (= nm "getResource") (find-resource x)
+          :else (stream-of (find-resource x)))))
+; The name of a resource for a class belongs to its package, without a slash
+; at the beginning.
+(defn class-resource [(cl String) (nm String) (x u64)] (-> u64)
+  (let [x (resource-name x) s (if (= x v/FAIL) "" (v/string x)) (mut dot) (- (len cl) 1)]
+    (while (and (>= dot 0) (!= 46 (get cl dot))) (set! dot (- dot 1)))
+    (let [url (cond (= x v/FAIL) x (path/absolute? s) (find-resource (v/text (sub s 1 (len s))))
+                    (< dot 0) (find-resource x)
+                    :else (find-resource (v/qualified (v/string (ns/file-name (sub cl 0 dot))) s)))]
+      (if (= nm "getResource") url (stream-of url)))))
 (defn url-stream! [(u u64)] (-> u64)
   (let [a (uri/address u)]
     (cond
@@ -76,8 +155,9 @@
       (let [conn (uri/member u "openConnection" []) m (ty/method conn "getInputStream")]
         (cond (= conn v/FAIL) v/FAIL (= 0 m) (input/err! "No input stream") :else (inv/one m conn)))
       (= "file" (v/string (.scheme a))) (let [p (uri/file-name u)] (if (= v/FAIL p) p (io/open! p false false)))
+      (cp/location? (v/string (v/a u))) (cp/stream-at (v/string (v/a u)))
       :else (bind/unimplemented! "No stream provider for protocol " (v/string (.scheme a))))))
-(defn open-stream! [(x u64) (write bool) (options u64)] (-> u64)
+(defn open-sized! [(x u64) (write bool) (options u64) (bytes i64)] (-> u64)
   (block :done
     (let [append (v/truth? (col/field-of options "append")) s (v/string x)
           target (if (and (v/is? x v/STR) (or (utf/starts? s "file:") (utf/starts? s "jar:")
@@ -86,13 +166,17 @@
             (and (not write) (io/in? x)) x
             (and (not write) (bs/array? x)) (io/memory-in x 0 (v/length x))
             (and write (io/out? x)) x
+            (and (ty/instance? x) (ty/isa? (ty/of x) "java.net.Socket")) (bridge/member x (if write "getOutputStream" "getInputStream") [])
+            (!= 0 (path/system x)) (if write (archive/read-only! (path/system x)) (archive/open! x 0))
             (and (is-url? target) (not write)) (url-stream! target)
             (is-url? target)
             (if (!= "file" (v/string (.scheme (uri/address target))))
                 (error "Can not write to non-file URL <" target ">")
-                (let [p (uri/file-name target)] (if (= p v/FAIL) p (io/open! p true append))))
-            (!= 0 (path/raw target)) (io/open! target write append)
+                (let [p (uri/file-name target)] (if (= p v/FAIL) p (io/open-sized! p true append bytes))))
+            (!= 0 (path/raw target)) (io/open-sized! target write append bytes)
             :else (error "Cannot open <" x (if write "> as an OutputStream." "> as an InputStream."))))))
+(defn open-stream! [(x u64) (write bool) (options u64)] (-> u64)
+  (open-sized! x write options -1))
 
 (defn factory-method [(x u64) (op String)] (-> u64)
   (if (or (= x 0) (not (ty/instance? x))) 0
@@ -139,8 +223,18 @@
     (let [r (acquire! "reader" x options)]
       (if (= r v/FAIL) r (finish! r (input/drain! r false))))))
 (defn spit! [(x u64) (data u64) (options u64)] (-> u64)
-  (let [w (acquire! "writer" x options)]
-    (if (= w v/FAIL) w (finish! w (pr/append! w (pr/string data))))))
+  ; The default encoder writes exactly the string's UTF-8 bytes. A
+  ; native file can borrow them for the duration of the blocking write.
+  ; Keep custom writers, encoders and non-string coercions on their
+  ; ordinary paths, including the order of opening and coercing.
+  (if (and (v/is? data v/STR) (or (v/is? x v/STR) (v/is? x v/FILE) (v/is? x v/PATH))
+           (= 0 (v/length options)) (= 0 (factory-method x "writer")))
+    (let [file (open-sized! x true options (v/length data))]
+      (if (= file v/FAIL) file
+        (let [bytes (v/make v/BYTES (v/length data) (+ 16 data) (cast u64 (v/length data)) data 0)]
+          (finish! file (io/put! file bytes)))))
+    (let [w (acquire! "writer" x options)]
+      (if (= w v/FAIL) w (finish! w (pr/append! w (pr/string data)))))))
 
 (defn transfer-text! [(reader u64) (dest u64)] (-> u64)
   (block :done
@@ -250,7 +344,7 @@
         (set! meths (col/assoc meths k (col/field! (col/map-new) "name" (v/intern m))))
         (set! sigs (col/assoc sigs k (col/field! (col/map-new) "name" (v/symbol "" m))))
         (set! keys (col/assoc keys k k))
-        (set! defaults (col/assoc defaults k (bind/builtin (bind/address (fnptr-of default-op)) m 0)))))
+        (set! defaults (col/assoc defaults k (bind/parallel (bind/address (fnptr-of default-op)) m 0)))))
     (set! desc (col/field! desc "name" (v/symbol ns name)))
     (set! desc (col/field! desc "methods" meths))
     (set! desc (col/field! desc "sigs" sigs))
@@ -258,13 +352,16 @@
     (v/put-b! (ty/protocol (v/string (v/qualified ns name))) (vec/from (v/view names)))
     (when (= name "IOFactory") (reg/root! ns "default-streams-impl" defaults)) (do)))
 (defn install! [] (-> void)
+  (gc/root! (read-names)) (store! (read-names) (v/table))
+  (obj/parents! LOADER "java.lang.ClassLoader")
+  (obj/methods! (ty/named LOADER) "getResource getResources getResourceAsStream getParent loadClass" (bind/address (fnptr-of loader-op)))
   (gc/root! (stdin)) (gc/root! (system-in)) (gc/root! (system-out)) (gc/root! (system-err))
   (store! (system-in) (io/fd-stream v/BYTE-IN 0))
   (store! (system-out) (txt/construct "PrintStream" [(io/fd-stream v/BYTE-OUT 1) v/TRUE]))
   (store! (system-err) (txt/construct "PrintStream" [(io/fd-stream v/BYTE-OUT 2) v/TRUE]))
   (store! (stdin) (acquire! "reader" (load (system-in)) 0))
-  (bind/core! "spit slurp __stdin-read-line __stdin-read-chunk __stdin-ready? __dir? __list-dir __file?" (fnptr-of op))
-  (bind/install! "clojure.java.io" "file as-file as-url as-relative-path delete-file make-parents resource copy reader writer input-stream output-stream make-reader make-writer make-input-stream make-output-stream" (bind/address (fnptr-of op)))
+  (bind/parallel-core! "spit slurp __stdin-read-line __stdin-read-chunk __stdin-ready? __dir? __list-dir __file?" (fnptr-of op))
+  (bind/define! "clojure.java.io" "file as-file as-url as-relative-path delete-file make-parents resource copy reader writer input-stream output-stream make-reader make-writer make-input-stream make-output-stream" (bind/address (fnptr-of op)) true)
   (protocol! "IOFactory" "make-reader make-writer make-input-stream make-output-stream")
   (protocol! "Coercions" "as-file as-url")
   (let [arglists (col/list-of [(vec/from [(v/symbol "" "x") (v/symbol "" "&") (v/symbol "" "opts")])])]

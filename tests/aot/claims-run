@@ -1,0 +1,49 @@
+#!/bin/sh
+# claims-run COMPILER: libraries that claim Java classes which the runtime
+# implements. The runtime's classes answer, and the rest of a claim stands.
+set -eu
+compiler=$1
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-claims.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+unset CLJ_CONFIG XDG_CONFIG_HOME JOLT_WARNINGS || true
+export HOME="$work/home" JOLT_NO_USER_DEPS=1
+mkdir -p "$HOME" "$work/old/src/old" "$work/stale/src" "$work/app/src"
+cd "$work"
+expect() {
+    wanted=$1; shift
+    found=$("$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$found"; exit 1; }
+    [ "$found" = "$wanted" ] || { echo "Expected: $wanted"; echo "Found: $found"; exit 1; }
+}
+# A class of its own, and one with the simple name of a class of the runtime.
+echo '{:paths ["src"] :jolt/provides {old.install ["java.util.zip.CRC32" "org.shapes.Key" "org.shapes.Matcher" "java.io.IOException"]}}' > old/deps.edn
+cat > old/src/old/install.clj <<'EOF'
+(ns old.install)
+(__register-class-statics! "org.shapes.Key" {"of" (fn [x] (str "key " x))})
+(__register-class-statics! "org.shapes.Matcher" {"of" (fn [x] (str "matcher " x))})
+EOF
+# Nothing is left of this claim, and nobody loads the namespace.
+echo '{:paths ["src"] :jolt/provides {stale ["java.util.zip.Adler32" "java.util.concurrent.TimeUnit"]}}' > stale/deps.edn
+echo '(ns stale) (throw (ex-info "loaded" {}))' > stale/src/stale.clj
+echo '{:paths ["src"] :deps {shapes/old {:local/root "../old"} shapes/stale {:local/root "../stale"}}}' > app/deps.edn
+cat > app/src/app.clj <<'EOF'
+(ns app (:import (java.util.zip Adler32 CRC32) (java.util.concurrent TimeUnit) (org.shapes Key Matcher)) (:gen-class))
+(defn sum [c] (.update c (.getBytes "123456789")) (.getValue c))
+(defn -main []
+  (println (sum (CRC32.)) (sum (java.util.zip.Adler32.)) (.toMillis TimeUnit/SECONDS 2)
+           (Key/of 1) (Matcher/of 2) (java.util.regex.Matcher/quoteReplacement "$")
+           (try (throw (java.io.IOException. "gone")) (catch java.io.IOException e (ex-message e)))))
+EOF
+line='3421780262 152961502 2000 key 1 matcher 2 \$ gone'
+warnings='warning: old.install claims java.util.zip.CRC32, which this runtime provides; the runtime'"'"'s class answers and the claim is dropped. Upgrade shapes/old
+warning: old.install claims java.io.IOException, which this runtime provides; the runtime'"'"'s class answers and the claim is dropped. Upgrade shapes/old
+warning: stale claims java.util.zip.Adler32, which this runtime provides; the runtime'"'"'s class answers and the claim is dropped. Upgrade shapes/stale
+warning: stale claims java.util.concurrent.TimeUnit, which this runtime provides; the runtime'"'"'s class answers and the claim is dropped. Upgrade shapes/stale'
+cd app
+expect "$line" "$compiler" -m app
+expect "$line" env JOLT_WARNINGS=off "$compiler" -m app
+expect "$warnings
+$line" env JOLT_WARNINGS=1 "$compiler" -m app
+"$compiler" build -m app -o "$work/built" </dev/null
+cd /
+expect "$line" env -u COIL_CLOJURE_HOME "$work/built"
+echo "Claims OK"

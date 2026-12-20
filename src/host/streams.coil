@@ -1,5 +1,12 @@
 ;;; Java byte streams. Bulk operations preserve the read boundaries of the
 ;;; upstream provider and drain only as far as the caller requested.
+;;;
+;;; The streams of a chain share the guard of the innermost one, which a
+;;; thread keeps for a whole operation, also while it waits for input. A
+;;; stream that only has a descriptor needs no guard of its own. Instead
+;;; it counts the system calls that use the descriptor, and the last one
+;;; closes it if the stream was closed in the meantime. Closing an input
+;;; stream does not wait for a thread that reads from it.
 (module clj.streams)
 (import "clj.scheduler" :as sched)
 (import "clj.objects" :as obj)
@@ -15,6 +22,7 @@
 (import "clj.bind" :as bind :use [arg])
 (import "clj.collections" :as col)
 (import "clj.utf" :as utf)
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.os" :as os)
@@ -23,6 +31,7 @@
 (import "coil.string" :use [format!])
 (extern ioctl :cc (cc/NativeCc::C) [i32 u64 ...] (-> i32))
 (extern fcntl :cc (cc/NativeCc::C) [i32 i32 ...] (-> i32))
+(extern fstat :cc (cc/NativeCc::C) [i32 (ptr paths/Stat)] (-> i32))
 
 (const MEMORY 0)
 (const FILE 1)
@@ -35,21 +44,61 @@
 (const DESCRIPTOR 8)
 (const ERR -2)
 (defstruct State
-  [(fd i32) (closed bool) (owner bool) (buf u64) (cap i64) (pos i64)
-   (limit i64) (mark i64) (read-ahead i64) (written i64) (ops u64) (locks u64)])
+  [(own sched/Guard) (guard u64) (uses i64) (fd i32) (closed bool) (owner bool) (buf u64) (cap i64) (pos i64)
+   (limit i64) (mark i64) (read-ahead i64) (written i64) (ops u64) (locks u64) (bytes u64)])
+;;; BYTES is the array or buffer with the bytes from pos to limit, which the
+;;; next reads of an open input stream get. It is 0 for streams of other kinds
+;;; and once the stream is closed. Compiled code reads it, see clj.fast.
+(defn nowhere [] (-> (ptr State)) (p/cast (ptr State) (: 0 u64)))
+(defn GUARD-AT [] (-> i64) (p/cast i64 (p/cast (ptr u64) (mut (.guard (nowhere))))))
+(defn BUF-AT [] (-> i64) (p/cast i64 (p/cast (ptr u64) (mut (.buf (nowhere))))))
+(defn POS-AT [] (-> i64) (p/cast i64 (p/cast (ptr i64) (mut (.pos (nowhere))))))
+(defn LIMIT-AT [] (-> i64) (p/cast i64 (p/cast (ptr i64) (mut (.limit (nowhere))))))
+(defn WRITTEN-AT [] (-> i64) (p/cast i64 (p/cast (ptr i64) (mut (.written (nowhere))))))
+(defn BYTES-AT [] (-> i64) (p/cast i64 (p/cast (ptr u64) (mut (.bytes (nowhere))))))
 (defn state [(x u64)] (-> (ptr State)) (p/cast (ptr State) (v/b x)))
 (defn stream? [(x u64)] (-> bool) (or (v/is? x v/BYTE-IN) (v/is? x v/BYTE-OUT)))
 (defn in? [(x u64)] (-> bool) (or (v/is? x v/BYTE-IN) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.InputStream"))))
-(defn out? [(x u64)] (-> bool) (or (v/is? x v/BYTE-OUT) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.OutputStream"))))
+;;; A PrintStream is a writer that also takes bytes. See clj.textio.
+(const PRINT-STREAM 6)
+(defn print-stream? [(x u64)] (-> bool) (and (v/is? x v/WRITER) (= PRINT-STREAM (v/length x))))
+(defn ask-writer [(x u64) (op String) (arg u64)] (-> u64) (inv/three (v/c x) x (v/kw op) arg))
+(defn out? [(x u64)] (-> bool) (or (v/is? x v/BYTE-OUT) (print-stream? x) (and (ty/instance? x) (ty/isa? (ty/of x) "java.io.OutputStream"))))
 (defn null! [] (-> u64) (v/error! "java.lang.NullPointerException" "Cannot use null stream or buffer"))
 (defn closed! [] (-> u64) (input/err! "Stream closed"))
 (defn io-err! [] (-> u64) (input/err! (os/errno-message (os/errno))))
 (defn read-fail! [(msg String)] (-> i64) (input/err! msg) ERR)
 (defn instance [(tag i64) (kind i64) (name String) (source u64)] (-> u64)
   (let [x (v/make tag kind (ty/named name) (gc/allocate (sizeof State) false) source 0) s (state x)]
+    (set! (.guard s) (if (stream? source) (.guard (state source)) (v/b x)))
     (set! (.fd s) -1) (set! (.mark s) -1) x))
 (defn path [(x u64)] (-> u64)
-  (cond (v/is? x v/STR) x (or (v/is? x v/FILE) (v/is? x v/PATH)) (v/a x) :else 0))
+  (cond (v/is? x v/STR) x (or (v/is? x v/FILE) (and (v/is? x v/PATH) (= 0 (v/b x)))) (v/a x) :else 0))
+;;; The guard of a native stream, for the readers and writers on top of it.
+(defn guard-of [(x u64)] (-> u64) (.guard (state x)))
+(defn guard [(g u64)] (-> (ptr sched/Guard)) (p/cast (ptr sched/Guard) g))
+(defn plain? [(x u64)] (-> bool)
+  (let [k (v/length x)] (or (= k FILE) (= k DESCRIPTOR) (= k PIPE))))
+;;; Take the guard of a stream for one operation. The result is 0 if the
+;;; stream has none.
+(defn take! :inline (Always) [(x u64)] (-> u64)
+  (if (or (not (stream? x)) (plain? x)) 0
+    (let [g (.guard (state x))] (sched/hold! (guard g)) g)))
+(defn give! :inline (Always) [(g u64)] (-> void) (when (!= 0 g) (sched/let-loose! (guard g))))
+;;; The count of uses is doubled, and odd once the stream is closed.
+(defn uses [(s (ptr State))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.uses s))))
+(defn use! [(x u64)] (-> bool)
+  (let [cell (uses (state x)) (mut old) (atomic/read cell) (mut got) false]
+    (while (and (not got) (= 0 (& old 1)))
+      (let [seen (atomic/cas cell old (+ old 2))] (if (= seen old) (set! got true) (set! old seen))))
+    got))
+(defn unuse! [(x u64)] (-> void) (when (= 3 (atomic/sub (uses (state x)) 2)) (release x)))
+(defn shut! [(x u64)] (-> void)
+  (let [cell (uses (state x)) (mut old) (atomic/read cell) (mut done) false]
+    (set! (.closed (state x)) true) (set! (.bytes (state x)) 0)
+    (while (and (not done) (= 0 (& old 1)))
+      (let [seen (atomic/cas cell old (+ old 1))]
+        (if (= seen old) (do (set! done true) (when (= 0 old) (release x))) (set! old seen))))))
 (defn release :cc (cc/NativeCc::C) [(x u64)] (-> void)
   (let [s (state x)]
     (when (!= (.locks s) 0)
@@ -66,25 +115,42 @@
   (let [(mut b) (utf/builder)]
     (format! (mut b) "{} ({})" (v/string path) (os/errno-message err))
     (v/error! "java.io.FileNotFoundException" (v/string (v/finish! (mut b))))))
-(defn open! [(file u64) (write bool) (append bool)] (-> u64)
+; A complete, already encoded write can reuse the file's existing
+; blocks. Check the open descriptor so a symlink, hard link or rename
+; can't redirect the size check. Shorter replacements discard the old
+; contents before writing. Streams of unknown length still use O_TRUNC.
+(defn prepare-write! [(fd i32) (bytes i64)] (-> bool)
+  (let [(mut st) (zeroed paths/Stat)]
+    (and (= 0 (fstat fd (mut st)))
+         (or (!= 0x8000 (& (cast i64 (.mode st)) 0xf000)) (<= (.size st) bytes)
+             (= 0 (c/ftruncate fd 0))))))
+(defn open-sized! [(file u64) (write bool) (append bool) (bytes i64)] (-> u64)
   (let [name (path file)]
     (cond (= name 0) (null!)
           (paths/has-nul? (v/string name)) (v/error! "java.io.FileNotFoundException" "Invalid file path")
-          (paths/dir? name) (open-failed! name 21)
-          :else (let [flags (if write (if append 0x209 0x601) 0)
-            fd (c/open (p/cast (ptr i8) (data (v/string name))) (p/cast i32 (| flags 0x1000000)) (: 438 i32))]
-        (if (< fd 0) (open-failed! name (os/errno))
-            (assign-fd! (instance (if write v/BYTE-OUT v/BYTE-IN) FILE
-                          (if write "java.io.FileOutputStream" "java.io.FileInputStream") name) fd true))))))
+          ; Darwin rejects a directory on open for writing. An input
+          ; descriptor, in contrast, could open successfully.
+          (and (not write) (paths/dir? name)) (open-failed! name 21)
+          :else
+          (let [overwrite (and write (not append) (> bytes 0))
+                flags (cond (not write) 0 append 0x209 overwrite 0x201 :else 0x601)
+                fd (paths/open! name (p/cast i32 (| flags 0x1000000)))]
+            (cond (< fd 0) (open-failed! name (p/cast i64 (- 0 fd)))
+                  (and overwrite (not (prepare-write! fd bytes)))
+                  (let [err (os/errno)] (c/close fd) (input/err! (os/errno-message err)))
+                  :else (assign-fd! (instance (if write v/BYTE-OUT v/BYTE-IN) FILE
+                                      (if write "java.io.FileOutputStream" "java.io.FileInputStream") name) fd true))))))
+(defn open! [(file u64) (write bool) (append bool)] (-> u64)
+  (open-sized! file write append -1))
 (defn memory-in [(arr u64) (off i64) (len i64)] (-> u64)
   (cond (= 0 arr) (null!) (not (bs/array? arr)) (v/type-error! "Expected byte array")
         (or (< off 0) (> off (v/length arr)) (< len 0)) (bs/bounds!)
         :else (let [x (instance v/BYTE-IN MEMORY "java.io.ByteArrayInputStream" arr) s (state x)]
-                (set! (.pos s) off) (set! (.mark s) off)
+                (set! (.pos s) off) (set! (.mark s) off) (set! (.bytes s) arr)
                 (set! (.limit s) (+ off (min len (- (v/length arr) off)))) x)))
 (defn buffer-in [(blob u64) (name String)] (-> u64)
   (let [x (instance v/BYTE-IN MEMORY name 0) s (state x)]
-    (set! (.buf s) blob) (set! (.mark s) 0) (set! (.limit s) (v/length blob)) x))
+    (set! (.buf s) blob) (set! (.bytes s) blob) (set! (.mark s) 0) (set! (.limit s) (v/length blob)) x))
 (defn memory-out [(size i64)] (-> u64)
   (cond (< size 0) (v/illegal! "Negative initial size")
         (> size 2147483647) (v/error! "java.lang.OutOfMemoryError" "Buffer size too large")
@@ -98,8 +164,11 @@
         (> size 2147483647) (v/error! "java.lang.OutOfMemoryError" "Buffer size too large")
         :else (let [x (instance (if in v/BYTE-IN v/BYTE-OUT) kind nm parent) s (state x)]
                 (set! (.cap s) size)
-                (when (or (= kind BUFFERED) (= kind PUSHBACK)) (set! (.buf s) (bs/buffer size))) x)))
+                (when (or (= kind BUFFERED) (= kind PUSHBACK))
+                  (set! (.buf s) (bs/buffer size)) (when in (set! (.bytes s) (.buf s)))) x)))
 (defn connect! [(x u64) (y u64)] (-> u64)
+  (let [took (sched/take!) r (join! x y)] (sched/drop! took) r))
+(defn join! [(x u64) (y u64)] (-> u64)
   (let [in (if (v/is? x v/BYTE-IN) x y) out (if (= in x) y x)]
     (cond (or (not (v/is? in v/BYTE-IN)) (not (v/is? out v/BYTE-OUT))
               (!= PIPE (v/length in)) (!= PIPE (v/length out))) (v/type-error! "Expected pipe endpoints")
@@ -136,6 +205,8 @@
 (defn request [(x u64) (op String) (b u64) (start i64) (n i64)] (-> u64)
   (inv/apply (.ops (state x)) [x (v/kw op) b (v/small start) (v/small n)]))
 (defn available [(x u64)] (-> i64)
+  (let [g (take! x) r (count-ready x)] (give! g) r))
+(defn count-ready [(x u64)] (-> i64)
   (block :done
     (when (not (v/is? x v/BYTE-IN))
       (let [f (ty/method x "available") k (if (= f 0) 0 (inv/one f x))]
@@ -145,19 +216,23 @@
         (.closed s) (read-fail! "Stream closed")
         (= k SEQUENCE) (if (= (v/c x) 0) 0 (available (v/c x)))
         (= k MEMORY) (- (.limit s) (.pos s))
-        (= k FILE)
-        (let [pos (c/lseek (.fd s) 0 1)]
-          (if (< pos 0) 0
-            (let [end (c/lseek (.fd s) 0 2)]
-              (c/lseek (.fd s) pos 0) (min 2147483647 (max (- end pos) 0)))))
-        (or (= k PIPE) (= k DESCRIPTOR))
-        (let [(mut count) (: 0 i32)]
-          (if (< (ioctl (.fd s) 0x4004667f (mut count)) 0) 0 (p/cast i64 count)))
+        (plain? x)
+        (if (not (use! x)) (read-fail! "Stream closed")
+          (let [n (if (= k FILE) (rest-of-file (.fd s)) (waiting-bytes (.fd s)))] (unuse! x) n))
         (= k TRANSFORM)
         (let [a (request x "available" 0 0 0)] (if (= a v/FAIL) ERR (num a 0)))
         :else
         (let [more (available (v/c x))]
           (if (< more 0) more (min 2147483647 (+ more (- (.limit s) (.pos s))))))))))
+;;; The size of a file tells how much is left without moving the offset,
+;;; which other threads may be using.
+(defn rest-of-file [(fd i32)] (-> i64)
+  (let [(mut st) (zeroed paths/Stat) pos (c/lseek fd 0 1)]
+    (if (or (< pos 0) (!= 0 (fstat fd (mut st)))) 0
+      (let [size (if (= 0x8000 (& (cast i64 (.mode st)) 0xf000)) (.size st) pos)] (min 2147483647 (max (- size pos) 0))))))
+(defn waiting-bytes [(fd i32)] (-> i64)
+  (let [(mut count) (: 0 i32)]
+    (if (< (ioctl fd 0x4004667f (mut count)) 0) 0 (p/cast i64 count))))
 (defstruct Transfer [(fd i32) (ptr (ptr i8)) (size isize) (write bool) (error i64)])
 (defn transfer-fd :cc (cc/NativeCc::C) [(data u64)] (-> i64)
   (let [t (p/cast (ptr Transfer) data)
@@ -173,8 +248,9 @@
           (when (>= k 0) (return-from :done k))
           (when (!= 4 (.error t))
             (return-from :done (read-fail! (os/errno-message (.error t))))))) ERR)))
-(defn read-fd! [(fd i32) (b u64) (i i64) (len i64)] (-> i64)
-  (let [n (transfer-fd! fd b i len false)] (if (= n 0) -1 n)))
+(defn read-fd! [(x u64) (b u64) (i i64) (len i64)] (-> i64)
+  (if (not (use! x)) (read-fail! "Stream closed")
+    (let [n (transfer-fd! (.fd (state x)) b i len false)] (unuse! x) (if (= n 0) -1 n))))
 (defn read-other! [(x u64) (b u64) (i i64) (len i64)] (-> i64)
   (let [f (ty/method x "read")]
     (if (= 0 f) (read-fail! "Expected InputStream")
@@ -198,6 +274,8 @@
                        (p/cast (ptr i8) (index (bs/ptr-of buf) (.mark s))) (p/cast isize k)))
           (set! (.pos s) k) (set! (.mark s) 0)
           (when (= k (.cap s))
+            ; The length of the buffer is what a larger one has to keep.
+            (v/set-length! buf k)
             (set! (.cap s) (min (* 2 k) (.read-ahead s))) (bs/reserve! buf (.cap s)))))
     (let [n (read! (v/c x) buf (.pos s) (- (.cap s) (.pos s)))]
       (set! (.limit s) (+ (.pos s) (max 0 n))) n)))
@@ -214,6 +292,8 @@
           (when (and (< total n) (<= (available (v/c x)) 0)) (return-from :done total))))
       total)))
 (defn read! [(x u64) (dest u64) (off i64) (n i64)] (-> i64)
+  (let [g (take! x) r (read-some! x dest off n)] (give! g) r))
+(defn read-some! [(x u64) (dest u64) (off i64) (n i64)] (-> i64)
   (block :done
     (when (not (v/is? x v/BYTE-IN)) (return-from :done (read-other! x dest off n)))
     (let [s (state x) k (v/length x)]
@@ -228,7 +308,7 @@
                         (set! (.pos s) (+ (.pos s) size)) size)))
         (= n 0) 0
         (and (= k PIPE) (= (v/c x) 0)) (read-fail! "Pipe not connected")
-        (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (read-fd! (.fd s) dest off n)
+        (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (read-fd! x dest off n)
         (= k SEQUENCE) (sequence-read! x dest off n false)
         (= k BUFFERED) (buffered-read! x dest off n)
         (= k PUSHBACK)
@@ -239,15 +319,68 @@
         (let [got (request x "read" dest off n)] (if (= got v/FAIL) ERR (num got -1)))
         :else (read! (v/c x) dest off n)))))
 (defn read-one! [(x u64)] (-> i64)
-  (cond (not (v/is? x v/BYTE-IN)) (input/read-foreign! x)
-        (= (v/length x) SEQUENCE) (sequence-read! x 0 0 0 true)
-        (= (v/length x) FILTER) (read-one! (v/c x))
-        :else (let [s (state x)]
-        (if (and (= (v/length x) PUSHBACK) (= (.pos s) (.limit s)) (not (.closed s)))
-            (read-one! (v/c x))
-            (let [b (bs/buffer 1) n (read! x b 0 1)]
-              (if (<= n 0) n (p/cast i64 (bs/at b 0))))))))
+  (if (not (v/is? x v/BYTE-IN)) (input/read-foreign! x)
+    (let [b (quick-byte! x)]
+      (if (!= b -3) b
+        (let [g (take! x) r (next-byte! (below x))] (give! g) r)))))
+; The next byte of a native stream if it needs no guard, or -3.
+(defn quick-byte! :inline (Always) [(x u64)] (-> i64)
+  (if (sched/spare? (guard (.guard (state x)))) (let [b (pushed-byte! x)] (if (= b -3) (memory-byte! (below x)) b)) -3))
+; The next byte that the buffer of a stream has at hand, or -3.
+(defn pushed-byte! :inline (Always) [(x u64)] (-> i64)
+  (let [s (state x) i (.pos s) k (v/length x)]
+    (if (and (< i (.limit s)) (or (= k PUSHBACK) (= k BUFFERED)) (!= 0 (.buf s)) (not (.closed s)))
+      (do (set! (.pos s) (+ i 1)) (p/cast i64 (bs/at (.buf s) i))) -3)))
+; The next byte of an array, or -3 for any other stream.
+(defn memory-byte! :inline (Always) [(x u64)] (-> i64)
+  (let [s (state x) i (.pos s)]
+    (cond (or (!= MEMORY (v/length x)) (= 0 (v/c x)) (.closed s)) -3
+          (>= i (.limit s)) -1
+          :else (do (set! (.pos s) (+ i 1)) (p/cast i64 (bs/at (v/c x) i))))))
+; The stream that has the next byte of one that nothing was pushed back to.
+; They share the guard.
+(defn below :inline (Always) [(x u64)] (-> u64)
+  (let [s (state x) src (v/c x)]
+    (if (and (= PUSHBACK (v/length x)) (= (.pos s) (.limit s)) (not (.closed s)) (v/is? src v/BYTE-IN) (= MEMORY (v/length src))) src x)))
+;;; Read a big-endian number of 1 to 8 bytes that a stream in memory, or the
+;;; buffer of a stream, has at hand. False leaves the stream as it was: the
+;;; number needs a read that can block, come short or fail.
+;;; Take N bytes of a stream that reads an array. The result is their address,
+;;; or 0 if fewer are left or something else could use the stream during an
+;;; operation without a safepoint.
+(defn reach! :inline (Always) [(x u64) (n i64)] (-> u64)
+  (if (not (and (v/is? x v/BYTE-IN) (= MEMORY (v/length x)))) 0
+    (let [s (state x) arr (v/c x)]
+      (if (not (and (!= 0 arr) (sched/spare? (guard (.guard s))) (not (.closed s)))) 0
+        (let [i (.pos s)]
+          (if (> n (- (.limit s) i)) 0 (do (set! (.pos s) (+ i n)) (+ (v/a arr) (cast u64 i)))))))))
+(defn big-endian :inline (Always) [(at u64) (width i64)] (-> u64)
+  (let [(mut num) (: 0 u64)]
+    (for [i (range 0 width)] (set! num (| (<< num 8) (v/byte-at (+ at (cast u64 i)))))) num))
+(defn take-word! [(x u64) (width i64) (out (ptr u64))] (-> bool)
+  (let [g (take! x) r (fetch-word! x width out)] (give! g) r))
+(defn fetch-word! [(x u64) (width i64) (out (ptr u64))] (-> bool)
+  (let [k (if (v/is? x v/BYTE-IN) (v/length x) -1)]
+    (if (or (< k 0) (.closed (state x))) false
+      (let [s (state x) i (.pos s)]
+        (cond (= k FILTER) (and (!= 0 (v/c x)) (fetch-word! (v/c x) width out))
+              (and (or (= k MEMORY) (= k BUFFERED) (= k PUSHBACK)) (<= (+ i width) (.limit s)))
+              (do (store! out (bs/uint (if (= 0 (.buf s)) (v/c x) (.buf s)) i width false))
+                  (set! (.pos s) (+ i width)) true)
+              :else false)))))
+(defn next-byte! [(x u64)] (-> i64)
+  (let [s (state x) k (v/length x) i (.pos s)]
+    (cond (and (= k MEMORY) (!= 0 (v/c x)) (not (.closed s))) (memory-byte! x)
+          (= k SEQUENCE) (sequence-read! x 0 0 0 true)
+          (= k FILTER) (read-one! (v/c x))
+          (and (!= 0 (.buf s)) (< i (.limit s)) (not (.closed s)))
+          (do (set! (.pos s) (+ i 1)) (p/cast i64 (bs/at (.buf s) i)))
+          (and (= k PUSHBACK) (not (.closed s))) (read-one! (v/c x))
+          :else (let [b (bs/buffer 1) n (read! x b 0 1)]
+                  (if (<= n 0) n (p/cast i64 (bs/at b 0)))))))
 (defn drain! [(x u64) (limit i64)] (-> u64)
+  (let [g (take! x) r (take-all! x limit)] (give! g) r))
+(defn take-all! [(x u64) (limit i64)] (-> u64)
   (block :done
     (let [regular (and (v/is? x v/BYTE-IN) (= FILE (v/length x)))
           hint (if regular (available x) 0)
@@ -265,7 +398,10 @@
                   :else (v/set-length! out (+ start k))))))
       out)))
 (defn all! [(x u64)] (-> u64) (drain! x 2147483647))
-(defn write-fd! [(fd i32) (b u64) (off i64) (len i64)] (-> u64)
+(defn write-fd! [(x u64) (b u64) (off i64) (len i64)] (-> u64)
+  (if (not (use! x)) (closed!)
+    (let [r (write-all! (.fd (state x)) b off len)] (unuse! x) r)))
+(defn write-all! [(fd i32) (b u64) (off i64) (len i64)] (-> u64)
   (block :done
     (let [(mut i) 0]
       (while (< i len)
@@ -273,9 +409,13 @@
           (cond (> n 0) (set! i (+ i n)) (< n 0) (return-from :done v/FAIL)
                 :else (return-from :done (input/err! "Output stream made no progress"))))) 0)))
 (defn write! [(x u64) (src u64) (off i64) (n i64)] (-> u64)
+  (let [g (take! x) r (write-some! x src off n)] (give! g) r))
+(defn write-some! [(x u64) (src u64) (off i64) (n i64)] (-> u64)
   (block :done
     (when (or (= x v/FAIL) (= src v/FAIL)) (return-from :done v/FAIL))
     (when (= x 0) (return-from :done (null!)))
+    (when (print-stream? x)
+      (return-from :done (ask-writer x "bytes" (bs/from-memory (index (bs/ptr-of src) off) n))))
     (when (not (v/is? x v/BYTE-OUT))
       (let [f (ty/method x "write")]
         (return-from :done (if (= f 0) (v/type-error! "Expected OutputStream")
@@ -286,7 +426,7 @@
             (cond (= k MEMORY) (do (bs/append! buf src off n) 0)
                   (and (= k PIPE) (= 0 (v/c x))) (input/err! "Pipe not connected")
                   (and (= k PIPE) (.closed (state (v/c x)))) (input/err! "Pipe closed")
-                  (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (write-fd! (.fd s) src off n)
+                  (or (= k FILE) (= k PIPE) (= k DESCRIPTOR)) (write-fd! x src off n)
                   (= k BUFFERED)
                   (do (when (> (+ (v/length buf) n) (.cap s))
                         (when (= v/FAIL (flush-buffer! x)) (return-from :done v/FAIL)))
@@ -296,14 +436,44 @@
         (when (!= status v/FAIL) (set! (.written s) (+ n (.written s)))) status))))
 (defn put! [(x u64) (src u64)] (-> u64)
   (if (= src v/FAIL) src (write! x src 0 (v/length src))))
+;;; Whether a stream in memory has room for N bytes, and nothing else can use
+;;; it during an operation without a safepoint.
+(defn room? :inline (Always) [(x u64) (n i64)] (-> bool)
+  (and (v/is? x v/BYTE-OUT) (= MEMORY (v/length x)) (sched/spare? (guard (.guard (state x)))) (roomy? x n)))
+(defn add-word! :inline (Always) [(x u64) (width i64) (bits u64)] (-> void)
+  (let [s (state x) buf (.buf s) i (v/length buf)]
+    (bs/set-uint! buf i width false bits) (v/set-length! buf (+ i width)) (set! (.written s) (+ width (.written s)))))
+;;; Write the low bytes of a word, the highest of them first.
+(defn put-word! [(x u64) (width i64) (bits u64)] (-> u64)
+  (let [g (take! x) r (store-word! x width bits)] (give! g) r))
+(defn store-word! [(x u64) (width i64) (bits u64)] (-> u64)
+  (let [k (if (v/is? x v/BYTE-OUT) (v/length x) -1) s (state x) open (and (>= k 0) (not (.closed s)))]
+    (if (and open (or (= k MEMORY) (and (= k BUFFERED) (<= (+ width (v/length (.buf s))) (.cap s)))))
+      (do (bs/push-uint! (.buf s) width false bits) (set! (.written s) (+ width (.written s))) 0)
+      (if (and open (= k FILTER) (!= 0 (v/c x)))
+        (let [r (store-word! (v/c x) width bits)]
+          (when (!= r v/FAIL) (set! (.written s) (+ width (.written s)))) r)
+        (let [b (bs/buffer width)] (bs/push-uint! b width false bits) (write-some! x b 0 width))))))
 (defn put-one! [(x u64) (n i64)] (-> u64)
-  (let [b (bs/buffer 1)] (bs/push! b (p/cast u8 n)) (put! x b)))
+  (if (room? x 1) (do (add-word! x 1 (p/cast u64 n)) 0)
+    (let [g (take! x) r (put-byte! x n)] (give! g) r)))
+; Whether the buffer of a stream takes more bytes without an allocation.
+(defn roomy? :inline (Always) [(x u64) (n i64)] (-> bool)
+  (let [buf (.buf (state x))] (<= (+ (v/length buf) n) (p/cast i64 (v/b buf)))))
+(defn put-byte! [(x u64) (n i64)] (-> u64)
+  (let [k (if (v/is? x v/BYTE-OUT) (v/length x) -1)]
+    (if (and (or (= k MEMORY) (and (= k BUFFERED) (< (v/length (.buf (state x))) (- (.cap (state x)) 1)))) (not (.closed (state x))))
+      (let [s (state x)] (bs/push! (.buf s) (p/cast u8 n)) (set! (.written s) (+ 1 (.written s))) 0)
+      (let [b (bs/buffer 1)] (bs/push! b (p/cast u8 n)) (put! x b)))))
 (defn flush-buffer! [(x u64)] (-> u64)
   (let [s (state x) buf (.buf s)]
     (if (or (= buf 0) (= (v/length buf) 0)) 0
         (if (= v/FAIL (put! (v/c x) buf)) v/FAIL (do (v/set-length! buf 0) 0)))))
 (defn flush! [(x u64)] (-> u64)
-  (cond (not (v/is? x v/BYTE-OUT))
+  (let [g (take! x) r (flush-all! x)] (give! g) r))
+(defn flush-all! [(x u64)] (-> u64)
+  (cond (print-stream? x) (ask-writer x "flush" 0)
+        (not (v/is? x v/BYTE-OUT))
         (let [f (ty/method x "flush")] (if (!= f 0) (inv/one f x) 0))
         (= (v/length x) TRANSFORM) (request x "flush" 0 0 0)
         (and (= (v/length x) BUFFERED) (= v/FAIL (flush-buffer! x))) v/FAIL
@@ -311,24 +481,32 @@
         :else 0))
 (defn close! [(x u64)] (-> u64)
   (cond
+    (print-stream? x) (ask-writer x "close" 0)
     (not (stream? x)) (let [f (ty/method x "close")] (if (= 0 f) 0 (inv/one f x)))
+    (and (v/is? x v/BYTE-IN) (!= TRANSFORM (v/length x)) (!= SEQUENCE (v/length x))) (close-one! x)
+    :else (let [g (take! x) r (close-one! x)] (give! g) r)))
+(defn close-one! [(x u64)] (-> u64)
+  (cond
     (= SEQUENCE (v/length x)) (sequence-close! x)
     (or (= MEMORY (v/length x)) (.closed (state x))) 0
     (= TRANSFORM (v/length x)) (request x "close" 0 0 0)
-    :else (let [k (v/length x) s (state x)
+    :else (let [k (v/length x)
                 status (if (v/is? x v/BYTE-OUT) (flush! x) 0)
                 err (if (= status v/FAIL) (v/take-error!) 0)]
-            (set! (.closed s) true)
-            (release x)
+            (shut! x)
             (let [r (if (or (= k BUFFERED) (= k PUSHBACK) (= k FILTER))
                          (close! (v/c x)) 0)]
               (if (!= err 0) (v/raise! err) r)))))
 (defn skip! [(x u64) (n i64)] (-> u64)
+  (let [g (take! x) r (skip-some! x n)] (give! g) r))
+(defn skip-some! [(x u64) (n i64)] (-> u64)
   (block :done
     (let [s (state x) k (if (v/is? x v/BYTE-IN) (v/length x) -1)]
       (when (and (>= k 0) (.closed s)) (return-from :done (closed!)))
       (when (= k FILE)
+        (unless (use! x) (return-from :done (closed!)))
         (let [pos (c/lseek (.fd s) 0 1) dest (c/lseek (.fd s) n 1)]
+          (unuse! x)
           (return-from :done (if (< dest 0) (input/err! "Invalid argument") (v/integer (- dest pos))))))
       (when (<= n 0) (return-from :done (v/small 0)))
       (when (= k MEMORY)
@@ -341,7 +519,23 @@
             (when (<= read 0) (return-from :done (v/integer i)))
             (set! i (+ i read))))
         (v/integer i)))))
+; The last byte that was read usually leaves its place free.
+(defn unread-one! [(x u64) (byte u8)] (-> u64)
+  (if (and (sched/spare? (guard (.guard (state x)))) (put-back! (state x) byte)) 0 (return-one! x byte)))
+; Put a byte before the others of a buffer that has a place for it.
+(defn put-back! :inline (Always) [(s (ptr State)) (byte u8)] (-> bool)
+  (cond (.closed s) false
+        (> (.pos s) 0) (do (set! (.pos s) (- (.pos s) 1)) (bs/put! (.buf s) (.pos s) byte) true)
+        (and (= 0 (.limit s)) (> (.cap s) 0)) (do (bs/put! (.buf s) 0 byte) (set! (.limit s) 1) true)
+        :else false))
+(defn return-one! [(x u64) (byte u8)] (-> u64)
+  (let [g (take! x) s (state x) r (cond (.closed s) (closed!)
+                (put-back! s byte) 0
+                :else (let [b (bs/buffer 1)] (bs/push! b byte) (push-back! x b)))]
+    (give! g) r))
 (defn unread! [(x u64) (src u64)] (-> u64)
+  (let [g (take! x) r (push-back! x src)] (give! g) r))
+(defn push-back! [(x u64) (src u64)] (-> u64)
   (let [s (state x)]
     (cond (= src v/FAIL) src (.closed s) (closed!)
           (> (v/length src) (- (.cap s) (- (.limit s) (.pos s)))) (input/err! "Push back buffer is full")
@@ -352,11 +546,66 @@
                          (p/cast (ptr i8) (index (bs/ptr-of buf) (.pos s))) (p/cast isize remaining)))
             (c/memcpy (p/cast (ptr i8) (v/a buf)) (p/cast (ptr i8) (v/a src)) (p/cast isize n))
             (set! (.pos s) 0) (set! (.limit s) (+ n remaining)) 0))))
+; Whether the bytes of an array can go straight to or from the streams of a
+; chain. The codecs and streams of the program get a blob or a copy.
+(defn direct? [(x u64)] (-> bool)
+  (block :done
+    (let [(mut y) x]
+      (while (stream? y)
+        (let [k (v/length y)]
+          (cond (or (= k MEMORY) (= k FILE) (= k DESCRIPTOR)) (return-from :done true)
+                (or (= k BUFFERED) (= k PUSHBACK)) (set! y (v/c y))
+                :else (return-from :done false)))))
+    false))
+;;; Append to the buffer of a stream that has room for the bytes.
+(defn add-array! :inline (Always) [(x u64) (arr u64) (off i64) (n i64)] (-> void)
+  (let [s (state x) buf (.buf s) i (v/length buf)]
+    (if (and (< n 8) (= off 0) (bs/own-bytes? arr) (<= (+ i 8) (p/cast i64 (v/b buf))))
+      ; The last word of a short array is zero after its elements.
+      (v/put-word! (+ (v/a buf) (cast u64 i)) (v/word-at (v/a arr)))
+      (bs/copy-short! arr off buf i n))
+    (v/set-length! buf (+ i n)) (set! (.written s) (+ n (.written s)))))
+(defn write-array! [(x u64) (arr u64) (off i64) (n i64)] (-> u64)
+  (cond (not (bs/array? arr)) (v/type-error! "Expected a byte array")
+        (not (bs/valid? (v/length arr) off n)) (bs/range! (v/length arr) off n)
+        ; With room for the bytes, memory takes them without a safepoint.
+        (room? x n)
+        (do (add-array! x arr off n) 0)
+        (direct? x) (write! x arr off n)
+        :else (put! x (bs/from-array arr off n))))
+;;; The state of a stream with bytes at hand that nothing else can use before
+;;; the next safepoint: its own, or that of the stream that it pushes back to
+;;; once it has none. Otherwise 0.
+(defn at-hand :inline (Always) [(x u64)] (-> (ptr State))
+  (let [none (p/cast (ptr State) 0) s (state x)]
+    (cond (or (= 0 (.bytes s)) (not (sched/spare? (guard (.guard s))))) none
+          (< (.pos s) (.limit s)) s
+          (and (= PUSHBACK (v/length x)) (v/is? (v/c x) v/BYTE-IN))
+          (let [below (state (v/c x))] (if (and (!= 0 (.bytes below)) (< (.pos below) (.limit below))) below none))
+          :else none)))
+;;; Read N bytes, more than 0, if all of them are at hand.
+(defn take-bytes! :inline (Always) [(x u64) (arr u64) (off i64) (n i64)] (-> bool)
+  (let [s (at-hand x)]
+    (if (or (= 0 (p/cast u64 s)) (> n (- (.limit s) (.pos s)))) false
+      (let [from (+ (v/a (.bytes s)) (cast u64 (.pos s)))]
+        (set! (.pos s) (+ (.pos s) n))
+        (bs/move! (+ (v/a arr) (cast u64 off)) from n) true))))
 (defn array-read! [(x u64) (arr u64) (off i64) (n i64) (multiple bool)] (-> u64)
+  (let [src (if (v/is? x v/BYTE-IN) (below x) x)]
+    (if (and (v/is? src v/BYTE-IN) (= MEMORY (v/length src)) (!= 0 (v/c src)) (not (.closed (state src))) (not multiple) (> n 0)
+             (sched/spare? (guard (.guard (state x)))) (bs/array? arr) (bs/valid? (v/length arr) off n))
+      ; From one array to another, without a safepoint.
+      (let [s (state src) size (min n (- (.limit s) (.pos s)))]
+        (if (= size 0) (v/small -1)
+          (do (bs/copy-short! (v/c src) (.pos s) arr off size) (set! (.pos s) (+ (.pos s) size)) (v/small size))))
+      (guarded-read! x arr off n multiple))))
+(defn guarded-read! [(x u64) (arr u64) (off i64) (n i64) (multiple bool)] (-> u64)
+  (let [g (take! x) r (fill-array! x arr off n multiple)] (give! g) r))
+(defn fill-array! [(x u64) (arr u64) (off i64) (n i64) (multiple bool)] (-> u64)
   (block :done
     (when (= arr 0) (return-from :done (null!)))
     (unless (bs/array? arr) (return-from :done (v/type-error! "Expected byte array")))
-    (unless (bs/valid? (v/length arr) off n) (return-from :done (bs/bounds!)))
+    (unless (bs/valid? (v/length arr) off n) (return-from :done (bs/range! (v/length arr) off n)))
     ; In-memory sources can drain straight into the target byte array.
     ; Use memmove even if the stream is backed by that same array.
     (when (and (v/is? x v/BYTE-IN) (= MEMORY (v/length x)) (!= 0 (v/c x)))
@@ -365,6 +614,8 @@
         (bs/copy! (v/c x) (.pos s) arr off size)
         (set! (.pos s) (+ (.pos s) size))
         (return-from :done (v/small size))))
+    (when (and (not multiple) (> n 0) (direct? x))
+      (let [got (read! x arr off n)] (return-from :done (if (= got ERR) v/FAIL (v/small got)))))
     (let [b (bs/buffer n) (mut got) 0]
       (when (or (not multiple) (> n 0))
         (set! got (read! x b 0 n))
@@ -379,6 +630,8 @@
       (when (> got 0) (bs/copy! b 0 arr off got))
       (v/small got))))
 (defn transfer! [(from u64) (to u64)] (-> u64)
+  (let [g (take! from) r (pour! from to)] (give! g) r))
+(defn pour! [(from u64) (to u64)] (-> u64)
   (block :done
     (when (= to 0) (return-from :done (null!)))
     (let [b (bs/buffer 16384) (mut total) 0]
@@ -390,10 +643,12 @@
           (when (= v/FAIL (write! to b 0 n)) (return-from :done v/FAIL))
           (set! total (+ total n)))) (v/integer total))))
 (defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (if (= nm "close") (close! x)
+    (let [g (take! x) r (operate! x nm xs)] (give! g) r)))
+(defn operate! [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [s (state x) k (v/length x) in (v/is? x v/BYTE-IN) b (.buf s) a (arg xs 0)
         off (num (arg xs 1) 0) n (num (arg xs 2) (if (bs/array? a) (v/length a) 0))]
     (cond
-      (= nm "close") (close! x)
       (and (= k PIPE) (= nm "connect")) (connect! x a)
       (and in (= nm "read") (= (len xs) 0)) (let [n (read-one! x)] (if (= n ERR) v/FAIL (v/small n)))
       (and in (= nm "read") (= 0 a))
@@ -425,13 +680,13 @@
             :else (input/err! "mark/reset not supported"))
       (and (= k PUSHBACK) (= nm "unread"))
       (cond (= 0 a) (null!) (v/is? a v/LONG)
-            (let [buf (bs/buffer 1)] (bs/push! buf (bs/byte a)) (unread! x buf))
+            (unread-one! x (bs/byte a))
             :else (unread! x (bs/from-array a off n)))
       in v/ABSENT
       (or (= nm "write") (= nm "writeBytes"))
       (cond (= 0 a) (null!) (v/is? a v/LONG) (put-one! x (v/number a))
             (and (= nm "writeBytes") (v/is? a v/STR)) v/ABSENT
-            :else (put! x (bs/from-array a off n)))
+            :else (write-array! x a off n))
       (= nm "size") (v/small (min 2147483647 (if (= k MEMORY) (v/length b) (.written s))))
       (= nm "flush") (flush! x)
       (and (= k MEMORY) (= nm "reset")) (do (v/set-length! b 0) 0)

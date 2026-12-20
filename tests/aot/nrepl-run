@@ -1,0 +1,36 @@
+#!/bin/sh
+# nrepl-run COMPILER: the released nREPL and cider-nrepl, compiled from their
+# own sources in the local Maven repository, with a client that asks for what
+# an editor does. Nothing is downloaded: a pair that is not there is named.
+set -eu
+compiler=$1
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-nrepl.XXXXXX")
+server=
+trap 'test -z "$server" || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
+client=$(CDPATH= cd -- "$(dirname "$0")" && pwd)/nrepl_client.clj
+jars=${HOME}/.m2/repository
+cd "$work"
+echo '{:paths []}' > deps.edn
+pair() { # NREPL CIDER-NREPL: the command is the one that CIDER starts.
+    if [ ! -f "$jars/nrepl/nrepl/$1/nrepl-$1.jar" ] || [ ! -f "$jars/cider/cider-nrepl/$2/cider-nrepl-$2.jar" ]; then
+        echo "nREPL $1 with cider-nrepl $2 is not in $jars: not tested" >&2
+        return
+    fi
+    rm -f .nrepl-port
+    deps="{:deps {nrepl/nrepl {:mvn/version \"$1\"} cider/cider-nrepl {:mvn/version \"$2\"}} :aliases {:cider/nrepl {:main-opts [\"-m\" \"nrepl.cmdline\" \"--middleware\" \"[cider.nrepl/cider-middleware]\"]}}}"
+    "$compiler" -Sdeps "$deps" -M:cider/nrepl > server.out 2>&1 < /dev/null &
+    server=$!
+    n=0
+    while [ ! -s .nrepl-port ]; do
+        n=$((n + 1))
+        if [ $n -gt 600 ] || ! kill -0 "$server" 2>/dev/null; then echo "No server of nREPL $1" >&2; cat server.out >&2; exit 1; fi
+        sleep 0.1
+    done
+    found=$("$compiler" -Sdeps "$deps" "$client" "$(cat .nrepl-port)" 2>&1 < /dev/null) || { echo "nREPL $1 with cider-nrepl $2:" >&2; echo "$found" >&2; cat server.out >&2; exit 1; }
+    [ "$found" = "nREPL OK" ] || { echo "nREPL $1: $found" >&2; exit 1; }
+    kill "$server"; wait "$server" 2>/dev/null || true
+    server=
+}
+pair 1.0.0 0.30.0
+pair 1.7.0 0.59.0
+echo "nREPL OK"

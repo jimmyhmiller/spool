@@ -4,11 +4,21 @@
 (import "clj.collections" :as col)
 (import "clj.value" :as v)
 (import "clj.image" :as im)
+(import "clj.data-readers" :as tags)
 (import "clj.namespace" :as ns)
+(import "clj.bind" :as bind)
 (import "clj.eval" :as ev)
 (import "clj.registry" :as reg)
+(import "clj.providers" :as prov)
+(import "clj.ffi-deferred" :as later)
+(import "clj.utf" :as utf)
+(import "coil.string" :use [format!])
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.java-io" :as jio)
+(import "clj.paths" :as path)
+(import "clj.streams" :as io)
 (import "coil.primitive" :as p)
-(import "coil.args" :as args)
 (import "coil.libc" :as libc)
 (import "coil.alloc" :as alloc)
 (import "coil.time" :as time)
@@ -18,7 +28,7 @@
 (defn cstr [(x u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string x))))
 (defn link! [(name String) (prefix String)] (-> u64)
   (let [grace (match (time/Duration::millis 100) (Ok [x] x) (Err [_] (panic "invalid duration")))
-        cmd (v/string (ns/home "tools/link-image")) argv [name "app" prefix]
+        cmd (v/string (ns/home "tools/link-image")) argv [name "app" prefix (v/string (linked))]
         settings (process/RunOptions::new cmd argv "" 1048576 1048576 (None) (p/cast (ptr cancellation/Cancellation) 0) grace)
         result (p/alloc-stack process/RunResult)]
     (match (process/run (alloc/malloc-allocator) result settings)
@@ -34,39 +44,123 @@
   (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX")]
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
         (let [path (v/qualified (v/string dir) "app")
-              result (if (= v/FAIL (im/app! entry (v/string path))) v/FAIL (link! name (v/string path)))]
+              result (if (or (= v/FAIL (im/app! entry (v/string path))) (= v/FAIL (pack! (v/join (v/string path) ".jar")))) v/FAIL (link! name (v/string path)))]
           (libc/unlink (cstr (v/join (v/string path) ".code")))
           (libc/unlink (cstr (v/join (v/string path) ".data")))
+          (libc/unlink (cstr (v/join (v/string path) ".symbols")))
+          (libc/unlink (cstr (v/join (v/string path) ".jar")))
           (libc/rmdir (cstr dir))
           result))))
+;;; The classes of libraries that the executable contains are declared again
+;;; when it starts.
+(const CLAIMS "jolt.host/providers")
+(defn claims! [] (-> u64)
+  (let [old (load (im/active)) unit (im/new-unit! (v/intern CLAIMS) (v/intern CLAIMS)) (mut r) (: 0 u64)]
+    (store! (im/active) unit)
+    (for [pr (v/view (prov/declared))]
+      (when (and (!= r v/FAIL) (!= 0 (im/recorded (v/string (v/a pr)))))
+        (set! r (ev/evaluate! (col/list-of [(v/symbol "jolt.host" "register-class-provider!")
+                                            (v/a pr) (v/b pr) (vec/from-buffer (prov/classes-of pr))])))))
+    (store! (im/active) old) r))
+;;; The native libraries of the project are opened when the executable starts.
+;;; Those of a dependency wait for the first call that needs them, if none of
+;;; its namespaces is in the program.
+(const NATIVES "jolt.host/natives")
+(defn carried? [(roots u64)] (-> bool)
+  (block :found
+    (for [unit (v/view (im/all-units))]
+      (for [root (v/view (col/collect roots))]
+        (when (and (v/is? (v/b unit) v/STR) (later/within? (v/string (v/b unit)) (v/string root))) (return-from :found true))))
+    false))
+(defn natives! [] (-> u64)
+  (let [old (load (im/active)) unit (im/new-unit! (v/intern NATIVES) (v/intern NATIVES)) (mut r) (: 0 u64)]
+    (store! (im/active) unit)
+    (for [x (v/view (load (later/bundle)))]
+      (when (and (!= r v/FAIL) (!= "static" (v/string (col/nth x 0 0))))
+        (let [roots (col/nth x 3 0)
+              open (col/list-of [(v/symbol "jolt.host" "open-native!") (col/nth x 0 0) (col/nth x 1 0) (col/nth x 2 0)])]
+          (set! r (ev/evaluate! (if (or (= roots 0) (carried? roots)) open
+                                  (col/list-of [(v/symbol "jolt.host" "defer-natives!") (vec/empty)
+                                                (col/list-of [(v/symbol "" "fn*") (vec/from [(v/symbol "" "_")]) open])])))))))
+    (store! (im/active) old) r))
+;;; The paths of the project are the roots of the executable, too.
+(const PATHS "jolt.host/paths")
+(defn paths! [] (-> u64)
+  (let [old (load (im/active)) given (load (ns/project)) all (v/buffer 4)]
+    (store! (im/active) (im/new-unit! (v/intern PATHS) (v/intern PATHS)))
+    (for [x (v/view given)] (v/append! all (path/absolute (v/string x))))
+    (let [r (ev/evaluate! (col/list-of [(v/symbol "jolt.host" "enter-project!") (vec/from-buffer all) (vec/from (v/view given))]))]
+      (store! (im/active) old) r)))
+;;; Write the archive with the resources of the program. Without a function
+;;; that does it there are none, and the archive is an empty file.
+(defn pack! [(path u64)] (-> u64)
+  (let [units (v/buffer 64) f (load (ns/packer))]
+    (for [unit (v/view (im/all-units))] (when (and (!= "" (v/string (v/a unit))) (not (utf/starts? (v/string (v/a unit)) "/"))) (v/append! units (ns/file-name (v/string (v/a unit)))) (do)))
+    (let [r (if (= f 0) (io/open! path true false) (inv/two f (vec/from-buffer units) path))]
+      (cond (= r v/FAIL) r (= f 0) (do (io/close! r) (hint! (col/map-new)) 0) :else (do (hint! r) 0)))))
+;;; Say which resources of the project the program has read while it was
+;;; compiled, if the executable doesn't contain them. It can also be that only
+;;; a macro needed them, so this is no error. The map has the names of all
+;;; resources that the build has decided about.
+(defn hint! [(names u64)] (-> void)
+  (let [read (load (jio/read-names))]
+    (for [i (range 0 (v/rows read))]
+      (let [name (v/item read (* 2 i))]
+        (when (and (!= name 0) (= 0 (col/get-key names name 0)))
+          (eprintln "The resource {} was read while the program was compiled, and the executable does not contain it. To embed it, add its directory to deps.edn: :jolt/build {{:embed [\"{}\"]}}"
+                    (v/string name) (v/string (v/item read (+ 1 (* 2 i))))))))))
+; The arguments that link the static ones, one on a line.
+(defn linked [] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (for [x (v/view (load (later/bundle)))]
+      (when (= "static" (v/string (col/nth x 0 0)))
+        (for [flag (v/view (col/collect (col/nth x 2 0)))] (format! (mut out) "{}\n" (v/string flag)))))
+    (v/finish! (mut out))))
+;;; Namespaces that the program only names while it runs. They are loaded
+;;; before it.
+(const INCLUDE "jolt.host/include")
+(defn include! [] (-> u64)
+  (let [old (load (im/active)) form (v/buffer 4)]
+    (if (= 0 (v/length (load (ns/include)))) 0
+      (do (store! (im/active) (im/new-unit! (v/intern INCLUDE) (v/intern INCLUDE)))
+          (v/append! form (v/symbol "clojure.core" "require"))
+          (for [x (v/view (load (ns/include)))]
+            (v/append! form (col/list-of [(v/symbol "" "quote") (v/symbol "" (v/string x))])))
+          (let [r (ev/evaluate! (col/list-of (v/view form)))] (store! (im/active) old) r)))))
 (defn compile! [(entry String) (script String) (name String)] (-> u64)
   (block :done
     (let [key (v/text entry)]
       (when (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) (reg/find-var "clojure.core" "*compile-files*") v/TRUE)))
         (return-from :done v/FAIL))
       (store! (im/recording) true)
-      (let [val (if (!= script "") (ev/unit! key (v/text script) 0)
-                    (ns/ensure-lib! (v/symbol "" entry) true))]
+      (let [val (tags/compile!) val (if (= val v/FAIL) val (include!))
+            val (cond (= val v/FAIL) val (!= script "") (ev/unit! key (v/text script) 0)
+                      :else (ns/ensure-lib! (v/symbol "" entry) true))
+            val (if (= val v/FAIL) val (ev/provide-wanted!)) val (if (= val v/FAIL) val (claims!)) val (if (= val v/FAIL) val (natives!))
+            val (if (= val v/FAIL) val (paths!))]
         (store! (im/recording) false)
         (reg/pop-frame!)
         (when (= val v/FAIL) (return-from :done v/FAIL))
         (when (and (= script "") (= v/UNBOUND (reg/value (reg/find-var entry "-main"))))
           (return-from :done (v/illegal! (v/string (v/join "No -main in " entry)))))
         (emit! name key)))))
-(defn build! [(start i64)] (-> u64)
+(defn build! [(argv u64)] (-> u64)
   (block :done
-    (let [(mut entry) "" (mut script) "" (mut output) "" (mut i) start]
-      (while (< i (args/count))
-        (let [arg (args/nth i)]
+    (let [(mut entry) "" (mut script) "" (mut output) "" (mut i) 0]
+      (while (< i (v/length argv))
+        (let [arg (v/string (v/item argv i)) next (if (< (+ i 1) (v/length argv)) (v/string (v/item argv (+ i 1))) "")]
           (set! i (+ i 1))
           (cond
-            (or (= arg "-m") (= arg "--main")) (do (set! entry (args/nth i)) (set! i (+ i 1)))
-            (or (= arg "-o") (= arg "--output")) (do (set! output (args/nth i)) (set! i (+ i 1)))
+            (or (= arg "-m") (= arg "--main")) (do (set! entry next) (set! i (+ i 1)))
+            (or (= arg "-o") (= arg "--output")) (do (set! output next) (set! i (+ i 1)))
+            (= arg "--include")
+            (do (when (= next "") (return-from :done (v/illegal! "--include needs the name of a namespace")))
+                (v/append! (load (ns/include)) (v/text next)) (set! i (+ i 1)))
             (and (> (len arg) 0) (= 45 (get arg 0)))
             (return-from :done (v/illegal! (v/string (v/join "Unknown build option: " arg))))
             (= script "") (set! script arg)
             :else (return-from :done (v/illegal! "Only one source file may be compiled as a script")))))
-      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) -o OUTPUT")
+      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) [--include NS]... -o OUTPUT")
             (and (!= script "") (= output script)) (v/illegal! "Output must differ from the source file")
             (and (= script "") (= output "")) (compile! entry script entry)
             :else (compile! entry script (if (= output "") "app" output))))))

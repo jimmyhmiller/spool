@@ -29,13 +29,17 @@
 (defn lower [(c u8)] (-> u8) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
 (defn fold [(part u64) (ci bool)] (-> u64)
   (if (= 0 part) 0
-    (let [(mut s) (utf/builder) (mut left) 0]
-      (for [c (v/string part)]
-        (push! (mut s) (cond ci (lower c) (> left 0) (upper c) :else c))
-        (set! left (if (= 37 c) 2 (- left 1))))
-      (v/finish! (mut s)))))
+    (let [(mut s) (utf/builder-for (v/length part))]
+      (fold! (mut s) (v/string part) ci) (v/finish! (mut s)))))
+(defn fold! [(out (mut StringBuilder)) (s String) (ci bool)] (-> void)
+  (if (or ci (contains? s 37))
+    (let [(mut left) 0]
+      (for [c s]
+        (push! (mut out) (cond ci (lower c) (> left 0) (upper c) :else c))
+        (set! left (if (= 37 c) 2 (- left 1)))))
+    (push-str! (mut out) s)))
 (defn mix [(h u32) (part u64)] (-> u32)
-  (if (= part 0) h (p/iadd (p/imul h 127) (h/java (v/string (fold part false))))))
+  (if (= part 0) h (p/iadd (p/imul h 127) (h/java (v/string (if (contains? (v/string part) 37) (fold part false) part))))))
 (defn mix-ci [(h u32) (part u64)] (-> u32)
   (let [(mut acc) h]
     (for [c (v/string part)] (set! acc (h/step acc (p/cast u32 (lower c))))) acc))
@@ -45,22 +49,36 @@
       (let [u (mix (mix h (.path a)) (.query a))]
         (if (= 0 (.host a)) (mix u (.authority a))
           (p/iadd (mix-ci (mix u (.user a)) (.host a)) (p/imul 1949 (p/cast u32 (.port a)))))))))
-(defn key [(a (ptr Address))] (-> u64)
-  (let [(mut s) (utf/builder)]
-    (when (!= 0 (.scheme a)) (push-str! (mut s) (v/string (fold (.scheme a) true))) (push! (mut s) 58))
+;;; The text itself when it has nothing to fold.
+(defn key [(a (ptr Address)) (text u64)] (-> u64)
+  (if (and (plain? (v/string text) (.scheme a) (.host a) (= 0 (.authority a))) (= (.port a) -1)) text (folded a (v/length text))))
+; Without a port the host ends the authority, or a colon does that the key leaves out.
+; Nor does the key have the slashes before an empty authority.
+(defn plain? [(s String) (scheme u64) (host u64) (bare bool)] (-> bool)
+  (block :done
+    (let [start (if (= scheme 0) 0 (+ 1 (v/length scheme)))
+          end (if (= host 0) start (pos s 47 (min (len s) (+ start 2))))]
+      (when (and bare (utf/starts? (sub s start (len s)) "//")) (return-from :done false))
+      (for [i (range 0 (len s))]
+        (let [c (get s i)]
+          (when (or (= c 37) (and (< i end) (or (and (>= c 65) (<= c 90)) (and (= c 58) (>= i start))))) (return-from :done false)))))
+    true))
+(defn folded [(a (ptr Address)) (size i64)] (-> u64)
+  (let [(mut s) (utf/builder-for (+ 16 size))]
+    (when (!= 0 (.scheme a)) (fold! (mut s) (v/string (.scheme a)) true) (push! (mut s) 58))
     (if (.opaque a)
-        (push-str! (mut s) (v/string (fold (.ssp a) false)))
+        (fold! (mut s) (v/string (.ssp a)) false)
         (do
           (when (!= 0 (.authority a))
             (push-str! (mut s) "//")
             (if (= (.host a) 0)
-                (push-str! (mut s) (v/string (fold (.authority a) false)))
-                (do (when (!= 0 (.user a)) (push-str! (mut s) (v/string (fold (.user a) false))) (push! (mut s) 64))
-                    (push-str! (mut s) (v/string (fold (.host a) true)))
+                (fold! (mut s) (v/string (.authority a)) false)
+                (do (when (!= 0 (.user a)) (fold! (mut s) (v/string (.user a)) false) (push! (mut s) 64))
+                    (fold! (mut s) (v/string (.host a)) true)
                     (when (>= (.port a) 0) (format! (mut s) ":{}" (.port a))))))
-          (push-str! (mut s) (v/string (fold (.path a) false)))
-          (when (!= 0 (.query a)) (push! (mut s) 63) (push-str! (mut s) (v/string (fold (.query a) false))))))
-    (when (!= 0 (.frag a)) (push! (mut s) 35) (push-str! (mut s) (v/string (fold (.frag a) false))))
+          (fold! (mut s) (v/string (.path a)) false)
+          (when (!= 0 (.query a)) (push! (mut s) 63) (fold! (mut s) (v/string (.query a)) false))))
+    (when (!= 0 (.frag a)) (push! (mut s) 35) (fold! (mut s) (v/string (.frag a)) false))
     (v/finish! (mut s))))
 (defn part-cmp [(x u64) (y u64) (ci bool)] (-> i64)
   (cond (= x y) 0 (= 0 x) -1 (= 0 y) 1
@@ -105,6 +123,7 @@
         (let [ch (get s i)]
           (when (= ch 91) (set! bracket true)) (when (= ch 93) (set! bracket false))
           (cond
+            (and (cs/alnum? ch) (> i lo)) (do)
             (= part "scheme name")
             (when (not (or (and (>= (lower ch) 97) (<= (lower ch) 122))
                            (and (> i 0) (or (cs/alnum? ch) (contains? "+-." ch)))))
@@ -145,7 +164,7 @@
                   (set! valid false)))))
       (when valid
         (when (< at (len auth)) (set! (.user a) (v/text (sub auth 0 at))))
-        (set! (.host a) (v/text host)) (set! (.port a) port)) 0)))
+        (set! (.host a) (if (and (= 0 lo) (= (len host) (len auth))) (.authority a) (v/text host))) (set! (.port a) port)) 0)))
 (defn parse [(s String) (url bool) (strict bool)] (-> u64)
   (block :done
     (let [x (v/make (if url v/URL v/URI) 0 (v/text s) 0 (gc/allocate (sizeof Address) false) 0) a (address x)
@@ -156,7 +175,7 @@
           q (if opaque end (min end (pos s 63 off)))
           start (if auth (min q (pos s 47 (+ off 2))) off)]
       (when (and url (not scheme)) (return-from :done (malformed! (v/string (v/join "no protocol: " s)))))
-      (set! (.opaque a) opaque) (set! (.port a) -1) (set! (.ssp a) (v/text ssp))
+      (set! (.opaque a) opaque) (set! (.port a) -1) (when (not url) (set! (.ssp a) (v/text ssp)))
       (when scheme
         (when (= colon 0) (return-from :done (illegal! s "Expected scheme name" 0)))
         (when (= v/FAIL (validate! s 0 colon "scheme name")) (return-from :done v/FAIL))
@@ -183,7 +202,7 @@
         (set! (.frag a) (v/text (sub s (+ 1 end) (len s)))))
       (when (and url auth (= 0 (.authority a)))
         (v/put-a! x (v/join (sub s 0 off) (sub s (+ off 2) (len s)))))
-      (v/put-b! x (key a))
+      (v/put-b! x (key a (v/a x)))
       (v/put-d! x (p/cast u64 (hash a))) x)))
 (defn decode [(x u64) (brackets bool)] (-> u64)
   (block :done
@@ -251,6 +270,18 @@
       (if (and (or (= tail "") (= tail ".") (= tail "..")) (!= "" (v/string out)) (!= "/" (v/string out))
                (not (utf/ends? (v/string out) "/..")))
           (v/join (v/string out) "/") out))))
+;;; What remains of a URI below BASE, or the URI itself.
+(defn relativize [(base u64) (child u64)] (-> u64)
+  (let [a (address base) b (address child) top (v/string (simplify (v/string (.path a)) false)) path (v/string (simplify (v/string (.path b)) false))
+        (mut out) (utf/builder)]
+    (if (or (.opaque a) (.opaque b) (!= (v/string (fold (.scheme a) true)) (v/string (fold (.scheme b) true)))
+            (!= (v/string (.authority a)) (v/string (.authority b)))) child
+      (let [under (if (or (= top path) (utf/ends? top "/")) top (v/string (v/join top "/")))]
+        (if (not (utf/starts? path under)) child
+          (do (push-str! (mut out) (sub path (len under) (len path)))
+              (when (!= 0 (.query b)) (format! (mut out) "?{}" (v/string (.query b))))
+              (when (!= 0 (.frag b)) (format! (mut out) "#{}" (v/string (.frag b))))
+              (parse (as-str out) false false)))))))
 (defn resolve [(x u64) (relative String)] (-> u64)
   (block :done
     (let [url (v/is? x v/URL) a (address x) scheme (v/string (.scheme a)) jar (= scheme "jar")
@@ -296,8 +327,8 @@
       (= nm "getHost") (.host a)
       (= nm "getPort") (v/small (.port a))
       (= nm "getDefaultPort") (v/small (default-port (v/string (.scheme a))))
-      (= nm "getRawSchemeSpecificPart") (.ssp a)
-      (= nm "getSchemeSpecificPart") (decode (.ssp a) true)
+      (and (not url) (= nm "getRawSchemeSpecificPart")) (.ssp a)
+      (and (not url) (= nm "getSchemeSpecificPart")) (decode (.ssp a) true)
       (= nm "getRawAuthority") (.authority a)
       (= nm "getAuthority") (if url (.authority a) (decode (.authority a) true))
       (= nm "getRawPath") (.path a)
@@ -317,6 +348,8 @@
       (= nm "toURL") (if (= (.scheme a) 0) (v/illegal! "URI is not absolute") (parse (v/string (v/a x)) true false))
       (= nm "toURI") (parse (v/string (v/a x)) false false)
       (= nm "resolve") (resolve x (v/string (if (v/is? y v/URI) (v/a y) y)))
+      (and (not url) (= nm "relativize"))
+      (if (v/is? y v/URI) (relativize x y) (v/error! "java.lang.NullPointerException" "Expected URI"))
       (= nm "normalize") (if (.opaque a) x (resolve x (v/string (simplify (v/string (.path a)) false))))
       (= nm "compareTo") (compare x y)
       (and (= nm "openConnection") (!= 0 (.handler a)))

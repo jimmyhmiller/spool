@@ -1,0 +1,151 @@
+;;; PriorityBlockingQueue and DelayQueue. Both are the heap of a
+;;; PriorityQueue. Comparing items, or asking for their delay, can run
+;;; Clojure code, for which an object's lock is let go. So everything that
+;;; looks at more than the number of items also has the monitor of the state,
+;;; an object which programs never see.
+(module clj.blocking-heaps)
+(import "clj.value" :as v)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.monitors" :as mon)
+(import "clj.objects" :as obj)
+(import "clj.priority" :as pq)
+(import "clj.lists" :as jl)
+(import "clj.collections" :as col)
+(import "clj.bridge" :as bridge)
+(import "clj.types" :as ty)
+(import "clj.enums" :as en)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+
+(const PRIORITY "java.util.concurrent.PriorityBlockingQueue")
+(const DELAY "java.util.concurrent.DelayQueue")
+(const UNBOUNDED 2147483647)
+(defn timed? [(x u64)] (-> bool) (= DELAY (ty/cls-name (v/a x))))
+(defn size [(x u64)] (-> i64) (v/length (jl/buffer x)))
+;;; One item is enough for one consumer. Whoever leaves, with an item or
+;;; without, wakes the next one while there is something left.
+(defn pass-on! [(x u64)] (-> void) (when (> (size x) 0) (sched/signal-one! (v/d x))))
+;;; The time at which the first item is due, or -1 after an error.
+(defn due [(item u64)] (-> i64)
+  (let [r (obj/invoke item "getDelay" [(en/at "TimeUnit" 0)]) k (if (= r v/FAIL) r (ub/integer r false))]
+    (if (= k v/FAIL) -1 (sched/deadline (v/number k)))))
+(defn remove-first! [(x u64)] (-> u64)
+  (let [item (v/item (jl/buffer x) 0)] (if (= v/FAIL (pq/delete! x 0)) v/FAIL item)))
+;;; With the monitor: an item, FAIL, or ABSENT if none is ready. Then wake
+;;; is when to look again at the latest.
+(defn attempt! [(x u64) (wake (ptr i64))] (-> u64)
+  (store! wake sched/FOREVER)
+  (cond (= 0 (size x)) v/ABSENT
+        (not (timed? x)) (remove-first! x)
+        :else (let [at (due (v/item (jl/buffer x) 0))]
+                (cond (< at 0) v/FAIL (sched/expired? at) (remove-first! x)
+                      :else (do (store! wake at) v/ABSENT)))))
+(defn poll! [(x u64) (wake (ptr i64))] (-> u64)
+  (if (= v/FAIL (mon/enter! (v/d x))) v/FAIL
+    (let [r (attempt! x wake) done (mon/exit! (v/d x))] (if (= done v/FAIL) done r))))
+(defn take! [(x u64) (until i64)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (while true
+      (when (th/check-interrupt!) (pass-on! x) (return-from :done (th/interrupted!)))
+      (let [version (v/c (jl/buffer x)) (mut wake) sched/FOREVER r (poll! x (mut wake))]
+        (when (!= r v/ABSENT) (pass-on! x) (return-from :done r))
+        (when (sched/expired? until) (pass-on! x) (return-from :done 0))
+        ; The lock was let go if user code has run, so an item may have come.
+        (when (= version (v/c (jl/buffer x))) (th/await! (v/d x) (min until wake)))))
+    0))
+(defn drain! [(x u64) (to u64) (limit i64)] (-> u64)
+  (block :done
+    (when (= to 0) (return-from :done (jl/npe!)))
+    (when (= to x) (return-from :done (th/exception! "java.lang.IllegalArgumentException")))
+    (let [(mut k) 0 (mut wake) sched/FOREVER]
+      (while (< k limit)
+        (let [r (attempt! x (mut wake))]
+          (when (= r v/FAIL) (return-from :done r))
+          (when (= r v/ABSENT) (break))
+          (when (= v/FAIL (bridge/member to "add" [r])) (return-from :done v/FAIL))
+          (set! k (+ k 1))))
+      (v/small k))))
+;;; Iterators go over a copy, and remove from the queue itself.
+(defn copy [(x u64)] (-> u64)
+  (let [from (jl/buffer x) to (v/buffer (v/length from))] (for [item (v/view from)] (v/append! to item)) to))
+(defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) nm (opname self) items (v/a s) i (v/length s)]
+    (cond (= nm "hasNext") (v/boolean (< i (v/length items)))
+          (= nm "next") (if (>= i (v/length items)) (obj/exhausted!)
+                          (do (v/set-length! s (+ i 1)) (v/put-c! s v/TRUE) (v/item items i)))
+          (= nm "remove") (if (= 0 (v/c s)) (th/exception! "java.lang.IllegalStateException")
+                            (do (v/put-c! s 0) (remove-same! (v/b s) (v/item items (- i 1)))))
+          :else (block :done
+                  (when (!= n 2) (return-from :done (v/arity! (- n 1) nm)))
+                  (while (< (v/length s) (v/length items))
+                    (let [item (v/item items (v/length s))]
+                      (v/set-length! s (+ 1 (v/length s))) (v/put-c! s v/TRUE)
+                      (when (= v/FAIL (obj/invoke (load (index argv 1)) "accept" [item])) (return-from :done v/FAIL))))
+                  0))))
+(defn remove-same! [(x u64) (item u64)] (-> u64)
+  (sched/owning (v/d x)
+    (if (= v/FAIL (mon/enter! (v/d x))) v/FAIL
+      (let [r (drop-same! x item) done (mon/exit! (v/d x))] (if (= done v/FAIL) done r)))))
+(defn drop-same! [(x u64) (item u64)] (-> u64)
+  (block :done
+    (for [i (range 0 (size x))]
+      (when (= item (v/item (jl/buffer x) i))
+        (return-from :done (if (= v/FAIL (pq/delete! x i)) v/FAIL 0))))
+    0))
+(defn guarded [(self u64) (xs (slice u64))] (-> u64)
+  (let [x (get xs 0) a (arg xs 1) n (len xs) nm (opname self) timed (timed? x) (mut wake) sched/FOREVER]
+    (cond (or (= nm "poll") (and (= nm "remove") (= n 1)))
+          (let [r (attempt! x (mut wake))] (cond (!= r v/ABSENT) r (= nm "poll") 0 :else (obj/exhausted!)))
+          (or (= nm "add") (= nm "offer") (= nm "put"))
+          (if (and timed (!= a 0) (not (ty/isa? (ty/of a) "java.util.concurrent.Delayed"))) (err/cast-error! a "java.util.concurrent.Delayed")
+            (let [r (pq/offer! x a)]
+              (cond (= r v/FAIL) r :else (do (sched/signal-one! (v/d x)) (if (= nm "put") 0 v/TRUE)))))
+          (= nm "drainTo")
+          (let [k (if (= n 2) (v/small UNBOUNDED) (ub/integer (arg xs 2) true))] (if (= k v/FAIL) k (drain! x a (v/number k))))
+          (= nm "iterator")
+          (obj/owned (if timed "java.util.concurrent.DelayQueue$Itr" "java.util.concurrent.PriorityBlockingQueue$Itr")
+            (v/make v/BOX 0 (copy x) x 0 0) "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))
+          (= nm "seq") (col/seq (copy x))
+          (= nm "addAll") (let [r (add-all! x a)] (sched/signal! (v/d x)) r)
+          :else (pq/member self n (data xs)))))
+(defn add-all! [(x u64) (a u64)] (-> u64)
+  (block :done
+    (when (= a 0) (return-from :done (jl/npe!)))
+    (when (= a x) (return-from :done (th/exception! "java.lang.IllegalArgumentException")))
+    (let [items (col/collect a)]
+      (when (= items v/FAIL) (return-from :done items))
+      (for [item (v/view items)]
+        (when (and (timed? x) (!= item 0) (not (ty/isa? (ty/of item) "java.util.concurrent.Delayed")))
+          (return-from :done (err/cast-error! item "java.util.concurrent.Delayed")))
+        (when (= v/FAIL (pq/offer! x item)) (return-from :done v/FAIL)))
+      (v/boolean (> (v/length items) 0)))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) nm (opname self)]
+    (cond (or (= nm "size") (= nm "count")) (v/small (size x))
+          (= nm "isEmpty") (v/boolean (= 0 (size x)))
+          (= nm "remainingCapacity") (v/small UNBOUNDED)
+          (= nm "take") (take! x sched/FOREVER)
+          (and (= nm "poll") (= n 3)) (take! x (th/timeout (arg xs 1) (arg xs 2)))
+          (= v/FAIL (mon/enter! (v/d x))) v/FAIL
+          :else (let [r (guarded self xs) done (mon/exit! (v/d x))] (if (= done v/FAIL) done r)))))
+(const METHODS "add offer put take poll peek element remove contains size count isEmpty remainingCapacity drainTo toString toArray hashCode equals seq iterator addAll containsAll removeAll retainAll removeIf forEach clear")
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [entry (bind/address (fnptr-of method)) n (len args)]
+    (cond (= cl "PriorityBlockingQueue")
+          (if (> n 2) (v/arity! n cl) (pq/create PRIORITY args (v/string (v/join METHODS " comparator")) entry))
+          (!= cl "DelayQueue") v/ABSENT
+          (> n 1) (v/arity! n cl)
+          :else (let [x (pq/create DELAY [] METHODS entry)]
+                  (if (or (= x v/FAIL) (= n 0) (!= v/FAIL (obj/invoke x "addAll" [(arg args 0)]))) x v/FAIL)))))
+(defn init! [] (-> void)
+  (for [name [PRIORITY DELAY]]
+    (obj/parents! name "java.util.concurrent.BlockingQueue java.util.Queue java.util.AbstractQueue java.util.Collection java.lang.Iterable")
+    (obj/parents! (v/string (v/join name "$Itr")) "java.util.Iterator"))
+  (obj/parents! PRIORITY "java.io.Serializable"))

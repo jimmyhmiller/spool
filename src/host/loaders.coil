@@ -1,0 +1,118 @@
+;;; Class loaders that a program makes. There are no class files here, so a
+;;; loader finds resources, and names of classes that are known already.
+;;;
+;;; The urls of a DynamicClassLoader also become source roots, for the whole
+;;; process: adding a library to a running program goes through that class, and
+;;; require looks at the roots. The urls of a URLClassLoader are its own.
+(module clj.loaders)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.static-fields" :as fields)
+(import "clj.objects" :as obj)
+(import "clj.paths" :as path)
+(import "clj.address" :as uri)
+(import "clj.java-io" :as jio)
+(import "clj.namespace" :as ns)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.bridge" :as bridge)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.java-string" :as js)
+(import "clj.utf" :as utf)
+(import "clj.vector" :as vec)
+(import "clj.arrays" :as arr)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+
+(const URLS "java.net.URLClassLoader")
+(const DYNAMIC "clojure.lang.DynamicClassLoader")
+(const METHODS "getParent getURLs addURL getResource getResources getResourceAsStream findResource findResources loadClass close")
+;;; The state is a box with the parent and a vector of urls.
+(defn parent [(x u64)] (-> u64) (v/a (v/d x)))
+(defn urls [(x u64)] (-> u64) (v/b (v/d x)))
+(defn loader? [(x u64)] (-> bool) (ty/isa? (ty/of x) "java.lang.ClassLoader"))
+; The directory or archive of a url, or nil if it is no file.
+(defn place [(url u64)] (-> u64)
+  (if (!= "file" (v/string (.scheme (uri/address url)))) 0 (uri/file-name url)))
+(defn find [(x u64) (name u64)] (-> u64)
+  (block :done
+    (for [i (range 0 (v/length (urls x)))]
+      (let [root (place (vec/nth (urls x) i))]
+        (when (= root v/FAIL) (return-from :done root))
+        (let [url (if (= root 0) 0 (jio/url-in (v/string root) (v/string name)))]
+          (when (!= url 0) (return-from :done url)))))
+    0))
+(defn find-each! [(x u64) (name u64) (out u64)] (-> u64)
+  (block :done
+    (for [i (range 0 (v/length (urls x)))]
+      (let [root (place (vec/nth (urls x) i))
+            url (cond (= root v/FAIL) root (= root 0) 0 :else (jio/url-in (v/string root) (v/string name)))]
+        (when (= url v/FAIL) (return-from :done url))
+        (when (!= url 0) (v/append! out url) (do))))
+    0))
+(defn resource [(x u64) (name u64)] (-> u64)
+  (let [above (if (= 0 (parent x)) 0 (obj/invoke (parent x) "getResource" [name]))]
+    (if (!= above 0) above (find x name))))
+(defn resources [(x u64) (name u64) (deep bool)] (-> u64)
+  (block :done
+    (let [all (v/buffer 4)]
+      (when (and deep (!= 0 (parent x)))
+        (let [above (obj/invoke (parent x) "getResources" [name])]
+          (when (= above v/FAIL) (return-from :done above))
+          (while true
+            (let [more (obj/invoke above "hasMoreElements" []) url (if (= more v/TRUE) (obj/invoke above "nextElement" []) 0)]
+              (cond (or (= more v/FAIL) (= url v/FAIL)) (return-from :done v/FAIL)
+                    (!= more v/TRUE) (break) :else (v/append! all url))))))
+      (when (= v/FAIL (find-each! x name all)) (return-from :done v/FAIL))
+      (obj/enumeration "java.util.Enumeration" (obj/source (vec/from-buffer all))))))
+(defn add! [(x u64) (url u64)] (-> u64)
+  (cond (= url 0) 0
+        (not (v/is? url v/URL)) (err/cast-error! url "java.net.URL")
+        :else
+        (let [took (sched/take!) root (if (= DYNAMIC (ty/cls-name (ty/of x))) (place url) 0)]
+          (v/put-b! (v/d x) (vec/conj (urls x) url))
+          (when (and (!= root 0) (!= root v/FAIL)) (ns/adopt-root! root))
+          (sched/drop! took)
+          (if (= root v/FAIL) root 0))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)
+        needs (cond (or (= nm "getParent") (= nm "getURLs") (= nm "close")) 1 :else 2)]
+    (cond (and (!= n needs) (not (and (= nm "loadClass") (= n 3)))) (js/bad-call! x nm (- n 1))
+          (= nm "getParent") (parent x)
+          (= nm "getURLs") (let [n (v/length (urls x)) out (arr/allocate (v/intern "[Ljava.net.URL;") n 0)]
+                             (for [i (range 0 n)] (v/put! (v/a out) i (vec/nth (urls x) i))) out)
+          (= nm "addURL") (add! x y)
+          (= nm "close") 0
+          (= nm "loadClass") (bridge/static (ty/named "java.lang.Class") "forName" [y])
+          (= y 0) (ub/npe! "name")
+          (not (v/is? y v/STR)) (err/cast-error! y "java.lang.String")
+          (= nm "getResource") (resource x y)
+          (= nm "getResources") (resources x y true)
+          (= nm "findResource") (find x y)
+          (= nm "findResources") (resources x y false)
+          :else (jio/stream-of (resource x y)))))
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [dynamic (= cl "DynamicClassLoader")]
+      (unless (or dynamic (= cl "URLClassLoader")) (return-from :done v/ABSENT))
+      (let [given (arg xs (if dynamic 1 0))
+            parent (cond dynamic (if (= 0 (len xs)) (.loader (th/self)) (arg xs 0))
+                         (< (len xs) 2) (load (th/loader)) :else (arg xs 1))
+            items (col/collect given)]
+        (when (= items v/FAIL) (return-from :done items))
+        (when (and (!= parent 0) (not (loader? parent))) (return-from :done (err/cast-error! parent "java.lang.ClassLoader")))
+        (let [x (obj/parallel (if dynamic DYNAMIC URLS) (v/two v/BOX parent (vec/empty)) METHODS (bind/address (fnptr-of op)))]
+          (for [url (v/view items)] (when (= v/FAIL (add! x url)) (return-from :done v/FAIL)))
+          x)))))
+;;; The loader that clojure.java.io/resource and the compiler start from: the
+;;; one that is bound to Compiler.LOADER, or the thread's.
+(defn base [] (-> u64)
+  (let [bound (reg/value (load (fields/loader-var)))]
+    (if (or (= 0 bound) (= bound v/UNBOUND)) (.loader (th/self)) bound)))
+(defn init! [] (-> void)
+  (obj/parents! URLS "java.lang.ClassLoader java.io.Closeable java.lang.AutoCloseable")
+  (obj/parents! DYNAMIC "java.net.URLClassLoader java.lang.ClassLoader java.io.Closeable java.lang.AutoCloseable"))

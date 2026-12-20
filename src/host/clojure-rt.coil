@@ -14,6 +14,7 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.invoke" :as inv)
 (import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.string" :use [format!])
 
@@ -54,35 +55,79 @@
           (let [u (p/cast u32 (v/number a))]
             (signed (if (= nm "hashCombine") (h/combine u (p/cast u32 (v/number d))) (h/coll u (v/number d))))))
         :else v/ABSENT))))
+;;; The array of a map ends with a key. A small map compares all keys first.
+(defn half! [(m u64) (k u64) (n i64)] (-> u64)
+  (if (and (<= n 16) (!= v/ABSENT (col/lookup m k v/ABSENT))) (duplicate! k)
+    (let [(mut b) (utf/builder)]
+      (format! (mut b) "Index {} out of bounds for length {}" n n)
+      (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))))
+(defn duplicate! [(k u64)] (-> u64) (v/illegal! (v/string (v/join "Duplicate key: " (v/string (pr/string k))))))
 (defn checked [(xs (slice u64)) (set bool)] (-> u64)
   (block :done
-    (let [items (if (= (len xs) 1) (col/collect (arg xs 0)) 0)]
+    (let [one (arg xs 0) items (cond (!= (len xs) 1) 0 (and (v/is? one v/ARRAY) (not (v/packed? one))) one :else (col/collect one))]
      (when (= items v/FAIL) (return-from :done v/FAIL))
      (let [kv (if (= items 0) xs (v/view items))
+           ; Without duplicates every key has its entry. The loop finds
+           ; what is wrong otherwise.
+           whole (if (or set (= 0 (& 1 (len kv)))) (if set (col/from-set kv false) (col/from-pairs kv false)) 0)
           (mut m) (if set (col/set-new) (col/map-new))
           (mut i) 0]
+      (when (or (= whole v/FAIL) (and (!= whole 0) (= (v/length whole) (if set (len kv) (/ (len kv) 2))))) (return-from :done whole))
       (while (< i (len kv))
         (let [k (get kv i) n (v/length m)]
           (when (and (not set) (= (+ i 1) (len kv)))
-            (return-from :done (v/illegal! (v/string (v/join "No value supplied for key: " (v/string (pr/string k)))))))
+            (return-from :done (half! m k (len kv))))
           (set! m (col/assoc m k (if set k (get kv (+ i 1)))))
           (when (= m v/FAIL) (return-from :done m))
           (when (= n (v/length m))
-            (return-from :done (v/illegal! (v/string (v/join "Duplicate key: " (v/string (pr/string k)))))))
+            (return-from :done (duplicate! k)))
           (set! i (+ i (if set 1 2))))) m))))
 (defn operations [] (-> (ptr u64)) (p/alloc-static u64))
 (defn init! [] (-> void)
-  (bind/core! "hash-combine hash-ordered-coll hash-unordered-coll" (fnptr-of hash-op))
+  (bind/parallel-core! "hash-combine hash-ordered-coll hash-unordered-coll" (fnptr-of hash-op))
   (gc/root! (operations)) (store! (operations) (v/table))
   (for [name (split "get seq first next rest cons count nth conj assoc dissoc contains? find keys vals peek pop subvec aget aset alength aclone reduced? meta with-meta deref to-array" " ")]
-    (v/add! (load (operations)) (v/intern name) (reg/core name))))
+    (v/add! (load (operations)) (v/intern name) (reg/core name)))
+  (gc/root! (arithmetic)) (store! (arithmetic) (v/table))
+  (gc/root! (negate)) (store! (negate) (reg/core "unchecked-negate"))
+  (methods! UNARY 1 1) (methods! BINARY 2 2) (methods! EITHER 1 2))
 (defn method [(nm String)] (-> String)
   (cond (= nm "more") "rest" (= nm "contains") "contains?" (= nm "isReduced") "reduced?"
         (= nm "toArray") "to-array" (= nm "withMeta") "with-meta" :else nm))
+;;; clojure.lang.Numbers, which tools that compile Clojure call instead of
+;;; the functions of clojure.core. An integer has one representation here, so
+;;; that reduceBigInt and toRatio have nothing to do.
+(const UNARY "inc inc incP inc' dec dec decP dec' isZero zero? isPos pos? isNeg neg? abs abs unchecked_inc unchecked-inc unchecked_dec unchecked-dec reduceBigInt identity toRatio identity num num")
+(const BINARY "add + addP +' multiply * multiplyP *' divide / quotient quot remainder rem max max min min lt < gt > lte <= gte >= equiv == unchecked_add unchecked-add unchecked_multiply unchecked-multiply")
+;;; These have one or two arguments.
+(const EITHER "minus - minusP -' unchecked_minus unchecked-subtract")
+(defn arithmetic [] (-> (ptr u64)) (p/alloc-static u64))
+(defn methods! [(names String) (least i64) (most i64)] (-> void)
+  (let [(mut java) (: 0 u64)]
+    (for [s (split names " ")]
+      (if (= java 0) (set! java (v/intern s))
+        (do (v/add! (load (arithmetic)) java (v/make v/BOX least (reg/core s) (v/small most) 0 0))
+            (set! java 0))))))
+;;; The name of the function of clojure.core that is the same as a static
+;;; method of Numbers or RT, for the numbers of arguments they share.
+(defn core-name [(numbers bool) (nm String)] (-> String)
+  (if (not numbers) (if (= 0 (v/lookup (load (operations)) (method nm))) "" (method nm))
+    (let [m (v/lookup (load (arithmetic)) nm)] (if (= m 0) "" (v/string (v/b (v/a m)))))))
+(defn number-static [(nm String) (args (slice u64))] (-> u64)
+  (let [n (len args) m (v/lookup (load (arithmetic)) nm)]
+    (cond (= 0 m) v/ABSENT
+          (or (< n (v/length m)) (> n (v/number (v/b m)))) (v/arity! n nm)
+          (and (= n 1) (= nm "unchecked_minus")) (inv/one (load (negate)) (arg args 0))
+          :else (inv/apply (v/a m) args))))
+(defn negate [] (-> (ptr u64)) (p/alloc-static u64))
+;;; An AtomicInteger that starts with 1 and wraps around.
+(defn ids [] (-> (ptr i64)) (p/alloc-static i64))
+(defn next-id [] (-> u64) (signed (p/cast u32 (+ 1 (atomic/add (ids) 1)))))
 (defn static [(nm String) (args (slice u64))] (-> u64)
   (let [n (len args) x (arg args 0) tab (load (operations))
         f (if (= tab 0) 0 (v/lookup tab (method nm)))]
     (cond (!= 0 f) (inv/apply f args)
+          (= nm "nextID") (if (= n 0) (next-id) (v/arity! n "nextID"))
           (= nm "list") (col/list-of args)
           (or (= nm "map") (= nm "set")) (checked args (= nm "set"))
           (= nm "vector") (if (and (= n 1) (v/is? x v/ARRAY))

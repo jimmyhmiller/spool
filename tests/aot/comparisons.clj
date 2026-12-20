@@ -1,0 +1,28 @@
+;; Comparisons of numbers as conditions, for every kind of operand.
+(ns comparisons)
+(defn same [a b] (assert (= a b) (str (pr-str a) " is not " (pr-str b))))
+(defmacro caught [x] `(try ~x (catch Throwable e# (class e#))))
+(defn pair [a b]
+  (mapv #(caught (%)) [#(if (< a b) 1 0) #(if (<= a b) 1 0) #(if (> a b) 1 0) #(if (>= a b) 1 0) #(if (== a b) 1 0)
+                       #(if (not (< a b)) 1 0) #(when-not (<= a b) 1) #(if (and (< a b) (<= a b)) 1 0) #(if (or (> a b) (== a b)) 1 0)]))
+(defn one [a]
+  (mapv #(caught (%)) [#(if (zero? a) 1 0) #(if (pos? a) 1 0) #(if (neg? a) 1 0) #(if (even? a) 1 0) #(if (odd? a) 1 0) #(when-not (zero? a) 1)]))
+(same [[1 1 0 0 0 0 nil 1 0] [0 1 0 1 1 1 nil 0 1] [0 0 1 1 0 1 1 0 1]] [(pair 1 2) (pair 2 2) (pair 3 2)])
+(same [[1 1 0 0 0 0 nil 1 0] [0 1 0 1 1 1 nil 0 1] [0 0 1 1 0 1 1 0 1]] [(pair -1.5 2) (pair 2 2.0) (pair 5/2 2)])
+(same [[1 1 0 0 0 0 nil 1 0] [0 0 1 1 0 1 1 0 1]] [(pair Long/MAX_VALUE 9223372036854775808N) (pair 1.5M Long/MIN_VALUE)])
+(same [1 1 0 0 0 0 nil 1 0] (pair Long/MIN_VALUE Long/MAX_VALUE))
+(same [0 0 0 0 0 1 1 0 0] (pair ##NaN 1))
+(same [(vec (repeat 9 NullPointerException)) (vec (repeat 9 ClassCastException))] [(pair nil 1) (pair "a" 1)])
+(same [(vec (repeat 9 NullPointerException)) (vec (repeat 9 ClassCastException))] [(pair 1 nil) (pair 1 :a)])
+(same [[1 0 0 1 0 nil] [0 1 0 0 1 1] [0 0 1 1 0 1] [0 0 1 1 0 1] [0 1 0 0 1 1]] (map one [0 7 -4 Long/MIN_VALUE 9223372036854775809N]))
+(same [[1 0 0] [0 1 0] [1 0 0]] (map #(subvec (one %) 0 3) [0.0 1/2 -0.0]))
+(same [IllegalArgumentException NullPointerException ClassCastException] [(nth (one 1.5) 3) (nth (one nil) 0) (nth (one "a") 1)])
+; Somebody may replace them, also in between.
+(defn evens [a] (if (even? a) :yes :no))
+(defn odds [a] (when-not (odd? a) :not))
+(dotimes [_ 5000] (evens 1) (odds 2))
+(same [:yes :no :not nil] [(evens 2) (evens 1) (odds 2) (odds 1)])
+(same [:no :yes nil :not] (with-redefs [even? odd? odd? even?] [(evens 2) (evens 1) (odds 2) (odds 1)]))
+(same [:no :yes] (with-redefs [even? (fn [a] (if (= a 2) nil "x"))] [(evens 2) (evens 1)]))
+(same [:yes :no :not nil] [(evens 2) (evens 1) (odds 2) (odds 1)])
+(println "Comparisons OK")

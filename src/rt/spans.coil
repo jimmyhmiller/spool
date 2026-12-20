@@ -1,0 +1,250 @@
+;;; The collections that a compiled loop goes through. A cursor hands out the
+;;; items in spans of consecutive words. A lazy sequence is never realized
+;;; further than reduce would have: the rest of a span is only asked for once
+;;; the loop is done with it.
+(module clj.spans)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.seq" :as sq)
+(import "clj.links" :as link)
+(import "clj.heap" :as gc)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.bind" :as bind)
+(import "clj.scheduler" :as sched)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min])
+
+; The length word of a cursor is the size of the current span. The others
+; are the source, where to continue, and storage for items made on demand.
+(const VECTORS (: 1 u64))
+(const NUMBERS (: 2 u64))
+(const STRICT (: 3 u64))
+(const LAZY (: 4 u64))
+(const TEXT (: 5 u64))
+; A small map or set, whose elements make one span.
+(const FLAT (: 6 u64))
+; What map, filter and keep make of the items of another cursor, and what map
+; makes of the items of two.
+(const MAPPED (: 7 u64))
+(const FILTERED (: 8 u64))
+(const KEPT (: 9 u64))
+(const ZIPPED (: 10 u64))
+; What is left of (repeat n x).
+(const REPEATED (: 11 u64))
+(const WIDTH 32)
+(defn cursor [(kind u64) (x u64) (space i64)] (-> u64)
+  (v/set-meta! (v/make v/BOX 0 x (v/small 0) (if (> space 0) (v/slots (min space WIDTH)) 0) 0) (v/small (cast i64 kind))))
+; Collections with their own reduce method, and those that the runtime
+; reduces in some special way, are left to reduce itself. ABSENT says so.
+(defn open [(x u64)] (-> u64)
+  (let [t (v/tag x)]
+    (cond (= x 0) (cursor STRICT 0 0)
+          (= t v/VECTOR) (cursor VECTORS x 0)
+          (= t v/RANGE) (cursor NUMBERS x (v/length x))
+          (= t v/STR) (cursor TEXT x (v/length x))
+          (and (= t v/ITER) (> (v/length x) 0)) (cursor REPEATED x (v/length x))
+          ; An array can change meanwhile.
+          (or (= t v/CONS) (= t v/LAZY) (= t v/CHUNK) (= t v/SEQ) (= t v/NODE-SEQ) (= t v/ARRAY)
+              (= t v/REAL-RANGE) (= t v/ITERATE) (= t v/CYCLE) (= t v/ITER))
+          (let [s (col/seq x)]
+            (cond (= s v/FAIL) s
+                  (and (v/is? s v/SEQ) (v/is? (v/a s) v/VECTOR) (= 0 (v/c s)))
+                  (let [c (cursor VECTORS (v/a s) 0)] (v/put-b! c (v/small (cast i64 (v/b s)))) c)
+                  :else (cursor LAZY s 0)))
+          (and (or (= t v/SET) (= t v/MAP)) (= 0 (v/c x)) (<= (v/length x) WIDTH)) (cursor FLAT x 0)
+          (or (and (col/dict? x) (= 0 (v/c x))) (= t v/LIST) (= t v/ENTRY))
+          (let [s (col/seq x)] (if (= s v/FAIL) s (cursor STRICT s (v/length x))))
+          :else v/ABSENT)))
+;;; The same for a lazy sequence that nobody else can see, because it is the
+;;; result of a call of map, filter, keep or remove in the place of the
+;;; collection. Its items need no cells then. DEPTH says how many such calls
+;;; are around each other. The functions run when the sequence would call them:
+;;; for a chunk at once, and otherwise for one item after the other.
+(defn open-stream [(x u64) (depth i64)] (-> u64)
+  (let [op (if (> depth 0) (sq/undone x) 0)
+        kind (cond (= op sq/MAP) MAPPED (= op sq/FILTER) FILTERED (= op sq/KEEP) KEPT (= op sq/ZIP) ZIPPED :else (: 0 u64))]
+    (if (= kind 0) (open x)
+      (let [two (= kind ZIPPED) a (if two (open (v/a (v/b x))) (open-stream (v/b x) (- depth 1)))
+            b (cond (or (= a v/FAIL) (= a v/ABSENT)) a two (open (v/b (v/b x))) :else 0)]
+        (cond (= b v/FAIL) b
+              (= b v/ABSENT) (open x)
+              :else (let [c (cursor kind (v/a x) 0)]
+                      (v/put-b! c (if two (v/two v/BOX (feed a) (feed b)) (feed a))) (v/put-d! c (v/small 0)) c))))))
+; The place in the items of a cursor: how many have been taken, the cursor,
+; and where its items are.
+(defn feed [(c u64)] (-> u64) (v/make v/BOX 0 c 0 0 0))
+; TRUE if it has an item, 0 at the end, or FAIL.
+(defn ready! [(in u64)] (-> u64)
+  (if (< (v/length in) (v/length (v/a in))) v/TRUE
+    (let [at (next! (v/a in))]
+      (if (or (= at 0) (= at v/FAIL)) at (do (v/put-b! in at) (v/set-length! in 0) v/TRUE)))))
+(defn left [(in u64)] (-> i64) (- (v/length (v/a in)) (v/length in)))
+; Skip the next items, and answer where they are.
+(defn take! [(in u64) (n i64)] (-> u64)
+  (let [i (v/length in)] (v/set-length! in (+ i n)) (slot-address (v/b in) i)))
+; Whether the items of one span are a chunk of the sequence.
+(defn whole? [(c u64)] (-> bool)
+  (let [kind (cast u64 (v/number (v/meta c)))] (not (or (= kind FLAT) (= kind STRICT) (= kind TEXT) (= kind ZIPPED) (= kind REPEATED)))))
+; Storage for some items.
+(defn room! [(c u64) (n i64)] (-> u64)
+  (when (< (v/number (v/d c)) n) (v/put-c! c (v/slots n)) (v/put-d! c (v/small n)))
+  (v/c c))
+(defn next-mapped! [(c u64) (kind u64)] (-> u64)
+  (block :done
+    (let [f (v/a c) in (v/b c)]
+      (while true
+        (sched/poll!)
+        (when (sched/interrupted?) (return-from :done (v/interrupted!)))
+        (let [r (ready! in)]
+          (when (or (= r 0) (= r v/FAIL)) (return-from :done r)))
+        (let [n (if (whole? (v/a in)) (left in) 1) items (room! c n) from (take! in n) (mut k) 0]
+          (for [j (range 0 n)]
+            (let [x (v/at from j) y (sq/transform f x)]
+              (when (= y v/FAIL) (return-from :done y))
+              (when (cond (= kind FILTERED) (v/truth? y) (= kind KEPT) (!= y 0) :else true)
+                (v/put! items k (if (= kind FILTERED) x y)) (set! k (+ k 1)))))
+          (when (> k 0) (return-from :done (give! c items k))))))
+    0))
+; The function that is most often called with the items of two collections.
+; It has no effects, so it does not matter when it runs.
+(defn pairing [] (-> (ptr u64)) (p/alloc-static u64))
+(defn next-zipped! [(c u64)] (-> u64)
+  (block :done
+    (sched/poll!)
+    (when (sched/interrupted?) (return-from :done (v/interrupted!)))
+    (let [f (v/a c) a (v/a (v/b c)) b (v/b (v/b c)) r (ready! a) s (if (= r v/FAIL) r (ready! b))]
+      (when (= s v/FAIL) (return-from :done s))
+      (when (or (= r 0) (= s 0)) (return-from :done 0))
+      (let [pairs (= f (load (pairing))) n (if pairs (min (left a) (left b)) 1) items (room! c n) xs (take! a n) ys (take! b n)]
+        (for [j (range 0 n)]
+          (let [y (if pairs (vec/from [(v/at xs j) (v/at ys j)]) (inv/two f (v/at xs j) (v/at ys j)))]
+            (when (= y v/FAIL) (return-from :done y))
+            (v/put! items j y)))
+        (give! c items n)))))
+;;; Put the elements of a node of a map or set in items, in the order of its
+;;; sequence. The answer is how many there are by then.
+(defn take-pairs! [(items u64) (at i64) (pairs u64) (n i64) (keys bool)] (-> void)
+  (for [i (range 0 n)]
+    (let [k (v/at pairs (* 2 i))] (v/put! items (+ at i) (if keys k (vec/entry k (v/at pairs (+ 1 (* 2 i)))))))))
+(defn take-node! [(items u64) (start i64) (node u64) (depth i64) (keys bool)] (-> i64)
+  (let [bits (v/at node 0) leaf (>= depth 32) (mut rest) bits (mut at) start (mut p) (+ node 8)]
+    (if (or leaf (col/pairs-only? bits))
+      (let [n (if leaf (p/cast i64 bits) (col/branches bits))] (take-pairs! items start p n keys) (+ start n))
+      (do
+        (while (!= 0 (>> rest 32))
+          (let [b (col/leading rest)]
+            (if (col/paired? rest b) (do (take-pairs! items at p 1 keys) (set! at (+ at 1)) (set! p (+ p 16)))
+                (do (set! at (take-node! items at (v/at p 0) (+ depth 5) keys)) (set! p (+ p 8))))
+            (set! rest (col/without-branch rest b))))
+        at))))
+(defn give! :inline (Always) [(c u64) (items u64) (n i64)] (-> u64) (v/set-length! c n) items)
+(defn slot-address [(items u64) (i i64)] (-> u64) (+ items (cast u64 (* 8 i))))
+;;; The address of the next items, 0 after the last one, or FAIL.
+(defn next! [(c u64)] (-> u64)
+  (let [kind (cast u64 (v/number (v/meta c))) x (v/a c)]
+    (cond
+      (= kind VECTORS)
+      (let [i (v/number (v/b c))]
+        (if (>= i (v/length x)) 0
+          (let [items (vec/span x i) n (len items)]
+            (v/put-b! c (v/small (+ i n)))
+            (give! c (p/cast u64 (data items)) n))))
+      (= kind NUMBERS)
+      (let [i (v/number (v/b c)) n (v/length x) items (v/c c)]
+        (if (>= i n) 0
+          (let [step (v/number (v/b x)) count (if (< (- n i) WIDTH) (- n i) WIDTH)
+                (mut k) (p/iadd (v/number (v/a x)) (p/imul step i))]
+            (for [j (range 0 count)]
+              (v/put! items j (v/integer k)) (set! k (p/iadd k step)))
+            (v/put-b! c (v/small (+ i count)))
+            (give! c items count))))
+      (= kind REPEATED)
+      (let [i (v/number (v/b c)) n (- (v/length x) i) count (if (< n WIDTH) n WIDTH) items (v/c c)]
+        (if (= count 0) 0
+          (do (when (= i 0) (for [j (range 0 count)] (v/put! items j (v/a x))))
+              (v/put-b! c (v/small (+ i count)))
+              (give! c items count))))
+      (or (= kind MAPPED) (= kind FILTERED) (= kind KEPT)) (next-mapped! c kind)
+      (= kind ZIPPED) (next-zipped! c)
+      (= x 0) 0
+      (= kind FLAT)
+      (let [n (v/length x) root (v/a x) items (if (= n 0) 0 (v/slots n)) keys (v/is? x v/SET)]
+        (v/put-a! c 0) (v/put-c! c items)
+        (cond (= n 0) (do) (= 0 (v/b x)) (take-pairs! items 0 root n keys) :else (do (take-node! items 0 root 0 keys) (do)))
+        (give! c items n))
+      (= kind TEXT)
+      (let [items (v/c c) size (v/length x) (mut i) (v/number (v/b c)) (mut n) 0]
+        (while (and (< n WIDTH) (< i size))
+          (v/put! items n (col/character-at x i))
+          (set! n (+ n 1)) (set! i (col/after-character x i)))
+        (v/put-b! c (v/small i))
+        (if (= n 0) 0 (give! c items n)))
+      (= kind STRICT)
+      (let [items (v/c c) (mut s) x (mut n) 0]
+        (while (and (< n WIDTH) (!= s 0))
+          (v/put! items n (col/first-of s)) (set! n (+ n 1)) (set! s (col/next-of s)))
+        (v/put-a! c s) (give! c items n))
+      :else (next-lazy! c x))))
+; B says whether the items of the sequence in A have been handed out.
+(defn next-lazy! [(c u64) (x u64)] (-> u64)
+  (let [s (if (= (v/b c) (v/small 0)) x (if (v/is? x v/CHUNK) (col/seq (v/b x)) (col/next-of x)))]
+    (cond (= s v/FAIL) s
+          (= s 0) (do (v/put-a! c 0) 0)
+          :else
+          (do
+            (v/put-a! c s) (v/put-b! c (v/small 1))
+            (if (v/is? s v/CHUNK)
+              (if (and (v/is? (v/c s) v/BUFFER) (!= 0 (v/a (v/c s))))
+                (give! c (slot-address (v/a (v/c s)) (cast i64 (v/d s))) (v/length s))
+                (let [items (v/slots (v/length s))]
+                  (for [i (range 0 (v/length s))] (v/put! items i (v/item (v/c s) (+ i (cast i64 (v/d s))))))
+                  (v/put-c! c items) (give! c items (v/length s))))
+              (let [x (col/first-of s)]
+                (if (= x v/FAIL) x (do (when (= 0 (v/c c)) (v/put-c! c (v/slots 1)))
+                                    (v/put! (v/c c) 0 x) (give! c (v/c c) 1)))))))))
+(const OPEN 0)
+(const NEXT 1)
+(const BUFFER 2)
+(const FINISH 3)
+(const BEGIN 4)
+(const END 5)
+; Its other operand is the depth of the calls.
+(const STREAM 6)
+(defn operate :cc (cc/NativeCc::C) [(x u64) (what i64) (other (ptr u64))] (-> u64)
+  (cond (= what NEXT) (next! x)
+        (= what OPEN) (open x)
+        (= what STREAM) (open-stream x (p/cast i64 (p/cast u64 other)))
+        (= what BUFFER) (v/buffer 8)
+        ; Not the empty vector that literals share.
+        (= what FINISH) (if (= 0 (v/length x)) (v/clone (vec/empty)) (vec/from-buffer x))
+        (= what BEGIN) (if (sq/editable? x) (col/transient! x) v/ABSENT)
+        (= what END) (sq/finish-into! x (p/cast u64 other))
+        :else (panic "unknown span operation {}" what)))
+; Add an item to a private buffer, or to a transient.
+(defn push :cc (cc/NativeCc::C) [(x u64) (val i64) (unused (ptr u64))] (-> u64)
+  (if (v/is? x v/BUFFER) (do (v/append! x (p/cast u64 val)) x) (sq/push! x (p/cast u64 val))))
+; mapv over two collections, which asks both for an item before each call as
+; map does. Other arities and collections are left to the original.
+(defn mapv-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [a (if (= n 3) (open (load (index argv 1))) v/ABSENT)
+          b (if (or (= a v/FAIL) (= a v/ABSENT)) a (open (load (index argv 2))))]
+      (cond (= b v/FAIL) b
+            (= b v/ABSENT) (inv/apply (v/c self) (slice::new argv n))
+            :else
+            (let [c (cursor ZIPPED (load argv) 0) out (v/buffer 8)]
+              (v/put-b! c (v/two v/BOX (feed a) (feed b))) (v/put-d! c (v/small 0))
+              (while true
+                (let [items (next! c)]
+                  (when (= items v/FAIL) (return-from :done items))
+                  (when (= items 0) (return-from :done (if (= 0 (v/length out)) (v/clone (vec/empty)) (vec/from-buffer out))))
+                  (v/append-run! out (p/cast (ptr u64) items) (v/length c))))
+              0)))))
+(defn init! [] (-> void)
+  (gc/root! (pairing)) (store! (pairing) (reg/core "vector"))
+  (reg/root! "clojure.core" "mapv" (bind/parallel (bind/address (fnptr-of mapv-op)) "mapv" (reg/core "mapv")))
+  (link/install! link/SPANS (fnptr-of operate))
+  (link/install! link/GATHER (fnptr-of push)))

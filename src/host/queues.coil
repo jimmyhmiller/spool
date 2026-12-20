@@ -1,5 +1,5 @@
 ;;; Linked queue with stable node identities for weakly consistent
-;;; iterators. Blocking operations drop the mutator lock. A synchronous
+;;; iterators. Blocking operations drop the lock. A synchronous
 ;;; queue pairs waiting producers and consumers without storing elements.
 (module clj.queues)
 (import "clj.value" :as v)
@@ -25,14 +25,19 @@
 (const UNBOUNDED 2147483647)
 (defstruct Queue
   [(head u64) (tail u64) (producers u64) (consumers u64) (size i64) (capacity i64)
-   (delayed bool) (fair bool) (blocking bool)])
+   (delayed bool) (fair bool) (blocking bool) (coming bool) (direct bool)])
 (defn state [(x u64)] (-> (ptr Queue)) (p/cast (ptr Queue) (v/a (v/d x))))
+; Threads that wait for an item, and for room.
+(defn items [(q (ptr Queue))] (-> u64) (p/cast u64 q))
+(defn room [(q (ptr Queue))] (-> u64) (+ 8 (p/cast u64 q)))
 (defn size [(x u64)] (-> i64) (.size (state x)))
 (defn sync? [(x u64)] (-> bool) (= (.capacity (state x)) 0))
 (defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalArgumentException"))
 (defn npe! [] (-> u64) (th/exception! "java.lang.NullPointerException"))
 (defn start [(q (ptr Queue)) (rev bool)] (-> u64) (if rev (.tail q) (.head q)))
 (defn step [(node u64) (rev bool)] (-> u64) (if rev (v/b node) (v/c node)))
+; The length of a node that a transfer waits for.
+(const WATCHED 1)
 ;;; Clearing the item marks deletion. Keep the links usable for iterators
 ;;; which already have a reference to this node.
 (defn unlink! [(q (ptr Queue)) (node u64)] (-> u64)
@@ -40,7 +45,11 @@
     (when (!= value 0)
       (if (= 0 prev) (set! (.head q) next) (v/put-c! prev next))
       (if (= 0 next) (set! (.tail q) prev) (v/put-b! next prev))
-      (v/put-a! node 0) (set! (.size q) (- (.size q) 1)) (sched/signal!))
+      (v/put-a! node 0) (set! (.size q) (- (.size q) 1))
+      (when (= WATCHED (v/length node)) (sched/signal! node))
+      (sched/signal-one! (room q))
+      ; The others can have waited for this item to become due.
+      (when (.delayed q) (sched/signal! (items q))))
     value))
 (defn find [(q (ptr Queue)) (a u64) (rev bool)] (-> u64)
   (let [(mut node) (start q rev)]
@@ -58,7 +67,7 @@
 (defn pair! [(q (ptr Queue)) (write bool) (value u64)] (-> u64)
   (let [other (if write (.consumers q) (.producers q)) node (if (.fair q) (v/a other) (v/b other))]
     (if (= 0 node) 0
-      (do (w/remove! other node) (v/set-length! node 1) (sched/signal!)
+      (do (w/remove! other node) (v/set-length! node 1) (sched/signal! node)
           (if write (do (v/put-d! node value) v/TRUE) (v/d node))))))
 (defn handoff! [(q (ptr Queue)) (write bool) (value u64) (until i64)] (-> u64)
   (let [r (pair! q write value)]
@@ -68,8 +77,45 @@
           (while (= 0 (v/length node))
             (when (th/check-interrupt!) (w/remove! own node) (return-from :done (th/interrupted!)))
             (when (sched/expired? until) (w/remove! own node) (return-from :done 0))
-            (th/await! until))
+            (th/await! node until))
           (if write v/TRUE (v/d node)))))))
+;;; A LinkedTransferQueue is direct: an item goes straight to the consumer
+;;; that has waited the longest, and is only stored if there is none. So
+;;; there are never items and waiting consumers at the same time.
+(defn give! [(q (ptr Queue)) (value u64)] (-> u64)
+  (let [r (pair! q true value)] (if (!= r 0) r (insert! q value false))))
+(defn receive! [(q (ptr Queue)) (until i64)] (-> u64)
+  (if (> (.size q) 0) (unlink! q (.head q)) (handoff! q false 0 until)))
+;;; Wait until somebody takes the item. If nobody does in time, it is not
+;;; in the queue afterwards.
+(defn hand-over! [(x u64) (value u64) (until i64)] (-> u64)
+  (let [q (state x)]
+    (cond (< until 0) v/FAIL
+          (= value 0) (npe!)
+          (!= 0 (pair! q true value)) v/TRUE
+          (= until 0) v/FALSE
+          :else
+          (block :done
+            (insert! q value false)
+            (let [node (.tail q)]
+              (v/set-length! node WATCHED)
+              (while (!= 0 (v/a node))
+                (when (th/check-interrupt!) (unlink! q node) (return-from :done (th/interrupted!)))
+                (when (sched/expired? until) (unlink! q node) (return-from :done v/FALSE))
+                (th/await! node until))
+              v/TRUE)))))
+;;; One consumer is woken at a time. Once it is here, it passes the signal
+;;; on if there is more than it takes. Those who wait for items only due
+;;; later all have to look for themselves.
+(defn wake-consumer! [(q (ptr Queue))] (-> void)
+  (cond (.delayed q) (sched/signal-one! (items q))
+        (or (.coming q) (= 0 (.size q))) (do)
+        :else (set! (.coming q) (if (.fair q) (sched/notify! (items q) sched/OLDEST) (sched/signal-latest! (items q))))))
+(defn await-item! [(x u64) (until i64)] (-> void)
+  (th/await! (items (state x)) (wake-at x until))
+  (set! (.coming (state x)) false))
+;;; For a consumer that leaves without having looked for an item.
+(defn pass-on! [(x u64)] (-> void) (wake-consumer! (state x)))
 (defn insert! [(q (ptr Queue)) (value u64) (front bool)] (-> u64)
   (let [(mut prev) (if front (: 0 u64) (.tail q))]
     (when (.delayed q)
@@ -77,24 +123,33 @@
     (let [after (if (= 0 prev) (.head q) (v/c prev)) node (v/make v/BOX 0 value prev after 0)]
       (if (= prev 0) (set! (.head q) node) (v/put-c! prev node))
       (if (= after 0) (set! (.tail q) node) (v/put-b! after node))
-      (set! (.size q) (+ 1 (.size q))) (sched/signal!) v/TRUE)))
+      (set! (.size q) (+ 1 (.size q))) (wake-consumer! q) v/TRUE)))
 (defn transfer! [(x u64) (write bool) (a u64) (back bool) (until i64)] (-> u64)
-  (let [q (state x)]
+  (let [q (state x) key (if write (room q) (items q)) (mut waited) false]
     (block :done
       (cond (< until 0) v/FAIL
             (and write (= 0 a)) (npe!)
             (and write (.delayed q) (not (task/scheduled? a))) (err/cast-error! a "java.util.concurrent.RunnableScheduledFuture")
             (sync? x) (handoff! q write a until)
+            (.direct q) (if write (give! q a) (receive! q until))
             :else
             (do (while true
-                  (when (and (!= until 0) (th/check-interrupt!)) (return-from :done (th/interrupted!)))
+                  (when (and (!= until 0) (th/check-interrupt!))
+                    ; A signal meant for anybody may have come to us.
+                    (when waited (if write (sched/signal-one! key) (wake-consumer! q)))
+                    (return-from :done (th/interrupted!)))
                   (if write
                       (when (< (.size q) (.capacity q)) (return-from :done (insert! q a back)))
                       (when (and (> (.size q) 0)
                                  (or (not (.delayed q)) (sched/expired? (.due (task/state (peek x))))))
-                        (return-from :done (unlink! q (start q back)))))
-                  (when (or (= until 0) (sched/expired? until)) (return-from :done 0))
-                  (th/await! (wake-at x until)))
+                        (let [item (unlink! q (start q back))]
+                          (unless (.delayed q) (wake-consumer! q))
+                          (return-from :done item))))
+                  (when (or (= until 0) (sched/expired? until))
+                    (when waited (if write (sched/signal-one! key) (wake-consumer! q)))
+                    (return-from :done 0))
+                  (set! waited true)
+                  (if write (th/await! key until) (await-item! x until)))
                 0)))))
 (defn offer! [(x u64) (a u64)] (-> u64) (transfer! x true a false 0))
 (defn poll! [(x u64)] (-> u64) (transfer! x false 0 false 0))
@@ -120,10 +175,12 @@
           :else (block :done
                   (while (!= 0 (v/b s))
                     (when (= v/FAIL (obj/invoke (arg xs 1) "accept" [(next! s)])) (return-from :done v/FAIL))) 0))))
+(defn own :cc (cc/NativeCc::C) [(x u64)] (-> u64) (v/a (v/d x)))
+(defn own-iter :cc (cc/NativeCc::C) [(it u64)] (-> u64) (own (v/a (v/d it))))
 (defn iterator [(x u64) (rev bool)] (-> u64)
   (let [s (v/make v/BOX (if rev 1 0) x 0 0 0) nm (v/join (ty/cls-name (v/a x)) (if rev "$DescendingItr" "$Itr"))]
     (advance! s (start (state x) rev))
-    (obj/make (v/string nm) s "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op)))))
+    (obj/create (v/string nm) s "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own-iter)))))
 (defn many! [(x u64) (nm String) (a u64) (rev bool)] (-> u64)
   (let [q (state x) (mut changed) false]
     (block :done
@@ -190,25 +247,34 @@
                 until (cond put sched/FOREVER (= n 4) (th/timeout b (arg args 3)) :else 0)
                 r (transfer! x true a (!= rev (or (= nm "push") (= nm "putFirst") (= nm "addFirst") (= nm "offerFirst"))) until)]
             (cond (= v/FAIL r) r offer (v/boolean (!= 0 r)) (= r 0) (obj/state! "Queue full") (= nm "add") v/TRUE :else 0))
+          (= nm "getWaitingConsumerCount") (v/small (v/length (.consumers q)))
+          (= nm "hasWaitingConsumer") (v/boolean (> (v/length (.consumers q)) 0))
+          (= nm "transfer") (if (= v/FAIL (hand-over! x a sched/FOREVER)) v/FAIL 0)
+          (= nm "tryTransfer") (hand-over! x a (if (= n 4) (th/timeout b (arg args 3)) 0))
           :else (let [until (cond (utf/starts? nm "take") sched/FOREVER (= n 3) (th/timeout a b) :else 0)
                       r (transfer! x false 0 (!= rev (or (= nm "takeLast") (= nm "pollLast") (= nm "removeLast"))) until)]
                   (if (and (= r 0) (not (utf/starts? nm "poll"))) (obj/exhausted!) r)))))
 (defn make [(cl String) (capacity i64) (fair bool)] (-> u64)
   (let [q (p/cast (ptr Queue) (gc/allocate (sizeof Queue) false)) name (v/join "java.util.concurrent." cl)
         deque (or (= cl "LinkedBlockingDeque") (= cl "ConcurrentLinkedDeque"))
-        blocking (not (utf/starts? cl "Concurrent"))
+        blocking (not (utf/starts? cl "Concurrent")) direct (= cl "LinkedTransferQueue")
         methods (v/join "seq size count isEmpty contains iterator toArray toString clear addAll containsAll removeAll retainAll removeIf forEach offer poll add remove element peek"
-                        (if blocking " put take remainingCapacity drainTo" ""))
-        x (obj/make (v/string name) (v/one v/BOX (p/cast u64 q))
+                        (cond direct " put take remainingCapacity drainTo transfer tryTransfer getWaitingConsumerCount hasWaitingConsumer"
+                              blocking " put take remainingCapacity drainTo" :else ""))
+        x (obj/create (v/string name) (v/one v/BOX (p/cast u64 q))
             (if deque (v/string (v/join (v/string methods) " addFirst addLast push pop offerFirst offerLast removeFirst removeLast removeFirstOccurrence removeLastOccurrence peekFirst peekLast pollFirst pollLast getFirst getLast descendingIterator reversed putFirst putLast takeFirst takeLast")) (v/string methods))
-            (bind/address (fnptr-of method)))]
+            (bind/address (fnptr-of method)) (bind/finder (fnptr-of own)))]
     (set! (.capacity q) capacity) (set! (.fair q) fair) (set! (.blocking q) blocking)
     (set! (.delayed q) (= cl "ScheduledThreadPoolExecutor$DelayedWorkQueue"))
-    (when (= capacity 0) (set! (.producers q) (w/queue)) (set! (.consumers q) (w/queue)))
+    (set! (.direct q) direct)
+    (when (or direct (= capacity 0)) (set! (.producers q) (w/queue)) (set! (.consumers q) (w/queue)))
     (v/set-length! x v/JCOLLECTION) x))
 (defn construct [(cl String) (args (slice u64))] (-> u64)
   (let [a (arg args 0) n (len args) array (= cl "ArrayBlockingQueue") concurrent (or (= cl "ConcurrentLinkedQueue") (= cl "ConcurrentLinkedDeque"))]
     (cond (= cl "SynchronousQueue") (make cl 0 (= a v/TRUE))
+          (= cl "LinkedTransferQueue")
+          (let [x (make cl UNBOUNDED true)]
+            (if (or (= n 0) (!= v/FAIL (many! x "addAll" a false))) x v/FAIL))
           (or array concurrent (= cl "LinkedBlockingQueue") (= cl "LinkedBlockingDeque"))
           (let [has-cap (or array (and (not concurrent) (v/is? a v/LONG)))
                 k (if has-cap (ub/integer a true) (v/small UNBOUNDED))
@@ -220,10 +286,11 @@
                               (if (= r v/FAIL) r x))))))
           :else v/ABSENT)))
 (defn init! [] (-> void)
-  (for [cl (split "ArrayBlockingQueue LinkedBlockingQueue SynchronousQueue LinkedBlockingDeque ScheduledThreadPoolExecutor$DelayedWorkQueue ConcurrentLinkedQueue ConcurrentLinkedDeque" " ")]
+  (for [cl (split "ArrayBlockingQueue LinkedBlockingQueue LinkedTransferQueue SynchronousQueue LinkedBlockingDeque ScheduledThreadPoolExecutor$DelayedWorkQueue ConcurrentLinkedQueue ConcurrentLinkedDeque" " ")]
     (let [name (v/string (v/join "java.util.concurrent." cl))]
       (obj/parents! name "java.lang.Iterable java.util.Collection java.util.Queue java.util.AbstractQueue")
       (when (not (utf/starts? cl "Concurrent")) (obj/parents! name "java.util.concurrent.BlockingQueue"))
+      (when (= cl "LinkedTransferQueue") (obj/parents! name "java.util.concurrent.TransferQueue"))
       (when (or (= cl "LinkedBlockingDeque") (= cl "ConcurrentLinkedDeque")) (obj/parents! name "java.util.Deque java.util.SequencedCollection"))
       (obj/parents! (v/string (v/join name "$Itr")) "java.util.Iterator")
       (obj/parents! (v/string (v/join name "$DescendingItr")) "java.util.Iterator"))))

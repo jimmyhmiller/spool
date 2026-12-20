@@ -1,14 +1,18 @@
 ;;; Per-process Java properties are distinct from the environment. AOT
 ;;; programs initialize both at launch, never at image generation time.
 (module clj.system)
+(import "clj.scheduler" :as sched)
 (import "coil.libc" :as c)
 (import "clj.maps" :as maps)
 (import "clj.value" :as v)
 (import "clj.collections" :as col)
 (import "clj.paths" :as path)
+(import "clj.shutdown" :as shutdown)
+(import "clj.installation" :as installation)
 (import "clj.heap" :as gc)
 (import "clj.numeric" :as num)
 (import "clj.utf" :as utf)
+(import "clj.namespace" :as ns)
 (import "clj.bind" :use [arg])
 (import "coil.os" :as os)
 (import "coil.primitive" :as p)
@@ -24,13 +28,30 @@
           (when (< j (len s))
             (set! result (col/assoc result (v/text (sub s 0 j)) (v/text (sub s (+ j 1) (len s)))))))
         (set! i (+ 1 i)))
-      (store! (env) result)))
+      (gc/publish! (env) result)))
   (load (env)))
-(defn property [(key u64) (default u64)] (-> u64) (maps/lookup (load (properties)) key default))
-(defn put! [(key String) (value u64)] (-> void)
-  (when (!= value 0) (maps/change! (load (properties)) (v/intern key) value) (do)))
+;;; The level of Java that this runtime has: tools like nREPL and Orchard
+;;; choose what they call by it. From 20 on a thread can no longer be stopped
+;;; with Thread.stop, which works here.
+(const JAVA "17")
+(defn property [(key u64) (default u64)] (-> u64)
+  (let [x (maps/lookup (load (properties)) key v/ABSENT)]
+    (cond (!= x v/ABSENT) x (and (v/is? key v/STR) (= (v/string key) "java.class.path")) (class-path) :else default)))
+;;; The source roots, which take the place of a class path. Others can be
+;;; added while the program runs, and so can a value that replaces them. The
+;;; sources of this runtime are not in it, like those inside of a JVM: tools
+;;; take directories in the class path for a part of the program.
+(defn class-path [] (-> u64)
+  (let [(mut b) (utf/builder) (mut first) true]
+    (for [root (v/view (load (ns/roots)))]
+      (unless (= (v/string root) (v/string (load (ns/library))))
+        (unless first (push! (mut b) 58)) (set! first false) (push-str! (mut b) (v/string root))))
+    (v/finish! (mut b))))
+(defn put! [(m u64) (key String) (value u64)] (-> void)
+  (when (!= value 0) (maps/change! m (v/intern key) value) (do)))
 (defn set-property! [(key u64) (value u64)] (-> u64)
-  (maps/present (maps/change! (load (properties)) key (if (= value 0) v/ABSENT value))))
+  (let [m (load (properties))]
+    (sched/owning (maps/root m) (maps/present (maps/change! m key (if (= value 0) v/ABSENT value))))))
 (defn decode [(s String)] (-> u64)
   (let [minus (utf/starts? s "-") i (if (or minus (utf/starts? s "+")) 1 0) digits (sub s i (len s))
         prefix (cond (or (utf/starts? digits "0x") (utf/starts? digits "0X")) 2
@@ -53,9 +74,11 @@
                           x default))))))
 (defn op [(nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0) y (arg args 1)]
-    (cond (= nm "exit") (if (v/is? x v/LONG) (c/exit (p/cast i32 (v/number x))) (v/type-error! "Expected exit code"))
+    (cond (= nm "exit") (if (v/is? x v/LONG) (shutdown/exit! (p/cast i32 (v/number x))) (v/type-error! "Expected exit code"))
           (= nm "lineSeparator") (v/text "\n")
-          (= nm "getProperties") (load (properties))
+          (= nm "getProperties")
+          (let [m (load (properties)) key (v/intern "java.class.path")]
+            (when (= v/ABSENT (maps/lookup m key v/ABSENT)) (put! m "java.class.path" (class-path))) m)
           (= nm "setProperties") (do (if (= 0 x) (defaults!) (store! (properties) x)) 0)
           (and (= nm "getenv") (= (len args) 0)) (environ)
           (and (= nm "getenv") (v/is? x v/STR)) (col/lookup (environ) x 0)
@@ -69,12 +92,21 @@
 (defn init! [] (-> void)
   (gc/root! (env)) (gc/root! (properties)) (defaults!))
 (defn defaults! [] (-> void)
-  (store! (properties) (maps/construct "Properties" []))
-  (put! "file.separator" (v/text "/")) (put! "path.separator" (v/text ":"))
-  (put! "line.separator" (v/text "\n")) (put! "file.encoding" (v/text "UTF-8"))
-  (put! "os.name" (v/text "Mac OS X")) (put! "os.arch" (v/text "aarch64"))
-  (put! "user.dir" (path/cwd)) (put! "java.io.tmpdir" (path/temp-root))
+  (let [m (maps/construct "Properties" [])]
+  (put! m "file.separator" (v/text "/")) (put! m "path.separator" (v/text ":"))
+  (put! m "line.separator" (v/text "\n")) (put! m "file.encoding" (v/text "UTF-8"))
+  (put! m "os.name" (v/text "Mac OS X")) (put! m "os.arch" (v/text "aarch64"))
+  (put! m "java.version" (v/join JAVA ".0.0")) (put! m "java.specification.version" (v/text JAVA))
+  (put! m "java.runtime.version" (v/join JAVA ".0.0-coil")) (put! m "java.runtime.name" (v/text "Coil Clojure"))
+  (put! m "java.vendor" (v/text "Coil Clojure")) (put! m "java.vm.name" (v/text "Coil Clojure"))
+  (put! m "user.dir" (path/cwd)) (put! m "java.io.tmpdir" (path/temp-root))
+  (put! m "java.class.version" (v/text "61.0")) (put! m "java.specification.name" (v/text "Java Platform API Specification"))
+  (put! m "java.vm.version" (v/join JAVA ".0.0-coil")) (put! m "java.vm.vendor" (v/text "Coil Clojure"))
+  (put! m "java.vm.specification.version" (v/text JAVA))
+  ; The installation. There is no Java in it, so that tools find no sources.
+  (put! m "java.home" (let [root (installation/root)] (if (= root "") (path/cwd) (v/text root))))
   (for [var ["HOME" "USER"]]
     (match (os/get-env (gc/byte-allocator) var)
-      (Ok [x] (match x (Some [s] (put! (if (= var "HOME") "user.home" "user.name") (v/text s))) (None [] (do))))
-      (Err [_] (do)))))
+      (Ok [x] (match x (Some [s] (put! m (if (= var "HOME") "user.home" "user.name") (v/text s))) (None [] (do))))
+      (Err [_] (do))))
+    (gc/publish! (properties) m)))

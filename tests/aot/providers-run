@@ -1,0 +1,45 @@
+#!/bin/sh
+# providers-run COMPILER: two libraries that provide Java classes and share a
+# namespace, which refers to the classes of both. An executable contains the
+# installer of every class that the program or a library refers to.
+set -eu
+compiler=$1
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-providers.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+unset CLJ_CONFIG XDG_CONFIG_HOME JOLT_WARNINGS || true
+export HOME="$work/home" JOLT_NO_USER_DEPS=1
+mkdir -p "$HOME" "$work/lib/src/lib" "$work/app/src"
+cd "$work"
+expect() {
+    wanted=$1; shift
+    found=$("$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$found"; exit 1; }
+    [ "$found" = "$wanted" ] || { echo "Expected: $wanted"; echo "Found: $found"; exit 1; }
+}
+echo '{:paths ["src"] :jolt/provides {lib.names ["org.lib.Name"] lib.sizes ["org.lib.Size"] lib.units ["org.lib.Unit"]}}' > lib/deps.edn
+cat > lib/src/lib/shared.clj <<'E2'
+(ns lib.shared)
+(defn size-of [x] (org.lib.Size/of x))
+(defn name-of [x] (org.lib.Name/of x))
+E2
+cat > lib/src/lib/names.clj <<'E2'
+(ns lib.names (:require [lib.shared :as s]))
+(__register-class-statics! "org.lib.Name" {"of" (fn [x] (str "name " x)) "both" (fn [x] [(s/name-of x) (s/size-of x)])})
+E2
+cat > lib/src/lib/sizes.clj <<'E2'
+(ns lib.sizes (:require [lib.shared]))
+(__register-class-statics! "org.lib.Size" {"of" (fn [x] (org.lib.Unit/of (count x)))})
+E2
+cat > lib/src/lib/units.clj <<'E2'
+(ns lib.units (:require [lib.shared]))
+(__register-class-statics! "org.lib.Unit" {"of" (fn [x] (str x " units"))})
+E2
+echo '{:paths ["src"] :deps {shapes/lib {:local/root "../lib"}}}' > app/deps.edn
+echo '(ns app (:gen-class)) (defn -main [] (println (org.lib.Name/both "abc")))' > app/src/app.clj
+echo '(ns direct (:require [lib.shared :as s]) (:gen-class)) (defn -main [] (println (s/name-of "abc") (s/size-of "abc")))' > app/src/direct.clj
+cd app
+for main in "app:[name abc 3 units]" "direct:name abc 3 units"; do
+    expect "${main#*:}" "$compiler" -m "${main%%:*}"
+    "$compiler" build -m "${main%%:*}" -o "$work/built" </dev/null
+    (cd / && expect "${main#*:}" env -u COIL_CLOJURE_HOME "$work/built")
+done
+echo "Providers OK"

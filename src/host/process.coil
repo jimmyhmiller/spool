@@ -16,6 +16,9 @@
 (import "clj.pipeline" :as streams)
 (import "clj.streams" :as io)
 (import "clj.paths" :as path)
+(import "clj.shutdown" :as shutdown)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
 (import "clj.enums" :as en)
 (import "clj.collections" :as col)
 (import "clj.utf" :as utf)
@@ -23,6 +26,7 @@
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
+(import "coil.math" :use [max])
 (import "coil.slice" :use [subslice])
 (import "coil.string" :use [format!])
 
@@ -43,7 +47,7 @@
                      (v/string (v/a (v/a r))))
             (v/finish! (mut b))))))
 (defn redirect [(kind i64) (file u64)] (-> u64)
-  (obj/make "java.lang.ProcessBuilder$Redirect" (v/make v/BOX kind file 0 0 0)
+  (obj/parallel "java.lang.ProcessBuilder$Redirect" (v/make v/BOX kind file 0 0 0)
             "type file append toString" (bind/address (fnptr-of redirection-op))))
 (defn redirection [(kind i64) (arg u64)] (-> u64)
   (cond (= arg 0) (th/exception! "java.lang.NullPointerException")
@@ -52,6 +56,9 @@
         (v/is? arg v/PATH) (redirect kind (path/file (v/string (v/a arg))))
         :else (v/type-error! "Expected a File or a Redirect")))
 (defn init! [] (-> void)
+  (shutdown/init!)
+  (gc/root! (runtime))
+  (store! (runtime) (obj/parallel "java.lang.Runtime" 0 "availableProcessors totalMemory freeMemory maxMemory gc exec addShutdownHook removeShutdownHook exit halt" (bind/address (fnptr-of runtime-op))))
   (gc/root! (defaults))
   (let [ds (v/slots 6)]
     (store! (defaults) ds)
@@ -59,7 +66,7 @@
     (v/put! ds spawn/INHERIT (redirect spawn/INHERIT 0))
     (v/put! ds spawn/DISCARD (redirect spawn/DISCARD (path/file "/dev/null")))))
 (defn handle [(pid i64) (process u64)] (-> u64)
-  (obj/make "java.lang.ProcessHandle" (v/make v/BOX pid process 0 0 0)
+  (obj/parallel "java.lang.ProcessHandle" (v/make v/BOX pid process 0 0 0)
             "isAlive pid destroy destroyForcibly supportsNormalTermination children descendants equals equiv compareTo hashCode toString"
             (bind/address (fnptr-of handle-op))))
 (defn descendants [(pid i64) (deep bool)] (-> u64)
@@ -100,11 +107,12 @@
   (let [code (v/b (v/d proc))]
     (if (v/is? code v/ERROR) (cf/complete! future 0 code false) (cf/complete! future proc 0 false)) (do)))
 (defn reap :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [proc (v/c self) s (v/d proc) code (spawn/wait! (v/length s)) fs (v/c s)]
-    (v/put-b! s (if (< code 0) (v/two v/ERROR (v/intern "java.io.IOException") (th/label "waitpid error " (- 0 code)))
-                    (v/small code)))
-    (v/put-c! s 0)
-    (sched/signal!)
+  (let [proc (v/c self) s (v/d proc) code (spawn/wait! (v/length s))
+        status (if (< code 0) (v/two v/ERROR (v/intern "java.io.IOException") (th/label "waitpid error " (- 0 code)))
+                   (v/small code))
+        ; No future is added to the list once the status is there.
+        fs (sched/owning s (let [list (v/c s)] (v/put-b! s status) (v/put-c! s 0) list))]
+    (sched/signal! s)
     (for [future (v/view fs)] (complete! proc future))
     0))
 (defn wait! [(s u64) (args (slice u64))] (-> u64)
@@ -114,7 +122,7 @@
       (while (= 0 (v/b s))
         (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
         (when (sched/expired? until) (return-from :done v/FALSE))
-        (th/await! until))
+        (th/await-when! s until (and (= 0 (v/b s)) (not (th/flagged?)))))
       (cond (v/is? (v/b s) v/ERROR) (v/raise! (v/b s))
             timed v/TRUE :else (v/b s)))))
 (defn process-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -128,7 +136,8 @@
           (or (= nm "children") (= nm "descendants")) (descendants pid (= nm "descendants"))
           (= nm "supportsNormalTermination") v/TRUE
           (= nm "onExit") (let [f (cf/create)]
-                             (if (= code 0) (v/append! (v/c s) f) (complete! proc f)) f)
+                             (unless (sched/owning s (if (!= 0 (v/b s)) false (do (v/append! (v/c s) f) true)))
+                               (complete! proc f)) f)
           (= nm "exitValue") (cond (= code 0) (v/error! "java.lang.IllegalThreadStateException" "process hasn't exited")
                                    (v/is? code v/ERROR) (v/raise! code) :else code)
           (= nm "waitFor") (wait! s (slice::new (index argv 1) (- n 1)))
@@ -144,10 +153,10 @@
 (defn attach! [(child u64)] (-> u64)
   (let [pid (v/length child) ends (v/a child) ports (v/slots 3)
         s (v/make v/BOX pid ports 0 (v/buffer 2) 0)
-        proc (obj/make "java.lang.Process" s
+        proc (obj/parallel "java.lang.Process" s
                "getOutputStream getInputStream getErrorStream pid isAlive destroy destroyForcibly supportsNormalTermination waitFor exitValue toHandle children descendants onExit toString"
                (bind/address (fnptr-of process-op)))
-        target (bind/builtin (bind/address (fnptr-of reap)) "process reaper" proc)
+        target (bind/parallel (bind/address (fnptr-of reap)) "process reaper" proc)
         thread (th/create target (th/label "process reaper " pid) 0 false false)]
     (v/put-d! s (handle pid proc))
     (for [i (range 0 3)] (v/put! ports i (stream (spawn/take! ends i) i)))
@@ -192,7 +201,7 @@
 (defn construct [(cl String) (args (slice u64))] (-> u64)
   (if (!= cl "ProcessBuilder") v/ABSENT
       (let [rs (v/slots 3) s (v/make v/BOX 0 0 0 0 rs)
-            x (obj/make "java.lang.ProcessBuilder" s "command directory environment redirectErrorStream redirectInput redirectOutput redirectError inheritIO start"
+            x (obj/owned "java.lang.ProcessBuilder" s "command directory environment redirectErrorStream redirectInput redirectOutput redirectError inheritIO start"
                          (bind/address (fnptr-of builder-op)))]
         (for [i (range 0 3)] (v/put! rs i (v/at (load (defaults)) spawn/PIPE)))
         (set-command! x args))))
@@ -224,9 +233,61 @@
                   (return-from :done (v/raise! ex))))
               (v/append! procs proc))))
         (jl/mutable procs)))))
+;;; Runtime.exec: a program with its arguments, in an array or separated by
+;;; white space, in an environment of NAME=VALUE entries and a folder. Either
+;;; of these can be nil, for those of this process.
+(defn variables [(given u64)] (-> u64)
+  (block :done
+    (let [xs (col/collect given) (mut out) (col/map-new)]
+      (when (= xs v/FAIL) (return-from :done xs))
+      (for [x (v/view xs)]
+        (cond (= x 0) (return-from :done (ub/npe! "envp"))
+              (not (v/is? x v/STR)) (return-from :done (err/cast-error! x "java.lang.String"))
+              :else (match (find (v/string x) "=")
+                      (Some [i] (let [s (v/string x)] (set! out (col/assoc out (v/text (sub s 0 i)) (v/text (sub s (+ i 1) (len s)))))))
+                      (None [] (do)))))
+      out)))
+(defn white? [(c u8)] (-> bool) (or (= c 32) (= c 12) (= c 13) (= c 9) (= c 10)))
+(defn words [(s String)] (-> u64)
+  (let [out (v/buffer 4) (mut from) 0]
+    (for [i (range 0 (+ 1 (len s)))]
+      (when (or (= i (len s)) (white? (byte-at s i)))
+        (when (> i from) (v/append! out (v/text (sub s from i))) (do))
+        (set! from (+ i 1))))
+    out))
+(defn exec! [(xs (slice u64))] (-> u64)
+  (block :done
+    (let [x (arg xs 0) env (arg xs 1) dir (arg xs 2)]
+      (when (= x 0) (return-from :done (ub/npe! "command")))
+      (let [cmd (if (v/is? x v/STR) (words (v/string x)) (col/collect x)) vars (cond (= cmd v/FAIL) cmd (= env 0) 0 :else (variables env)) rs (v/slots 3)]
+        (cond (= vars v/FAIL) (return-from :done v/FAIL)
+              (= 0 (v/length cmd)) (return-from :done (if (v/is? x v/STR) (v/illegal! "Empty command") (v/error! "java.lang.IndexOutOfBoundsException" "Index 0 out of bounds for length 0")))
+              (not (or (= dir 0) (v/is? dir v/FILE))) (return-from :done (err/cast-error! dir "java.io.File")))
+        (for [i (range 0 3)] (v/put! rs i (v/at (load (defaults)) spawn/PIPE)))
+        (let [child (start! (v/make v/BOX 0 (jl/mutable cmd) (if (= vars 0) 0 (jm/map-of vars)) dir rs) -1)]
+          (if (= child v/FAIL) child (attach! child)))))))
+(defn status [(x u64)] (-> u64) (ub/integer x true))
+(defn runtime [] (-> (ptr u64)) (p/alloc-static u64))
+(defn runtime-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) args (slice::new argv n) x (arg args 1) heap (gc/state) total (* gc/PAGE (.pages heap))]
+    (cond (= nm "availableProcessors") (v/small (th/processors))
+          (= nm "freeMemory") (v/integer (max 0 (- total (.bytes heap))))
+          (= nm "maxMemory") (v/integer (* gc/PAGE gc/PAGES))
+          (= nm "totalMemory") (v/integer total)
+          (= nm "gc") (do (gc/collect!) 0)
+          (= nm "exec") (if (or (< n 2) (> n 4)) (v/arity! (- n 1) nm) (exec! (subslice args 1 n)))
+          (!= n 2) (v/arity! (- n 1) nm)
+          (= nm "addShutdownHook") (shutdown/add! x)
+          (= nm "removeShutdownHook") (shutdown/remove! x)
+          :else (let [code (status x)]
+                  (cond (= code v/FAIL) code
+                        ; No hooks, and nothing is left for later.
+                        (= nm "halt") (c/_exit (p/cast i32 (v/number code)))
+                        :else (shutdown/exit! (p/cast i32 (v/number code))))))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (let [x (arg xs 0)]
-    (cond (= cl "ProcessBuilder$Redirect")
+    (cond (and (= cl "Runtime") (= nm "getRuntime")) (load (runtime))
+          (= cl "ProcessBuilder$Redirect")
           (cond (= nm "PIPE") (v/at (load (defaults)) spawn/PIPE)
                 (= nm "INHERIT") (v/at (load (defaults)) spawn/INHERIT)
                 (= nm "DISCARD") (v/at (load (defaults)) spawn/DISCARD)

@@ -1,5 +1,8 @@
 (module clj.seq)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.links" :as link)
+(import "clj.scheduler" :as sched)
 (import "clj.numeric" :as num)
 (import "clj.numbers" :as nums)
 (import "clj.throwable" :as err)
@@ -10,6 +13,7 @@
 (import "clj.invoke" :as inv)
 (import "clj.registry" :as reg)
 (import "clj.core" :as core)
+(import "clj.updates" :as upd)
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
@@ -19,7 +23,7 @@
 (defn chunk? [(s u64)] (-> bool)
   (or (v/is? s v/CHUNK) (v/is? s v/REAL-RANGE)
       (and (v/is? s v/RANGE) (> (v/length s) 0) (!= (v/b s) (v/small 0)))
-      (and (v/is? s v/SEQ) (vec/vector? (v/a s)))))
+      (and (v/is? s v/SEQ) (= 0 (v/c s)) (vec/vector? (v/a s)))))
 (defn extent [(x u64)] (-> i64)
   (cond (v/is? x v/CHUNK) (v/length x)
         (v/is? x v/REAL-RANGE) (let [(mut n) 1 (mut p) x]
@@ -27,28 +31,91 @@
             (set! p (col/tail-of p)) (when (and (!= p 0) (!= p v/FAIL)) (set! n (+ n 1)))) n)
         (v/is? x v/SEQ) (min (v/length x) (- 32 (& 31 (p/cast i64 (v/b x)))))
         :else (min (v/length x) 32)))
-(defn chunk-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+;;; The elements of the first chunk of a chunked sequence, in a new buffer.
+(defn chunk-items [(s u64)] (-> u64)
+  (let [k (extent s) out (v/buffer k) to (v/a out) t (v/tag s)]
     (cond
-      (= op "chunked-seq?") (v/boolean (chunk? x))
-      (= op "chunk-buffer") (if (and (v/is? x v/LONG) (>= (v/number x) 0)) (v/buffer (v/number x)) (v/illegal! "Invalid chunk size"))
-      (= op "chunk-append") (if (v/is? x v/BUFFER) (do (v/append! x y) x) (v/type-error! "Expected chunk buffer"))
-      (= op "chunk") (if (v/is? x v/BUFFER) x (v/type-error! "Expected chunk buffer"))
-      (= op "chunk-cons")
-      (if (v/is? x v/BUFFER) (if (= (v/length x) 0) y (v/make v/CHUNK (v/length x) (v/item x 0) y x 0))
-          (v/type-error! "Expected chunk"))
-      (= op "__chunk-vec") (if (and (v/is? x v/SEQ) (vec/vector? (v/a x))) (v/a x) 0)
-      (= op "__chunk-start") (v/small (p/cast i64 (v/b x)))
-      (= op "__chunk-nth") (vec/get-or x (v/number y) 0)
-      (= op "__chunk-end") (v/small (+ (extent x) (p/cast i64 (v/b x))))
-      (not (chunk? x)) (v/type-error! "Expected chunked sequence")
-      (= op "chunk-first")
-      (let [k (extent x) b (v/buffer k) (mut s) x]
-        (for [i (range 0 k)] (v/append! b (col/first-of s)) (set! s (col/tail-of s))) b)
+      (= t v/CHUNK)
+      (let [items (v/c s) start (cast i64 (v/d s))]
+        (if (v/packed? items) (for [i (range 0 k)] (v/put! to i (v/item items (+ start i))))
+          (v/block-copy! to 0 (v/a items) start k)))
+      (= t v/SEQ) (vec/copy-leaves! (v/a s) (cast i64 (v/b s)) to 0 k)
+      (= t v/RANGE)
+      (let [start (v/number (v/a s)) step (v/number (v/b s))]
+        (for [i (range 0 k)] (v/put! to i (v/integer (p/iadd start (p/imul i step))))))
       :else
-      (let [(mut s) x]
-        (for [i (range 0 (extent x))] (set! s (col/tail-of s)))
-        (cond (= op "chunk-next") (col/seq s) (= s 0) (col/empty-list) :else s)))))
+      (let [(mut q) s] (for [i (range 0 k)] (v/put! to i (col/first-of q)) (set! q (col/tail-of q)))))
+    (v/set-length! out k) out))
+(defn after-chunk [(s u64)] (-> u64)
+  (cond (v/is? s v/CHUNK) (v/b s)
+        (v/is? s v/REAL-RANGE) (let [(mut q) s] (for [i (range 0 (extent s))] (set! q (col/tail-of q))) q)
+        :else (advance s (extent s))))
+;;; The last element, and the elements before it. A realized chunk is
+;;; passed over as a whole.
+(defn final [(x u64)] (-> u64)
+  (if (and (or (v/is? x v/VECTOR) (v/is? x v/ENTRY)) (> (v/length x) 0)) (vec/nth x (- (v/length x) 1))
+    (block :done
+      (let [(mut s) (col/seq x)]
+        (while true
+          (when (or (= s 0) (= s v/FAIL)) (return-from :done s))
+          (sched/poll!)
+          (let [chunked (v/is? s v/CHUNK) rest (if chunked (col/seq (v/b s)) (col/next-of s))]
+            (when (= rest v/FAIL) (return-from :done rest))
+            (when (= rest 0)
+              (return-from :done (if chunked (v/item (v/c s) (+ (cast i64 (v/d s)) (- (v/length s) 1))) (col/first-of s))))
+            (set! s rest)))
+        v/FAIL))))
+(defn last-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (final (load argv)) (v/arity! n "last")))
+(defn butlast-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "butlast")
+    (let [buf (col/collect (load argv)) size (if (= buf v/FAIL) 0 (v/length buf))]
+      (cond (= buf v/FAIL) buf (< size 2) 0
+            :else (do (v/put! (v/a buf) (- size 1) 0) (v/set-length! buf (- size 1)) (col/seq (vec/from-buffer buf)))))))
+(defn chunk-arity? [(self u64) (n i64) (want i64)] (-> bool)
+  (if (= n want) true (do (v/arity! n (opname self)) false)))
+(defn unchunked! [] (-> u64) (v/type-error! "Expected chunked sequence"))
+(defn chunked-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (chunk-arity? self n 1) (v/boolean (chunk? (load argv))) v/FAIL))
+(defn buffer-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (chunk-arity? self n 1)
+    (let [x (load argv)]
+      (if (and (v/is? x v/LONG) (>= (v/number x) 0)) (v/buffer (v/number x)) (v/illegal! "Invalid chunk size")))
+    v/FAIL))
+(defn append-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (chunk-arity? self n 2)
+    (let [x (load argv)]
+      (if (v/is? x v/BUFFER) (do (v/append! x (load (index argv 1))) x) (v/type-error! "Expected chunk buffer")))
+    v/FAIL))
+(defn chunk-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (chunk-arity? self n 1)
+    (if (v/is? (load argv) v/BUFFER) (load argv) (v/type-error! "Expected chunk buffer")) v/FAIL))
+(defn chunk-cons :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (chunk-arity? self n 2)
+    (let [x (load argv) y (load (index argv 1))]
+      (cond (not (v/is? x v/BUFFER)) (v/type-error! "Expected chunk")
+            (= (v/length x) 0) y
+            :else (v/make v/CHUNK (v/length x) (v/at (v/a x) 0) y x 0)))
+    v/FAIL))
+(defn chunk-first :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (not (chunk-arity? self n 1)) v/FAIL (chunk? (load argv)) (chunk-items (load argv)) :else (unchunked!)))
+(defn chunk-rest :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (not (chunk-arity? self n 1)) v/FAIL
+        (chunk? (load argv)) (let [s (after-chunk (load argv))] (if (= s 0) (col/empty-list) s))
+        :else (unchunked!)))
+(defn chunk-next :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (not (chunk-arity? self n 1)) v/FAIL
+        (chunk? (load argv)) (col/seq (after-chunk (load argv)))
+        :else (unchunked!)))
+; The block of a vector's sequence, which the doseq macro reads in place.
+(defn block-vector :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)] (if (and (v/is? x v/SEQ) (= 0 (v/c x)) (vec/vector? (v/a x))) (v/a x) 0)))
+(defn block-start :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (v/small (p/cast i64 (v/b (load argv)))))
+(defn block-nth :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (vec/get-or (load argv) (v/number (load (index argv 1))) 0))
+(defn block-end :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)] (v/small (+ (extent x) (p/cast i64 (v/b x))))))
 (defn into-sorted [(x u64) (from u64)] (-> u64)
   (let [ops (v/c (v/c x)) fold (col/field-of ops "conj-kvs") finish (col/field-of ops "assoc-all")]
     (if (and (= 0 (v/length x)) (or (vec/vector? from) (col/dict? from) (v/is? from v/LIST)
@@ -63,6 +130,8 @@
 (defn make-range [(start u64) (end u64) (step u64)] (-> u64)
   (cond (or (= 0 start) (= 0 end) (= 0 step)) (v/error! "java.lang.NullPointerException" "range requires numbers")
         (not (and (num/number? start) (num/number? end) (num/number? step))) (v/type-error! "range requires numbers")
+        (and (v/small? start) (v/small? end) (= step (v/small 1)))
+        (let [n (- (v/number end) (v/number start))] (if (<= n 0) (col/empty-list) (v/make v/RANGE n start step 0 0)))
         :else
         (let [a (small-integer start) b (small-integer end) k (small-integer step)
               dir (num/cmp k (v/small 0)) order (num/cmp a b)]
@@ -94,7 +163,7 @@
         (and (v/is? s v/SEQ) (= (v/c s) 0))
         (let [x (v/a s) pos (cast i64 (v/b s))]
           (cond (>= count (v/length s)) 0
-                (v/is? x v/STR)
+                (and (v/is? x v/STR) (not (utf/ascii? x)))
                 (let [text (v/string x) i (utf/point-index (sub text pos (len text)) count)]
                   (if (< i 0) 0 (col/indexed x (+ pos i))))
                 :else (col/indexed x (+ pos count))))
@@ -124,12 +193,308 @@
         (inv/apply (v/c self) xs))))
 (defn projection :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (arg (slice::new argv n) 0) m (if (v/is? x v/RECORD) (col/record-map x) x)]
-    (if (and (= n 1) (v/is? m v/MAP)) (col/dict-seq m (if (= (opname self) "keys") 1 2))
-        (inv/apply (v/c self) (slice::new argv n)))))
+    (cond (!= n 1) (inv/apply (v/a (v/c self)) (slice::new argv n))
+          (v/is? m v/MAP) (col/dict-seq m (if (= (opname self) "keys") 1 2))
+          ; The entries of other maps, and sequences of entries.
+          (or (v/is? x v/OBJECT) (col/seq? x))
+          (let [s (col/seq x)]
+            (if (or (= s 0) (= s v/FAIL)) s (inv/two (v/b (v/c self)) (v/c (v/c self)) s)))
+          :else (inv/apply (v/a (v/c self)) (slice::new argv n)))))
+;;; The lazy sequence and its arguments occupy a single cell. The
+;;; producer is shared across calls. Leave transducers and map over more than
+;;; two collections in the Clojure prelude.
+(const MAP 1)
+(const FILTER 2)
+(const TAKE 3)
+(const WHILE 4)
+(const KEEP 5)
+(const CONCAT 6)
+(const JOIN 7)
+(const INTERLEAVE 8)
+(const ZIP 9)
+(defn pending [(step u64) (a u64) (b u64)] (-> u64)
+  (v/make v/LAZY 0 a b step 0))
+;;; What is left after an element. It goes on with the step that began, also
+;;; when the Var has another value by now: the functions of clojure.core are
+;;; linked directly to each other.
+(defn more [(step u64) (a u64) (b u64)] (-> u64)
+  (let [op (v/length step)]
+    ; Nothing is left, and that needs no function. See delay!.
+    (if (and (= b 0) (or (= op MAP) (= op FILTER) (= op KEEP))) (pending step 0 0) (pending step a b))))
+(defn transform [(f u64) (x u64)] (-> u64)
+  (if (and (v/small? x) (upd/negation? f))
+    (let [r (transform (v/c f) x)] (if (= r v/FAIL) r (v/boolean (not (v/truth? r)))))
+  (if (and (!= f 0) (v/small? x))
+    (let [roots (load (link/entries)) n (v/number x)]
+      (cond (= f (v/at roots (+ link/ROOTS 3))) (v/integer (+ 1 n))
+            (= f (v/at roots (+ link/ROOTS 4))) (v/integer (- n 1))
+            (= f (v/at roots (+ link/ROOTS 19))) (v/boolean (= 0 (& n 1)))
+            (= f (v/at roots (+ link/ROOTS 20))) (v/boolean (!= 0 (& n 1)))
+            :else (inv/one f x)))
+    (inv/one f x))))
+;;; An element of the first chunk of a chunked sequence that has an index.
+(defn chunk-item :inline (Always) [(s u64) (i i64)] (-> u64)
+  (let [t (v/tag s)]
+    (cond (= t v/CHUNK) (v/item (v/c s) (+ i (cast i64 (v/d s))))
+          (= t v/RANGE) (v/integer (p/iadd (v/number (v/a s)) (p/imul i (v/number (v/b s)))))
+          :else (vec/nth (v/a s) (+ i (cast i64 (v/b s)))))))
+;;; The first chunk of S before another tail. The storage of a chunk is shared.
+(defn rechunk [(s u64) (tail u64)] (-> u64)
+  (if (v/is? s v/CHUNK) (v/make v/CHUNK (v/length s) (v/a s) tail (v/c s) (v/d s))
+    (let [items (chunk-items s)] (v/make v/CHUNK (v/length items) (v/item items 0) tail items 0))))
+(defn produce-chunk [(step u64) (s u64) (f u64)] (-> u64)
+  (block :done
+    (let [op (v/length step)]
+      (when (>= op CONCAT)
+        (let [rest (after-chunk s)]
+          (return-from :done (if (= rest v/FAIL) rest (rechunk s (more step rest f))))))
+      ; The chunk, the buffer of its items and these are one block. The last
+      ; word of the buffer says how many there are, as a header would.
+      (let [k (extent s) size (cast u64 (sizeof v/Obj)) chunk (gc/overwrite! (+ (* 2 (sizeof v/Obj)) (* 8 k))) out (+ chunk size) items (+ out size)
+            walk (v/is? s v/REAL-RANGE) (mut ptr) s (mut n) 0]
+        (store! (v/obj chunk) (v/Obj :tag v/CHUNK :n 0 :meta v/NIL :a 0 :b 0 :c out :d 0))
+        (store! (v/obj out) (v/Obj :tag v/BUFFER :n 0 :meta v/NIL :a items :b (cast u64 k) :c 0 :d (<< (cast u64 (+ k 1)) 8)))
+        (v/clear! items 0 k)
+        (for [i (range 0 k)]
+          (let [x (if walk (let [x (col/first-of ptr)] (set! ptr (col/tail-of ptr)) x) (chunk-item s i))
+                y (transform f x)]
+            (when (or (= y v/FAIL) (= ptr v/FAIL)) (return-from :done v/FAIL))
+            (when (cond (= op FILTER) (v/truth? y) (= op KEEP) (!= y 0) :else true)
+              (v/put! items n (if (= op FILTER) x y)) (set! n (+ n 1)))))
+        (let [rest (if walk ptr (after-chunk s)) tail (if (= rest v/FAIL) rest (more step f rest))]
+          (if (or (= tail v/FAIL) (= 0 n)) tail
+            (do (v/set-length! out n) (v/put-a! chunk (v/at items 0)) (v/put-b! chunk tail) (v/set-length! chunk n) chunk)))))))
+;;; A short sequence whose elements lie in an array that never changes: the
+;;; keys or values of a small map, or the elements of a vector.
+(const SHORT 32)
+(defn at-hand? [(s u64)] (-> bool)
+  (cond (> (v/length s) SHORT) false
+        (v/is? s v/NODE-SEQ) (and (= 0 (v/d s)) (!= 0 (v/c s)))
+        :else (and (v/is? s v/SEQ) (= 0 (v/c s)) (v/is? (v/a s) v/VECTOR))))
+(defn hand-item :inline (Always) [(s u64) (i i64)] (-> u64)
+  (cond (v/is? s v/SEQ) (vec/nth (v/a s) (+ i (cast i64 (v/b s))))
+        (= i 0) (v/a s)
+        :else (v/at (v/b s) (+ (* 2 (- i 1)) (- (cast i64 (v/c s)) 1)))))
+(defn interleave [(step u64) (a u64) (b u64)] (-> u64)
+  (block :done
+    (let [s (col/seq a) t (if (= s v/FAIL) s (col/seq b))]
+      (when (= t v/FAIL) (return-from :done t))
+      (when (or (= s 0) (= t 0)) (return-from :done 0))
+      (when (and (at-hand? s) (at-hand? t))
+        (let [n (min (v/length s) (v/length t)) out (v/buffer (* 2 n))]
+          (for [i (range 0 n)]
+            (v/put! (v/a out) (* 2 i) (hand-item s i)) (v/put! (v/a out) (+ 1 (* 2 i)) (hand-item t i)))
+          (v/set-length! out (* 2 n))
+          (return-from :done (col/indexed out 0))))
+      (let [x (col/first-of s) y (if (= x v/FAIL) x (col/first-of t)) xs (if (= y v/FAIL) y (col/tail-of s)) ys (if (= xs v/FAIL) xs (col/tail-of t))]
+        (when (= ys v/FAIL) (return-from :done ys))
+        (col/cons x (col/cons y (more step xs ys)))))))
+;;; The next step of map over two collections, which B holds. Both are asked
+;;; for their items before the function runs.
+(defn produce-zip [(step u64) (f u64) (b u64)] (-> u64)
+  (let [s (col/seq (v/a b)) t (if (= s v/FAIL) s (col/seq (v/b b)))]
+    (cond (= t v/FAIL) t
+          (or (= s 0) (= t 0)) 0
+          :else
+          (let [x (col/first-of s) y (if (= x v/FAIL) x (col/first-of t)) r (if (= y v/FAIL) y (inv/two f x y))]
+            (if (= r v/FAIL) r
+              (let [xs (col/tail-of s) ys (if (= xs v/FAIL) xs (col/tail-of t))]
+                (if (= ys v/FAIL) ys
+                  (col/cons r (pending step f (v/two v/BOX xs ys))))))))))
+;;; The next element of filter or keep over a sequence without chunks. It
+;;; passes the others here, without a lazy sequence for each of them. After
+;;; an error the input is what is left of it. The pending sequence still
+;;; holds its input meanwhile, so it has to end after some of them.
+(const PASSES 64)
+(defn select [(step u64) (f u64) (start u64) (input (ptr u64))] (-> u64)
+  (let [(mut s) start keep (= KEEP (v/length step)) (mut left) PASSES]
+    (block :done
+      (while true
+        (store! input s)
+        (let [x (col/first-of s) y (if (= x v/FAIL) x (transform f x)) rest (if (= y v/FAIL) y (col/tail-of s))]
+          (when (= rest v/FAIL) (return-from :done rest))
+          (when (if keep (!= y 0) (v/truth? y))
+            (return-from :done (col/cons (if keep y x) (more step f rest))))
+          (store! input rest)
+          (set! left (- left 1))
+          (when (= left 0) (return-from :done (more step f rest)))
+          (sched/poll!)
+          (when (sched/interrupted?) (return-from :done (v/interrupted!)))
+          (set! s (col/seq rest))
+          (when (or (= s 0) (= s v/FAIL)) (return-from :done s))
+          (when (chunk? s) (return-from :done (more step f s)))))
+      v/FAIL)))
+; The same from the end of a vector, as rseq makes it.
+(defn select-back [(step u64) (f u64) (start u64) (input (ptr u64))] (-> u64)
+  (let [items (v/a start) last (p/cast i64 (v/b start)) n (v/length start) keep (= KEEP (v/length step))]
+    (block :done
+      (for [i (range 0 n)]
+        (let [x (vec/nth items (- last i)) y (transform f x)
+              taken (if keep (!= y 0) (v/truth? y))
+              at (if (or (= y v/FAIL) (not taken)) i (+ i 1))]
+          (when (= y v/FAIL) (store! input (back items last n at)) (return-from :done y))
+          (when taken
+            (return-from :done (col/cons (if keep y x) (more step f (back items last n at)))))
+          (sched/poll!)
+          (when (sched/interrupted?)
+            (store! input (back items last n (+ i 1)))
+            (return-from :done (v/interrupted!)))))
+      0)))
+(defn back [(items u64) (last i64) (n i64) (i i64)] (-> u64)
+  (if (>= i n) 0 (v/make v/SEQ (- n i) items (p/cast u64 (- last i)) v/END 0)))
+(defn produce :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (sched/poll!)
+    (when (sched/interrupted?) (return-from :done (v/interrupted!)))
+    (when (= ZIP (v/length self)) (return-from :done (produce-zip self (load argv) (load (index argv 1)))))
+    (let [op (v/length self) a (load argv) b (load (index argv 1)) join (>= op CONCAT)]
+      (when (and (= op TAKE) (<= (v/number a) 0)) (return-from :done 0))
+      (when (= op INTERLEAVE) (return-from :done (interleave self a b)))
+      (let [s (col/seq (if join a b))]
+        (cond (= s v/FAIL) v/FAIL
+              (= s 0)
+              (cond (= op CONCAT) b
+                    (and (= op JOIN) (!= b 0))
+                    (let [cur (col/first-of b) rest (col/next-of b)]
+                      (if (or (= cur v/FAIL) (= rest v/FAIL)) v/FAIL (pending self cur rest)))
+                    :else 0)
+              (and (or join (= op MAP) (= op FILTER) (= op KEEP)) (chunk? s))
+              (produce-chunk self s (if join b a))
+              (or (= op FILTER) (= op KEEP))
+              (if (and (v/is? s v/SEQ) (= (v/c s) v/END) (v/is? (v/a s) v/VECTOR)) (select-back self a s (index argv 1))
+                  (select self a s (index argv 1)))
+              :else
+              (let [x (col/first-of s)]
+                (when (= x v/FAIL) (return-from :done v/FAIL))
+                (let [y (if (or join (= op TAKE)) x (transform a x))]
+                  (when (= y v/FAIL) (return-from :done v/FAIL))
+                  (when (and (= op WHILE) (not (v/truth? y))) (return-from :done 0))
+                  (let [rest (col/tail-of s)]
+                    (when (= v/FAIL rest) (return-from :done v/FAIL))
+                    (col/cons (if (= op MAP) y x)
+                      (if join (more self rest b) (more self (if (= op TAKE) (v/integer (- (v/number a) 1)) a) rest)))))))))))
+;;; How many items take gives for a count that is a double: as many as it can
+;;; be decremented before it is no longer positive. That is all of them from
+;;; the number on from which decrementing has no effect, and none for NaN.
+(const EVERY (: 9007199254740992.0 f64))
+(defn whole-count [(n f64)] (-> u64)
+  (cond (>= n EVERY) (v/small 4611686018427387903) (> n 0.0) (v/small (cast i64 (ceil n))) :else (v/small 0)))
+(defn stream-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) b (arg xs 1)
+        info (v/c self) step (v/b info) op (v/length step)
+        a (if (and (= op TAKE) (= n 2) (v/is? (arg xs 0) v/DOUBLE)) (whole-count (v/as-float (arg xs 0))) (arg xs 0))]
+    (cond (and (= n 2) (or (!= op TAKE) (v/is? a v/LONG))) (pending step a b)
+          (and (= op MAP) (= n 3)) (pending (v/d info) a (v/two v/BOX b (arg xs 2)))
+          ;; RestFn.applyTo passes the remaining sequence without draining it.
+          (and (= op CONCAT) (= n 4) (= (arg xs 2) v/END))
+          (pending (v/c info) (pending step a b) (arg xs 3))
+          :else (inv/apply (v/a info) xs))))
+;;; The sequence of a transducer, as Clojure's TransformerIterator behind a
+;;; chunked iterator sequence. The state has the transformed step, its
+;;; output that was not taken yet, the input that is left, the number of
+;;; outputs taken, and as length the place in the first input chunk, or a
+;;; negative number after the completion.
+(defn emit :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 0) 0
+        (= n 1) (load argv)
+        (= n 2) (do (v/append! (v/b (v/c self)) (load (index argv 1))) (load argv))
+        :else (v/arity! n "sequence")))
+(defn finish! [(st u64)] (-> u64)
+  (v/set-length! st -1) (v/put-c! st 0) (inv/one (v/a st) 0))
+; Put at least one output in the buffer. False at the end.
+(defn ready! [(st u64)] (-> u64)
+  (block :done
+    (while true
+      (let [out (v/b st)]
+        (when (< (v/number (v/d st)) (v/length out)) (return-from :done v/TRUE))
+        (when (> (v/length out) 0)
+          (for [i (range 0 (v/length out))] (v/put! (v/a out) i 0))
+          (v/set-length! out 0) (v/put-d! st (v/small 0)))
+        (when (< (v/length st) 0) (return-from :done v/FALSE))
+        (let [i (v/length st) s (if (= i 0) (col/seq (v/c st)) (v/c st))]
+          (cond
+            (= s v/FAIL) (return-from :done s)
+            (= s 0) (when (= v/FAIL (finish! st)) (return-from :done v/FAIL))
+            :else
+            (let [indexed (and (chunk? s) (not (v/is? s v/REAL-RANGE))) x (if indexed (chunk-item s i) (col/first-of s))]
+              (when (= x v/FAIL) (return-from :done x))
+              ; Step over the input first. A step that throws took it.
+              (if (and indexed (< (+ i 1) (extent s))) (do (v/put-c! st s) (v/set-length! st (+ i 1)))
+                (let [rest (if indexed (after-chunk s) (col/tail-of s))]
+                  (when (= rest v/FAIL) (return-from :done rest))
+                  (v/put-c! st rest) (v/set-length! st 0)))
+              (let [r (inv/two (v/a st) 0 x)]
+                (when (or (= r v/FAIL) (and (v/is? r v/REDUCED) (= v/FAIL (finish! st)))) (return-from :done v/FAIL))))))))
+    v/FALSE))
+(defn outputs :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [st (v/c self) items (v/buffer 32) (mut more) (ready! st)]
+      (while (and (= more v/TRUE) (< (v/length items) 32))
+        (let [at (v/number (v/d st))]
+          (v/append! items (v/item (v/b st) at)) (v/put-d! st (v/small (+ at 1))))
+        (set! more (ready! st)))
+      (cond (= more v/FAIL) more
+            (= 0 (v/length items)) 0
+            :else (v/make v/CHUNK (v/length items) (v/item items 0) (if (= more v/TRUE) (outputs-of st) 0) items 0)))))
+(defn outputs-of [(st u64)] (-> u64) (v/one v/LAZY (bind/parallel (bind/address (fnptr-of outputs)) "sequence" st)))
+(defn sequence-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (inv/apply (v/c self) (slice::new argv n))
+    (let [st (v/make v/BOX 0 0 (v/buffer 4) (load (index argv 1)) (v/small 0))
+          step (inv/one (load argv) (bind/parallel (bind/address (fnptr-of emit)) "sequence" st))]
+      (if (= step v/FAIL) step
+        (let [more (do (v/put-a! st step) (ready! st))]
+          (cond (= more v/FAIL) more (= more v/TRUE) (outputs-of st) :else (col/empty-list)))))))
+;;; Which of these a lazy sequence still has to do, or 0: the sequence has
+;;; been realized, or comes from somewhere else.
+(defn undone [(x u64)] (-> i64)
+  (let [step (if (and (v/is? x v/LAZY) (= 0 (v/phase x))) (v/c x) 0)]
+    (if (and (v/is? step v/BUILTIN) (= (v/a step) (bind/address (fnptr-of produce)))) (v/length step) 0)))
+(defn install-stream! [(name String) (op i64)] (-> void)
+  (let [var (reg/find-var "clojure.core" name) original (reg/read-var var)
+        entry (bind/address (fnptr-of produce))
+        step (v/make v/BUILTIN op entry (v/intern name) var 0)
+        join (if (= op CONCAT) (v/make v/BUILTIN JOIN entry (v/intern name) 0 0) 0)
+        zip (if (= op MAP) (v/make v/BUILTIN ZIP entry (v/intern name) var 0) 0)
+        f (bind/parallel (bind/address (fnptr-of stream-op)) name (v/make v/BOX 0 original step join zip))]
+    ;; Preserve the original variadic prefix for bounded apply.
+    (v/set-length! f (cast i64 (v/c (v/b original))))
+    (v/put-d! f (v/intern "clojure.core"))
+    (v/put-d! step f) (when (!= zip 0) (v/put-d! zip f))
+    (reg/root! "clojure.core" name f) (do)))
+;;; (apply concat (map f coll)) for one collection. Like apply, it takes two
+;;; results for the parameters of concat, and looks for one after the third.
+(defn mapcat-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (inv/apply (v/a (v/c self)) (slice::new argv n))
+    (block :done
+      (let [coll (load (index argv 1)) info (v/c (v/c (v/c self))) step (v/b info)]
+        (when (or (= coll 0) (and (or (v/is? coll v/VECTOR) (v/is? coll v/LIST)) (= 0 (v/length coll))))
+          (return-from :done (pending step 0 0)))
+        (let [s (col/seq (inv/two (v/b (v/c self)) (load argv) coll))]
+          (when (or (= s 0) (= s v/FAIL)) (return-from :done (if (= s 0) (pending step 0 0) s)))
+          (let [x (col/first-of s) s (if (= x v/FAIL) x (col/next-of s))]
+            (when (or (= s 0) (= s v/FAIL)) (return-from :done (if (= s 0) (pending step 0 x) s)))
+            (let [y (col/first-of s) s (if (= y v/FAIL) y (col/next-of s))]
+              (when (or (= s 0) (= s v/FAIL)) (return-from :done (if (= s 0) (pending step x y) s)))
+              (if (= v/FAIL (col/next-of s)) v/FAIL (pending (v/c info) (pending step x y) s)))))))))
 (defn install! [] (-> void)
+  (upd/install!)
+  (install-stream! "map" MAP) (install-stream! "filter" FILTER) (install-stream! "keep" KEEP)
+  (install-stream! "take" TAKE) (install-stream! "take-while" WHILE)
+  (install-stream! "concat" CONCAT) (install-stream! "interleave" INTERLEAVE)
+  (let [old (reg/core "mapcat")
+        f (bind/parallel (bind/address (fnptr-of mapcat-op)) "mapcat" (v/make v/BOX 0 old (reg/core "map") (reg/core "concat") 0))]
+    (v/set-length! f (cast i64 (v/c (v/b old))))
+    (reg/root! "clojure.core" "mapcat" f))
+  (let [old (reg/core "sequence") f (bind/parallel (bind/address (fnptr-of sequence-op)) "sequence" old)]
+    ; The arity with more collections has a rest, which stays lazy.
+    (v/set-length! f (cast i64 (v/c (v/b old))))
+    (reg/root! "clojure.core" "sequence" f))
+  (bind/parallel-core! "last" (fnptr-of last-op)) (bind/parallel-core! "butlast" (fnptr-of butlast-op))
   (for [k ["keys" "vals"]]
-    (reg/root! "clojure.core" k (bind/builtin (bind/address (fnptr-of projection)) k (reg/core k))))
-  (reg/root! "clojure.core" "drop" (bind/builtin (bind/address (fnptr-of drop-op)) "drop" (reg/core "drop"))) (do))
+    (reg/root! "clojure.core" k
+      (bind/parallel (bind/address (fnptr-of projection)) k
+        (v/make v/BOX 0 (reg/core k) (reg/core "map") (reg/core (if (= k "keys") "key" "val")) 0))))
+  (reg/root! "clojure.core" "drop" (bind/parallel (bind/address (fnptr-of drop-op)) "drop" (reg/core "drop"))) (do))
 (defn editable? [(x u64)] (-> bool)
   (or (and (v/is? x v/VECTOR) (= 0 (v/c x))) (and (col/dict? x) (= 0 (v/c x)))))
 (defn push! [(x u64) (v u64)] (-> u64)
@@ -147,7 +512,8 @@
         (let [(mut s) (col/seq v)]
           (while (and (!= s 0) (!= s v/FAIL))
             (let [e (col/first-of s)]
-              (unless (or (vec/vector? e) (col/map-entry? e)) (return-from :done (v/type-error! "Expected map entry")))
+              (when (= e v/FAIL) (return-from :done e))
+              (unless (col/map-entry? e) (return-from :done (err/cast-error! e "java.util.Map$Entry")))
               (when (= (push! x e) v/FAIL) (return-from :done v/FAIL)))
             (set! s (col/next-of s)))
           (if (= s v/FAIL) v/FAIL x))))))
@@ -159,9 +525,37 @@
           :else
           (let [i (num/int-value key) offset (- i (v/length base))]
             (cond (or (< i 0) (> offset (v/length buf))) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
-                  (< offset 0) (do (v/put-a! x (vec/assoc base i item)) x)
+                  (< offset 0) (do (col/edit-vector! x i item) x)
                   (= offset (v/length buf)) (do (v/append! buf item) x)
                   :else (do (v/put! (v/a buf) offset item) x))))))
+;;; Collections of a program that have transients, and those transients.
+(defn user-editable? [(x u64)] (-> bool)
+  (and (v/implements? x "clojure.lang.IEditableCollection") (!= 0 (v/object-method x "asTransient"))))
+(defn user-transient? [(x u64)] (-> bool) (v/implements? x "clojure.lang.ITransientCollection"))
+; Each operation is a method of one of the interfaces. A persistent
+; collection can have methods of the same names.
+(defn edit-user! [(op String) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [n (len xs) pairs (= op "assoc!")
+          (mut x) (get xs 0)
+          f (cond (= op "conj!") (v/object-method x "conj")
+                  (= op "persistent!") (v/object-method x "persistent")
+                  (= op "assoc!") (if (v/implements? x "clojure.lang.ITransientAssociative") (v/object-method x "assoc") 0)
+                  (= op "dissoc!") (if (v/implements? x "clojure.lang.ITransientMap") (v/object-method x "without") 0)
+                  (= op "disj!") (if (v/implements? x "clojure.lang.ITransientSet") (v/object-method x "disjoin") 0)
+                  (= op "pop!") (if (v/implements? x "clojure.lang.ITransientVector") (v/object-method x "pop") 0)
+                  :else 0)]
+      (cond
+        (= f 0) (v/type-error! "Wrong transient collection type")
+        (or (= op "persistent!") (= op "pop!")) (if (= n 1) (inv/one f x) (v/arity! n op))
+        (and pairs (or (< n 3) (= 0 (& n 1)))) (v/arity! n op)
+        :else
+        (let [(mut i) 1]
+          (while (< i n)
+            (set! x (if pairs (inv/three f x (get xs i) (get xs (+ i 1))) (inv/two f x (get xs i))))
+            (when (= x v/FAIL) (return-from :done x))
+            (set! i (+ i (if pairs 2 1))))
+          x)))))
 (defn edit! [(op String) (xs (slice u64))] (-> u64)
   (block :done
     (let [x (arg xs 0) n (len xs)]
@@ -169,10 +563,14 @@
         (= op "transient")
         (cond (!= 1 n) (v/arity! n op)
               (editable? x) (col/transient! x)
+              (= x 0) (v/error! "java.lang.NullPointerException" "Cannot make a transient of nil")
+              (user-editable? x) (inv/one (v/object-method x "asTransient") x)
               :else (err/cast-error! x "clojure.lang.IEditableCollection"))
         (= op "transient-associative?") (v/boolean (and (v/is? x v/TRANSIENT) (core/associative? (v/a x))))
         (and (= op "conj!") (= 0 n)) (col/transient! (vec/empty))
         (and (= op "conj!") (= 1 n)) x
+        (and (= x 0) (> n 0)) (v/error! "java.lang.NullPointerException" "Expected a transient, not nil")
+        (user-transient? x) (edit-user! op xs)
         (not (v/is? x v/TRANSIENT)) (v/type-error! "Expected transient")
         (!= 0 (v/b x)) (col/expired!)
         (= op "persistent!") (if (= 1 n) (col/persistent! x) (v/arity! n op))
@@ -190,7 +588,7 @@
                 (not (vec/vector? base)) (v/type-error! "Expected transient vector")
                 (> (v/length buf) 0) (let [j (- (v/length buf) 1)]
                                       (v/put! (v/a buf) j 0) (v/set-length! buf j) x)
-                :else (let [r (vec/pop base)] (if (= r v/FAIL) v/FAIL (do (v/put-a! x r) x)))))
+                :else (let [r (vec/pop base)] (if (= r v/FAIL) v/FAIL (do (v/put-a! x r) (v/set-length! x 0) x)))))
         (or (= op "disj!") (= op "dissoc!"))
         (if (v/is? (v/a x) (if (= op "disj!") v/SET v/MAP))
           (do (for [i (range 1 n)] (col/edit-map! x (get xs i) v/ABSENT)) x)
@@ -198,21 +596,75 @@
         :else (panic "unknown transient operation {}" op)))))
 (defn finish-into! [(result u64) (x u64)] (-> u64)
   (cond (= result v/FAIL) result
+        (or (v/is? x v/OBJECT) (user-transient? result))
+        (let [r (edit! "persistent!" [result]) m (if (= r v/FAIL) r (inv/one (reg/core "meta") x))]
+          (if (= m v/FAIL) m (inv/two (reg/core "with-meta") r m)))
         (not (v/is? result v/TRANSIENT)) (v/type-error! "Expected transient collection")
         (!= 0 (v/b result)) (col/expired!)
         :else (v/set-meta! (col/persistent! result) (v/meta x))))
 ; Finalization is the reducing function's one-argument overload. A
 ; transducer such as halt-when may finish early or replace the result.
 (defn into-step :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (cond (= n 0) (col/transient! (v/c self))
+  (cond (= n 0) (edit! "transient" [(v/c self)])
         (= n 1) (finish-into! (load argv) (v/c self))
-        :else (edit! "conj!" (slice::new argv n))))
+        :else (conj-op self n argv)))
 (defn into! [(x u64) (xf u64) (src u64)] (-> u64)
-  (let [tx (col/transient! x)]
-    (if (= xf v/ABSENT) (finish-into! (core/reduce-values (reg/core "conj!") tx src) x)
-      (let [step (inv/one xf (bind/builtin (bind/address (fnptr-of into-step)) "into" x))
+  (let [tx (edit! "transient" [x])]
+    (cond (= tx v/FAIL) tx (= xf v/ABSENT) (finish-into! (core/reduce-values (reg/core "conj!") tx src) x)
+      :else
+      (let [step (inv/one xf (bind/parallel (bind/address (fnptr-of into-step)) "into" x))
             result (if (= step v/FAIL) v/FAIL (core/reduce-values step tx src))]
         (if (= result v/FAIL) v/FAIL (inv/one step result))))))
+(defn builtin-conj!? [] (-> bool)
+  (let [f (reg/core "conj!")]
+    (and (v/is? f v/BUILTIN) (= (inv/entry f) (bind/address (fnptr-of conj-op))))))
+; Building an array map from a record needs just one allocation. A raw
+; constructor can supply an extension which shadows a field. In that
+; case use regular conj! so the last entry wins. Larger maps must also
+; go through conj! to preserve the transition to hash order.
+(defn copy-record? [(r u64)] (-> bool)
+  (block :done
+    (let [ext (v/b r) n (if (= ext 0) 0 (v/length ext))]
+      (when (or (> (+ n (v/length r)) 8) (!= 0 (core/reducible-method r true))
+                (not (builtin-conj!?))) (return-from :done false))
+      (when (> n 0)
+        (when (or (!= 0 (v/c ext)) (!= 0 (v/b ext))) (return-from :done false))
+        (for [i (range 0 n)]
+          (let [k (v/item ext (* i 2))]
+            (when (or (not (v/is? k v/KEY)) (>= (col/field-index (v/a r) k -1) 0))
+              (return-from :done false)))))
+      true)))
+;;; The common arities of the transient operations on a live transient.
+(defn live? [(n i64) (want i64) (argv (ptr u64))] (-> bool)
+  (and (= n want) (v/is? (load argv) v/TRANSIENT) (= 0 (v/b (load argv)))))
+;;; The same for values in registers, or ABSENT if X is not a transient that can
+;;; still be changed.
+(defn changeable? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/TRANSIENT) (= 0 (v/b x))))
+(defn conj-to! [(x u64) (item u64)] (-> u64)
+  (cond (not (changeable? x)) v/ABSENT (= v/FAIL (push! x item)) v/FAIL :else x))
+(defn assoc-to! [(x u64) (key u64) (item u64)] (-> u64)
+  (cond (not (changeable? x)) v/ABSENT (= v/FAIL (put! x key item)) v/FAIL :else x))
+(defn seal-up! [(x u64)] (-> u64) (if (changeable? x) (col/persistent! x) v/ABSENT))
+(defn open-up [(x u64)] (-> u64) (if (editable? x) (col/transient! x) v/ABSENT))
+(defn conj-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (live? n 2 argv)
+    (let [x (load argv)] (if (= v/FAIL (push! x (load (index argv 1)))) v/FAIL x))
+    (let [f (if (and (= n 2) (v/is? (load argv) v/OBJECT) (user-transient? (load argv))) (v/object-method (load argv) "conj") 0)]
+      (if (= f 0) (edit! "conj!" (slice::new argv n)) (inv/two f (load argv) (load (index argv 1)))))))
+(defn assoc-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (live? n 3 argv)
+    (let [x (load argv)] (if (= v/FAIL (put! x (load (index argv 1)) (load (index argv 2)))) v/FAIL x))
+    (edit! "assoc!" (slice::new argv n))))
+(defn persistent-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (live? n 1 argv) (col/persistent! (load argv)) (edit! "persistent!" (slice::new argv n))))
+(defn transient-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (editable? (load argv))) (col/transient! (load argv)) (edit! "transient" (slice::new argv n))))
+(defn range-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 1) (make-range (v/small 0) (load argv) (v/small 1))
+        (= n 2) (make-range (load argv) (load (index argv 1)) (v/small 1))
+        (= n 3) (make-range (load argv) (load (index argv 1)) (load (index argv 2)))
+        (= n 0) (v/two v/ITERATE (v/small 0) (reg/core "inc'"))
+        :else (v/arity! n "range")))
 (defn rt-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
     (cond
@@ -231,8 +683,13 @@
       (= op "into")
       (cond (= n 0) (vec/empty) (= n 1) x
             (and (= n 2) (v/is? x v/VECTOR) (vec/vector? y)) (vec/into x y)
-            (and (= n 2) (editable? x)) (into! x v/ABSENT y)
-            (and (= n 3) (editable? x)) (into! x y z)
+            (and (= n 2) (v/is? x v/VECTOR) (v/is? y v/LIST) (= 1 (v/length y)) (builtin-conj!?))
+            (vec/conj x (v/a y))
+            (and (= n 2) (v/is? x v/MAP) (= 0 (v/length x)) (= 0 (v/b x)) (= 0 (v/c x))
+                 (v/is? y v/RECORD) (copy-record? y))
+            (v/set-meta! (col/record-map y) (v/meta x))
+            (and (= n 2) (or (editable? x) (user-editable? x))) (into! x v/ABSENT y)
+            (and (= n 3) (or (editable? x) (user-editable? x))) (into! x y z)
             (= n 2) (if (and (col/dict? x) (!= 0 (v/c x))) (into-sorted x y) (core/reduce-values (reg/core "conj") x y))
             (= n 3) (let [rf (inv/one y (reg/core "conj")) val (if (= rf v/FAIL) rf (core/reduce-values rf x z))]
                       (if (= val v/FAIL) val (inv/one rf val)))
@@ -250,14 +707,19 @@
                       (cond (= k v/FAIL) k (<= (v/number k) 0) (col/empty-list)
                             :else (v/make v/ITER (v/number k) y 0 0 0)))
             :else (v/arity! n op))
-      (= op "range")
-      (cond (> n 3) (v/arity! n op) (= 0 n) (v/two v/ITERATE (v/small 0) (reg/core "inc'"))
-            :else (make-range (if (< n 2) (v/small 0) x) (if (= n 1) x y) (if (= n 3) z (v/small 1))))
       (= op "queue?") (v/boolean (v/is? x v/QUEUE))
       (= op "agent?") (v/boolean (v/is? x v/AGENT))
       (= op "transient?") (v/boolean (v/is? x v/TRANSIENT))
       :else (edit! op xs))))
 (defn init! [] (-> void)
-  (bind/core! "chunked-seq? chunk-buffer chunk-append chunk chunk-cons chunk-first chunk-rest chunk-next __chunk-vec __chunk-start __chunk-end __chunk-after __chunk-nth" (fnptr-of chunk-op))
-  (bind/core! "into iterate repeat range cycle nthrest nthnext queue? agent? transient? transient persistent! conj! assoc! dissoc! pop! disj!" (fnptr-of rt-op))
-  (bind/host! "transient-associative? slice as-subvec" (fnptr-of rt-op)))
+  (upd/init!)
+  (bind/parallel-core! "chunked-seq?" (fnptr-of chunked-op)) (bind/parallel-core! "chunk-buffer" (fnptr-of buffer-op))
+  (bind/parallel-core! "chunk-append" (fnptr-of append-op)) (bind/parallel-core! "chunk" (fnptr-of chunk-value))
+  (bind/parallel-core! "chunk-cons" (fnptr-of chunk-cons)) (bind/parallel-core! "chunk-first" (fnptr-of chunk-first))
+  (bind/parallel-core! "chunk-rest __chunk-after" (fnptr-of chunk-rest)) (bind/parallel-core! "chunk-next" (fnptr-of chunk-next))
+  (bind/parallel-core! "__chunk-vec" (fnptr-of block-vector)) (bind/parallel-core! "__chunk-start" (fnptr-of block-start))
+  (bind/parallel-core! "__chunk-end" (fnptr-of block-end)) (bind/parallel-core! "__chunk-nth" (fnptr-of block-nth))
+  (bind/parallel-core! "into iterate repeat cycle nthrest nthnext queue? agent? transient? dissoc! pop! disj!" (fnptr-of rt-op))
+  (bind/parallel-core! "range" (fnptr-of range-op)) (bind/parallel-core! "transient" (fnptr-of transient-op)) (bind/parallel-core! "persistent!" (fnptr-of persistent-op))
+  (bind/parallel-core! "conj!" (fnptr-of conj-op)) (bind/parallel-core! "assoc!" (fnptr-of assoc-op))
+  (bind/parallel-host! "transient-associative? slice as-subvec" (fnptr-of rt-op)))

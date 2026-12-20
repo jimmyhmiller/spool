@@ -1,0 +1,481 @@
+;;; Parse the part of Pattern's syntax that the native matcher runs, from
+;;; the original Java source. The parser accepts nothing that Pattern would
+;;; refuse. It gives up on anything else, and the pattern is then translated
+;;; for ICU, which also reports the errors.
+(module clj.regex-tree)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.unicode" :as uc)
+(import "clj.pattern" :as pat)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder])
+(import "coil.math" :use [min max])
+
+;;; The kinds of node, in the length word of a BOX.
+(const EMPTY 0)
+; a = an ASCII character
+(const BYTE 1)
+; a = a string
+(const STR 2)
+; a, b = a bit for each ASCII character, c = the other ones (see wide?),
+; d = 1 if this was written as alternatives
+(const SET 3)
+; a = a buffer of nodes
+(const SEQ 4)
+(const ALT 5)
+; a = node, b = number of the group
+(const GROUP 6)
+; a = node, b = minimum, c = maximum or -1, d = GREEDY, LAZY or POSSESSIVE
+(const REPEAT 7)
+(const START 8)
+(const END 9)
+; ^ and $ with MULTILINE, and $ without
+(const LINE-START 10)
+(const LINE-END 11)
+(const LAST 12)
+; a = 1 when negated
+(const WORD 13)
+; a = node, b = 1 when negated, c and d = limits of the width in characters
+(const AHEAD 14)
+(const BEHIND 15)
+(const ATOMIC 16)
+; a = code point. Only between atom and branch.
+(const CHAR 17)
+
+(const GREEDY 0)
+(const LAZY 1)
+(const POSSESSIVE 2)
+
+(const BITS (: 0x7ffffffe u64))
+(const WORD-LOW (: 0x03ff000000000000 u64))
+(const WORD-HIGH (: 0x07fffffe87fffffe u64))
+
+(defstruct Parser [(s String) (pos i64) (groups i64) (depth i64) (flags i64) (names u64)])
+(defn peek [(r (ptr Parser))] (-> i64)
+  (if (>= (.pos r) (len (.s r))) -1 (p/cast i64 (get (.s r) (.pos r)))))
+(defn ahead [(r (ptr Parser)) (k i64)] (-> i64)
+  (let [i (+ k (.pos r))] (if (>= i (len (.s r))) -1 (p/cast i64 (get (.s r) i)))))
+(defn take [(r (ptr Parser))] (-> i64)
+  (let [c (peek r)] (when (>= c 0) (set! (.pos r) (+ 1 (.pos r)))) c))
+(defn take? [(r (ptr Parser)) (c i64)] (-> bool)
+  (let [same (= c (peek r))] (when same (take r)) same))
+(defn flag? [(r (ptr Parser)) (bit i64)] (-> bool) (!= 0 (& bit (.flags r))))
+;;; With COMMENTS, whitespace and comments between the parts of an expression
+;;; do not count. In a class this is left to the general engine.
+(defn space? [(c i64)] (-> bool) (or (= c 32) (and (>= c 9) (<= c 13))))
+(defn skip! [(r (ptr Parser))] (-> void)
+  (when (flag? r pat/COMMENTS)
+    (while (or (space? (peek r)) (= 35 (peek r)))
+      (when (= 35 (take r))
+        (until-line-end! r)))))
+(defn until-line-end! [(r (ptr Parser))] (-> void)
+  (while (let [c (peek r) d (ahead r 1) e (ahead r 2)]
+           (not (or (< c 0) (= c 10) (= c 13) (and (= c 0xc2) (= d 0x85))
+                    (and (= c 0xe2) (= d 0x80) (or (= e 0xa8) (= e 0xa9))))))
+    (take r)))
+(defn node [(op i64) (a u64) (b u64) (c u64)] (-> u64) (v/make v/BOX op a b c 0))
+;;; The code point that starts with byte c, which has been taken.
+(defn point [(r (ptr Parser)) (c i64)] (-> i64)
+  (if (< c 128) c
+    (let [extra (cond (>= c 240) 3 (>= c 224) 2 :else 1) (mut x) (& c (- (>> 64 extra) 1))]
+      (for [i (range 0 extra)] (set! x (| (<< x 6) (& (take r) 63))))
+      x)))
+(defn hex [(r (ptr Parser)) (digits i64)] (-> i64)
+  (block :done
+    (let [braced (and (= digits 2) (= (peek r) 123)) (mut x) 0 (mut n) 0]
+      (when braced (take r))
+      (while (if braced (!= (peek r) 125) (< n digits))
+        (let [c (take r) low (| c 32)
+              d (cond (and (>= c 48) (<= c 57)) (- c 48) (and (>= low 97) (<= low 102)) (- low 87) :else -1)]
+          (when (or (< c 0) (< d 0) (> n 6)) (return-from :done -1))
+          (set! x (+ (* 16 x) d)) (set! n (+ n 1))))
+      (when braced (take r))
+      ; A surrogate may be half of a pair.
+      (if (or (= n 0) (> x 1114111) (and (>= x 55296) (<= x 57343))) -1 x))))
+;;; The character after a backslash, or -1 if the escape means anything else.
+(defn escaped [(r (ptr Parser))] (-> i64)
+  (let [c (take r)]
+    (cond (= c 120) (hex r 2) (= c 117) (hex r 4) (= c 116) 9 (= c 110) 10 (= c 114) 13 (= c 102) 12
+          (= c 97) 7 (= c 101) 27
+          (or (< c 0) (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (> c 127)) -1
+          :else c)))
+
+;;; A set of characters has a bit for each ASCII character. Its other
+;;; members are none (0), all of them (1), or given by a block of words:
+;;; whether it lists the characters that do not belong, the general
+;;; categories as bits, the number of ranges, how many of those ignore case,
+;;; and the limits of the ranges, these first.
+(const NONE (: 0 u64))
+(const ALL (: 1 u64))
+(defn wide? [(w u64) (cp i64)] (-> bool)
+  (cond (= w NONE) false (= w ALL) true
+        :else
+        (block :done
+          (let [negative (= 1 (v/at w 0)) bits (v/at w 1) n (p/cast i64 (v/at w 2)) m (p/cast i64 (v/at w 3))]
+            (when (and (!= 0 bits) (!= 0 (& bits (<< (: 1 u64) (p/cast u64 (uc/property cp 2))))))
+              (return-from :done (not negative)))
+            (when (> m 0)
+              (let [up (uc/case-of cp 5) low (uc/case-of up 4)]
+                (when (or (within? w 0 m up) (within? w 0 m low)) (return-from :done (not negative)))))
+            (if (within? w 0 n cp) (not negative) negative)))))
+(defn within? [(w u64) (from i64) (to i64) (cp i64)] (-> bool)
+  (block :done
+    (for [i (range from to)]
+      (when (and (>= cp (p/cast i64 (v/at w (+ 4 (* 2 i))))) (<= cp (p/cast i64 (v/at w (+ 5 (* 2 i))))))
+        (return-from :done true)))
+    false))
+(defstruct Chars [(low u64) (high u64) (all bool) (bits u64) (ranges u64) (folded u64)])
+(defn chars [] (-> Chars) (Chars :low 0 :high 0 :all false :bits 0 :ranges (v/buffer 4) :folded (v/buffer 0)))
+(defn one! [(c (ptr Chars)) (i i64)] (-> void)
+  (let [bit (<< (: 1 u64) (p/cast u64 (& i 63)))]
+    (if (< i 64) (set! (.low c) (| (.low c) bit)) (set! (.high c) (| (.high c) bit)))))
+(defn range! [(c (ptr Chars)) (a i64) (b i64)] (-> void)
+  (for [i (range a (+ 1 (min b 127)))] (one! c i))
+  (when (> b 127)
+    (v/append! (.ranges c) (v/small (max a 128))) (v/append! (.ranges c) (v/small b))))
+;;; What a literal range of a pattern matches, with both cases if so asked.
+;;; Without UNICODE_CASE that only concerns ASCII letters. With it, some other
+;;; characters match ASCII letters, and the other way round.
+(defn literal-range! [(r (ptr Parser)) (c (ptr Chars)) (a i64) (b i64)] (-> void)
+  (range! c a b)
+  (when (flag? r pat/CASELESS)
+    (if (flag? r pat/UNICODE-CASE)
+      (let [single (= a b) from (if single (uc/case-of (uc/case-of a 5) 4) a) to (if single from b)]
+        (v/append! (.folded c) (v/small from)) (v/append! (.folded c) (v/small to))
+        (for [i (range 0 128)]
+          (let [up (uc/case-of i 5) low (uc/case-of up 4)]
+            (when (or (and (>= up from) (<= up to)) (and (>= low from) (<= low to))) (one! c i)))))
+      (for [i (range a (+ 1 (min b 127)))]
+        (when (pat/letter? (p/cast u8 i)) (one! c (^ i 32)))))))
+(defn finish [(c (ptr Chars)) (neg bool)] (-> u64)
+  (let [m (/ (v/length (.folded c)) 2) n (+ m (/ (v/length (.ranges c)) 2)) plain (and (= n 0) (= 0 (.bits c)))]
+    (node SET (if neg (^ (.low c) 0xffffffffffffffff) (.low c)) (if neg (^ (.high c) 0xffffffffffffffff) (.high c))
+      (cond (.all c) (if neg NONE ALL) plain (if neg ALL NONE)
+            :else
+            (let [w (gc/allocate (* 8 (+ 4 (* 2 n))) true)]
+              (store! (index (v/raw w) 0) (if neg 1 0)) (store! (index (v/raw w) 1) (.bits c))
+              (store! (index (v/raw w) 2) (p/cast u64 n)) (store! (index (v/raw w) 3) (p/cast u64 m))
+              (for [i (range 0 (* 2 n))]
+                (store! (index (v/raw w) (+ 4 i))
+                  (p/cast u64 (v/number (if (< i (* 2 m)) (v/item (.folded c) i) (v/item (.ranges c) (- i (* 2 m))))))))
+              w)))))
+;;; Add the members of a finished set, if their description can be merged.
+(defn merge! [(c (ptr Chars)) (set u64)] (-> bool)
+  (let [w (v/c set)]
+    (set! (.low c) (| (.low c) (v/a set))) (set! (.high c) (| (.high c) (v/b set)))
+    (cond (= w NONE) true (= w ALL) (do (set! (.all c) true) true)
+          (= 1 (v/at w 0)) false
+          :else (let [m (* 2 (p/cast i64 (v/at w 3)))]
+                  (set! (.bits c) (| (.bits c) (v/at w 1)))
+                  (for [i (range 0 (* 2 (p/cast i64 (v/at w 2))))]
+                    (v/append! (if (< i m) (.folded c) (.ranges c)) (v/small (p/cast i64 (v/at w (+ 4 i))))))
+                  true))))
+;;; \p{Name} for the names of ASCII sets, of general categories, and for
+;;; javaWhitespace. Without case, a letter's case does not count either.
+(defn property [(key String) (neg bool) (caseless bool)] (-> u64)
+  (let [(mut c) (chars) posix (pat/ascii-class key caseless)
+        bits (if (and caseless (or (= key "Lu") (= key "Ll") (= key "Lt"))) 14 (uc/category key))]
+    (cond
+      (= key "javaWhitespace")
+      (do (range! (mut c) 9 13) (range! (mut c) 28 32) (range! (mut c) 0x1680 0x1680) (range! (mut c) 0x2000 0x2006)
+          (range! (mut c) 0x2008 0x200a) (range! (mut c) 0x2028 0x2029) (range! (mut c) 0x205f 0x205f)
+          (range! (mut c) 0x3000 0x3000) (finish (mut c) neg))
+      (!= bits 0)
+      (do (set! (.bits c) (p/cast u64 bits))
+          (for [i (range 0 128)] (when (!= 0 (& bits (<< 1 (uc/property i 2)))) (one! (mut c) i)))
+          (finish (mut c) neg))
+      (= posix "") v/FAIL
+      :else (let [(mut r) (parser posix 0)]
+              (if (and (members! (mut r) (mut c)) (= (.pos r) (len posix))) (finish (mut c) neg) v/FAIL)))))
+;;; The set for the letter after a backslash, 0 if it does not name one.
+(defn named [(r (ptr Parser)) (c i64)] (-> u64)
+  (block :done
+    (let [(mut x) (chars) neg (and (>= c 65) (<= c 90)) low (| c 32)]
+      (cond
+        (= low 100) (range! (mut x) 48 57)
+        (= low 119) (do (set! (.low x) WORD-LOW) (set! (.high x) WORD-HIGH))
+        (= low 115) (do (range! (mut x) 9 13) (range! (mut x) 32 32))
+        (= low 118) (do (range! (mut x) 10 13) (range! (mut x) 133 133) (range! (mut x) 8232 8233))
+        (= low 104) (do (range! (mut x) 9 9) (range! (mut x) 32 32) (range! (mut x) 160 160) (range! (mut x) 0x1680 0x1680)
+                        (range! (mut x) 0x180e 0x180e) (range! (mut x) 0x2000 0x200a) (range! (mut x) 0x202f 0x202f)
+                        (range! (mut x) 0x205f 0x205f) (range! (mut x) 0x3000 0x3000))
+        (= low 112)
+        (do (take r)
+            (let [from (.pos r)]
+              (return-from :done
+                (if (take? r 123)
+                  (do (while (and (>= (peek r) 0) (!= (peek r) 125)) (take r))
+                      (if (take? r 125) (property (sub (.s r) (+ 1 from) (- (.pos r) 1)) neg (flag? r pat/CASELESS)) v/FAIL))
+                  (if (and (< (peek r) 128) (>= (take r) 0)) (property (sub (.s r) from (.pos r)) neg (flag? r pat/CASELESS)) v/FAIL)))))
+        :else (return-from :done 0))
+      (take r)
+      (finish (mut x) neg))))
+(defn class-char [(r (ptr Parser))] (-> i64)
+  (let [c (take r)]
+    (cond (= c 92) (escaped r) (and (= c 38) (= (peek r) 38)) -1
+          (and (flag? r pat/COMMENTS) (or (space? c) (= c 35))) -1
+          :else (point r c))))
+;;; The members of a class, up to its closing bracket or the end.
+(defn members! [(r (ptr Parser)) (c (ptr Chars))] (-> bool)
+  (block :done
+    (while (and (>= (peek r) 0) (!= (peek r) 93))
+      (cond
+        (= (peek r) 91)
+        (do (when (> (.depth r) 100) (return-from :done false))
+            (take r) (set! (.depth r) (+ 1 (.depth r)))
+            (let [inner (charset r)]
+              (set! (.depth r) (- (.depth r) 1))
+              (when (or (= inner v/FAIL) (not (merge! c inner))) (return-from :done false))))
+        :else
+        (let [from (.pos r) set (if (take? r 92) (named r (peek r)) 0)]
+          (if (!= set 0)
+            (when (or (= set v/FAIL) (not (merge! c set))) (return-from :done false))
+            (do (set! (.pos r) from)
+                (let [a (class-char r) next (ahead r 1)
+                      b (if (and (= (peek r) 45) (>= next 0) (!= next 93) (!= next 91)) (do (take r) (class-char r)) a)]
+                  (when (or (< a 0) (< b a)) (return-from :done false))
+                  (literal-range! r c a b)))))))
+    true))
+;;; A class, whose opening bracket has been taken.
+(defn charset [(r (ptr Parser))] (-> u64)
+  (let [neg (take? r 94) (mut c) (chars)]
+    (if (or (= 93 (peek r)) (not (members! r (mut c))) (not (take? r 93))) v/FAIL (finish (mut c) neg))))
+(defn dot [(r (ptr Parser))] (-> u64)
+  (let [(mut c) (chars)]
+    (unless (flag? r pat/DOTALL)
+      (one! (mut c) 10) (one! (mut c) 13) (range! (mut c) 133 133) (range! (mut c) 8232 8233))
+    (finish (mut c) true)))
+;;; One character, as a set unless it is matched exactly.
+(defn literal [(r (ptr Parser)) (cp i64)] (-> u64)
+  (if (and (flag? r pat/CASELESS) (if (> cp 127) (flag? r pat/UNICODE-CASE) (pat/letter? (p/cast u8 cp))))
+    (let [(mut c) (chars)] (literal-range! r (mut c) cp cp) (finish (mut c) false))
+    (node CHAR (p/cast u64 cp) 0 0)))
+
+;;; Whether there is more than one way to match a node. A repetition of it has
+;;; no limit to Pattern, even if it is counted.
+(defn varied? [(e u64)] (-> bool)
+  (block :done
+    (let [op (v/length e)]
+      (cond (or (= op ALT) (and (= op SET) (= 1 (v/d e)))) true
+            (or (= op GROUP) (= op ATOMIC)) (varied? (v/a e))
+            (= op REPEAT) (or (!= (v/b e) (v/c e)) (varied? (v/a e)))
+            (= op SEQ) (do (for [x (v/view (v/a e))] (when (varied? x) (return-from :done true))) false)
+            :else false))))
+;;; The least or the greatest number of characters that a node matches, -1 if
+;;; there is no limit.
+(defn width [(e u64) (most bool)] (-> i64)
+  (block :done
+    (let [op (v/length e) (mut n) 0]
+      (cond (or (= op BYTE) (= op SET)) 1
+            (= op STR) (utf/points (v/string (v/a e)))
+            (or (= op GROUP) (= op ATOMIC)) (width (v/a e) most)
+            (= op REPEAT) (let [k (width (v/a e) most) times (p/cast i64 (if most (v/c e) (v/b e)))]
+                            (if (or (< k 0) (< times 0) (and most (varied? (v/a e)))) -1 (min 1000000 (* k times))))
+            (or (= op SEQ) (= op ALT))
+            (do (for [i (range 0 (v/length (v/a e)))]
+                  (let [k (width (v/item (v/a e) i) most)]
+                    (when (< k 0) (return-from :done k))
+                    (set! n (cond (= op SEQ) (+ n k) (= i 0) k most (max n k) :else (min n k)))))
+                n)
+            :else 0))))
+;;; The least number of bytes that a node matches.
+(defn shortest [(e u64)] (-> i64)
+  (let [op (v/length e)]
+    (cond (or (= op BYTE) (= op SET)) 1
+          (= op STR) (v/length (v/a e))
+          (or (= op GROUP) (= op ATOMIC)) (shortest (v/a e))
+          (= op REPEAT) (min 1000000 (* (shortest (v/a e)) (p/cast i64 (v/b e))))
+          (= op SEQ) (let [(mut n) 0] (for [x (v/view (v/a e))] (set! n (+ n (shortest x)))) (min n 1000000))
+          (= op ALT) (let [(mut n) 1000000] (for [x (v/view (v/a e))] (set! n (min n (shortest x)))) n)
+          :else 0)))
+;;; The greatest number of bytes that a node matches, -1 without a limit.
+(defn longest [(e u64)] (-> i64)
+  (block :done
+    (let [op (v/length e) (mut n) 0]
+      (cond (= op BYTE) 1 (= op SET) (if (= NONE (v/c e)) 1 4)
+            (= op STR) (v/length (v/a e))
+            (or (= op GROUP) (= op ATOMIC)) (longest (v/a e))
+            (= op REPEAT) (let [k (longest (v/a e)) times (p/cast i64 (v/c e))]
+                            (cond (= k 0) 0 (or (< k 0) (< times 0)) -1 :else (min 1000000 (* k times))))
+            (or (= op SEQ) (= op ALT))
+            (do (for [x (v/view (v/a e))]
+                  (let [k (longest x)]
+                    (when (< k 0) (return-from :done k))
+                    (set! n (min 1000000 (if (= op SEQ) (+ n k) (max n k))))))
+                n)
+            :else 0))))
+;;; The greatest distance in bytes between the start of a match and the end
+;;; of the text, for an expression that only matches there, or else -1.
+(defn reach [(e u64)] (-> i64)
+  (let [last (if (and (= SEQ (v/length e)) (> (v/length (v/a e)) 0)) (v/item (v/a e) (- (v/length (v/a e)) 1)) e)
+        op (v/length last) n (longest e)]
+    (cond (or (< n 0) (>= n 1000000)) -1 (= op END) n (= op LAST) (+ n 3) :else -1)))
+(defn single? [(e u64)] (-> bool) (or (= SET (v/length e)) (= BYTE (v/length e))))
+(defn assertion? [(op i64)] (-> bool) (and (>= op START) (<= op BEHIND)))
+(defn zero-width? [(e u64)] (-> bool)
+  (block :done
+    (let [op (v/length e)]
+      (cond (= op GROUP) (zero-width? (v/a e))
+            (= op SEQ) (do (for [x (v/view (v/a e))] (unless (zero-width? x) (return-from :done false))) true)
+            :else (or (= op EMPTY) (assertion? op))))))
+(defn group [(r (ptr Parser))] (-> u64)
+  (block :done
+    (let [flags (.flags r) (mut kind) SEQ (mut neg) (: 0 u64) before (.groups r)]
+      (when (> (.depth r) 100) (return-from :done v/FAIL))
+      (skip! r)
+      (if (take? r 63)
+        (let [c (take r)]
+          (cond
+            (= c 58) (do)
+            (= c 62) (set! kind ATOMIC)
+            (or (= c 61) (= c 33)) (do (set! kind AHEAD) (set! neg (if (= c 33) 1 0)))
+            (and (= c 60) (or (= 61 (peek r)) (= 33 (peek r))))
+            (do (set! kind BEHIND) (set! neg (if (= 33 (take r)) 1 0)))
+            (= c 60)
+            (let [from (.pos r)]
+              (while (and (> (peek r) 0) (or (pat/letter? (p/cast u8 (peek r)))
+                                             (and (> (.pos r) from) (pat/digit? (p/cast u8 (peek r)))))) (take r))
+              (let [name (sub (.s r) from (.pos r))]
+                (when (or (= 0 (len name)) (not (take? r 62)) (>= (number-of (.names r) name) 0)) (return-from :done v/FAIL))
+                (set! kind GROUP) (set! (.groups r) (+ 1 before))
+                (v/append! (.names r) (v/text name)) (v/append! (.names r) (v/small (+ 1 before)))))
+            :else
+            (let [(mut off) false (mut ch) c]
+              (while (and (!= ch 41) (!= ch 58))
+                (let [bit (cond (= ch 105) pat/CASELESS (= ch 109) pat/MULTILINE (= ch 115) pat/DOTALL (= ch 117) pat/UNICODE-CASE (= ch 120) pat/COMMENTS :else 0)]
+                  (cond (and (= ch 45) (not off)) (set! off true)
+                        (= bit 0) (return-from :done v/FAIL)
+                        :else (set! (.flags r) (if off (& (.flags r) (^ bit -1)) (| (.flags r) bit)))))
+                (set! ch (take r)))
+              ; These flags hold up to the end of the enclosing group.
+              (when (= ch 41)
+                (skip! r)
+                (let [q (peek r)]
+                  (return-from :done (if (or (= q 42) (= q 43) (= q 63) (= q 123)) v/FAIL (node EMPTY 0 0 0))))))))
+        (do (set! kind GROUP) (set! (.groups r) (+ 1 before))))
+      (set! (.depth r) (+ 1 (.depth r)))
+      (let [expr (parse r)]
+        (set! (.depth r) (- (.depth r) 1)) (set! (.flags r) flags)
+        (cond (or (= v/FAIL expr) (!= (take r) 41)) v/FAIL
+              (= kind GROUP) (node GROUP expr (p/cast u64 (+ 1 before)) 0)
+              (= kind SEQ) expr
+              ; Pattern leaves some of these captures set.
+              (and (= neg 1) (!= before (.groups r))) v/FAIL
+              (= kind BEHIND) (let [most (width expr true)]
+                                (if (or (< most 0) (> most 1000)) v/FAIL
+                                    (v/make v/BOX kind expr neg (p/cast u64 (width expr false)) (p/cast u64 most))))
+              :else (node kind expr neg 0))))))
+(defn number-of [(names u64) (name String)] (-> i64)
+  (block :done
+    (for [i (range 0 (/ (v/length names) 2))]
+      (when (= name (v/string (v/item names (* 2 i)))) (return-from :done (v/number (v/item names (+ 1 (* 2 i)))))))
+    -1))
+(defn atom [(r (ptr Parser))] (-> u64)
+  (let [c (take r)]
+    (cond
+      (= c 40) (group r)
+      (= c 91) (charset r)
+      (= c 46) (dot r)
+      (= c 94) (node (if (flag? r pat/MULTILINE) LINE-START START) 0 0 0)
+      (= c 36) (node (if (flag? r pat/MULTILINE) LINE-END LAST) 0 0 0)
+      (or (= c 123) (= c 43) (= c 42) (= c 63)) v/FAIL
+      (= c 92)
+      (let [e (peek r) set (named r e)]
+        (cond (!= set 0) set
+              (= e 65) (do (take r) (node START 0 0 0))
+              (= e 122) (do (take r) (node END 0 0 0))
+              (= e 90) (do (take r) (node LAST 0 0 0))
+              (or (= e 98) (= e 66)) (do (take r) (node WORD (if (= e 66) 1 0) 0 0))
+              :else (let [x (escaped r)] (if (< x 0) v/FAIL (literal r x)))))
+      :else (literal r (point r c)))))
+(defn nullable? [(e u64)] (-> bool) (= 0 (shortest e)))
+(defn number! [(r (ptr Parser))] (-> i64)
+  (let [(mut n) -1]
+    (while (and (>= (peek r) 48) (<= (peek r) 57)) (set! n (min 1000000 (+ (* 10 (max n 0)) (- (take r) 48)))))
+    n))
+;;; Apply the quantifier that follows an atom.
+(defn repeated [(r (ptr Parser)) (e u64)] (-> u64)
+  (block :done
+    (let [c (take r) op (v/length e) group (= op GROUP) zero (zero-width? e)
+          (mut low) (if (= c 43) 1 0) (mut high) (if (= c 63) 1 -1)]
+      (when (= c 123)
+        (set! low (number! r)) (set! high low)
+        (when (take? r 44) (set! high (number! r)) (when (and (>= high 0) (< high low)) (return-from :done v/FAIL)))
+        (unless (and (>= low 0) (take? r 125)) (return-from :done v/FAIL)))
+      (skip! r)
+      (let [kind (cond (take? r 63) LAZY (take? r 43) POSSESSIVE :else GREEDY) next (do (skip! r) (peek r))]
+        (when (or (= next 42) (= next 43) (= next 63) (= next 123)) (return-from :done v/FAIL))
+        (cond
+          ;; One pass over nothing is as good as many. Under a greedy loop
+          ;; without a minimum, a group like this does not save its own empty
+          ;; capture, although the groups within do. A lazy one gives up.
+          zero
+          (cond (= high 0) (node EMPTY 0 0 0)
+                (> low 0) e
+                (or (= c 63) (= kind POSSESSIVE)) (v/make v/BOX REPEAT e 0 1 (if (= kind LAZY) LAZY GREEDY))
+                (= kind LAZY) (node EMPTY 0 0 0)
+                :else (v/make v/BOX REPEAT (if group (v/a e) e) 0 1 GREEDY))
+          ; Neither the passes nor the whole loop are tried in another way.
+          (and (= kind POSSESSIVE) (not (single? e)))
+          (node ATOMIC (v/make v/BOX REPEAT (node ATOMIC e 0 0) (p/cast u64 low) (p/cast u64 high) GREEDY) 0 0)
+          :else (v/make v/BOX REPEAT e (p/cast u64 low) (p/cast u64 high) (p/cast u64 kind)))))))
+(defn quantifier? [(c i64)] (-> bool) (or (= c 63) (= c 42) (= c 43) (= c 123)))
+;;; End a run of exact characters.
+(defn flush! [(out (mut StringBuilder)) (nodes u64)] (-> void)
+  (when (> (len out) 0)
+    (let [s (v/text (as-str out))]
+      (v/append! nodes (if (and (= 1 (v/length s)) (< (get (v/string s) 0) 128))
+                         (node BYTE (p/cast u64 (get (v/string s) 0)) 0 0) (node STR s 0 0)))
+      (clear! (mut out)))))
+(defn branch [(r (ptr Parser))] (-> u64)
+  (block :done
+    (let [nodes (v/buffer 4) (mut text) (utf/builder)]
+      (skip! r)
+      (while (and (>= (peek r) 0) (!= (peek r) 41) (!= (peek r) 124))
+        (let [e (atom r) char (do (skip! r) (and (!= e v/FAIL) (= CHAR (v/length e)))) cp (if char (p/cast i64 (v/a e)) 0)]
+          (cond
+            (= e v/FAIL) (return-from :done e)
+            (quantifier? (peek r))
+            (let [(mut c) (chars)]
+              (flush! (mut text) nodes)
+              (when char (range! (mut c) cp cp))
+              (let [x (repeated r (cond (not char) e (< cp 128) (node BYTE (v/a e) 0 0) :else (finish (mut c) false)))]
+                (when (= x v/FAIL) (return-from :done x))
+                (v/append! nodes x)))
+            char (utf/write! (mut text) cp)
+            (= EMPTY (v/length e)) (do)
+            :else (do (flush! (mut text) nodes) (v/append! nodes e))))
+        (skip! r))
+      (flush! (mut text) nodes)
+      (cond (= 0 (v/length nodes)) (node EMPTY 0 0 0) (= 1 (v/length nodes)) (v/item nodes 0)
+            :else (node SEQ nodes 0 0)))))
+;;; Alternatives of one character each are one set.
+(defn union [(alts u64)] (-> u64)
+  (block :done
+    (let [(mut c) (chars)]
+      (for [x (v/view alts)]
+        (cond (= BYTE (v/length x)) (one! (mut c) (p/cast i64 (v/a x)))
+              (= SET (v/length x)) (unless (merge! (mut c) x) (return-from :done 0))
+              :else (return-from :done 0)))
+      (let [set (finish (mut c) false)] (v/put-d! set 1) set))))
+(defn parse [(r (ptr Parser))] (-> u64)
+  (block :done
+    (let [first (branch r)]
+      (when (or (= v/FAIL first) (!= (peek r) 124)) (return-from :done first))
+      (let [alts (v/buffer 4)]
+        (v/append! alts first)
+        (while (take? r 124)
+          (let [alt (branch r)] (when (= alt v/FAIL) (return-from :done alt)) (v/append! alts alt)))
+        (let [set (union alts)] (if (!= 0 set) set (node ALT alts 0 0)))))))
+(defn parser [(s String) (flags i64)] (-> Parser)
+  (Parser :s s :pos 0 :groups 0 :depth 0 :flags flags :names (v/buffer 0)))
+;;; The tree of a whole pattern, or FAIL.
+(defn read! [(r (ptr Parser))] (-> u64)
+  (let [tree (cond (!= 0 (& (.flags r) pat/LITERAL))
+                   (cond (flag? r pat/CASELESS) v/FAIL
+                         (= 0 (len (.s r))) (node EMPTY 0 0 0)
+                         :else (do (set! (.pos r) (len (.s r))) (node STR (v/text (.s r)) 0 0)))
+                   (!= 0 (& (.flags r) (| pat/UNIX pat/CANON-EQ pat/UNICODE-CLASS))) v/FAIL
+                   :else (parse r))]
+    (if (or (= tree v/FAIL) (!= (.pos r) (len (.s r)))) v/FAIL tree)))

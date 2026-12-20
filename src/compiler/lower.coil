@@ -2,12 +2,18 @@
 ;;; No source generation or interpretation is involved. The same entry
 ;;; compiles the bootstrap, a file, an eval form or an interactive expression.
 (module clj.lower)
+(import "clj.image" :as im)
 (import "clj.numeric" :as num)
 (import "clj.literals" :as lit)
 (import "clj.calendar" :as cal)
 
+(import "clj.joins" :as joins :use [Join])
 (import "clj.kernel" :as kernel)
+(import "clj.reduction" :as reduction)
+(import "clj.fusion" :as fusion)
+(import "clj.folds" :as folds)
 (import "clj.fast" :as fast)
+(import "clj.longs" :as longs)
 (import "clj.value" :as v)
 (import "clj.uuid" :as uuid)
 (import "clj.collections" :as col)
@@ -16,13 +22,23 @@
 (import "clj.types" :as ty)
 (import "clj.registry" :as reg)
 (import "clj.links" :as link)
+(import "clj.invoke" :as inv)
+(import "clj.tier" :as tier)
 (import "clj.cir" :as e :use [Gen Binding])
 (import "clj.code" :as code)
 (import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.string" :use [format!])
+(import "clj.strings" :as strings)
+(import "coil.slice" :use [subslice])
 (import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "clj.diagnostics" :as diag)
 
 (defn fld [(node u64) (key String)] (-> u64) (col/field-of node key))
 (defn nm [(node u64)] (-> u64) (fld node "name"))
@@ -31,34 +47,40 @@
 (defn args [] (-> (ArrayList u32)) (ArrayList::new [u32] (malloc-allocator)))
 (defn count [(xs u64)] (-> i64) (col/count xs))
 
-(defn bind! [(g (ptr Gen)) (name u64) (val u32) (box bool)] (-> u32)
+(defn bind! [(g (ptr Gen)) (name u64) (val u32) (box bool)] (-> u32) (bind-as! g name val box e/TAGGED))
+(defn bind-as! [(g (ptr Gen)) (name u64) (val u32) (box bool) (form i64)] (-> u32) (bind-from! g name val box form 0))
+(defn bind-from! [(g (ptr Gen)) (name u64) (val u32) (box bool) (form i64) (source u64)] (-> u32)
   (let [slot (e/local! g)]
     (e/assign! g slot val)
-    (push! (mut (.locals g)) (Binding :name name :local slot :free -1 :boxed box))
+    (push! (mut (.locals g)) (Binding :name name :local slot :free -1 :boxed box :form form :source source))
+    (when (and (not box) (= form e/TAGGED)) (e/shape! g slot))
     slot))
 (defn unbind! [(g (ptr Gen)) (base i64)] (-> void)
   (while (> (len (.locals g)) base) (pop! (mut (.locals g)))))
 (defn resolve! [(g (ptr Gen)) (name u64)] (-> Binding)
   (block :found
-    (let [(mut i) (len (.locals g)) text (v/string name)]
-      (while (> i 0)
-        (set! i (- i 1))
-        (let [x (get (.locals g) i)]
-          (when (= text (v/string (.name x))) (return-from :found x))))
+    (let [i (e/local-index g name) text (v/string name)]
+      (when (>= i 0) (return-from :found (get (.locals g) i)))
       (for [j (range 0 (len (.captures g)))]
         (let [x (get (.captures g) j)]
           (when (= text (v/string (.name x)))
-            (return-from :found (Binding :name name :local (none) :free j :boxed (.boxed x))))))
+            (return-from :found (captured x name j)))))
       (when (= 0 (p/cast u64 (.parent g)))
         (e/fail! "Unbound local " text)
-        (return-from :found (Binding :name name :local (none) :free -1 :boxed false)))
+        (return-from :found (Binding :name name :local (none) :free -1 :boxed false :form e/TAGGED :source 0)))
       ; Pass a distant capture through every intermediate closure.
       (let [from (resolve! (.parent g) name) i (len (.captures g))]
         (push! (mut (.captures g)) from)
-        (Binding :name name :local (none) :free i :boxed (.boxed from))))))
+        (captured from name i)))))
+; A closure holds ordinary values.
+(defn captured [(b Binding) (name u64) (i i64)] (-> Binding)
+  (Binding :name name :local (none) :free i :boxed (.boxed b) :form (if (= e/TAGGED (.form b)) e/TAGGED e/KNOWN) :source (.source b)))
 (defn read-binding! [(g (ptr Gen)) (b Binding)] (-> u32)
-  (cond (>= (.free b) 0) (e/capture! g (.free b))
+  (cond (< (.free b) -1) (do (e/fail! "No value for the local function " (v/string (.name b))) (e/iconst g 0))
+        (>= (.free b) 0) (e/capture! g (.free b))
         (= (none) (.local b)) (e/iconst g 0)
+        (= (.local b) (.self-slot g)) (.self g)
+        (= e/RAW (.form b)) (kernel/box! g (e/use! g (.local b)) kernel/INT)
         :else (e/use! g (.local b))))
 (defn read-local! [(g (ptr Gen)) (name u64)] (-> u32)
   (let [b (resolve! g name) x (read-binding! g b)]
@@ -75,56 +97,706 @@
     (unless (e/done? g) (push! (mut items) (expression! g (nth nodes i))))))
 (defn apply! [(g (ptr Gen)) (slot i64) (x u32) (vals (slice u32))] (-> u32)
   (if (e/done? g) (none) (e/invoke! g slot x vals)))
-(defn conditional! [(g (ptr Gen)) (node u64)] (-> u32)
-  (let [test (expression! g (fld node "test"))]
-    (if (e/done? g) (none)
-        (let [yes (e/block! g) no (e/block! g) result (e/local! g) (mut done) (none)]
-          (e/branch! g (e/test g test) yes no)
-          (e/at! g yes)
-          (let [y (expression! g (fld node "then"))]
-            (unless (e/done? g)
-              (set! done (e/block! g))
-              (e/assign! g result y)
-              (e/jump! g done)))
-          (e/at! g no)
-          (let [n (expression! g (fld node "else"))]
-            (unless (e/done? g)
-              (when (= done (none)) (set! done (e/block! g)))
-              (e/assign! g result n)
-              (e/jump! g done)))
-          (if (= done (none)) done
-              (do (e/at! g done) (e/use! g result)))))))
-(defn bindings! [(g (ptr Gen)) (node u64) (loop? bool)] (-> u32)
-  (let [base (len (.locals g)) bs (fld node "bindings") recursive (v/truth? (fld node "letrec"))
-        old-target (.target g) old-params (.params g) (mut params) (args)]
+; An expression as the bits of a long, if that is asked for.
+(defn value! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32) (if raw (raw! g node) (expression! g node)))
+; An expression that is a long, as an ordinary value.
+(defn long-value! [(g (ptr Gen)) (node u64)] (-> u32)
+  (if (longs/computed? g node)
+    (let [x (raw! g node)]
+      (cond (e/done? g) (none)
+            ; An int always fits.
+            (longs/narrows? g 0 node) (fast/bin g op/OP-OR (fast/bin g op/OP-SHL x (e/iconst g 1)) (e/iconst g 1))
+            :else (kernel/box! g x kernel/INT)))
+    (expression! g node)))
+;;; An operation on primitive longs. What it answers is wanted as the bits of a
+;;; long, as an ordinary value or as a condition, which goes to one of two
+;;; blocks. The functions can have been replaced. Then they are called with
+;;; ordinary values.
+(const BITS 0)
+(const VALUE 1)
+(const CONDITION 2)
+(defn operation! [(g (ptr Gen)) (i i64) (node u64) (want i64)] (-> u32) (operation-to! g i node want (none) (none)))
+(defn operation-to! [(g (ptr Gen)) (i i64) (node u64) (want i64) (yes u32) (no u32)] (-> u32)
+  (block :end
+    (let [xs (fld node "args") core (longs/core? node) pure (and core (longs/pure? node))
+          (mut vals) (args) out (e/local! g) slow (e/block! g) done (e/block! g)]
+      (if pure (roots! g (longs/roots node) slow)
+        (do
+          (for [k (range 0 (count xs))]
+            (unless (e/done? g) (push! (mut vals) (raw! g (nth xs k)))))
+          (when (e/done? g) (free! (mut vals)) (return-from :end (none)))
+          (when core (roots! g (<< (: 1 u64) (cast u64 i)) slow))))
+      (let [r (if pure (compute! g node) (operate! g i (slice vals)))]
+        (if (= want CONDITION) (e/branch! g r yes no)
+          (do (e/assign! g out (cond (not (longs/test? i)) (if (= want VALUE) (kernel/box! g r kernel/INT) r)
+                                     :else (fast/choose g r (e/lit g v/TRUE) (e/lit g v/FALSE))))
+              (e/jump! g done))))
+      (when core
+        (e/at! g slow)
+        (let [r (if pure (through! g node)
+                  (do (for [k (range 0 (len vals))] (set! (mut vals) k (kernel/box! g (get vals k) kernel/INT)))
+                      (fast/rebound! g (fast/core-callee (cell (fld node "fn")) link/CALL) (slice vals))))]
+          (if (= want CONDITION) (e/truth! g r yes no)
+            (do (e/assign! g out (if (= want VALUE) r (fast/unlong! g (fast/coerce! g "param" "long" r))))
+                (e/jump! g done)))))
+      (free! (mut vals))
+      (if (= want CONDITION) yes (do (e/at! g done) (e/use! g out))))))
+; All of these roots are in place. They are in the first word of the bitmap.
+(defn roots! [(g (ptr Gen)) (mask u64) (slow u32)] (-> void)
+  (let [bits (e/iconst g (cast i64 mask))]
+    (fast/guard! g (e/cmp g cir/P-EQ bits (fast/bin g op/OP-AND bits (e/ld g (.rt g) (* 8 link/INTACT)))) slow)))
+(defn compute! [(g (ptr Gen)) (node u64)] (-> u32)
+  (if (longs/leaf? node) (raw! g node)
+    (let [xs (fld node "args") (mut vals) (args)]
+      (for [k (range 0 (count xs))] (push! (mut vals) (compute! g (nth xs k))))
+      (let [i (longs/operation node) last (fld (nth xs (- (count xs) 1)) "val")
+            by (if (and (= 2 (count xs)) (= (fld (nth xs 1) "op") (v/kw "const")) (v/small? last)) (v/number last) 0)
+            r (cond (kernel/divisor? i by) (kernel/divide-by! g i (get vals 0) by)
+                    (kernel/multiplier? i by) (calculate-by! g i (get vals 0) (get vals 1) by)
+                    :else (operate! g i (slice vals)))]
+        (free! (mut vals)) r))))
+(defn through! [(g (ptr Gen)) (node u64)] (-> u32)
+  (if (longs/leaf? node) (expression! g node)
+    (let [xs (fld node "args") (mut vals) (args)]
+      (for [k (range 0 (count xs))] (push! (mut vals) (through! g (nth xs k))))
+      (let [r (fast/rebound! g (fast/core-callee (cell (fld node "fn")) link/CALL) (slice vals))] (free! (mut vals)) r))))
+(defn operate! [(g (ptr Gen)) (i i64) (xs (slice u32))] (-> u32)
+  (cond (>= i longs/POPCOUNT)
+        (cir/op1-inst! (.f g) (cond (= i longs/POPCOUNT) op/OP-POPCNT (= i longs/LEADING) op/OP-CLZ :else op/OP-CTZ)
+          op/T-I64 (get xs 0) 64 0)
+        (= 1 (len xs)) (calculate! g i (get xs 0) (none))
+        :else
+        (let [(mut r) (get xs 0)]
+          (for [k (range 1 (len xs))] (set! r (calculate! g i r (get xs k)))) r)))
+; The low bits of a long, with their sign.
+(defn sign-extend! [(g (ptr Gen)) (x u32) (bits i64)] (-> u32)
+  (let [k (e/iconst g (- 64 bits))] (fast/bin g op/OP-ASHR (fast/bin g op/OP-SHL x k) k)))
+(defn calculate! [(g (ptr Gen)) (i i64) (x u32) (y u32)] (-> u32) (calculate-by! g i x y 0))
+; BY is the value of Y if that is a constant with a short product, or 0.
+(defn calculate-by! [(g (ptr Gen)) (i i64) (x u32) (y u32) (by i64)] (-> u32)
+  (let [id (cond (= i 3) 0 (= i 4) 1 :else i) unary (= y (none))
+        a (if (and (= i 1) unary) (e/iconst g 0) x)
+        b (cond (or (= i 3) (= i 4)) (e/iconst g 1) (and (= i 1) unary) x :else y)]
+    (if (or (= i 44) (= i 50)) (sign-extend! g x (if (= i 44) 32 8))
+    (if (not (or (= id 0) (= id 1) (= id 2) (= id 5) (= id 6) (= id 36) (= id kernel/FLOOR-DIV)))
+      (kernel/integer-op! g i x y (none))
+      (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+        (e/assign! g out (if (> by 0) (kernel/multiply-by! g a by slow) (kernel/integer-op! g id a b slow))) (e/jump! g done)
+        (e/at! g slow) (e/assign! g out (fast/unlong! g (e/checked! g (e/raw-call! g link/WIDE a (e/iconst g id) b)))) (e/jump! g done)
+        (e/at! g done) (e/use! g out))))))
+;;; The bits of an expression that clj.longs says is a long.
+(defn raw! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [op (fld node "op")]
+    (cond
+      (= op (v/kw "const")) (e/iconst g (v/number (fld node "val")))
+      (= op (v/kw "local"))
+      (let [b (resolve! g (nm node))]
+        (if (and (= e/RAW (.form b)) (< (.free b) 0)) (e/use! g (.local b)) (fast/unlong! g (read-binding! g b))))
+      (= op (v/kw "if")) (conditional! g node true)
+      (= op (v/kw "let")) (bindings! g node false 0 true)
+      (= op (v/kw "loop")) (loop! g node true)
+      (= op (v/kw "do")) (sequence! g node true)
+      (= op (v/kw "coerce"))
+      (cond (plain-long? g node) (raw! g (fld node "expr"))
+        (longs/narrows? g 0 node)
+        (let [x (raw! g (fld node "expr"))] (if (e/done? g) (none) (sign-extend! g x 32)))
+        :else
+        (let [x (body! g node)] (if (e/done? g) (none) (fast/unlong! g x))))
+      (and (= op (v/kw "host-call")) (= 0 (count (fld node "args"))) (= "read" (v/string (fld node "method")))
+           ; The errors of top-level forms have a position. See expression!.
+           (= 0 (fld node "eval-site")))
+      (let [x (expression! g (fld node "target"))]
+        (if (e/done? g) (none) (fast/read-long! g (fld node "method") [x] link/MEMBER (shape-at g node))))
+      :else
+      (let [i (if (= op (v/kw "invoke")) (longs/applies g 0 node) -1)]
+        (if (>= i 0) (operation! g i node BITS)
+          (let [x (expression! g node)]
+            (if (e/done? g) (none)
+              (if (or (= op (v/kw "invoke")) (= op (v/kw "host-call"))) (fast/unlong! g (fast/coerce! g "param" "long" x)) x))))))))
+; A cast to long of a primitive long.
+(defn plain-long? [(g (ptr Gen)) (node u64)] (-> bool)
+  (let [cast (fld node "cast-fn")]
+    (and (= (fld node "kind") (v/kw "long"))
+         (or (= cast 0) (= (v/string cast) "jolt-long-cast") (= (v/string cast) "jolt-unchecked-long"))
+         (= longs/LONG (longs/type g 0 (fld node "expr"))))))
+;;; Go to one of two blocks. The result has a bit for each one that control
+;;; can get to. The parts of and and or go to the blocks by themselves.
+(const YES 1)
+(const NO 2)
+(defn decide! [(g (ptr Gen)) (node u64) (yes u32) (no u32)] (-> i64)
+  (let [call (= (fld node "op") (v/kw "invoke")) i (if call (longs/applies g 0 node) -1) joint (joint-of node)
+        test (if (and call (< i 0)) (identity-of g node) -1)]
+    (cond
+      (!= joint 0)
+      (let [init (nth (nth (fld node "bindings") 0) 1) body (fld node "body") more (e/block! g)
+            first (if (= joint YES) (decide! g init yes more) (decide! g init more no))]
+        ; The second part only runs if the first one can get there.
+        (if (= 0 (& first (- (| YES NO) joint))) (& first joint)
+          (do (e/at! g more)
+              (| (& first joint) (decide! g (fld body (if (= joint YES) "else" "then")) yes no)))))
+      (and (>= i 0) (longs/test? i))
+      (if (= (none) (operation-to! g i node CONDITION yes no)) 0 (| YES NO))
+      (= (fld node "op") (v/kw "const"))
+      (let [way (if (v/truth? (fld node "val")) YES NO)] (e/jump! g (if (= way YES) yes no)) way)
+      (and (= (fld node "op") (v/kw "if")) (= 0 (choice-of g node)))
+      (let [then (e/block! g) else (e/block! g) ways (decide! g (fld node "test") then else)
+            a (if (= 0 (& ways YES)) 0 (do (e/at! g then) (decide! g (fld node "then") yes no)))
+            b (if (= 0 (& ways NO)) 0 (do (e/at! g else) (decide! g (fld node "else") yes no)))]
+        (| a b))
+      (and call (negated? g node)) (negated! g node yes no)
+      (and call (< test 0) (ascii-call? node)) (ascii-call! g node yes no)
+      (and call (< test 0) (!= 0 (total-of g node)))
+      (cast i64 (total! g node (total-of g node) yes no))
+      (>= test 0)
+      (let [(mut items) (args)]
+        (collect-args! g (fld node "args") (mut items))
+        (let [open (not (e/done? g))]
+          (when open
+            (let [slow (e/block! g) a (get items 0) b (if (= 2 (len items)) (get items 1) (none))]
+              (fast/intact! g test slow)
+              (e/branch! g (fast/identity-test! g test a b) yes no)
+              (e/at! g slow)
+              (e/truth! g (fast/rebound! g (fast/core-callee (cell (fld node "fn")) link/CALL) (slice items)) yes no)))
+          (free! (mut items))
+          (if open (| YES NO) 0)))
+      (and call (!= -1 (type-test node))) (type-test! g node (type-test node) yes no)
+      (and call (direct-test? g node)) (direct-test! g node yes no)
+      (and (= (fld node "op") (v/kw "host-call")) (= 0 (count (fld node "args"))) (= "hasNext" (v/string (fld node "method"))))
+      (has-next! g node yes no)
+      :else
+      (let [x (expression! g node)]
+        (if (e/done? g) 0 (do (e/truth! g x yes no) (| YES NO)))))))
+;;; (.hasNext x) as a condition.
+(defn has-next! [(g (ptr Gen)) (node u64) (yes u32) (no u32)] (-> i64)
+  (let [x (expression! g (fld node "target"))]
+    (if (e/done? g) 0
+      (let [other (e/block! g)]
+        (fast/has-next! g x yes no other)
+        (e/at! g other)
+        (let [out (e/local! g) done (e/block! g)]
+          (fast/iterator-method! g fast/HAS-NEXT x out done)
+          (e/assign! g out (fast/class-member! g (fld node "method") [x] link/MEMBER -1)) (e/jump! g done)
+          (e/at! g done) (e/truth! g (e/use! g out) yes no))
+        (| YES NO)))))
+;;; The tests of fast that can go to a block each: the predicates for the most
+;;; common types, comparisons of numbers, = and not=.
+(defn direct-test? [(g (ptr Gen)) (node u64)] (-> bool)
+  (let [i (if (.specialized g) -1 (core-index node)) n (count (fld node "args"))]
+    (and (>= i 0) (or (fast/kind-test? i n) (fast/comparison? i n) (and (= n 2) (or (= i EQUALS) (= i NOT-EQUALS)))))))
+; (not x) where x is such a test of values that are there already. It takes
+; the code for x again if somebody has changed not.
+(defn negated? [(g (ptr Gen)) (node u64)] (-> bool)
+  (if (or (.specialized g) (!= NOT (core-index node)) (!= 1 (count (fld node "args")))) false
+    (let [x (nth (fld node "args") 0)]
+      (and (= (fld x "op") (v/kw "invoke")) (or (!= -1 (type-test x)) (direct-test? g x)) (at-hand? (fld x "args"))))))
+(defn at-hand? [(xs u64)] (-> bool)
+  (block :done
+    (for [i (range 0 (count xs))]
+      (let [op (fld (nth xs i) "op")] (unless (or (= op (v/kw "local")) (= op (v/kw "const"))) (return-from :done false))))
+    true))
+(defn negated! [(g (ptr Gen)) (node u64) (yes u32) (no u32)] (-> i64)
+  (let [x (nth (fld node "args") 0) slow (e/block! g)]
+    (fast/intact! g NOT slow)
+    (decide! g x no yes)
+    (e/at! g slow)
+    (let [r (expression! g x)]
+      (unless (e/done? g) (e/truth! g (fast/rebound! g (fast/core-callee (cell (fld node "fn")) link/CALL) [r]) yes no)))
+    (| YES NO)))
+(defn direct-test! [(g (ptr Gen)) (node u64) (yes u32) (no u32)] (-> i64)
+  (let [xs (fld node "args") i (core-index node) (mut items) (args)]
+    (collect-args! g xs (mut items))
+    (let [open (not (e/done? g)) ordered (fast/comparison? i (len items)) equality (and (not ordered) (= 2 (len items))) copied (and (not equality) (!= (.bail g) (none)))]
+      (when (and open ordered)
+        (fast/compare-branch! g i (fast/core-callee (cell (fld node "fn")) link/CALL) (slice items) yes no))
+      (when (and open (not ordered))
+        (let [slow (if copied (.bail g) (e/block! g))]
+          (if equality
+            (let [k (literal-side xs)]
+              (fast/intact! g i slow)
+              (fast/equal-branch! g (get items 0) (get items 1) (equality-kind xs) (get items (- 1 k)) (constant-of (nth xs k))
+                (if (= i EQUALS) yes no) (if (= i EQUALS) no yes)))
+            (fast/kind-branch! g i (get items 0) yes no slow))
+          (unless copied
+            (e/at! g slow)
+            (e/truth! g (fast/fallback! g (fast/core-callee (cell (fld node "fn")) link/CALL) (slice items)) yes no))))
+      (free! (mut items))
+      (if open (| YES NO) 0))))
+;;; A call of a predicate that asks for the type of a value: its number in
+;;; fast, or CLASS-TEST for instance?. Others are -1.
+(const CLASS-TEST -2)
+(defn type-test [(node u64)] (-> i64)
+  (let [f (fld node "fn") n (count (fld node "args"))]
+    (if (not (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))) -1
+      (cond (= n 1) (fast/test-of (v/string (nm f)))
+            (and (= n 2) (= "instance-check" (v/string (nm f)))) CLASS-TEST
+            :else -1))))
+(defn type-test! [(g (ptr Gen)) (node u64) (i i64) (yes u32) (no u32)] (-> i64)
+  (let [xs (fld node "args") class (= i CLASS-TEST) total (!= (.bail g) (none)) slow (if total (.bail g) (e/block! g)) callee (fast/core-callee (cell (fld node "fn")) link/CALL)
+        literal (if class (literal-type (nth xs 0)) 0)
+        type (cond (not class) (none) (!= literal 0) (e/lit g literal) :else (expression! g (nth xs 0)))
+        x (if (e/done? g) (none) (expression! g (nth xs (if class 1 0))))]
+    (if (e/done? g) 0
+      (do (if class (fast/instance-branch! g type (!= literal 0) x yes no slow) (fast/tag-branch! g i x yes no slow))
+          ; The function of which this is a copy has the general form.
+          (unless total
+            (e/at! g slow)
+            (e/truth! g (if class (fast/fallback! g callee [type x]) (fast/fallback! g callee [x])) yes no))
+          (| YES NO)))))
+(defn core-index [(node u64)] (-> i64)
+  (let [f (fld node "fn")]
+    (if (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns")))) (fast/index-of (v/string (nm f))) -1)))
+(defn identity-of [(g (ptr Gen)) (node u64)] (-> i64)
+  (let [i (if (.specialized g) -1 (core-index node))]
+    (if (and (>= i 0) (fast/identity-test? i (count (fld node "args")))) i -1)))
+; (let [x a] (if x x b)) is YES, as its first part alone can lead there, and
+; (let [x a] (if x b x)) NO, unless b needs x. Other forms are 0.
+(defn joint-of [(node u64)] (-> i64)
+  (let [bs (fld node "bindings") body (fld node "body")]
+    (if (not (and (= (fld node "op") (v/kw "let")) (= 1 (count bs)) (not (v/truth? (fld node "letrec"))) (= (fld body "op") (v/kw "if")))) 0
+      (let [name (v/string (nth (nth bs 0) 0))]
+        (cond (not (reads? (fld body "test") name)) 0
+              (reads? (fld body "then") name) (if (mentions? (fld body "else") name) 0 YES)
+              (reads? (fld body "else") name) (if (mentions? (fld body "then") name) 0 NO)
+              :else 0)))))
+(defn reads? [(node u64) (name String)] (-> bool) (and (= (fld node "op") (v/kw "local")) (= name (v/string (nm node)))))
+; Names of locals are strings. Any equal string counts, but not where a let
+; has given the name to another value, as each part of or does.
+(defn mentions? [(x u64) (name String)] (-> bool)
+  (block :found
+    (cond (v/is? x v/STR) (return-from :found (= name (v/string x)))
+          (and (v/is? x v/MAP) (= (fld x "op") (v/kw "let")) (not (v/truth? (fld x "letrec"))))
+          (do (for [i (range 0 (count (fld x "bindings")))]
+                (let [b (nth (fld x "bindings") i)]
+                  (when (mentions? (nth b 1) name) (return-from :found true))
+                  (when (= name (v/string (nth b 0))) (return-from :found false))))
+              (return-from :found (mentions? (fld x "body") name)))
+          (or (v/is? x v/VECTOR) (v/is? x v/MAP))
+          (let [(mut s) (col/seq x)]
+            (while (!= s 0)
+              (when (mentions? (col/first s) name) (return-from :found true))
+              (set! s (col/next s))))
+          (v/is? x v/ENTRY) (return-from :found (or (mentions? (vec/nth x 0) name) (mentions? (vec/nth x 1) name)))
+          :else (do))
+    false))
+;;; A let that makes a StringBuilder only to append to it and to return the
+;;; text: (let [w (StringBuilder.)] (.append w a) ... (.toString w)). Nothing
+;;; else can see the builder. The text is then made of all parts at once, as
+;;; the JVM does. Each part still becomes text before the next expression runs.
+(const PIECES 32)
+(defn on-local? [(node u64) (method String) (n i64) (name String)] (-> bool)
+  (and (= (fld node "op") (v/kw "host-call")) (reads? (fld node "target") name) (= method (v/string (fld node "method")))
+       (= n (count (fld node "args")))))
+(defn builds-text? [(node u64)] (-> bool)
+  (block :out
+    (let [bs (fld node "bindings") body (fld node "body") xs (fld body "statements") n (count xs)]
+      (unless (and (= 1 (count bs)) (not (v/truth? (fld node "letrec"))) (= (fld body "op") (v/kw "do")) (> n 0) (<= n PIECES))
+        (return-from :out false))
+      (let [name (v/string (nth (nth bs 0) 0)) init (nth (nth bs 0) 1)]
+        (unless (and (= (fld init "op") (v/kw "host-new")) (= 0 (count (fld init "args")))
+                     (= "java.lang.StringBuilder" (fast/class-name (v/string (fld init "class"))))
+                     (on-local? (fld body "ret") "toString" 0 name))
+          (return-from :out false))
+        (for [i (range 0 n)]
+          (unless (and (on-local? (nth xs i) "append" 1 name) (not (mentions? (fld (nth xs i) "args") name))) (return-from :out false)))
+        true))))
+(defn built! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [xs (fld (fld node "body") "statements") (mut items) (args)]
+    (for [i (range 0 (count xs))]
+      (unless (e/done? g)
+        (let [part (nth (fld (nth xs i) "args") 0) val (expression! g part)]
+          (unless (e/done? g)
+           (let [x (host-arg! g (nth xs i) 0 val) slot (if (= 0 (fld (nth xs i) "arg-casts")) link/REFLECT-MEMBER link/MEMBER)]
+            (if (v/is? (constant-of part) v/STR) (push! (mut items) x)
+              (let [out (e/local! g) other (e/block! g) done (e/block! g)]
+                (e/assign! g out x)
+                (e/branch! g (fast/is-tag g (fast/object-tag! g x other) v/STR) done other)
+                (e/at! g other)
+                (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "fresh" "piece" 1) x (e/iconst g slot) x))) (e/jump! g done)
+                (e/at! g done) (push! (mut items) (e/use! g out)))))))))
+    (let [r (if (e/done? g) (none)
+              (do (e/store-args! g (slice items))
+                  (e/raw-call! g (link/quick-slot "fresh" "pieces" 0) (e/iconst g 0) (e/iconst g (len items)) (.out g))))]
+      (unless (e/done? g) (e/clear-args! g (len items)))
+      (free! (mut items)) r)))
+;;; x.replace(a, b).replace(c, d) and so on with constant texts. A single
+;;; look at x usually tells that it contains none of them.
+(defn swaps? [(node u64)] (-> bool)
+  (and (= (fld node "op") (v/kw "host-call")) (= "replace" (v/string (fld node "method")))
+       (let [xs (fld node "args")]
+         (and (= 2 (count xs)) (text-arg? node 0) (text-arg? node 1)
+              (v/is? (constant-of (nth xs 0)) v/STR) (> (v/length (constant-of (nth xs 0))) 0) (v/is? (constant-of (nth xs 1)) v/STR)))))
+; Whether a string is passed as it is.
+(defn text-arg? [(node u64) (i i64)] (-> bool)
+  (let [ps (fld node "arg-casts") param (if (< i (count ps)) (nth ps i) 0)]
+    (or (= param 0) (= "java.lang.Object" (v/string param)) (= "java.lang.CharSequence" (v/string param)) (= "java.lang.String" (v/string param)))))
+(defn swapped! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [(mut inner) node (mut n) 0 (mut slot) link/MEMBER]
+    (while (swaps? inner)
+      (when (= 0 (fld inner "arg-casts")) (set! slot link/REFLECT-MEMBER))
+      (set! n (+ n 1)) (set! inner (fld inner "target")))
+    (let [x (expression! g inner)]
+      (if (e/done? g) (none)
+        (let [table (v/slots (* 2 n)) (mut at) node]
+          (for [i (range 0 n)]
+            (v/put! table (* 2 (- (- n i) 1)) (constant-of (nth (fld at "args") 0)))
+            (v/put! table (+ 1 (* 2 (- (- n i) 1))) (constant-of (nth (fld at "args") 1)))
+            (set! at (fld at "target")))
+          (e/checked! g (e/raw-call! g (link/quick-slot "fresh" "replaced" 1) x (e/lit g (vec/from (slice::new (v/raw table) (* 2 n))))
+                                     (e/iconst g slot))))))))
+(defn sequence! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32)
+  (let [xs (fld node "statements")]
+    (for [i (range 0 (count xs))] (unless (e/done? g) (expression! g (nth xs i))))
+    (if (e/done? g) (none) (value! g (fld node "ret") raw))))
+;;; Alternatives that compare one primitive long with different constants.
+;;; A value outside their range passes all of them at once.
+(const ALTERNATIVES 3)
+; The constant that a condition compares with the local, or v/ABSENT. A local
+; of 0 stands for any, and becomes the one that is compared.
+(defn compared [(g (ptr Gen)) (test u64) (local (ptr u64))] (-> u64)
+  (block :out
+    (let [i (if (= (fld test "op") (v/kw "invoke")) (longs/applies g 0 test) -1) xs (fld test "args")]
+      (unless (and (or (= i 13) (= i 14)) (= 2 (count xs))) (return-from :out v/ABSENT))
+      (let [a (nth xs 0) b (nth xs 1) first (= (fld a "op") (v/kw "local")) x (if first a b) c (if first b a)]
+        (unless (and (= (fld x "op") (v/kw "local")) (= (fld c "op") (v/kw "const"))) (return-from :out v/ABSENT))
+        (when (= 0 (load local)) (store! local x))
+        (if (= (v/string (nm (load local))) (v/string (nm x))) (fld c "val") v/ABSENT)))))
+(defn comparisons! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32)
+  (let [(mut x) (: 0 u64) (mut rest) node (mut n) 0 (mut low) 0 (mut high) 0 (mut going) true (mut mask) (: 0 u64)]
+    (while going
+      (let [test (fld rest "test") c (if (= (fld rest "op") (v/kw "if")) (compared g test (mut x)) v/ABSENT)]
+        (if (= c v/ABSENT) (set! going false)
+          (let [k (v/number c)]
+            (set! low (if (= n 0) k (min low k))) (set! high (if (= n 0) k (max high k)))
+            (set! mask (| mask (<< (: 1 u64) (cast u64 (longs/operation test)))))
+            (set! n (+ n 1)) (set! rest (fld rest "else"))))))
+    ; The difference must be a long.
+    (if (and (>= n ALTERNATIVES) (>= low -4611686018427387904) (< high 4611686018427387904))
+      (alternatives! g node raw n x low high mask) (alternative! g node raw))))
+(defn alternatives! [(g (ptr Gen)) (node u64) (raw bool) (n i64) (x u64) (low i64) (high i64) (mask u64)] (-> u32)
+  (let [chain (e/block! g) after (e/block! g) result (e/local! g) (mut done) (none) (mut rest) node]
+    (roots! g mask chain)
+    (fast/only! g (e/cmp g cir/P-ULT (fast/bin g op/OP-SUB (raw! g x) (e/iconst g low)) (e/iconst g (+ 1 (- high low)))) after)
+    (e/jump! g chain)
+    (e/at! g chain)
+    (for [k (range 0 n)]
+      (let [yes (e/block! g) no (if (= k (- n 1)) after (e/block! g))]
+        (decide! g (fld rest "test") yes no)
+        (e/at! g yes)
+        (settle! g (fld rest "then") raw result (mut done))
+        (e/at! g no)
+        (set! rest (fld rest "else"))))
+    (settle! g rest raw result (mut done))
+    (outcome! g result done)))
+; Assign the value of a branch and go to the common block, which the first
+; branch that gets there makes.
+(defn settle! [(g (ptr Gen)) (node u64) (raw bool) (result u32) (done (ptr u32))] (-> void)
+  (let [y (value! g node raw)]
+    (unless (e/done? g)
+      (when (= (load done) (none)) (store! done (e/block! g)))
+      (e/assign! g result y)
+      (e/jump! g (load done)))))
+(defn alternative! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) ways (decide! g (fld node "test") yes no) result (e/local! g) (mut done) (none)]
+    (when (!= 0 (& ways YES)) (e/at! g yes) (settle! g (fld node "then") raw result (mut done)))
+    (when (!= 0 (& ways NO)) (e/at! g no) (settle! g (fld node "else") raw result (mut done)))
+    (outcome! g result done)))
+(defn conditional! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32)
+  (let [choice (choice-of g node)] (if (!= choice 0) (choose! g choice raw) (comparisons! g node raw))))
+(defn outcome! [(g (ptr Gen)) (result u32) (done u32)] (-> u32)
+  (if (= done (none)) done (do (e/at! g done) (e/use! g result))))
+;;; A chain of tests of one local for constants, as case makes it: the local,
+;;; the tests, the bodies and what is left when no test holds. A test is
+;;; the constant, the number of its body, the call, and whether the constant
+;;; comes first.
+(defn choice-of [(g (ptr Gen)) (node u64)] (-> u64)
+  (if (.specialized g) 0
+    (let [tests (v/buffer 8) bodies (v/buffer 8) subject (v/one v/BOX 0) (mut rest) node (mut more) true]
+      (while more
+        (let [before (v/length tests)]
+          (if (and (= (fld rest "op") (v/kw "if")) (constants! (fld rest "test") subject tests (v/length bodies)))
+            (do (v/append! bodies (fld rest "then")) (set! rest (fld rest "else")))
+            (do (v/set-length! tests before) (set! more false)))))
+      (if (or (> (v/length tests) 1) (and (= 1 (v/length tests)) (v/is? (v/a (v/item tests 0)) v/STR)))
+        (v/make v/BOX 0 (v/a subject) tests bodies rest) 0))))
+(defn constants! [(test u64) (subject u64) (tests u64) (arm i64)] (-> bool)
+  (cond
+    (= YES (joint-of test))
+    (and (constants! (nth (nth (fld test "bindings") 0) 1) subject tests arm) (constants! (fld (fld test "body") "else") subject tests arm))
+    (not (and (= (fld test "op") (v/kw "invoke")) (= 2 (count (fld test "args"))))) false
+    :else
+    (let [i (core-index test) xs (fld test "args") turned (= (fld (nth xs 0) "op") (v/kw "const"))
+          x (nth xs (if turned 1 0)) c (nth xs (if turned 0 1)) word (fld c "val")]
+      (if (not (and (or (= i EQUALS) (= i IDENTICAL)) (= (fld x "op") (v/kw "local")) (= (fld c "op") (v/kw "const"))
+                    (or (not (v/ptr? word)) (v/is? word v/KEY) (and (= i EQUALS) (v/is? word v/STR)))
+                    (or (= 0 (v/a subject)) (= (v/string (nm x)) (v/string (nm (v/a subject))))))) false
+        (do (v/put-a! subject x)
+            (v/append! tests (v/make v/BOX (if turned 1 0) word (v/small arm) test (v/small i))) true)))))
+(const EQUALS 14)
+(const NOT-EQUALS 15)
+(const NOT 56)
+(const IDENTICAL 67)
+(defn test-block [(blocks (slice u32)) (test u64)] (-> u32) (get blocks (v/number (v/b test))))
+(defn choose! [(g (ptr Gen)) (choice u64) (raw bool)] (-> u32)
+  (let [subject (v/a choice) tests (v/b choice) bodies (v/c choice) n (v/length tests)
+        long (= longs/LONG (longs/type g 0 subject)) x (if long (raw! g subject) (expression! g subject))
+        miss (e/block! g) slow (e/block! g) result (e/local! g)
+        (mut done) (none) (mut blocks) (args) (mut equals) false (mut identical) false words (v/buffer n) names (v/buffer n) texts (v/buffer n)]
+    (for [i (range 0 (v/length bodies))] (push! (mut blocks) (e/block! g)))
+    (for [i (range 0 n)]
+      (let [test (v/item tests i) c (v/a test)]
+        (if (= EQUALS (v/number (v/d test))) (set! equals true) (set! identical true))
+        (cond (v/is? c v/STR) (new-test! texts test) (v/ptr? c) (new-test! names test)
+              (or (not long) (v/small? c)) (new-test! words test) :else (do))))
+    (when equals (fast/intact! g EQUALS slow))
+    (when identical (fast/intact! g IDENTICAL slow))
+    (when (not long)
+      (let [seven (e/iconst g 7) zero (e/iconst g 0) word (e/block! g) object (e/block! g)]
+        (when (or equals (> (v/length names) 0))
+          (e/reference! g x object word)
+          (e/at! g object)
+          (when equals
+            ; Another object can be a number, or have an equality of its own.
+            (let [tag (e/ld g x 0) text (e/block! g) other (e/block! g) name (e/block! g)]
+              (e/branch! g (fast/is-tag g tag v/STR) text other)
+              (e/at! g text)
+              (let [size (e/ld g x 8)]
+                (for [test (v/view texts)]
+                  (let [same (e/block! g) next (e/block! g)]
+                    (e/branch! g (e/cmp g cir/P-EQ size (e/iconst g (v/length (v/a test)))) same next)
+                    (e/at! g same)
+                    (if (fast/short-text? (v/a test)) (fast/text-same! g x (v/a test) (test-block (slice blocks) test) next)
+                      (e/branch! g (e/cmp g cir/P-EQ (e/checked! g (e/raw-call! g link/EQUAL x (e/lit g (v/a test)) zero)) (e/lit g v/TRUE))
+                        (test-block (slice blocks) test) next))
+                    (e/at! g next))))
+              (e/jump! g miss)
+              (e/at! g other)
+              (fast/any-of! g tag [v/KEY v/SYM] name slow)
+              (e/at! g name)))
+          (for [test (v/view names)]
+            (let [next (e/block! g)]
+              (e/branch! g (e/cmp g cir/P-EQ x (e/lit g (v/a test))) (test-block (slice blocks) test) next)
+              (e/at! g next)))
+          (e/jump! g miss)
+          (e/at! g word))))
+    (search! g x words 0 (v/length words) long (slice blocks) miss)
+    ; The functions as they are now, in the order of the tests.
+    (e/at! g slow)
+    (let [val (if long (kernel/box! g x kernel/INT) x)]
+      (for [test (v/view tests)]
+        (let [next (e/block! g) c (e/lit g (v/a test)) first (= 1 (v/length test))
+              r (fast/rebound! g (fast/core-callee (cell (fld (v/c test) "fn")) link/CALL) [(if first c val) (if first val c)])]
+          (e/truth! g r (test-block (slice blocks) test) next)
+          (e/at! g next))))
+    (e/jump! g miss)
+    (for [i (range 0 (v/length bodies))]
+      (e/at! g (get blocks i)) (settle! g (v/item bodies i) raw result (mut done)))
+    (e/at! g miss) (settle! g (v/d choice) raw result (mut done))
+    (free! (mut blocks))
+    (outcome! g result done)))
+; Keep the tests in the order of their words. The first one for a constant
+; counts.
+(defn new-test! [(tests u64) (test u64)] (-> void)
+  (block :done
+    (let [c (v/a test)]
+      (for [old (v/view tests)]
+        (when (or (= c (v/a old)) (and (v/is? c v/STR) (= (v/string c) (v/string (v/a old))))) (return-from :done (do))))
+      (v/append! tests test)
+      (let [(mut i) (- (v/length tests) 1)]
+        (while (and (> i 0) (< (p/cast i64 c) (p/cast i64 (v/a (v/item tests (- i 1))))))
+          (v/put-item! tests i (v/item tests (- i 1))) (set! i (- i 1)))
+        (v/put-item! tests i test)))))
+(defn search! [(g (ptr Gen)) (x u32) (tests u64) (from i64) (to i64) (long bool) (blocks (slice u32)) (miss u32)] (-> void)
+  (if (<= (- to from) 3)
+    (do (for [i (range from to)]
+          (let [test (v/item tests i) next (e/block! g)]
+            (e/branch! g (e/cmp g cir/P-EQ x (word-of g test long)) (test-block blocks test) next)
+            (e/at! g next)))
+        (e/jump! g miss))
+    (let [mid (+ from (/ (- to from) 2)) below (e/block! g) above (e/block! g)]
+      (e/branch! g (e/cmp g cir/P-SLT x (word-of g (v/item tests mid) long)) below above)
+      (e/at! g below) (search! g x tests from mid long blocks miss)
+      (e/at! g above) (search! g x tests mid to long blocks miss))))
+(defn word-of [(g (ptr Gen)) (test u64) (long bool)] (-> u32)
+  (if long (e/iconst g (v/number (v/a test))) (e/lit g (v/a test))))
+;;; Destructuring with & takes the first element of a sequence and then the
+;;; ones after it, in bindings I to I + 2. The sequence itself gets lost.
+(defn step-of? [(init u64) (id i64) (name u64)] (-> bool)
+  (and (= (fld init "op") (v/kw "invoke")) (= 1 (count (fld init "args")))
+       (let [f (fld init "fn")] (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))) (= id (fast/index-of (v/string (nm f))))))
+       (let [x (nth (fld init "args") 0)] (and (= (fld x "op") (v/kw "local")) (or (= name 0) (= (v/string name) (v/string (nm x))))))))
+(defn parted? [(bs u64) (i i64)] (-> bool)
+  (and (< (+ i 2) (count bs))
+       (let [a (nth bs i) b (nth bs (+ i 1)) c (nth bs (+ i 2)) name (nth a 0)]
+         (and (step-of? (nth a 1) fast/SEQ 0) (step-of? (nth b 1) fast/FIRST name) (step-of? (nth c 1) fast/NEXT name)
+              (= (v/string name) (v/string (nth c 0))) (!= (v/string name) (v/string (nth b 0)))))))
+; The first element and the rest of a short vector need no sequence for both.
+(defn parted! [(g (ptr Gen)) (bs u64) (i i64)] (-> void)
+  (let [name (nth (nth bs i) 0) from (nth (nth bs i) 1) x (expression! g (nth (fld from "args") 0)) base (len (.locals g))]
+    (unless (e/done? g)
+      (let [first (e/local! g) rest (e/local! g) slow (e/block! g) done (e/block! g)]
+        (fast/part! g x first rest slow) (e/jump! g done)
+        (e/at! g slow)
+        (bind! g name (expression! g from) false)
+        (unless (e/done? g) (e/assign! g first (expression! g (nth (nth bs (+ i 1)) 1))))
+        (unless (e/done? g) (e/assign! g rest (expression! g (nth (nth bs (+ i 2)) 1))))
+        (unless (e/done? g) (e/jump! g done))
+        (unbind! g base)
+        (e/at! g done)
+        (bind! g (nth (nth bs (+ i 1)) 0) (e/use! g first) false)
+        (bind! g name (e/use! g rest) false) (do)))))
+;;; (let [m (re-matcher re s)] (if (.matches m) ..)), or with lookingAt: if the
+;;; text does not match, nobody sees the matcher, and none is made.
+(defn attempted? [(b u64) (body u64)] (-> bool)
+  (let [init (nth b 1) f (fld init "fn") test (fld body "test") method (if (= (fld test "op") (v/kw "host-call")) (v/string (fld test "method")) "") name (v/string (nth b 0))]
+    (and (= (fld init "op") (v/kw "invoke")) (= 2 (count (fld init "args")))
+         (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))) (= "re-matcher" (v/string (nm f)))
+         (= (fld body "op") (v/kw "if")) (or (= method "matches") (= method "lookingAt"))
+         (= 0 (count (fld test "args"))) (reads? (fld test "target") name) (not (mentions? (fld body "else") name)))))
+(defn attempted! [(g (ptr Gen)) (b u64) (body u64)] (-> u32)
+  (block :end
+    (let [init (nth b 1) test (fld body "test") xs (fld init "args") base (len (.locals g)) re (expression! g (nth xs 0))
+          text (if (e/done? g) (none) (expression! g (nth xs 1)))]
+      (when (e/done? g) (return-from :end (none)))
+      (let [vr (cell (fld init "fn")) quick (link/quick-slot "fresh" (v/string (fld test "method")) 2) out (e/local! g) (mut exit) (none)
+            m (e/local! g) yes (e/block! g) no (e/block! g) slow (e/block! g) tried (e/block! g)
+            r (e/checked! g (e/raw-call! g quick re text (fast/read! g vr)))]
+        (e/assign! g m r)
+        (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) slow tried)
+        (e/at! g tried) (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/FALSE)) no yes)
+        (e/at! g slow)
+        (let [made (fast/rebound! g (fast/core-callee vr link/CALL) [re text])]
+          (e/assign! g m made) (bind! g (nth b 0) made false)
+          (decide! g test yes no) (unbind! g base))
+        (e/at! g no) (arm! g out (expression! g (fld body "else")) (mut exit))
+        (e/at! g yes) (bind! g (nth b 0) (e/use! g m) false)
+        (arm! g out (expression! g (fld body "then")) (mut exit)) (unbind! g base)
+        (outcome! g out exit)))))
+(defn bindings! [(g (ptr Gen)) (node u64) (loop? bool) (resumes u64) (raw bool)] (-> u32)
+  (let [(mut after) 0 base (len (.locals g)) bs (fld node "bindings") recursive (v/truth? (fld node "letrec")) last (- (count bs) 1)
+        attempt (and (not recursive) (not loop?) (not raw) (>= last 0) (attempted? (nth bs last) (fld node "body")))
+        old-target (.target g) old-params (.params g) (mut params) (args)
+        types (if loop? (longs/parameters g 0 node) 0)]
     (when recursive
       (for [i (range 0 (count bs))]
         (let [b (nth bs i) box (apply! g link/BOX (e/lit g v/UNBOUND) [])]
           (bind! g (nth b 0) box true))))
     ; Initializers run in order. A later initializer can see an earlier one.
     (for [i (range 0 (count bs))]
-      (unless (e/done? g)
-        (let [b (nth bs i) val (expression! g (nth b 1))]
+     (when (and (not recursive) (not loop?) (>= i after) (not (e/done? g)) (parted? bs i))
+       (parted! g bs i) (set! after (+ i 3)))
+     (when (and (>= i after) (not (and attempt (= i last))))
+     (let [ar (if (or recursive loop? (e/done? g) (captures-once? g (nth (nth bs i) 1))) 0 (joins/inlined node i))]
+      (when (!= ar 0)
+        (push! (mut (.locals g)) (Binding :name (nth (nth bs i) 0) :local (none) :free joins/INLINE :boxed true :form e/TAGGED :source ar)))
+      (unless (or (!= ar 0) (e/done? g))
+        (let [b (nth bs i) init (nth b 1)
+              form (cond recursive e/TAGGED
+                         loop? (if (= longs/LONG (cast i64 (v/item types i))) e/RAW e/TAGGED)
+                         (!= longs/LONG (longs/type g 0 init)) e/TAGGED
+                         (longs/computed? g init) e/RAW :else e/KNOWN)
+              val (value! g init (= form e/RAW))]
           (unless (e/done? g)
             (if recursive
                 (e/st! g (read-binding! g (get (.locals g) (+ base i))) 24 val)
-                (let [var (bind! g (nth b 0) val false)]
-                  (when loop? (push! (mut params) var))))))))
+                (let [var (bind-from! g (nth b 0) val false form (if loop? 0 (core-source g init)))]
+                  (when loop? (push! (mut params) var))))))))))
     (when (and loop? (not (e/done? g)))
       (let [head (e/block! g)]
         (set! (.target g) head)
         (set! (.params g) (slice params))
-        (e/jump! g head) (e/at! g head)))
-    (let [r (if (e/done? g) (none) (expression! g (fld node "body")))]
+        (e/jump! g head)
+        (kernel/resume! g resumes (slice params) head)
+        (e/at! g head)))
+    (let [r (cond (e/done? g) (none) attempt (attempted! g (nth bs last) (fld node "body")) :else (value! g (fld node "body") raw))]
       (set! (.target g) old-target)
       (set! (.params g) old-params)
       (free! (mut params))
       (unbind! g base)
       r)))
-(defn loop! [(g (ptr Gen)) (node u64)] (-> u32)
-  (let [out (e/local! g) end (if (.specialized g) (none) (kernel/region! g node out))
-        generic (bindings! g node true)]
-    (if (= end (none)) generic
+;;; A letfn form whose functions are parts of this code. See clj.joins.
+(defn joined! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [base (len (.locals g)) bs (fld node "bindings") n (count bs) old-target (.target g) old-params (.params g)
+        (mut joins) (ArrayList::new [Join] (malloc-allocator)) out (e/local! g) (mut exit) (none) (mut again) true]
+    (for [i (range 0 n)]
+      (let [f (nth (nth bs i) 1) ar (nth (fld f "arities") 0) (mut params) (args)]
+        (for [k (range 0 (count (fld ar "params")))] (push! (mut params) (e/local! g)))
+        (push! (mut joins) (Join :arity ar :block (e/block! g) :params params :used false :begun false))))
+    (for [i (range 0 n)]
+      (push! (mut (.locals g))
+        (Binding :name (nth (nth bs i) 0) :local (none) :free joins/JOIN :boxed true :form e/TAGGED
+                 :source (cast u64 (index (.data joins) i)))))
+    (arm! g out (expression! g (fld node "body")) (mut exit))
+    ; One that is never called from code that runs is left out.
+    (while again
+      (set! again false)
+      (for [i (range 0 n)]
+       (let [j (index (.data joins) i)]
+        (when (and (.used j) (not (.begun j)))
+          (set! again true) (set! (.begun j) true)
+          (e/at! g (.block j))
+          (let [params (fld (.arity j) "params")]
+            (for [k (range 0 (count params))]
+              (push! (mut (.locals g)) (Binding :name (nth params k) :local (get (.params j) k) :free -1 :boxed false
+                                                :form e/TAGGED :source 0))))
+          (set! (.target g) (.block j)) (set! (.params g) (slice (.params j)))
+          (arm! g out (expression! g (fld (.arity j) "body")) (mut exit))
+          (unbind! g (+ base n))))))
+    (set! (.target g) old-target) (set! (.params g) old-params)
+    (unbind! g base)
+    (for [i (range 0 n)] (free! (mut (.params (index (.data joins) i)))))
+    (free! (mut joins))
+    (if (= exit (none)) (none) (do (e/at! g exit) (e/use! g out)))))
+(defn join! [(g (ptr Gen)) (node u64) (j (ptr Join))] (-> u32)
+  (let [(mut vals) (args)]
+    (collect-args! g (fld node "args") (mut vals))
+    (unless (e/done? g)
+      ; The code can only go around in circles by way of one that has begun.
+      (when (.begun j) (e/poll! g) (e/count! g))
+      (for [i (range 0 (len vals))] (e/rebind! g (get (.params j) i) (get vals i)))
+      (set! (.used j) true)
+      (e/jump! g (.block j)))
+    (free! (mut vals))
+    (none)))
+;;; A call of a function that is copied here. Its body only sees what was
+;;; bound before the function.
+(defn inline-local! [(g (ptr Gen)) (node u64) (ar u64)] (-> u32)
+  (let [(mut vals) (args) (mut hidden) (ArrayList::new [Binding] (malloc-allocator)) i (e/local-index g (nm (fld node "fn")))]
+    (collect-args! g (fld node "args") (mut vals))
+    (let [r (if (e/done? g) (none)
+              (do (for [k (range i (len (.locals g)))] (push! (mut hidden) (get (.locals g) k)))
+                  (unbind! g i)
+                  (let [r (folds/inline! g ar (slice vals))]
+                    (for [b hidden] (push! (mut (.locals g)) b))
+                    (if (e/done? g) (none) r))))]
+      (free! (mut vals)) (free! (mut hidden)) r)))
+;;; A function that runs once gives up a captured value where the last closure
+;;; with it is made, not where that is called. A second run after an
+;;; exception shows the difference.
+(defn captures-once? [(g (ptr Gen)) (f u64)] (-> bool) (and (.once g) (> (count (fld f "free-names")) 0)))
+(defn local-function [(g (ptr Gen)) (node u64) (kind i64)] (-> u64)
+  (let [f (fld node "fn")]
+    (if (!= (fld f "op") (v/kw "local")) 0
+      (let [b (resolve! g (nm f))] (if (= (.free b) kind) (.source b) 0)))))
+(defn core-source [(g (ptr Gen)) (init u64)] (-> u64)
+  (let [op (fld init "op")]
+    (cond (= op (v/kw "local")) (.source (resolve! g (nm init)))
+          (and (= op (v/kw "var")) (= "clojure.core" (v/string (fld init "ns"))) (>= (fast/index-of (v/string (nm init))) 0)) init
+          :else 0)))
+(defn loop! [(g (ptr Gen)) (node u64) (raw bool)] (-> u32)
+  (let [; A specialized copy of the loop can hand over to the general one at
+        ; any iteration.
+        resumes (v/buffer 4) out (e/local! g)
+        end (if (.specialized g) (none) (kernel/region! g node out resumes))
+        generic (bindings! g node true resumes raw)]
+    (cond (= end (none)) generic
+      ; The specialized copy answers an ordinary value.
+      raw
+      (let [whole (e/block! g) r (e/local! g)]
+        (unless (e/done? g) (e/assign! g r generic) (e/jump! g whole))
+        (e/at! g end)
+        (e/assign! g r (fast/unlong! g (e/use! g out))) (e/jump! g whole)
+        (e/at! g whole) (e/use! g r))
+      :else
       (do
         (unless (e/done? g) (e/assign! g out generic) (e/jump! g end))
         (e/at! g end)
@@ -132,12 +804,18 @@
 (defn recur! [(g (ptr Gen)) (node u64)] (-> u32)
   (let [(mut vals) (args)]
     ; Recur operands all observe the previous iteration.
-    (collect-args! g (fld node "args") (mut vals))
+    (let [xs (fld node "args")]
+      (for [i (range 0 (count xs))]
+        (unless (e/done? g)
+          (let [x (nth xs i) raw (and (< i (len (.params g))) (e/raw-slot? g (get (.params g) i)))]
+            (push! (mut vals)
+              (if (or (not raw) (= longs/LONG (longs/type g 0 x))) (value! g x raw)
+                (let [y (expression! g x)] (if (e/done? g) (none) (fast/unlong! g (fast/coerce! g "param" "long" y))))))))))
     (unless (e/done? g)
       (if (or (= (none) (.target g)) (!= (len vals) (len (.params g))))
           (e/fail! "Invalid recur in " (v/string (.name g)))
-          (do (e/poll! g)
-              (for [i (range 0 (len vals))] (e/assign! g (get (.params g) i) (get vals i)))
+          (do (e/poll! g) (e/count! g)
+              (for [i (range 0 (len vals))] (e/rebind! g (get (.params g) i) (get vals i)))
               (e/jump! g (.target g)))))
     (free! (mut vals))
     (if (e/done? g) (none) (e/iconst g 0))))
@@ -177,10 +855,12 @@
 (defn def! [(g (ptr Gen)) (node u64) (macro? bool)] (-> u32)
   (let [vr (literal! g (cell node)) init (fld node (if macro? "fn" "init"))
         meta-expr (fld node "meta-expr")
+        capture (if (or macro? (= 0 init)) (none) (fusion/capture! g init))
         val (if (= 0 init) (e/lit g v/ABSENT) (expression! g init))]
     (if (e/done? g) (none)
-        (let [meta (if (= meta-expr 0) (e/lit g (fld node "meta")) (expression! g meta-expr))]
-          (apply! g (if macro? link/MACRO link/DEFINE) vr [val meta])))))
+        (do (fusion/save! g init capture val)
+            (let [meta (if (= meta-expr 0) (e/lit g (fld node "meta")) (expression! g meta-expr))]
+              (apply! g (if macro? link/MACRO link/DEFINE) vr [val meta]))))))
 (defn collection! [(g (ptr Gen)) (node u64) (kind i64)] (-> u32)
   (let [tag (cond (= kind link/VECTOR) v/VECTOR (= kind link/MAP) v/MAP :else v/SET)
         frozen (lit/freeze node tag)]
@@ -192,8 +872,24 @@
           (for [i (range 0 (count pairs))]
             (collect-args! g (nth pairs i) (mut items))))
         (collect-args! g (fld node "items") (mut items)))
-    (let [r (apply! g kind z (slice items))]
+    (let [r (cond (e/done? g) (none)
+                  (and (= kind link/VECTOR) (= 1 (len items))) (e/raw-call! g link/SINGLE (get items 0) (e/iconst g 1) (get items 0))
+                  (and (= kind link/VECTOR) (= 2 (len items))) (e/raw-call! g link/PAIR (get items 0) (get items 1) z)
+                  (and (= kind link/VECTOR) (= 3 (len items))) (e/raw-call! g link/TRIPLE (get items 0) (get items 1) (get items 2))
+                  :else (apply! g kind (if (and (= kind link/MAP) (distinct-keys? (fld node "pairs"))) (e/lit g v/TRUE) z) (slice items)))]
       (free! (mut items)) r)))
+; Whether the keys of a small map are constants that all differ, so that the
+; map has no duplicate to look for.
+(defn distinct-keys? [(pairs u64)] (-> bool)
+  (block :done
+    (when (> (count pairs) 8) (return-from :done false))
+    (for [i (range 0 (count pairs))]
+      (let [node (nth (nth pairs i) 0) k (fld node "val")]
+        (unless (and (= (fld node "op") (v/kw "const")) (or (v/is? k v/KEY) (v/is? k v/STR) (v/is? k v/CHAR) (v/small? k)))
+          (return-from :done false))
+        (for [j (range 0 i)]
+          (when (col/equal? k (fld (nth (nth pairs j) 0) "val")) (return-from :done false)))))
+    true))
 ;;; Java converts a primitive double to float with d2f. A dynamically
 ;;; typed Number instead goes through Clojure's range-checked floatCast.
 (defn float-conversion [(entry String) (position i64)] (-> bool)
@@ -223,43 +919,456 @@
           (unless (e/done? g)
             (push! (mut items)
                    (if (and (!= 0 k) (unboxes? k (v/string (nm f)) n))
-                       (apply! g link/COERCE (e/lit g (v/keyword "param" (v/string k))) [value])
+                       (fast/coerce! g "param" (v/string k) value)
                        value))))))))
 (defn host-args! [(g (ptr Gen)) (node u64) (items (mut (ArrayList u32)))] (-> void)
   (let [xs (fld node "args") ps (fld node "arg-casts") n (count xs)]
     (if (!= (count ps) n) (call-args! g (fld node "fn") xs (mut items))
       (for [i (range 0 n)]
         (unless (e/done? g)
-          (let [v (expression! g (nth xs i)) param (nth ps i)]
+          (let [v (expression! g (nth xs i))]
             (unless (e/done? g)
-              (push! (mut items) (if (or (= param 0) (= "java.lang.Object" (v/string param))) v
-                                  (let [t (v/string param)
-                                        d2f (and (= t "float") (float-conversion (v/string (fld (fld node "fn") "entry")) i))]
-                                    (apply! g link/COERCE (e/lit g (v/keyword "host" (if d2f "d2f" t))) [v])))))))))))
-(defn invoke! [(g (ptr Gen)) (node u64)] (-> u32)
+              (push! (mut items) (host-arg! g node i v)))))))))
+(defn host-arg! [(g (ptr Gen)) (node u64) (i i64) (x u32)] (-> u32)
+  (let [ps (fld node "arg-casts") param (if (< i (count ps)) (nth ps i) 0)]
+    (if (or (= param 0) (= "java.lang.Object" (v/string param))
+            (and (= "int" (v/string param)) (longs/narrows? g 0 (nth (fld node "args") i)))) x
+      (let [t (v/string param) d2f (and (= t "float") (float-conversion (v/string (fld (fld node "fn") "entry")) i))]
+        (fast/coerce! g "host" (if d2f "d2f" t) x)))))
+; The place of a field in a deftype accessor emitted by the macro.
+(defn slot-place [(xs u64) (n i64) (kind i64)] (-> i64)
+  (block :out
+    (unless (or (and (or (= kind 0) (= kind 1)) (= n 4)) (and (= kind 2) (= n 5))) (return-from :out -1))
+    (for [i (range 1 4)]
+      (unless (= (fld (nth xs i) "op") (v/kw "const")) (return-from :out -1)))
+    (let [i (fld (nth xs 2) "val") width (fld (nth xs 3) "val")]
+      (if (and (v/small? i) (v/small? width) (>= (v/number i) 0) (< (v/number i) (v/number width))) (v/number i) -1))))
+(defn protocol-call? [(xs u64) (n i64) (name String)] (-> bool)
+  (and (or (and (= n 3) (= name "protocol-dispatch1")) (and (= n 4) (= name "protocol-dispatch2"))
+           (and (= n 5) (= name "protocol-dispatch3"))
+           (and (= n 4) (= name "protocol-dispatch") (= (fld (nth xs 3) "op") (v/kw "vector"))))
+       (v/is? (fld (nth xs 0) "val") v/STR) (v/is? (fld (nth xs 1) "val") v/STR)))
+; The type of a class test, if it is a literal: a class, its name, or the key
+; of a protocol. The name of a class literal means the class itself.
+(defn literal-type [(node u64)] (-> u64)
+  (let [f (fld node "fn") k (v/kw "const")
+        x (cond (= (fld node "op") k) (fld node "val")
+                (and (!= 0 f) (= (fld f "op") (v/kw "var")) (= "jolt.host" (v/string (fld f "ns"))) (= "jolt-class-for" (v/string (nm f)))
+                     (= 1 (count (fld node "args"))) (= k (fld (nth (fld node "args") 0) "op")))
+                (fld (nth (fld node "args") 0) "val") :else 0)]
+    (if (or (v/is? x v/STR) (v/is? x v/SYM)) x 0)))
+(defn test! [(g (ptr Gen)) (f u64) (xs u64)] (-> u32)
+  (let [callee (fast/core-callee (cell f) link/CALL) type (literal-type (nth xs 0))
+        t (if (= type 0) (expression! g (nth xs 0)) (none))]
+    (if (e/done? g) (none)
+      (let [x (expression! g (nth xs 1))]
+        (if (e/done? g) (none) (fast/instance! g callee (if (= type 0) t (e/lit g type)) (!= type 0) x))))))
+(defn meta-method! [(g (ptr Gen)) (xs u64)] (-> u32)
+  (let [key (nth xs 2) x (expression! g (nth xs 3))]
+    (if (e/done? g) (none)
+      (fast/meta-method! g (vec/from [(fld (nth xs 0) "val") (fld (nth xs 1) "val") (if (= (fld key "op") (v/kw "quote")) (fld key "form") (fld key "val"))]) x))))
+(defn constant-of [(node u64)] (-> u64)
+  (let [op (fld node "op")] (cond (= op (v/kw "const")) (fld node "val") (= op (v/kw "quote")) (fld node "form") :else v/ABSENT)))
+; Whether an expression makes a new vector or map each time.
+(defn fresh? [(node u64)] (-> bool)
+  (cond (= (fld node "op") (v/kw "vector")) (= v/ABSENT (lit/freeze node v/VECTOR))
+        (= (fld node "op") (v/kw "map")) (= v/ABSENT (lit/freeze node v/MAP))
+        :else false))
+;;; Whether one of two compared operands is a literal keyword or a short text,
+;;; and which one that is.
+(defn equality-kind [(xs u64)] (-> i64)
+  (let [a (constant-of (nth xs 0)) b (constant-of (nth xs 1))]
+    (cond (or (v/is? a v/KEY) (v/is? b v/KEY)) fast/KEYWORD
+          (or (fast/short-text? a) (fast/short-text? b)) fast/TEXT :else fast/ANY)))
+(defn literal-side [(xs u64)] (-> i64)
+  (let [a (constant-of (nth xs 0)) kind (equality-kind xs)]
+    (if (or (and (= kind fast/KEYWORD) (v/is? a v/KEY)) (and (= kind fast/TEXT) (fast/short-text? a))) 0 1)))
+;;; A Var that holds a native function, or one that only takes this number of
+;;; arguments as the rest, very likely still does when the call is made.
+(defn listed-kind [(f u64) (n i64)] (-> i64)
+  (let [vr (if (= (fld f "op") (v/kw "var")) (cell f) 0) x (if (= vr 0) 0 (v/a vr))]
+    (cond (v/is? x v/BUILTIN) v/BUILTIN
+          (and (v/is? x v/FN) (< n e/REGISTERS) (link/bridged? x n)) v/FN
+          :else 0)))
+(defn call-target! [(g (ptr Gen)) (f u64) (target u32) (vals (slice u32))] (-> u32)
+  (let [kind (listed-kind f (len vals))]
+    (if (or (= kind 0) (e/done? g)) (apply! g link/CALL target vals) (e/checked! g (e/call-array! g kind target vals)))))
+(defn ordinary-call! :cc (cc/NativeCc::C) [(g (ptr Gen)) (node u64)] (-> u32)
   (let [f (fld node "fn") static? (= (fld f "op") (v/kw "host-static"))
-        target (if static? (e/lit g f) (expression! g f))
+        core (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
+        xs (fld node "args") n (count xs) name (if core (v/string (nm f)) "")
+        ; The target of an inline operation is only read if the operation
+        ; leaves its specialized path.
+        lazy (and core (not (.specialized g)) (fast/inline? (fast/index-of name) n))
+        slot (if core (slot-place xs n (fast/slot-op name)) -1)
+        protocol (and core (protocol-call? xs n name)) test (and core (= n 2) (= name "instance-check"))
+        meta (and core (= n 4) (= name "protocol-resolve-meta") (v/is? (fld (nth xs 0) "val") v/STR) (v/is? (fld (nth xs 1) "val") v/STR)
+                  (or (v/is? (fld (nth xs 2) "val") v/SYM) (v/is? (fld (nth xs 2) "form") v/SYM)))
+        tag-test (if (and core (= n 1)) (fast/test-of name) -1)
+        member (and (= n 2) (= (fld f "op") (v/kw "var")) (= "jolt.host" (v/string (fld f "ns"))) (= "static-member" (v/string (nm f)))
+                    (v/is? (constant-of (nth xs 0)) v/STR) (v/is? (constant-of (nth xs 1)) v/STR))
+        fresh (and core (= n 2) (= name "with-meta") (fresh? (nth xs 0)))
+        target (cond (or static? member lazy (>= slot 0) protocol test meta fresh (>= tag-test 0)) (none) :else (expression! g f))
+        table (if (and lazy (= n 3) (= name "get")) (fast/index-table (constant-of (nth xs 0)) (constant-of (nth xs 2))) 0)
         (mut items) (args)]
-    (host-args! g node (mut items))
+    (cond (or test meta member) (do)
+          ; A method with more parameters gets the rest of them in a vector.
+          (and protocol (= name "protocol-dispatch"))
+          (do (for [i (range 0 3)] (push! (mut items) (expression! g (nth xs i))))
+              (unless (e/done? g) (collect-args! g (fld (nth xs 3) "items") (mut items))))
+          :else (host-args! g node (mut items)))
     (let [val (cond (e/done? g) (none)
-                    static? (apply! g link/HOST target (slice items))
+                    member (fast/static-member! g (constant-of (nth xs 0)) (constant-of (nth xs 1)))
+                    test (test! g f xs) meta (meta-method! g xs)
+                    fresh (fast/attach! g (fast/core-callee (cell f) link/CALL) (slice items))
+                    (>= tag-test 0) (fast/tag-test! g tag-test (fast/core-callee (cell f) link/CALL) (get items 0))
+                    (>= slot 0)
+                    (let [width (v/number (fld (nth xs 3) "val")) kind (fast/slot-op name)]
+                      (if (= kind 2)
+                        (fast/slot-write! g (get items 0) slot (get items 4)
+                          (fast/core-callee (cell f) link/CALL) (constant-of (nth xs 1)) width)
+                        (fast/slot-read! g (get items 0) slot width (= kind 1))))
+                    protocol
+                    (fast/protocol! g (vec/from [(fld (nth xs 0) "val") (fld (nth xs 1) "val")])
+                      (subslice (slice items) 2 (len items)))
+                    static? (fast/static! g f (fld node "arg-casts") (slice items))
                     (and (= (fld f "op") (v/kw "const")) (v/is? (fld f "val") v/KEY)
                          (or (= 1 (len items)) (= 2 (len items))))
-                    (apply! g link/LOOKUP target (slice items))
-                    (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
-                    (let [name (v/string (nm f)) kind (fld node "num-kind")
+                    ; Keyword lookup has a fixed three-word ABI. The
+                    ; receiver and optional default are already evaluated.
+                    (fast/field! g target (get items 0) (if (= 1 (len items)) (e/iconst g 0) (get items 1))
+                                  (if (= 1 (len items)) link/LOOKUP link/LOOKUP-OR))
+                    core
+                    (let [kind (fld node "num-kind")
                           ints (and (= 2 (len items)) (or (= name "quot") (= name "rem"))
                                     (or (= kind (v/kw "long")) (!= 0 (fld node "lng-op"))))
                           slot (if ints link/INT-DIVISION link/CALL)]
                       (cond
+                        (and (= name "reduce") (= (len items) 3))
+                        (reduction/reduce! g (fld node "args") target (slice items))
                         (and (= name "/") (>= (len items) 2)
                              (or (= kind (v/kw "double")) (!= 0 (fld node "div-prim"))))
                         (do (push! (mut items) (e/lit g (if (= kind (v/kw "double")) v/TRUE (fld node "div-prim"))))
                             (apply! g link/FP-DIVISION target (slice items)))
-                        (.specialized g) (apply! g slot target (slice items))
-                        :else (fast/dispatch! g (fast/index-of name) target (slice items) slot)))
-                    :else (apply! g link/CALL target (slice items)))]
+                        (and lazy (= n 2) (or (= name "=") (= name "not="))
+                             (!= fast/ANY (equality-kind xs)))
+                        (let [k (literal-side xs)]
+                          (fast/equality! g (fast/index-of name) (fast/core-callee (cell f) slot) (slice items)
+                            (equality-kind xs) (get items (- 1 k)) (constant-of (nth xs k))))
+                        (!= 0 table) (fast/index-of! g (fast/core-callee (cell f) slot) (slice items) table)
+                        lazy (fast/dispatch! g (fast/index-of name) (fast/core-callee (cell f) slot) (slice items)
+                               (and (> n 1) (= name "get") (v/is? (fld (nth xs 1) "val") v/KEY)))
+                        (= slot link/CALL) (call-target! g f target (slice items))
+                        :else (apply! g slot target (slice items))))
+                    (and (= (fld f "op") (v/kw "var")) (v/is? (v/a (cell f)) v/CLASS))
+                    (apply! g link/CONSTRUCTOR target (slice items))
+                    :else (call-target! g f target (slice items)))]
       (free! (mut items)) val)))
+; Whether an operation on values that exist already should leave them so.
+(defn direct? [(g (ptr Gen)) (i i64) (xs u64)] (-> bool)
+  (block :out
+    (unless (or (<= i 20) (= i 49)) (return-from :out false))
+    (for [k (range 0 (count xs))] (when (longs/computed? g (nth xs k)) (return-from :out false)))
+    true))
+(defn invoke! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [j (local-function g node joins/JOIN) ar (local-function g node joins/INLINE) i (if (.specialized g) -1 (longs/applies g 0 node)) xs (fld node "args")]
+    (cond (!= 0 j) (join! g node (cast (ptr Join) j)) (!= 0 ar) (inline-local! g node ar)
+          (or (< i 0) (direct? g i xs)) (call! g node)
+          :else (operation! g i node VALUE))))
+;;; A call of a local that holds a function of clojure.core, as in condp. The
+;;; inline form applies if it still is the original function.
+(defn core-local! [(g (ptr Gen)) (node u64) (i i64)] (-> u32)
+  (let [xs (fld node "args") n (count xs) (mut items) (args) target (expression! g (fld node "fn"))]
+    (collect-args! g xs (mut items))
+    (if (e/done? g) (do (free! (mut items)) (none))
+      (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+        (fast/guard! g (e/cmp g cir/P-EQ target (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))) slow)
+        (e/assign! g out
+          (fast/dispatch! g i (fast/Callee :var 0 :value target :slot link/CALL) (slice items)
+            (and (= i 53) (v/is? (fld (nth xs 1) "val") v/KEY))))
+        (e/jump! g done)
+        (e/at! g slow) (e/assign! g out (e/invoke! g link/CALL target (slice items))) (e/jump! g done)
+        (free! (mut items))
+        (e/at! g done) (e/use! g out)))))
+(defn local-operation [(g (ptr Gen)) (node u64)] (-> i64)
+  (let [f (fld node "fn")]
+    (if (or (.specialized g) (!= (fld f "op") (v/kw "local"))) -1
+      (let [source (.source (resolve! g (nm f)))]
+        (if (= source 0) -1
+          (let [i (fast/index-of (v/string (nm source)))]
+            (if (fast/inline? i (count (fld node "args"))) i -1)))))))
+;;; A function whose author asks for it to be inlined, with :inline metadata
+;;; as from definline. The body is copied instead of expanding the call, so
+;;; that each argument is evaluated once. A changed root is called.
+(defn depth [] (-> (ptr i64)) (p/alloc-static i64))
+(defn inline-arity [(f u64) (n i64) (key String)] (-> u64)
+  (let [found (known-arity f n)]
+    (if (or (= found 0) (= 0 (fld (v/meta (reg/find-var (v/string (fld f "ns")) (v/string (nm f)))) key))) 0 found)))
+; The arity of the function that a Var holds now, and the description of it.
+(defn known-arity [(f u64) (n i64)] (-> u64)
+  (block :out
+    (when (or (!= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))) (>= (load (depth)) 4)) (return-from :out 0))
+    (let [vr (reg/find-var (v/string (fld f "ns")) (v/string (nm f)))]
+      (when (or (= vr 0) (!= 0 (& (v/length vr) reg/DYNAMIC)) (not (v/is? (v/a vr) v/FN))) (return-from :out 0))
+      (let [pos (v/meta (v/b (v/a vr)))]
+        (when (or (= pos 0) (= 0 (v/c pos))) (return-from :out 0))
+        (for [i (range 0 (count (v/d pos)))]
+          (let [ar (nth (v/d pos) i)]
+            (when (and (= 0 (fld ar "rest")) (= n (count (fld ar "params")))) (return-from :out (v/two v/BOX ar pos))))) 0))))
+;;; Leave the block unless the Var of F still has the function. JIT code has
+;;; its Vars watched. The code of an image reads the Var, as nobody could tell
+;;; what its sites assume. The answer is the function if it was read.
+(defn expect! [(g (ptr Gen)) (f u64) (template u64) (slow u32)] (-> u32)
+  (let [vr (cell f) jit (not (load (im/recording))) ready (e/block! g) look (if jit (e/cold! g) (e/block! g))]
+    (when jit
+      (reg/expect! vr (v/a vr))
+      (e/branch! g (e/cmp g cir/P-EQ (e/ld g (.rt g) (* 8 link/CHANGED-ROOTS)) (e/iconst g 0)) ready look)
+      (e/at! g look))
+    (let [target (expression! g f)]
+      (fast/guard! g (fast/is-tag g (fast/object-tag! g target slow) v/FN) slow)
+      (fast/guard! g (e/cmp g cir/P-EQ (e/ld g target 24) (e/ld g (e/lit g template) 24)) slow)
+      (when jit (e/jump! g ready) (e/at! g ready))
+      (if jit (none) target))))
+; One that is copied without being asked for is a function in stack traces.
+(defn inline-call! [(g (ptr Gen)) (node u64) (found u64) (traced bool)] (-> u32)
+  (let [f (fld node "fn") (mut items) (args) pos (v/b found) base (len (.locals g)) here (load (reg/current)) place (.place g)]
+    (let [read (if traced (none) (expression! g f))]
+      (collect-args! g (fld node "args") (mut items))
+      (if (e/done? g) (do (free! (mut items)) (none))
+        (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+          (if traced (do (expect! g f (v/c pos) slow) (do))
+            (do (fast/guard! g (fast/is-tag g (fast/object-tag! g read slow) v/FN) slow)
+                (fast/guard! g (e/cmp g cir/P-EQ (e/ld g read 24) (e/ld g (e/lit g (v/c pos)) 24)) slow)
+                (when (!= 0 (v/meta pos)) (bind! g (v/meta pos) read false) (do))))
+          (when traced (e/enter-copy! g (v/c pos)))
+          ; Names of classes in the body belong to its own namespace.
+          (store! (reg/current) (reg/ensure-ns (v/string (fld f "ns"))))
+          (store! (depth) (+ (load (depth)) 1))
+          (let [r (folds/inline! g (v/a found) (slice items))]
+            (store! (depth) (- (load (depth)) 1)) (store! (reg/current) here)
+            (unless (e/done? g) (e/assign! g out r) (e/jump! g done)))
+          (unbind! g base) (e/place! g place)
+          (e/at! g slow) (e/assign! g out (e/invoke! g link/CALL (if traced (expression! g f) read) (slice items))) (e/jump! g done)
+          (free! (mut items))
+          (e/at! g done) (e/use! g out))))))
+;;; (assoc (assoc m k a) j b), as -> makes it, if evaluating j and b before the
+;;; inner call cannot be noticed. The answer is the number of calls.
+(const ASSOC 59)
+(defn assoc? [(node u64)] (-> bool)
+  (and (= (fld node "op") (v/kw "invoke")) (= ASSOC (core-index node)) (= 3 (count (fld node "args")))))
+(defn still? [(node u64)] (-> bool)
+  (let [op (fld node "op")] (or (= op (v/kw "const")) (and (= op (v/kw "local")) (= 0 (fld node "dcast"))))))
+(defn assocs [(g (ptr Gen)) (node u64)] (-> i64)
+  (let [(mut n) (: 0 i64) (mut x) node]
+    (when (and (not (.specialized g)) (assoc? node))
+      (set! n 1)
+      (while (and (< n 7) (assoc? (nth (fld x "args") 0)) (still? (nth (fld x "args") 1)) (still? (nth (fld x "args") 2)))
+        (set! x (nth (fld x "args") 0)) (set! n (+ n 1))))
+    n))
+(defn assoc-args! [(g (ptr Gen)) (node u64) (n i64) (items (mut (ArrayList u32)))] (-> void)
+  (let [xs (fld node "args")]
+    (if (= n 1) (collect-args! g xs (mut items))
+      (do (assoc-args! g (nth xs 0) (- n 1) (mut items))
+          (for [i (range 1 3)] (unless (e/done? g) (push! (mut items) (expression! g (nth xs i)))))))))
+(defn assocs! [(g (ptr Gen)) (node u64) (n i64)] (-> u32)
+  (let [(mut items) (args)]
+    (assoc-args! g node n (mut items))
+    (let [r (if (e/done? g) (none) (fast/assoc-pairs! g (fast/core-callee (cell (fld node "fn")) link/CALL) (slice items)))]
+      (free! (mut items)) r)))
+(defn call! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [i (local-operation g node) total (if (>= i 0) 0 (total-of g node)) f (fld node "fn") n (count (fld node "args")) found (if (>= i 0) 0 (inline-arity f n "inline"))
+        method (if (or (>= i 0) (!= found 0) (= n 0)) 0 (inline-arity f n "protocol"))
+        names (if (= method 0) 0 (method-names (fld (v/a method) "body") n))
+        small (if (or (>= i 0) (!= found 0) (!= total 0) (!= method 0)) 0 (copy-of g node))]
+    (cond (>= i 0) (core-local! g node i) (!= found 0) (inline-call! g node found false)
+          (> (assocs g node) 1) (assocs! g node (assocs g node))
+          (!= total 0) (total! g node total (none) (none))
+          (!= small 0)
+          (inline-call! g node small true)
+          (ascii-call? node) (condition! g node)
+          (!= names 0)
+          (let [(mut items) (args)]
+            (collect-args! g (fld node "args") (mut items))
+            (if (e/done? g) (do (free! (mut items)) (none))
+              (let [general (e/block! g) done (e/block! g) out (e/local! g)]
+                (expect! g f (v/c (v/b method)) general)
+                (e/assign! g out (fast/protocol-site! g names (slice items) general)) (e/jump! g done)
+                (e/at! g general) (e/assign! g out (e/invoke! g link/CALL (expression! g f) (slice items))) (e/jump! g done)
+                (free! (mut items))
+                (e/at! g done) (e/use! g out))))
+          :else (known-call! g node))))
+;;; Other small functions are copied too. A stack trace still has them: see
+;;; frames/add!.
+(const COPY 26)
+(const COPIES 400)
+(defn copy-of [(g (ptr Gen)) (node u64)] (-> u64)
+  (let [found (if (or (= 0 (p/cast u64 (.parent g))) (> (.copied g) COPIES)) 0 (known-arity (fld node "fn") (count (fld node "args"))))
+        size (if (= found 0) -1 (copy-size (v/a found)))]
+    (if (< size 0) 0 (do (set! (.copied g) (+ (.copied g) size)) found))))
+(defn copy-size [(ar u64)] (-> i64)
+  (let [(mut left) COPY names (v/buffer 4)]
+    (for [i (range 0 (count (fld ar "params")))] (v/append! names (nth (fld ar "params") i)))
+    (if (and (= 0 (fld ar "ahints")) (copies? (fld ar "body") names (mut left))) (- (+ COPY 2) left) -1)))
+(defn all-copies? [(xs u64) (names u64) (left (ptr i64))] (-> bool)
+  (block :done
+    (for [i (range 0 (count xs))] (unless (copies? (nth xs i) names left) (return-from :done false)))
+    true))
+; Whether an expression has only operations that a copy can do at the size
+; that is left. A function can refer to itself by name, which is not one.
+(defn copies? [(node u64) (names u64) (left (ptr i64))] (-> bool)
+  (let [op (fld node "op")
+        size (cond (= op (v/kw "local")) 0 (or (= op (v/kw "const")) (= op (v/kw "quote")) (= op (v/kw "coerce")) (= op (v/kw "do"))) 1
+                   (= op (v/kw "invoke")) 4 (or (= op (v/kw "host-call")) (= op (v/kw "host-new"))) 5 :else 2)]
+    (store! left (- (load left) size))
+    (cond
+      (< (load left) 0) false
+      (= op (v/kw "local")) (named? names (nm node))
+      (or (= op (v/kw "const")) (= op (v/kw "quote")) (= op (v/kw "var"))) true
+      (= op (v/kw "if")) (and (copies? (fld node "test") names left) (copies? (fld node "then") names left) (copies? (fld node "else") names left))
+      (= op (v/kw "do")) (and (all-copies? (fld node "statements") names left) (copies? (fld node "ret") names left))
+      (or (= op (v/kw "coerce")) (= op (v/kw "throw"))) (copies? (fld node "expr") names left)
+      (and (= op (v/kw "let")) (not (v/truth? (fld node "letrec"))))
+      (let [base (v/length names) bs (fld node "bindings") (mut ok) true]
+        (for [i (range 0 (count bs))]
+          (set! ok (and ok (copies? (nth (nth bs i) 1) names left)))
+          (v/append! names (nth (nth bs i) 0)))
+        (let [r (and ok (copies? (fld node "body") names left))] (v/set-length! names base) r))
+      (= op (v/kw "invoke"))
+      (let [f (fld node "fn")]
+        (and (or (= (fld f "op") (v/kw "host-static")) (copies? f names left)) (all-copies? (fld node "args") names left)))
+      (= op (v/kw "host-call")) (and (copies? (fld node "target") names left) (all-copies? (fld node "args") names left))
+      (or (= op (v/kw "host-new")) (= op (v/kw "host-static"))) (all-copies? (fld node "args") names left)
+      (= op (v/kw "vector")) (all-copies? (fld node "items") names left)
+      (= op (v/kw "map"))
+      (block :done
+        (let [ps (fld node "pairs")]
+          (for [i (range 0 (count ps))] (unless (all-copies? (nth ps i) names left) (return-from :done false))) true))
+      :else false)))
+;;; Small functions that only test and choose values are copied to their
+;;; calls. A copy has no effects. Where it would have to leave the inline form
+;;; of an operation that can throw, it gives up, and the function itself is
+;;; called, so that it is there in a stack trace.
+(const SMALL 60)
+(defn total-of [(g (ptr Gen)) (node u64)] (-> u64)
+  (let [found (known-arity (fld node "fn") (count (fld node "args")))]
+    (if (or (= found 0) (< (total-cost found SMALL 0) 0)) 0 found)))
+; A bound of the size of a copy, or -1.
+(defn total-cost [(found u64) (limit i64) (level i64)] (-> i64)
+  (let [ar (v/a found) names (v/buffer 4)]
+    (if (or (> level 3) (!= 0 (fld ar "nhints")) (!= 0 (fld ar "ret-nhint")) (!= 0 (fld ar "ahints"))) -1
+      (do (for [i (range 0 (count (fld ar "params")))] (v/append! names (nth (fld ar "params") i)))
+          (cost (fld ar "body") names limit level)))))
+(defn cost [(node u64) (names u64) (limit i64) (level i64)] (-> i64)
+  (let [op (fld node "op")]
+    (cond
+      (<= limit 0) -1
+      (= op (v/kw "local")) (if (named? names (nm node)) 0 -1)
+      (or (= op (v/kw "const")) (= op (v/kw "quote"))) 1
+      (= op (v/kw "var"))
+      (let [vr (reg/find-var (v/string (fld node "ns")) (v/string (nm node)))]
+        (if (or (= vr 0) (!= 0 (& (v/length vr) reg/DYNAMIC))) -1 2))
+      (= op (v/kw "if")) (costs (vec/from [(fld node "test") (fld node "then") (fld node "else")]) names 2 limit level)
+      (and (= op (v/kw "let")) (not (v/truth? (fld node "letrec"))))
+      (let [base (v/length names) bs (fld node "bindings") (mut sum) 1]
+        (for [i (range 0 (count bs))]
+          (when (>= sum 0)
+            (let [c (cost (nth (nth bs i) 1) names (- limit sum) level)] (set! sum (if (< c 0) -1 (+ sum c))))
+            (v/append! names (nth (nth bs i) 0))))
+        (let [c (if (< sum 0) -1 (cost (fld node "body") names (- limit sum) level))]
+          (v/set-length! names base) (if (< c 0) -1 (+ sum c))))
+      (= op (v/kw "invoke"))
+      (let [i (core-index node) xs (fld node "args") n (count xs)
+            found (if (ascii-call? node) 0 (known-arity (fld node "fn") n))]
+        (cond (ascii-call? node) (costs xs names 10 limit level)
+              (and (>= i 0) (fast/identity-test? i n)) (costs xs names 3 limit level)
+              ; These answer for any value and have no effects.
+              (= CLASS-TEST (type-test node)) (if (= 0 (literal-type (nth xs 0))) (costs xs names 14 limit level)
+                (let [c (cost (nth xs 1) names (- limit 14) level)] (if (< c 0) -1 (+ c 14))))
+              (or (!= -1 (type-test node)) (and (>= i 0) (fast/kind-test? i n))) (costs xs names 6 limit level)
+              (and (= i EQUALS) (= n 2) (or (plain-constant? (nth xs 0)) (plain-constant? (nth xs 1)))) (costs xs names 4 limit level)
+              (!= found 0)
+              (let [own (total-cost found limit (+ level 1))] (if (< own 0) -1 (costs xs names (+ 6 own) limit level)))
+              :else -1))
+      :else -1)))
+(defn costs [(xs u64) (names u64) (base i64) (limit i64) (level i64)] (-> i64)
+  (let [(mut sum) base]
+    (for [i (range 0 (count xs))]
+      (when (>= sum 0)
+        (let [c (cost (nth xs i) names (- limit sum) level)] (set! sum (if (< c 0) -1 (+ sum c))))))
+    sum))
+(defn plain-constant? [(node u64)] (-> bool)
+  (and (= (fld node "op") (v/kw "const"))
+       (let [x (fld node "val")] (or (not (v/ptr? x)) (v/is? x v/KEY) (v/is? x v/STR)))))
+(defn named? [(names u64) (name u64)] (-> bool)
+  (block :found
+    (for [x (v/view names)] (when (= (v/string x) (v/string name)) (return-from :found true))) false))
+; The value, or with two blocks a branch to one of them, as in decide!.
+(defn total! [(g (ptr Gen)) (node u64) (found u64) (yes u32) (no u32)] (-> u32)
+  (let [f (fld node "fn") (mut items) (args) base (len (.locals g)) here (load (reg/current)) old (.bail g) ar (v/a found)]
+    (collect-args! g (fld node "args") (mut items))
+    (if (e/done? g) (do (free! (mut items)) (if (= yes (none)) (none) 0))
+      (let [out (e/local! g) (mut ways) (: 0 i64) slow (if (= old (none)) (e/block! g) old) done (e/block! g) value (= yes (none))]
+        (expect! g f (v/c (v/b found)) slow)
+        (for [i (range 0 (len items))] (bind! g (nth (fld ar "params") i) (get items i) false) (do))
+        (set! (.bail g) slow)
+        (store! (reg/current) (reg/ensure-ns (v/string (fld f "ns"))))
+        (if value (do (e/assign! g out (expression! g (fld ar "body"))) (e/jump! g done)) (set! ways (decide! g (fld ar "body") yes no)))
+        (store! (reg/current) here) (set! (.bail g) old)
+        (unbind! g base)
+        (when (= old (none))
+          (set! ways (| YES NO))
+          (e/at! g slow)
+          (let [r (e/invoke! g link/CALL (expression! g f) (slice items))]
+            (if value (do (e/assign! g out r) (e/jump! g done)) (e/truth! g r yes no))))
+        (free! (mut items))
+        (if value (do (e/at! g done) (e/use! g out)) (cast u32 ways))))))
+(defn ascii-call? [(node u64)] (-> bool)
+  (let [f (fld node "fn")]
+    (and (= (fld f "op") (v/kw "host-static")) (= 1 (count (fld node "args")))
+         (!= 0 (fast/ascii-test (v/string (fld f "class")) (v/string (fld f "member")) 1)))))
+(defn ascii-call! [(g (ptr Gen)) (node u64) (yes u32) (no u32)] (-> i64)
+  (let [f (fld node "fn") x (expression! g (nth (fld node "args") 0))]
+    (if (e/done? g) 0
+      (let [slow (if (= (.bail g) (none)) (e/block! g) (.bail g))]
+        (fast/ascii-test! g (fast/ascii-test (v/string (fld f "class")) (v/string (fld f "member")) 1) x yes no slow)
+        (when (= (.bail g) (none))
+          (e/at! g slow)
+          (e/truth! g (fast/static! g f (fld node "arg-casts") [(host-arg! g node 0 x)]) yes no))
+        (| YES NO)))))
+(defn condition! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) done (e/block! g) out (e/local! g)]
+    (if (= 0 (decide! g node yes no)) (none)
+      (do (e/at! g yes) (e/assign! g out (e/lit g v/TRUE)) (e/jump! g done)
+          (e/at! g no) (e/assign! g out (e/lit g v/FALSE)) (e/jump! g done)
+          (e/at! g done) (e/use! g out)))))
+; What a function of a protocol with so many parameters looks for, if it does
+; nothing else. One that looks at metadata does.
+(defn method-names [(body u64) (n i64)] (-> u64)
+  (let [f (fld body "fn") xs (fld body "args") k (count xs)]
+    (if (not (and (= (fld body "op") (v/kw "invoke")) (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns")))
+                  (protocol-call? xs k (v/string (nm f))) (= n (if (= "protocol-dispatch" (v/string (nm f))) (+ 1 (count (fld (nth xs 3) "items"))) (- k 2))))) 0
+        (vec/from [(fld (nth xs 0) "val") (fld (nth xs 1) "val")]))))
+(defn known-call! [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [name (fusion/core-name (fld node "fn"))
+        general (if (and (!= name "") (folds/applies? g node) (not (and (= name "reduce") (reduction/typed? g (fld node "args")))))
+                  (fnptr-of folds/emit!) (fnptr-of ordinary-call!))]
+    (if (or (= name "reduce") (= name "into") (= name "vec") (= name "transduce"))
+      (let [(mut state) (zeroed fusion/Stream) s (p/cast (ptr fusion/Stream) (mut state))]
+        (if (fusion/plan! s node)
+          (let [slow (e/block! g) done (e/block! g) out (e/local! g)
+                bound (expression! g (.bound s))
+                seed (if (= 0 (.seed s)) (none) (expression! g (.seed s)))]
+            (e/assign! g out (fusion/emit! s g bound seed slow)) (e/jump! g done)
+            (e/at! g slow) (e/assign! g out (ordinary-call! g node)) (e/jump! g done)
+            (e/at! g done) (e/use! g out))
+          (general g node)))
+      (general g node))))
+; The shape of the local that a field is read from, or -1.
+(defn shape-at [(g (ptr Gen)) (node u64)] (-> i64)
+  (let [target (fld node "target")]
+    (if (and (= (fld target "op") (v/kw "local")) (= 0 (count (fld node "args"))) (utf/starts? (v/string (fld node "method")) "-"))
+      (let [i (e/local-index g (nm target)) slot (if (< i 0) (none) (.local (get (.locals g) i)))]
+        (if (= slot (none)) -1 (e/shape-of g slot))) -1)))
 (defn interop! [(g (ptr Gen)) (node u64) (op u64)] (-> u32)
   (let [(mut items) (args)
         ; Constructors close over the class resolved in the definition
@@ -276,9 +1385,21 @@
       :else (do))
     (host-args! g node (mut items))
     (let [val (cond (e/done? g) (none)
+                    (= op (v/kw "host-new"))
+                    (fast/new! g (if (= cl 0) raw (v/a cl)) cl (slice items))
                     (= op (v/kw "host-call"))
                     (let [slot (if (or (<= (len items) 1) (!= 0 (fld node "arg-casts"))) link/MEMBER link/REFLECT-MEMBER)]
-                      (apply! g slot (e/lit g (fld node "method")) (slice items)))
+                      (if (and (= 2 (len items)) (fast/text-method? (v/string (fld node "method")) (constant-of (nth (fld node "args") 0))))
+                        (fast/text-method! g (fld node "method") (slice items) slot (constant-of (nth (fld node "args") 0)))
+                        (fast/member! g (fld node "method") (slice items) slot (shape-at g node))))
+                    (and (= op (v/kw "host-static")) (fast/constant? (v/string raw) (v/string (fld node "member"))))
+                    (let [val (inv/execute (v/at (load (link/entries)) link/HOST) desc [])]
+                      (if (= val v/FAIL) (do (v/take-error!) (apply! g link/HOST (e/lit g desc) (slice items))) (literal! g val)))
+                    (and (= op (v/kw "host-static")) (= 0 (len items))
+                         (fast/settled? (v/string (if (= cl 0) raw (v/a cl))) (v/string (fld node "member"))))
+                    (fast/settled! g desc)
+                    (and (= op (v/kw "host-static")) (= 0 (len items)) (fast/final? (v/string (if (= cl 0) raw (v/a cl))) (v/string (fld node "member"))))
+                    (fast/final! g desc)
                     :else (apply! g link/HOST (e/lit g desc) (slice items)))]
       (free! (mut items)) val)))
 
@@ -286,25 +1407,40 @@
   (let [params (fld ar "params") n (count params) rest (fld ar "rest") (mut slots) (args)]
     (set! (.specialized g) false)
     (if (fast/enter! g name ar) (set! (.specialized g) true) (kernel/enter! g ar))
-    (when (!= 0 name) (bind! g name (.self g) false))
+    (set! (.self-slot g) (if (= 0 name) (none) (bind! g name (.self g) false)))
     (for [i (range 0 n)]
-      (let [param (nth params i) value (e/ld g (.argv g) (* 8 i))
+      (let [param (nth params i) value (e/param! g i)
             number (fast/hint (fld ar "nhints") param)
+            form (cond (!= number (v/kw "long")) e/TAGGED (longs/restarts? (fld ar "body")) e/RAW :else e/KNOWN)
             arg (if (= 0 number) value
-                    (apply! g link/COERCE (e/lit g (v/keyword "param" (v/string number))) [value]))]
-        (push! (mut slots) (bind! g param arg false))))
+                    (fast/coerce! g "param" (v/string number) value))]
+        (push! (mut slots) (bind-as! g param (if (= form e/RAW) (fast/unlong! g arg) arg) false form))))
     (when (!= 0 rest)
-      (let [tail (e/raw-call! g link/REST (.self g) (e/add g (.argc g) (- 0 n)) (e/add g (.argv g) (* 8 n)))]
+      ; Nobody sees a list that the body does not refer to.
+      (let [tail (if (not (mentions? (fld ar "body") (v/string rest))) (e/iconst g 0) (e/raw-call! g link/REST (.self g) (e/add g (.argc g) (- 0 n)) (e/add g (.argv g) (* 8 n))))]
         (push! (mut slots) (bind! g rest tail false))))
     (let [head (e/block! g)]
       (e/jump! g head) (e/at! g head)
       (set! (.params g) (slice slots)) (set! (.target g) head)
-      (let [r (expression! g (fld ar "body")) result (fld ar "ret-nhint")]
+      (let [body (fld ar "body") result (fld ar "ret-nhint")
+            long (and (= result (v/kw "long")) (= longs/LONG (longs/type g 0 body)))
+            r (if long (long-value! g body) (expression! g body))]
         (unless (e/done? g)
-          (e/ret! g (if (= 0 result) r
-                       (apply! g link/COERCE (e/lit g (v/keyword "result" (v/string result))) [r]))))))
+          (e/ret! g (if (or long (= 0 result)) r
+                       (fast/coerce! g "result" (v/string result) r))))))
     (unbind! g 0)
     (free! (mut slots))))
+;;; Compile the body of a fixed arity as an entry that takes the arguments in
+;;; registers, and jump to it with the arguments of the array.
+(defn entry! [(g (ptr Gen)) (name u64) (ar u64)] (-> void)
+  (let [n (count (fld ar "params")) (mut child) (zeroed Gen) e (p/cast (ptr Gen) (mut child)) (mut vals) (args)]
+    (e/begin-entry! e g n)
+    (e/count! e)
+    (emit-arity! e name ar)
+    (e/end-entry! e g n (finish! e))
+    (for [i (range 0 n)] (push! (mut vals) (e/param! g i)))
+    (e/enter! g (.pool g) (.self g) (slice vals) true)
+    (free! (mut vals))))
 (defn function! [(g (ptr Gen)) (node u64)] (-> void)
   (let [ars (fld node "arities") name (nm node)]
     ; Fixed arities have priority, including when a variadic overload
@@ -319,18 +1455,44 @@
               (if rest? (v/put-c! (.constants g) (v/small n))
                   (when (> n (p/cast i64 (v/d (.constants g)))) (v/put-d! (.constants g) (p/cast u64 n))))
               (e/branch! g c ok no) (e/at! g ok)
-              (emit-arity! g name ar)
+              (if (and (not rest?) (< n e/REGISTERS)) (entry! g name ar) (do (e/count! g) (emit-arity! g name ar)))
               (e/at! g no))))))
     (e/ret! g (e/raw-call! g link/ARITY (.self g) (.argc g) (.argv g)))))
 (defn finish! [(g (ptr Gen))] (-> u64)
   (unless (= (none) (.handler g))
     (e/at! g (.handler g)) (e/ret! g (e/lit g v/FAIL)))
   (e/complete! g))
+(defn closure-of! [(g (ptr Gen)) (template u32) (vals (slice u32))] (-> u32)
+  (let [n (len vals)]
+    (if (or (> n 3) (e/done? g)) (apply! g link/CLOSURE template vals)
+      (e/direct-call! g (cond (= n 0) link/CLOSURE-0 (= n 1) link/CLOSURE-1 (= n 2) link/CLOSURE-2 :else link/CLOSURE-3) template vals))))
+;;; Whether a later unit could copy these bodies. Nothing copies a function
+;;; that makes others, a try or more than so many nodes. The nodes of all the
+;;; functions of a program are most of what a collection would have to trace.
+(const NODES 300)
+(defn copyable? [(arities u64)] (-> bool) (let [(mut left) NODES] (simple? arities (mut left))))
+(defn simple? [(x u64) (left (ptr i64))] (-> bool)
+  (block :done
+    (let [map (v/is? x v/MAP)]
+      (unless (or map (v/is? x v/VECTOR)) (return-from :done true))
+      (store! left (- (load left) 1))
+      (when (< (load left) 0) (return-from :done false))
+      (if map
+        (let [ps (col/pairs x) op (fld x "op")]
+          (when (or (= op (v/kw "fn")) (= op (v/kw "try"))) (return-from :done false))
+          (for [i (range 0 (v/length x))] (unless (simple? (v/at ps (+ 1 (* 2 i))) left) (return-from :done false))))
+        (for [i (range 0 (count x))] (unless (simple? (nth x i) left) (return-from :done false))))
+      true)))
 (defn closure! [(parent (ptr Gen)) (node u64) (once? bool)] (-> u32)
   (let [(mut child) (zeroed Gen) g (p/cast (ptr Gen) (mut child))
         name (nm node) class (fld node "class")
         label (cond (!= class 0) class (!= name 0) name :else (v/intern "anonymous"))]
     (e/begin! g parent label)
+    ; Ahead-of-time compilation can amortize register allocation. Eval
+    ; and the REPL start with the direct backend, and do the rest for what
+    ; turns out to run often.
+    (set! (.optimize g) (and (not once?) (load (im/recording))))
+    (set! (.counting g) (and (not once?) (not (.optimize g)) (tier/on?)))
     (set! (.once g) (and (not once?) (= v/TRUE (fld node "once"))))
     (if once?
         (let [r (expression! g node)] (unless (e/done? g) (e/ret! g r)))
@@ -338,19 +1500,38 @@
     (let [template (finish! g) (mut captured) (args)]
       ; Retain the body on a non-capturing template for speculative
       ; inlining in later units. Images only serialize the source position.
-      (when (and (not once?) (= 0 (len (.captures g))) (!= v/FAIL template) (!= 0 name))
+      (when (and (not once?) (= 0 (len (.captures g))) (!= v/FAIL template)
+                 (or (!= 0 name) (!= 0 class) (!= 0 (fld (nth (fld node "arities") 0) "phints")))
+                 (copyable? (fld node "arities")))
         (let [pool (v/b template) pos (v/meta pool)]
-          (v/set-meta! pool (v/make v/BOX 0 (v/a pos) (v/b pos) template (fld node "arities")))))
+          (let [kept (v/make v/BOX 0 (v/a pos) (v/b pos) template (fld node "arities"))]
+            (v/set-meta! kept name) (v/set-meta! pool kept))))
       (for [x (.captures g)] (push! (mut captured) (read-binding! parent x)))
       (let [lit (e/lit parent template)
-            value (apply! parent link/CLOSURE lit (slice captured))]
+            value (closure-of! parent lit (slice captured))]
         (e/release! g)
         (free! (mut captured))
         value))))
 ; Only the failure edge visits the compiler diagnostic machinery.
 ; The analyzer marks eval sites inside a top-level definition. Lexical
 ; catch handlers still see the original exception before it escapes.
-(defn expression! [(g (ptr Gen)) (node u64)] (-> u32)
+;;; The line of an expression, for stack traces. One that came from another
+;;; file, with a function that the analyzer has put in place of its call, has
+;;; that of the call. The library of the runtime itself goes without.
+(defn no-lines [] (-> (ptr bool)) (p/alloc-static bool))
+(defn same-file? [(a u64) (b u64)] (-> bool)
+  (cond (= a b) true (or (not (v/is? a v/STR)) (not (v/is? b v/STR))) false
+        :else (let [x (v/string a) y (v/string b) short (if (< (len x) (len y)) x y) long (if (< (len x) (len y)) y x)]
+                (and (utf/ends? long short)
+                     (or (= (len short) (len long)) (= 47 (byte-at long (- (- (len long) (len short)) 1))))))))
+(defn line-of [(g (ptr Gen)) (node u64)] (-> i64)
+  (let [pos (if (load (no-lines)) 0 (fld node "pos")) line (if (= pos 0) 0 (fld pos "line"))]
+    (if (and (v/small? line) (!= line 0) (same-file? (fld pos "file") (e/file-of g))) (v/number line) 0)))
+(defn expression! :cc (cc/NativeCc::C) [(g (ptr Gen)) (node u64)] (-> u32)
+  (let [line (line-of g node)]
+    (if (= line 0) (placed! g node)
+      (let [place (.place g)] (e/line! g line) (let [r (placed! g node)] (e/place! g place) r)))))
+(defn placed! [(g (ptr Gen)) (node u64)] (-> u32)
   (if (!= (p/cast u64 (.parent g)) 0) (body! g node)
     (let [site (fld node "eval-site") def? (= (fld node "op") (v/kw "def"))]
       (if (and (= 0 site) (not def?)) (body! g node)
@@ -375,10 +1556,12 @@
           (literal! g x)))
       (= op (v/kw "var")) (fast/read! g (cell node))
       (= op (v/kw "invoke")) (invoke! g node)
-      (= op (v/kw "if")) (conditional! g node)
-      (= op (v/kw "let")) (bindings! g node false)
+      (= op (v/kw "if")) (conditional! g node false)
+      (= op (v/kw "let"))
+      (cond (and (v/truth? (fld node "letrec")) (not (.once g)) (joins/joined? node)) (joined! g node)
+            (builds-text? node) (built! g node) :else (bindings! g node false 0 false))
       (= op (v/kw "fn")) (closure! g node false)
-      (= op (v/kw "loop")) (loop! g node)
+      (= op (v/kw "loop")) (loop! g node false)
       (= op (v/kw "recur")) (recur! g node)
       (= op (v/kw "map")) (collection! g node link/MAP)
       (= op (v/kw "vector")) (collection! g node link/VECTOR)
@@ -393,10 +1576,7 @@
       (= op (v/kw "set-var")) (let [vr (e/lit g (cell (fld node "the-var")))
                                       x (expression! g (fld node "val"))]
                                   (apply! g link/SET-VAR vr [x]))
-      (= op (v/kw "do"))
-      (let [xs (fld node "statements")]
-        (for [i (range 0 (count xs))] (unless (e/done? g) (expression! g (nth xs i))))
-        (if (e/done? g) (none) (expression! g (fld node "ret"))))
+      (= op (v/kw "do")) (sequence! g node false)
       (= op (v/kw "try")) (try! g node)
       (= op (v/kw "throw"))
       (let [val (expression! g (fld node "expr"))]
@@ -418,37 +1598,58 @@
             desc (e/lit g (if callback (col/dissoc node (v/kw "fn")) node))]
         (if callback (apply! g link/CALL target [desc (expression! g (fld node "fn"))])
             (apply! g link/CALL target [desc])))
+      (and (= op (v/kw "coerce")) (plain-long? g node)) (long-value! g (fld node "expr"))
+      (and (= op (v/kw "coerce")) (longs/narrows? g 0 node) (longs/computed? g node)) (long-value! g node)
       (= op (v/kw "coerce"))
       (let [cast (fld node "cast-fn") kind (fld node "kind") expr (fld node "expr")
-            desc (e/lit g (cond
+            desc (cond
                             (and (= cast 0) (!= 0 (fld expr "dcast"))) (v/keyword "param" (v/string kind))
                             (= cast 0) kind
                             (v/truth? (fld node "fl-prim")) (v/keyword "primitive" (v/string cast))
-                            :else cast))
+                            :else cast)
             x (expression! g expr)]
-        (apply! g link/COERCE desc [x]))
+        (if (e/done? g) (none) (fast/cast! g desc x)))
       (= op (v/kw "load-time-value"))
       (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) thunk (closure! g (fld node "expr") true)]
         (apply! g link/ONCE cell [thunk]))
+      (and (swaps? node) (swaps? (fld node "target"))) (swapped! g node)
       (or (= op (v/kw "host-new")) (= op (v/kw "host-static"))
           (= op (v/kw "host-call")) (= op (v/kw "set-field"))) (interop! g node op)
       :else (do (e/fail! "Unknown Jolt IR operation " (v/string op)) (e/iconst g 0)))))
+;;; The class that a form at the top level has in a stack trace.
+(defn evals [] (-> (ptr i64)) (p/alloc-static i64))
+(defn eval-name [] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}$eval{}" (v/string (strings/munge (reg/active))) (+ 1 (atomic/add (evals) 1)))
+    (v/finish! (mut b))))
 (defn top! [(node u64)] (-> u64)
   (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen))
         b (e/backend) label (nm node)]
     (gc/defer!)
+    (joins/forget!)
     (set! (.failed b) 0)
-    (e/begin! g (p/cast (ptr Gen) 0) (if (= 0 label) (v/intern "top") label))
+    (e/begin! g (p/cast (ptr Gen) 0) (if (= 0 label) (eval-name) label))
     (let [meta (fld node "meta") pos (fld node "pos") file (fld meta "file")
-          line (fld meta "line") src (if (= 0 file) (reg/core "*file*") file)]
-      (v/set-meta! (.constants g) (v/two v/BOX (if (v/is? src v/STR) src 0) (cond (!= line 0) line
+          line (fld meta "line") src (if (= 0 file) (reg/core "*source-path*") file)]
+      (v/set-meta! (.constants g) (v/two v/BOX (if (v/is? src v/STR) src (v/intern "NO_SOURCE_FILE")) (cond (!= line 0) line
           (!= 0 (fld pos "line")) (fld pos "line")
           :else (reg/value (load (reg/line)))))))
     (let [result (expression! g node)] (unless (e/done? g) (e/ret! g result)))
     (let [out (finish! g)]
       (e/release! g)
       (gc/resume!)
-      (if (= out v/FAIL) (v/error! "clojure.lang.Compiler$CompilerException" (v/string (.failed b))) out))))
+      (if (= out v/FAIL) (do (v/error! "java.lang.RuntimeException" (v/string (.failed b))) (diag/refused!)) out))))
+; For clj.kernel, which can use a value that its function has captured but not
+; a function that is part of the code. A function that runs once gives up its
+; captures where they are used.
+(defn read-capture! :cc (cc/NativeCc::C) [(g (ptr Gen)) (name u64) (emit bool)] (-> u32)
+  (if (or (.once g) (= 0 (p/cast u64 (.parent g)))) (none)
+    (let [b (resolve! g name)]
+      (cond (or (.boxed b) (< (.free b) 0)) (none) emit (read-binding! g b) :else 0))))
+(defn init! [] (-> void)
+  (joins/start!)
+  (set! (.read (kernel/reader)) (fnptr-of read-capture!))
+  (store! (folds/hooks) (folds/Hooks :expression (fnptr-of expression!) :call (fnptr-of ordinary-call!))))
 (defn no-jit [] (-> (ptr bool)) (p/alloc-static bool))
 (defn compile! [(node u64)] (-> u64)
   (if (load (no-jit)) (v/error! "java.lang.UnsupportedOperationException" "Runtime compilation is disabled")

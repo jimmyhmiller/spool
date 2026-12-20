@@ -1,4 +1,5 @@
-;;; Nonblocking native calls participate in the active mutator set.
+;;; A nonblocking native call stays inside the world, so that a collection
+;;; has to wait for it.
 ;;; If a GC request has to be deferred, report its age once on reentry.
 (module clj.ffi-watch)
 (import "clj.scheduler" :as sched)
@@ -11,6 +12,7 @@
 (import "clj.utf" :as utf)
 (import "clj.print" :as pr)
 (import "coil.string" :use [format! StringBuilder])
+(import "coil.atomic" :as atomic)
 (import "coil.primitive" :as p)
 (defn reporter [] (-> (ptr u64)) (p/alloc-static u64))
 (defn seconds [] (-> (ptr u64)) (p/alloc-static u64))
@@ -34,9 +36,10 @@
       (format! (mut b) " {} :collect-safe callback{} in progress." cb (if (= cb 1) " is" "s are")))
     (push-str! (mut b) " Check for a slow foreign call that is not marked :blocking, or a foreign-callable waiting for another thread.")
     (v/finish! (mut b))))
+; Calls in progress, in any number of threads.
+(defn active [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.foreign (gc/state)))))
 (defn leave! [] (-> void)
-  (let [heap (gc/state) n (.foreign heap) start (.delayed heap) s (load (seconds))]
-    (set! (.foreign heap) (- n 1))
+  (let [heap (gc/state) n (atomic/sub (active) 1) start (.delayed heap) s (load (seconds))]
     (when (and (!= s 0) (> start 0) (>= (cast f64 (- (sched/now) start)) (* (num/real s) 1000000000.0)))
       (set! (.delayed heap) -1)
       (let [f (load (reporter)) cb (load (callbacks)) msg (message s n cb)]
@@ -45,5 +48,4 @@
                                           (v/kw "callbacks") (v/small cb) (v/kw "message") msg] false)
                   previous (load (v/pending))]
               (inv/one f report) (store! (v/pending) previous)))))))
-(defn enter! [] (-> void)
-  (let [heap (gc/state)] (set! (.foreign heap) (+ 1 (.foreign heap)))))
+(defn enter! [] (-> void) (atomic/add (active) 1) (do))

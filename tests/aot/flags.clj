@@ -1,0 +1,15 @@
+;; A compiler flag set in a file holds for the forms after it, also when
+;; the file is compiled ahead of time.
+(set! *unchecked-math* true)
+(defn wrapping [^long a ^long b] (* a b))
+(defn wrapping-sum [a b] (+ (long a) (long b)))
+(set! *unchecked-math* :warn-on-boxed)
+(defn still-wrapping [^long a] (inc a))
+(set! *unchecked-math* false)
+(defn checked [^long a ^long b] (* a b))
+(defn overflows? [f & args] (try (apply f args) false (catch ArithmeticException _ true)))
+(assert (= 9223372036854775805 (wrapping Long/MAX_VALUE 3)))
+(assert (= Long/MIN_VALUE (wrapping-sum Long/MAX_VALUE 1) (still-wrapping Long/MAX_VALUE)))
+(assert (overflows? checked Long/MAX_VALUE 3))
+(assert (false? *unchecked-math*))
+(println "Flags OK")

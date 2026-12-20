@@ -1,0 +1,64 @@
+;;; What tools can learn about the classes of Java here: their names, and the
+;;; members that this runtime implements, with the types that Java gives them.
+;;; The program itself runs without this table. java-members.coil is generated
+;;; from a JVM, and read when somebody reflects on a class.
+(module clj.members)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.providers" :as prov)
+(import "clj.natives" :as nat)
+(import "clj.vector" :as vec)
+(import "clj.utf" :as utf)
+(import "clj.scheduler" :as sched)
+(import "clj.bind" :as bind)
+(import "clj.java-members" :as data)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+; A class of Java and not a function, a type or an interface of a program.
+(defn java? [(s String)] (-> bool)
+  (or (utf/starts? s "java.") (utf/starts? s "javax.") (utf/starts? s "sun.") (utf/starts? s "jdk.")))
+;;; The names of the classes of Java that exist here, as a vector.
+(defn known-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 0) (v/arity! n "known-classes")
+    (let [seen (v/table) out (v/buffer 256)]
+      (for [table [(load (ty/classes)) (load (ty/direct)) (load (prov/claims))]]
+        (let [rows (v/rows-of table)]
+          (for [i (range 0 (v/rows rows))]
+            (let [k (v/item rows (* 2 i))]
+              (when (and (!= k 0) (!= 0 (v/item rows (+ 1 (* 2 i)))) (java? (v/string k)) (= 0 (v/lookup seen (v/string k))))
+                (v/add! seen k v/TRUE) (v/append! out (v/text (v/string k))) (do))))))
+      (let [(mut package) ""]
+        (for [s nat/PACKAGES]
+          (if (= package "") (set! package s)
+            (do (for [word (split s " ")]
+                  (let [w (trim word) k (v/intern (v/string (v/join (v/string (v/join package ".")) w)))]
+                    (when (and (!= w "") (java? package) (= 0 (v/lookup seen (v/string k))))
+                      (v/add! seen k v/TRUE) (v/append! out (v/text (v/string k))) (do))))
+                (set! package "")))))
+      (vec/from-buffer out))))
+;;; The lines of the generated table by the name of their class: an offset and
+;;; a length.
+(defn index [] (-> (ptr u64)) (p/alloc-static u64))
+(defn line [(cl String)] (-> String)
+  (when (= 0 (load (index)))
+    (let [took (sched/take!) all (v/table) text (data/table) (mut at) 0]
+      (while (< at (len text))
+        (let [end (utf/find-byte text 10 at (len text)) bar (utf/find-byte text 124 at end)]
+          (v/add! all (v/intern (sub text at bar)) (v/make v/BOX (+ bar 1) (v/small (- end (+ bar 1))) 0 0 0))
+          (set! at (+ end 1))))
+      (gc/publish! (index) all) (sched/drop! took)))
+  (let [x (v/lookup (load (index)) cl)]
+    (if (= x 0) "" (sub (data/table) (v/length x) (+ (v/length x) (v/number (v/a x)))))))
+;;; A member as it stands in the table.
+(defstruct Member [(kind u8) (modifiers i64) (name String) (type String) (params u64)])
+(defn parse [(s String)] (-> Member)
+  (let [a (utf/find-byte s 59 2 (len s)) b (utf/find-byte s 59 (+ a 1) (len s)) c (utf/find-byte s 59 (+ b 1) (len s))
+        (mut mods) 0 params (v/buffer 2) rest (sub s (+ c 1) (len s))]
+    (for [ch (sub s 2 a)] (set! mods (+ (* 10 mods) (- (p/cast i64 ch) 48))))
+    (when (!= rest "") (for [x (split rest ",")] (v/append! params (v/intern x)) (do)))
+    (Member :kind (get s 0) :modifiers mods :name (sub s (+ a 1) b) :type (sub s (+ b 1) c) :params (vec/from-buffer params))))
+(defn init! [] (-> void)
+  (gc/root! (index))
+  (bind/host! "known-classes" (fnptr-of known-op)))

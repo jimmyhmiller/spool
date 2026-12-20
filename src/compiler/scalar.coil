@@ -1,0 +1,89 @@
+;;; Virtual values for the numeric kernel. A negative kind cannot be
+;;; returned to the caller, passed to an ordinary operation or carried
+;;; round a loop. Every use has to resolve to an existing scalar, or
+;;; planning the entire specialization fails. The generic body remains
+;;; available if a type check or a Var guard fails.
+(module clj.scalar)
+(import "clj.value" :as v)
+(import "clj.fast" :as fast :use [fld nm nth])
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.hash" :as h)
+(import "clj.utf" :as utf)
+(import "clj.backtrack" :as bt)
+
+(const VIRTUAL -2)
+(defn make [(op String) (value u64) (md u64)] (-> u64)
+  (v/make v/BOX VIRTUAL (v/kw op) value md 0))
+(defn is? [(x u64) (op String)] (-> bool)
+  (and (!= 0 x) (= VIRTUAL (v/length x)) (= (v/a x) (v/kw op))))
+(defn collection? [(x u64)] (-> bool) (or (is? x "map") (is? x "vector")))
+(defn literal [(x u64)] (-> u64)
+  (if (or (v/is? x v/KEY) (v/is? x v/STR)) (make "literal" x 0) 0))
+(defn constant? [(x u64)] (-> bool)
+  (and (!= 0 x) (or (= (v/a x) (v/kw "const")) (is? x "literal"))))
+(defn atomic? [(x u64)] (-> bool)
+  (or (constant? x) (and (!= 0 x) (= (v/a x) (v/kw "local")))))
+(defn core-id [(f u64)] (-> i64)
+  (if (and (= (fld f "op") (v/kw "var")) (= (v/string (fld f "ns")) "clojure.core"))
+    (fast/index-of (v/string (nm f))) -1))
+(defn called? [(node u64) (name String)] (-> bool)
+  (and (= (fld node "op") (v/kw "invoke")) (= (core-id (fld node "fn")) (fast/index-of name))))
+;;; Elements are already evaluated locals or constants. Never lose a
+;;; possible exception, mutation, or duplicate-key error by dropping one.
+(defn aggregate [(op u64) (keys u64) (values u64)] (-> u64)
+  (block :done
+    (let [map (= op (v/kw "map")) (mut out) (col/map-new)]
+      (for [i (range 0 (v/length values))]
+        (let [value (v/item values i)]
+          (unless (atomic? value) (return-from :done 0))
+          (when map
+            (let [k (nth (nth keys i) 0) key (fld k "val")]
+              (unless (and (= (fld k "op") (v/kw "const")) (v/is? key v/KEY)
+                           (= 0 (col/lookup out key 0))) (return-from :done 0))
+              (set! out (col/assoc out key value))))))
+      (if map (make "map" out 0) (make "vector" (vec/from-buffer values) 0)))))
+(defn project [(x u64) (key u64) (default u64)] (-> u64)
+  (cond
+    (and (is? x "map") (v/is? key v/KEY)) (col/lookup (v/b x) key default)
+    ;; Outside the signed int range nth and get have different index
+    ;; conversions. Leave those cases to the original operation.
+    (and (is? x "vector") (v/small? key)
+         (>= (v/number key) -2147483648) (<= (v/number key) 2147483647))
+    (vec/get-or (v/b x) (v/number key) default)
+    :else 0))
+(defn update [(x u64) (key u64) (value u64)] (-> u64)
+  (cond (not (atomic? value)) 0
+        (and (is? x "map") (v/is? key v/KEY))
+        (make "map" (col/assoc (v/b x) key value) (v/c x))
+        (and (is? x "vector") (v/small? key) (>= (v/number key) 0) (<= (v/number key) (v/length (v/b x))))
+        (make "vector" (vec/assoc (v/b x) (v/number key) value) (v/c x))
+        :else 0))
+(defn apply [(id i64) (args u64) (nil u64) (integer i64)] (-> u64)
+  (let [n (v/length args) x (if (> n 0) (v/item args 0) 0)
+        y (if (> n 1) (v/item args 1) 0) z (if (> n 2) (v/item args 2) 0)]
+    (cond
+      (and (= id 52) (= n 1) (collection? x))
+      (v/make v/BOX integer (v/kw "const") (v/small (v/length (v/b x))) 0 0)
+      (and (= id 52) (= n 1) (is? x "decimal"))
+      (v/make v/BOX integer (v/kw "count-decimal") (v/b x) (v/small (utf/points (v/string (v/c x)))) 0)
+      (and (= id (fast/index-of "hash")) (= n 1) (is? x "decimal"))
+      (v/make v/BOX integer (v/kw "hash-decimal") (v/b x) (v/small (cast i64 (h/java (v/string (v/c x))))) 0)
+      (and (= id 58) (= n 2) (is? x "vector") (atomic? y))
+      (make "vector" (vec/conj (v/b x) y) (v/c x))
+      (and (= id 59) (= n 3) (constant? y)) (update x (v/b y) z)
+      (and (or (= id 53) (and (= id 51) (is? x "vector"))) (constant? y)
+           (or (= n 2) (and (= n 3) (atomic? z))))
+      (project x (v/b y) (cond (= n 3) z (= id 53) nil :else 0))
+      (and (= id (fast/index-of "with-meta")) (= 2 n) (collection? x)
+           (or (is? y "map") (and (= (v/a y) (v/kw "const")) (= 0 (v/b y)))))
+      (v/make v/BOX VIRTUAL (v/a x) (v/b x) y 0)
+      (and (= id (fast/index-of "meta")) (= 1 n) (collection? x))
+      (if (= 0 (v/c x)) nil (v/c x))
+      :else 0)))
+;;; Only a truth test may consume this result. The matched string and
+;;; capture groups are observable in every other context.
+(defn search [(pattern u64) (x u64) (pred i64)] (-> u64)
+  (if (and (= (fld pattern "op") (v/kw "regex")) (is? x "decimal") (= 0 (v/c x)))
+    (let [mask (bt/search-mask (v/string (fld pattern "source")) "0123456789-")]
+      (if (< mask 0) 0 (v/make v/BOX pred (v/kw "search-decimal") (v/b x) (v/small mask) 0))) 0))

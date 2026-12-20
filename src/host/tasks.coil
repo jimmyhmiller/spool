@@ -1,6 +1,8 @@
 ;;; One completion state serves Clojure promises, futures and Java
 ;;; FutureTask. A cancelled task stays cancelled even if the function
-;;; returns successfully or ignores an interrupt.
+;;; returns successfully or ignores an interrupt. The status word decides
+;;; between threads, so tasks need no lock, except those of a
+;;; CompletableFuture, which has one for its dependents.
 (module clj.tasks)
 (import "clj.utf" :as utf)
 (import "clj.hash" :as h)
@@ -21,16 +23,23 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
 (const PENDING 0)
 (const SUCCESS 1)
 (const ERROR 2)
 (const CANCEL 3)
+; Somebody has decided the outcome and is about to publish it.
+(const SETTLING 4)
 (defstruct Task
   [(function u64) (supplied u64) (bindings u64) (runner u64) (value u64) (error u64)
-   (dependents u64) (executor u64) (on-cancel u64) (status i64) (completion i64) (due i64) (period i64) (serial i64)
+   (dependents u64) (bulk u64) (executor u64) (on-cancel u64) (status i64) (completion i64) (due i64) (period i64) (serial i64)
    (runnable bool) (periodic bool) (fixed bool) (promise bool)])
+;;; A waiting invokeAll or invokeAny is signaled through the bulk key.
 (defn state [(x u64)] (-> (ptr Task)) (p/cast (ptr Task) (v/d x)))
-(defn done? [(x u64)] (-> bool) (!= PENDING (.status (state x))))
+(defn status-cell [(s (ptr Task))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.status s))))
+(defn status [(x u64)] (-> i64)
+  (let [k (atomic/read (status-cell (state x)))] (if (= k SETTLING) PENDING k)))
+(defn done? [(x u64)] (-> bool) (!= PENDING (status x)))
 (defn promise? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT) (= "clojure.core$promise$reify__0" (ty/cls-name (v/a x)))))
 (defn future? [(x u64)] (-> bool)
@@ -40,25 +49,30 @@
     (v/make v/ERROR err/CAUSE-SET (v/intern name) text 0 cause)))
 (defn timeout! [] (-> u64) (th/exception! "java.util.concurrent.TimeoutException"))
 (defn cancelled! [] (-> u64) (th/exception! "java.util.concurrent.CancellationException"))
-(defn sequence [] (-> (ptr i64)) (p/alloc-static i64))
 (defn ready! [(x u64) (status i64) (value u64) (error u64)] (-> void)
   (let [s (state x)]
-    (set! (.completion s) (th/next! (sequence))) (set! (.status s) status) (set! (.value s) value) (set! (.error s) error)
+    (set! (.completion s) (sched/now)) (set! (.value s) value) (set! (.error s) error)
+    (atomic/store (status-cell s) status)
     (set! (.function s) 0) (set! (.supplied s) 0) (set! (.bindings s) 0)
-    (sched/signal!)))
+    (sched/signal! x)
+    (when (!= 0 (atomic/read (p/cast (ptr i64) (mut (.bulk s))))) (sched/signal! (.bulk s)))))
+;;; Become the one that decides the outcome.
+(defn settle! [(s (ptr Task))] (-> bool) (= PENDING (atomic/cas (status-cell s) PENDING SETTLING)))
+(defn runner-cell [(s (ptr Task))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.runner s))))
 (defn cancel! [(x u64) (interrupt bool)] (-> u64)
   (let [s (state x)]
-    (if (done? x) v/FALSE
-        (do (when (and interrupt (!= (.runner s) 0)) (th/interrupt! (.runner s)))
+    (if (not (settle! s)) v/FALSE
+        (do (when interrupt
+              (let [runner (p/cast u64 (atomic/read (runner-cell s)))] (when (!= runner 0) (th/interrupt! runner))))
             (ready! x CANCEL 0 0)
             (if (and (!= 0 (.on-cancel s)) (= v/FAIL (inv/one (.on-cancel s) x))) v/FAIL v/TRUE)))))
 (defn deliver! [(x u64) (value u64)] (-> u64)
-  (if (done? x) 0 (do (ready! x SUCCESS value 0) x)))
+  (if (settle! (state x)) (do (ready! x SUCCESS value 0) x) 0))
 (defn outcome [(x u64)] (-> u64)
-  (let [s (state x)]
-    (cond (= (.status s) SUCCESS) (.value s)
-          (= (.status s) CANCEL) (cancelled!)
-          (= (.status s) ERROR) (v/raise! (execution-error "java.util.concurrent.ExecutionException" (.error s)))
+  (let [s (state x) k (status x)]
+    (cond (= k SUCCESS) (.value s)
+          (= k CANCEL) (cancelled!)
+          (= k ERROR) (v/raise! (execution-error "java.util.concurrent.ExecutionException" (.error s)))
           :else (obj/state! "Task has not completed"))))
 (defn get! [(x u64) (until i64) (fallback u64)] (-> u64)
   (block :done
@@ -67,7 +81,7 @@
       (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
       (when (sched/expired? until) (return-from :done (if (= fallback v/ABSENT) (timeout!) fallback)))
       (when (sched/pinned?) (return-from :done (th/pinned!)))
-      (th/await! until)
+      (th/await-when! x until (not (or (done? x) (th/flagged?))))
       (when (th/check-interrupt!) (return-from :done (th/interrupted!))))
     (outcome x)))
 (defn call! [(f u64) (bindings u64) (runnable bool)] (-> u64)
@@ -78,15 +92,21 @@
 (defn run! [(x u64)] (-> u64)
   (block :done
     (let [s (state x)]
-      (when (or (done? x) (!= (.runner s) 0)) (return-from :done 0))
-      (set! (.runner s) (th/current))
-      (let [r (call! (.function s) (.bindings s) (.runnable s))
-            error (if (= r v/FAIL) (v/take-error!) 0)]
-        (set! (.runner s) 0)
-        (unless (done? x)
-          (cond (!= error 0) (ready! x ERROR 0 error)
-                (.periodic s) (set! (.due s) (if (.fixed s) (+ (.due s) (.period s)) (sched/deadline (.period s))))
-                :else (ready! x SUCCESS (if (.runnable s) (.supplied s) r) 0))))
+      (when (!= 0 (atomic/cas (runner-cell s) 0 (p/cast i64 (th/current)))) (return-from :done 0))
+      ; From here on a cancellation finds this thread. An earlier one has
+      ; changed the status.
+      (when (= PENDING (atomic/read (status-cell s)))
+        (let [r (call! (.function s) (.bindings s) (.runnable s))
+              error (if (= r v/FAIL) (v/take-error!) 0)]
+          (cond (and (= error 0) (.periodic s))
+                (set! (.due s) (if (.fixed s) (+ (.due s) (.period s)) (sched/deadline (.period s))))
+                (settle! s)
+                (if (!= error 0) (ready! x ERROR 0 error) (ready! x SUCCESS (if (.runnable s) (.supplied s) r) 0))
+                :else (do))))
+      (atomic/store (runner-cell s) 0)
+      ; The interrupt of a cancellation is meant for this task. Do not
+      ; return to other work before it has arrived.
+      (while (= SETTLING (atomic/read (status-cell s))) (sched/relax!))
       0)))
 (defn scheduled? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT) (= "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask" (ty/cls-name (v/a x)))))
@@ -96,13 +116,13 @@
 (defn describe [(x u64)] (-> u64)
   (let [s (state x) (mut out) (utf/builder)]
     (format! (mut out) "{}@{:x}[" (ty/cls-name (v/a x)) (h/identity x))
-    (cond (= (.status s) SUCCESS) (push-str! (mut out) "Completed normally")
-          (= (.status s) ERROR) (format! (mut out) "Completed exceptionally: {}" (v/string (pr/string (.error s))))
-          (= (.status s) CANCEL) (push-str! (mut out) "Cancelled")
+    (cond (= (status x) SUCCESS) (push-str! (mut out) "Completed normally")
+          (= (status x) ERROR) (format! (mut out) "Completed exceptionally: {}" (v/string (pr/string (.error s))))
+          (= (status x) CANCEL) (push-str! (mut out) "Cancelled")
           :else (format! (mut out) "Not completed, task = {}" (v/string (pr/string (.function s)))))
     (push! (mut out) 93) (v/finish! (mut out))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
-  (let [s (state x) n (len args) a (arg args 0) b (arg args 1) status (.status s)]
+  (let [s (state x) n (len args) a (arg args 0) b (arg args 1) status (status x)]
     (cond (= nm "toString") (describe x)
           (= nm "run") (run! x)
           (= nm "invoke") (if (= n 1) (deliver! x a) (v/arity! n "promise"))
@@ -136,7 +156,7 @@
     (set! (.function s) function) (set! (.runnable s) runnable) (set! (.supplied s) supplied)
     (set! (.promise s) promise)
     (when future (set! (.bindings s) (reg/bindings)))
-    (obj/make name (p/cast u64 s)
+    (obj/parallel name (p/cast u64 s)
       (cond promise "deref invoke isRealized get getAsBoolean getAsInt getAsLong getAsDouble"
             future "deref isRealized get getAsBoolean getAsInt getAsLong getAsDouble cancel isCancelled isDone state resultNow exceptionNow"
             (= name "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask")
@@ -152,7 +172,7 @@
           :else (task a (= n 2) (arg xs 1)))))
 (defn run-task :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (run! (v/c self)))
-(defn action [(x u64)] (-> u64) (bind/builtin (bind/address (fnptr-of run-task)) "future-task" x))
+(defn action [(x u64)] (-> u64) (bind/parallel (bind/address (fnptr-of run-task)) "future-task" x))
 (defn core :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) nm (opname self) x (arg xs 0)]
     (cond (= nm "promise") (create "clojure.core$promise$reify__0" 0 false 0)
@@ -162,7 +182,7 @@
           (= nm "future-cancelled?") (obj/invoke x "isCancelled" [])
           :else (obj/invoke x "cancel" [v/TRUE]))))
 (defn install! [] (-> void)
-  (bind/core! "promise deliver future-done? future-cancelled? future-cancel" (fnptr-of core)))
+  (bind/parallel-core! "promise deliver future-done? future-cancelled? future-cancel" (fnptr-of core)))
 (defn init! [] (-> void)
   (obj/parents! "clojure.core$promise$reify__0" "clojure.lang.IDeref clojure.lang.IBlockingDeref clojure.lang.IPending clojure.lang.IFn java.util.function.Supplier java.util.function.IntSupplier java.util.function.LongSupplier java.util.function.DoubleSupplier java.util.function.BooleanSupplier")
   (obj/parents! "clojure.core$future_call$reify__0" "clojure.lang.IDeref clojure.lang.IBlockingDeref clojure.lang.IPending java.util.concurrent.Future java.util.function.Supplier java.util.function.IntSupplier java.util.function.LongSupplier java.util.function.DoubleSupplier java.util.function.BooleanSupplier")

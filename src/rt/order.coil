@@ -10,61 +10,146 @@
 (import "clj.numeric" :as num)
 (import "clj.invoke" :as inv)
 (import "clj.types" :as ty)
+(import "clj.throwable" :as err)
 (import "clj.registry" :as reg)
 (import "coil.cc" :as cc)
 (import "coil.math" :use [min])
 (import "coil.primitive" :as p)
 
-(defn function-compare [(f u64) (a u64) (b u64)] (-> u64)
-  (let [x (inv/two f a b)]
-    (cond (= x v/FAIL) x
-          (num/number? x) (v/small (num/int-value x))
-          (v/truth? x) (v/small -1)
-          :else (let [y (inv/two f b a)] (if (= y v/FAIL) y (v/small (if (v/truth? y) 1 0)))))))
+;;; What compare of a function answers for A and B when the function, or the
+;;; compare method of another object, returned R: the int value of a number.
+;;; True means that A comes first. After false the function is asked again.
+(defn comparison [(f u64) (method u64) (a u64) (b u64) (r u64)] (-> u64)
+  (cond (= r v/FAIL) r
+        (num/number? r) (v/small (num/int-value r))
+        (= r v/TRUE) (v/small -1)
+        (= r v/FALSE)
+        (let [y (if (= method 0) (inv/two f b a) (ty/call f method [b a]))]
+          (if (= y v/FAIL) y (v/small (if (v/truth? y) 1 0))))
+        (= r 0) (v/error! "java.lang.NullPointerException" "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")
+        :else (err/cast-error! r "java.lang.Number")))
+(defn function-compare [(f u64) (a u64) (b u64)] (-> u64) (comparison f 0 a b (inv/two f a b)))
 (defn cmp [(f u64) (a u64) (b u64)] (-> u64)
   (if (= f 0) (nums/compare a b)
-      (let [method (ty/method f "compare") r (if (= method 0) (inv/two f a b) (ty/call f method [a b]))]
-        (cond (= v/FAIL r) v/FAIL
-              (num/number? r) (v/small (num/cmp r (v/small 0)))
-              (v/truth? r) (v/small -1)
-              :else (let [r2 (if (= method 0) (inv/two f b a) (ty/call f method [b a]))]
-                      (if (= r2 v/FAIL) r2 (v/small (if (v/truth? r2) 1 0))))))))
+      (let [method (if (v/is? f v/FN) 0 (ty/method f "compare")) r (if (= method 0) (inv/two f a b) (ty/call f method [a b]))]
+        (sign (comparison f method a b r)))))
+(defn sign [(r u64)] (-> u64)
+  (if (= r v/FAIL) r (v/small (cond (= r (v/small 0)) 0 (< (v/number r) 0) -1 :else 1))))
 (defn comparator :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 2) (cmp (v/c self) (load argv) (load (index argv 1))) (v/arity! n "comparator")))
+; A key that marks elements as pairs of a computed key and the item.
+(const DECORATED (: 6 u64))
 (defn by [(f u64) (key u64) (a u64) (b u64)] (-> u64)
-  (if (= 0 key) (cmp f a b)
+  (cond (= 0 key) (cmp f a b)
+      (= key DECORATED) (cmp f (v/a a) (v/a b))
+      :else
       (let [l (inv/one key a)]
         (if (= l v/FAIL) l (let [r (inv/one key b)] (if (= r v/FAIL) r (cmp f l r)))))))
-;;; Merge adjacent sorted runs, taking equal values from the left. Both
-;;; working arrays are traced since a comparison can invoke arbitrary code.
-(defn sort! [(buf u64) (f u64) (key u64)] (-> u64)
+;;; The default order of small integers and of short vectors of them, or
+;;; UNORDERED when the values need the general comparison.
+(const UNORDERED 2)
+(defn quick :inline (Always) [(a u64) (b u64)] (-> i64)
+  (let [x (p/cast i64 a) y (p/cast i64 b)]
+    (cond (= 0 (& a b 1)) UNORDERED (< x y) -1 (> x y) 1 :else 0)))
+(defn flat? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/VECTOR) (= 0 (| (v/b x) (v/c x)))))
+(defn quick-tuple [(a u64) (b u64)] (-> i64)
   (block :done
-    (let [n (v/length buf) (mut src) (v/a buf) (mut dst) (v/slots n) (mut width) 1]
-      (while (< width n)
-        (let [(mut start) 0]
-          (while (< start n)
-            (let [mid (min (+ start width) n) end (min (+ mid width) n) (mut i) start (mut j) mid]
-              (for [k (range start end)]
-                (let [r (cond (>= j end) (v/small -1) (>= i mid) (v/small 1)
-                              :else (by f key (v/at src i) (v/at src j)))]
-                  (when (= v/FAIL r) (return-from :done v/FAIL))
-                  (if (<= (v/number r) 0)
-                      (do (v/put! dst k (v/at src i)) (set! i (+ 1 i)))
-                      (do (v/put! dst k (v/at src j)) (set! j (+ 1 j))))))
-              (set! start end))))
-        (let [old src] (set! src dst) (set! dst old))
-        (set! width (* 2 width)))
+    (unless (and (flat? a) (flat? b) (= (v/length a) (v/length b))) (return-from :done UNORDERED))
+    (for [i (range 0 (v/length a))]
+      (let [r (quick (v/at (v/a a) i) (v/at (v/a b) i))] (when (!= r 0) (return-from :done r))))
+    0))
+; Whether a belongs after b, or -1 after an error.
+(defn after [(f u64) (key u64) (a u64) (b u64)] (-> i64)
+  (block :done
+    (when (and (= f 0) (or (= key 0) (= key DECORATED)))
+      (let [x (if (= key 0) a (v/a a)) y (if (= key 0) b (v/a b))
+            i (quick x y) r (if (= i UNORDERED) (quick-tuple x y) i)]
+        (when (!= r UNORDERED) (return-from :done (if (> r 0) 1 0)))))
+    (let [r (if (and (= key 0) (v/is? f v/FN))
+              (function-compare f a b)
+              (by f key a b))]
+      (cond (= r v/FAIL) -1 (> (v/number r) 0) 1 :else 0))))
+(const BLOCK 8)
+;;; Whether two values of a sort are in the wrong order. Small integers without a
+;;; comparator are in the order of their words.
+(defn wrong? :inline (Always) [(plain bool) (f u64) (key u64) (a u64) (b u64)] (-> i64)
+  (if plain (if (> (p/cast i64 a) (p/cast i64 b)) 1 0) (after f key a b)))
+(defn all-small? [(buf u64)] (-> bool)
+  (let [(mut bits) (: 1 u64)]
+    (for [x (v/view buf)] (set! bits (& bits x)))
+    (!= 0 (& bits 1))))
+;;; Sort short blocks by insertion, then merge adjacent sorted runs, taking
+;;; equal values from the left. Runs already in order are only copied. Both
+;;; working arrays are traced since a comparison can invoke arbitrary code.
+(defn sort! [(buf u64) (comparator u64) (key u64)] (-> u64)
+  (let [f (if (and (v/is? comparator v/BUILTIN) (= (inv/entry comparator) (bind/address (fnptr-of nums/compare-op)))) 0 comparator)]
+    (if (and (= f 0) (= key 0) (all-small? buf)) (sort-plain! buf) (sort-any! buf f key))))
+(defn sort-plain! [(buf u64)] (-> u64) (sort-as! true buf 0 0))
+(defn sort-any! [(buf u64) (f u64) (key u64)] (-> u64) (sort-as! false buf f key))
+(defn sort-as! :inline (Always) [(plain bool) (buf u64) (f u64) (key u64)] (-> u64)
+  (block :done
+    (let [n (v/length buf) (mut src) (v/a buf) (mut width) BLOCK]
+      (for [i (range 1 n)]
+        (let [x (v/at src i) low (& i (- 0 BLOCK)) (mut j) i (mut more) true]
+          (while (and more (> j low))
+            (let [r (wrong? plain f key (v/at src (- j 1)) x)]
+              (when (< r 0) (return-from :done v/FAIL))
+              (if (= r 0) (set! more false)
+                (do (v/put! src j (v/at src (- j 1))) (v/put! src (- j 1) x) (set! j (- j 1))))))))
+      (when (<= n BLOCK) (return-from :done buf))
+      (let [(mut dst) (v/slots n)]
+        (while (< width n)
+          (let [(mut start) 0]
+            (while (< start n)
+              (let [mid (min (+ start width) n) end (min (+ mid width) n) (mut i) start (mut j) mid (mut k) start]
+                (let [r (if (< mid end) (wrong? plain f key (v/at src (- mid 1)) (v/at src mid)) 0)]
+                  (when (< r 0) (return-from :done v/FAIL))
+                  (when (> r 0)
+                    (while (and (< i mid) (< j end))
+                      (let [r (wrong? plain f key (v/at src i) (v/at src j))]
+                        (when (< r 0) (return-from :done v/FAIL))
+                        (if (= r 0) (do (v/put! dst k (v/at src i)) (set! i (+ 1 i)))
+                            (do (v/put! dst k (v/at src j)) (set! j (+ 1 j))))
+                        (set! k (+ 1 k))))))
+                (while (< i mid) (v/put! dst k (v/at src i)) (set! i (+ 1 i)) (set! k (+ 1 k)))
+                (while (< j end) (v/put! dst k (v/at src j)) (set! j (+ 1 j)) (set! k (+ 1 k)))
+                (set! start end))))
+          (let [old src] (set! src dst) (set! dst old))
+          (set! width (* 2 width))))
       (v/put-a! buf src) (v/put-b! buf (p/cast u64 n)) buf)))
+; Compute every key once. A single element is not compared, so its key
+; is not needed either.
+(defn sort-keyed! [(buf u64) (f u64) (key u64)] (-> u64)
+  (block :done
+    (let [n (v/length buf)]
+      (when (< n 2) (return-from :done buf))
+      (when (= n 2)
+        (let [x (v/item buf 0) y (v/item buf 1) k (inv/one key x) l (if (= k v/FAIL) k (inv/one key y))]
+          (when (= l v/FAIL) (return-from :done v/FAIL))
+          (let [pair (v/buffer 2)]
+            (v/append! pair k) (v/append! pair l)
+            (when (= v/FAIL (sort! pair f 0)) (return-from :done v/FAIL))
+            ; Equal keys stay in place.
+            (when (and (= l (v/item pair 0)) (!= l k)) (v/put! (v/a buf) 0 y) (v/put! (v/a buf) 1 x)))
+          (return-from :done buf)))
+      (for [i (range 0 n)]
+        (let [x (v/item buf i) k (inv/one key x)]
+          (when (= k v/FAIL) (return-from :done v/FAIL))
+          (v/put! (v/a buf) i (v/make v/BOX 0 k x 0 0))))
+      (when (= v/FAIL (sort! buf f DECORATED)) (return-from :done v/FAIL))
+      (for [i (range 0 n)] (v/put! (v/a buf) i (v/b (v/item buf i))))
+      buf)))
 (defn ordered [(xs u64) (cmp u64) (key u64)] (-> u64)
   (let [buf (col/collect xs)]
     (cond (= buf v/FAIL) buf (= (v/length buf) 0) (col/empty-list)
-          (= (sort! buf cmp key) v/FAIL) v/FAIL :else (v/set-meta! (col/indexed buf 0) (v/meta xs)))))
+          (and (!= key 0) (= (sort-keyed! buf cmp key) v/FAIL)) v/FAIL
+          (and (= key 0) (= (sort! buf cmp key) v/FAIL)) v/FAIL :else (v/set-meta! (col/indexed buf 0) (v/meta xs)))))
 (defn ops :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)]
     (cond
       (= op "sort") (cond (= n 1) (ordered x 0 0) (= n 2) (ordered y x 0) :else (v/arity! n op))
       (= op "sort-by") (ordered z y x)
-      (= op "comparator->cmp") (bind/builtin (bind/address (fnptr-of comparator)) "comparator" x)
+      (= op "comparator->cmp") (bind/parallel (bind/address (fnptr-of comparator)) "comparator" x)
       (and (= op "empty-coll-arm") (v/is? x v/QUEUE)) (v/with-meta (v/singleton v/QUEUE) (v/meta x))
       (= op "empty-coll-arm") (let [method (ty/method x "empty")] (if (= 0 method) 0 (inv/one method x)))
       (= op "frequencies")
@@ -135,10 +220,10 @@
         x (v/type-error! (v/string (v/join "Default comparator requires nil, Number, or Comparable: " (v/string (pr/string x))))))))
 (defn init! [] (-> void)
   (gc/root! (tree/default-check))
-  (store! (tree/default-check) (bind/builtin (bind/address (fnptr-of comparable)) "check-key" 0))
+  (store! (tree/default-check) (bind/parallel (bind/address (fnptr-of comparable)) "check-key" 0))
   (gc/root! (tree/default-comparator))
-  (store! (tree/default-comparator) (bind/builtin (bind/address (fnptr-of comparator)) "compare" 0))
-  (bind/core! "sort" (fnptr-of ops))
-  (bind/core! "rseq" (fnptr-of sorted-op))
-  (bind/host! "make-sorted sorted-kind sorted-tree sorted-cmp sorted-cmp-fn sorted-ops sorted-cnt sorted-with rbt-assoc rbt-assoc-all rbt-present? rbt-present-tree rbt-without rbt-contains? rbt-get rbt-entry rbt-get-key rbt-min-key rbt-min-entry sorted-seq sorted-seq-from" (fnptr-of sorted-op))
-  (bind/host! "sort-by comparator->cmp empty-coll-arm frequencies" (fnptr-of ops)))
+  (store! (tree/default-comparator) (bind/parallel (bind/address (fnptr-of comparator)) "compare" 0))
+  (bind/parallel-core! "sort" (fnptr-of ops))
+  (bind/parallel-core! "rseq" (fnptr-of sorted-op))
+  (bind/parallel-host! "make-sorted sorted-kind sorted-tree sorted-cmp sorted-cmp-fn sorted-ops sorted-cnt sorted-with rbt-assoc rbt-assoc-all rbt-present? rbt-present-tree rbt-without rbt-contains? rbt-get rbt-entry rbt-get-key rbt-min-key rbt-min-entry sorted-seq sorted-seq-from" (fnptr-of sorted-op))
+  (bind/parallel-host! "sort-by comparator->cmp empty-coll-arm frequencies" (fnptr-of ops)))

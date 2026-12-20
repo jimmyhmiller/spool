@@ -1,6 +1,13 @@
 ;;; Indexed archives keep one descriptor. Independent entry streams use
 ;;; positional reads, including when the archive has a launcher prefix.
+;;; Once it is open, an archive only changes by being closed, so that its
+;;; methods need no lock. The guard is for the manifest of a JAR file.
+;;;
+;;; One archive can be part of the executable: the resources that a build put
+;;; there. It has a name of its own, which wins over a file, and it is read
+;;; where the system has mapped it.
 (module clj.zip-file)
+(import "clj.scheduler" :as sched)
 (import "clj.manifest" :as man)
 (import "clj.collections" :as col)
 (import "clj.value" :as v)
@@ -27,13 +34,30 @@
 (import "coil.libc" :as c)
 (import "coil.math" :use [min max])
 (defstruct Archive
-  [(file u64) (charset u64) (name u64) (entries u64) (names u64) (comment u64)
-   (manifest u64) (variants u64) (version u64) (multi bool) (length i64) (start i64) (end i64) (jar bool)])
+  [(own sched/Guard) (file u64) (charset u64) (name u64) (entries u64) (names u64) (comment u64)
+   (manifest u64) (variants u64) (version u64) (multi bool) (length i64) (start i64) (end i64) (jar bool)
+   (memory (ptr u8))])
 (defn state [(x u64)] (-> (ptr Archive)) (p/cast (ptr Archive) (v/d x)))
+(const EMBEDDED "jolt-embedded-resources.jar")
+(defn embedded [] (-> (ptr (slice u8))) (p/alloc-static (slice u8)))
+(defn embedded? [(name String)] (-> bool) (and (= name EMBEDDED) (> (len (load (embedded))) 0)))
+; The stream that keeps an archive open. That of the embedded one has no
+; descriptor, only the state.
+(defn open-file! [(name u64)] (-> u64)
+  (if (embedded? (v/string name)) (io/fd-stream v/BYTE-IN -1) (io/open! name false false)))
 (defn closed? [(s (ptr Archive))] (-> bool) (.closed (io/state (.file s))))
 (defn closed! [] (-> u64) (obj/state! "zip file closed"))
+;;; Closing the archive waits for a read that has begun.
 (defn read! [(s (ptr Archive)) (at i64) (b u64) (off i64) (n i64)] (-> i64)
+  (if (not (io/use! (.file s))) (do (closed!) io/ERR)
+    (let [r (read-at! s at b off n)] (io/unuse! (.file s)) r)))
+(defn read-at! [(s (ptr Archive)) (at i64) (b u64) (off i64) (n i64)] (-> i64)
   (block :done
+    (when (!= 0 (p/cast u64 (.memory s)))
+      (let [count (min n (- (.length s) at))]
+        (when (<= count 0) (return-from :done -1))
+        (c/memcpy (p/cast (ptr i8) (index (bs/ptr-of b) off)) (p/cast (ptr i8) (index (.memory s) at)) (p/cast isize count))
+        (return-from :done count)))
     (let [fd (.fd (io/state (.file s)))]
       (while true
         (let [count (channels/pread fd (p/cast (ptr i8) (index (bs/ptr-of b) off)) n at)]
@@ -78,7 +102,7 @@
               (when (> m 0) (ze/extra! e (bs/part data n m)))
               (when (or (< (.packed e) 0) (< (.size e) 0) (< (.offset e) 0) (> (.offset e) (- (.end s) (.start s))))
                 (zip! "invalid CEN header (bad entry size or offset)") (return-from :done -1))
-              (v/add! (.names s) name x) (v/append! (.entries s) x)
+              (v/fill! (.names s) name x) (v/append! (.entries s) x)
               (+ pos size))))))))
 (defn index! [(s (ptr Archive)) (b u64) (i i64) (pos i64)] (-> u64)
   (block :done
@@ -139,7 +163,7 @@
     (set! (.owner r) owner) (set! (.pos r) pos) (set! (.left r) n) (set! (.inflate r) (!= input 0))
     (io/transform v/BYTE-IN (if (= 0 input) "java.util.zip.ZipFile$ZipFileInputStream"
                                    "java.util.zip.ZipFile$ZipFileInflaterInputStream") input
-                  (bind/builtin (bind/address (fnptr-of stream-op)) "entry" 0) (p/cast u64 r))))
+                  (bind/parallel (bind/address (fnptr-of stream-op)) "entry" 0) (p/cast u64 r))))
 (defn stream [(file u64) (entry u64)] (-> u64)
   (block :done
     (let [s (state file) e (ze/state entry) at (+ (.start s) (.offset e)) h (span s at 30)]
@@ -178,7 +202,7 @@
                   (let [e (lookup s (v/string arg) true)] (if (= 0 e) 0 (ze/copy e (.jar s) true))))
           input (if (not (ze/entry? arg)) (err/cast-error! arg "java.util.zip.ZipEntry")
                     (let [e (lookup s (v/string (.name (ze/state arg))) false)] (if (= 0 e) 0 (stream x e))))
-          :else (let [src (bind/builtin (bind/address (fnptr-of pull)) "zip-next" (v/one v/BOX x))]
+          :else (let [src (bind/parallel (bind/address (fnptr-of pull)) "zip-next" (v/one v/BOX x))]
                   (if (= name "stream") (pipeline/source src 0) (obj/enumeration "java.util.Enumeration" src))))))
 (defn open! [(a u64) (mode i64) (charset u64) (jar bool)] (-> u64)
   (block :done
@@ -189,20 +213,30 @@
     (when (= 0 a) (return-from :done (ub/npe! "file")))
     (let [name (io/path a)]
       (when (= 0 name) (return-from :done (err/cast-error! a "java.io.File")))
-      (unless (path/exists? name) (return-from :done (path/nio-error! name)))
-      (let [file (io/open! name false false) s (p/cast (ptr Archive) (gc/allocate (sizeof Archive) false))]
+      (unless (or (embedded? (v/string name)) (path/exists? name)) (return-from :done (path/nio-error! name)))
+      (let [file (open-file! name) s (p/cast (ptr Archive) (gc/allocate (sizeof Archive) false))]
         (when (= file v/FAIL) (return-from :done v/FAIL))
-        (when (= mode 5) (path/remove! name))
+        (when (and (= mode 5) (not (embedded? (v/string name)))) (path/remove! name))
         (set! (.file s) file) (set! (.charset s) charset) (set! (.name s) name) (set! (.jar s) jar)
         (set! (.entries s) (v/buffer 16)) (set! (.names s) (v/table))
-        (set! (.length s) (c/lseek (.fd (io/state file)) 0 2))
+        (if (embedded? (v/string name))
+            (let [own (load (embedded))] (set! (.memory s) (data own)) (set! (.length s) (len own)))
+            (set! (.length s) (c/lseek (.fd (io/state file)) 0 2)))
         (when (or (< (.length s) 0) (= v/FAIL (directory! s)))
           (when (< (.length s) 0) (io/io-err!))
           (io/close! file) (return-from :done v/FAIL))
-        (obj/make (if jar "java.util.jar.JarFile" "java.util.zip.ZipFile") (p/cast u64 s)
-                  (if jar "getName toString close size getComment getEntry getJarEntry getInputStream stream entries"
-                          "getName toString close size getComment getEntry getInputStream stream entries")
-                  (bind/address (fnptr-of op)))))))
+        (instance s)))))
+(defn instance [(s (ptr Archive))] (-> u64)
+  (obj/parallel (if (.jar s) "java.util.jar.JarFile" "java.util.zip.ZipFile") (p/cast u64 s)
+            (if (.jar s) "getName toString close size getComment getEntry getJarEntry getInputStream stream entries"
+                    "getName toString close size getComment getEntry getInputStream stream entries")
+            (bind/address (fnptr-of op))))
+;;; Another archive over the same file, with a descriptor of its own and the
+;;; directory that the first one has read.
+(defn reopen! [(x u64)] (-> u64)
+  (let [s (p/cast (ptr Archive) (gc/allocate (sizeof Archive) false)) file (open-file! (.name (state x)))]
+    (store! s (load (state x)))
+    (if (= file v/FAIL) file (do (set! (.file s) file) (instance s)))))
 (defn construct [(xs (slice u64))] (-> u64)
   (let [a (arg xs 0) b (arg xs 1) n (len xs)
         mode? (or (= n 3) (and (= n 2) (v/is? b v/LONG)))

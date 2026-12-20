@@ -1,0 +1,215 @@
+;;; Which expressions are primitive longs. The rules are those of the JVM
+;;; compiler: a local has the type of its initializer, and a loop local is
+;;; only primitive if all its recur operands are. The analysis reads the IR
+;;; and the bindings around it, and emits nothing.
+(module clj.longs)
+(import "clj.value" :as v)
+(import "clj.collections" :as col)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.kernel" :as kernel)
+(import "clj.fast" :as fast :use [fld nm nth])
+(import "clj.cir" :as e :use [Gen])
+(import "coil.primitive" :as p)
+
+; The type of an expression. One that never has a value, because control
+; goes elsewhere, fits any type.
+(const ANY 0)
+(const LONG 1)
+(const NEVER 2)
+(defn merge [(a i64) (b i64)] (-> i64) (cond (= a NEVER) b (= b NEVER) a (= a b) a :else ANY))
+
+;;; Locals bound inside the expression that is analyzed form a list. One with
+;;; an initializer gets its type when it is first asked for.
+(const PENDING 3)
+(defn bound [(env u64) (name u64) (type i64) (init u64)] (-> u64) (v/make v/BOX type name init env env))
+(defn local-type [(g (ptr Gen)) (env u64) (name u64)] (-> i64)
+  (block :found
+    (let [(mut x) env text (v/string name)]
+      (while (!= x 0)
+        (when (= text (v/string (v/a x)))
+          (when (= PENDING (v/length x))
+            (v/set-length! x ANY) (v/set-length! x (type g (v/c x) (v/b x))))
+          (return-from :found (v/length x)))
+        (set! x (v/d x))))
+    (let [(mut p) g]
+      (while (!= 0 (p/cast u64 p))
+        (let [i (e/local-index p name)]
+          (when (>= i 0) (return-from :found (if (= e/TAGGED (.form (get (.locals p) i))) ANY LONG))))
+        (set! p (.parent p))))
+    ANY))
+
+; An operation of clojure.core, or else a method of Math or Long, on
+; primitive longs. Operations with a result of another type are tests.
+(const POPCOUNT 1000)
+(const LEADING 1001)
+(const TRAILING 1002)
+(defn test? [(i i64)] (-> bool) (fast/predicate? i))
+(defn core-operation [(name String) (n i64)] (-> i64)
+  (let [i (fast/index-of name)]
+    (if (cond (or (= i 0) (= i 2) (= i 7) (= i 8) (= i 23) (= i 25) (= i 27) (= i 28) (= i 29)) (>= n 2)
+              (or (= i 1) (= i 24)) (or (= n 1) (= n 2))
+              (or (= i 3) (= i 4) (= i 21) (= i 22) (and (>= i 16) (<= i 20)) (= i 44) (= i 47) (= i 49) (= i 50)) (= n 1)
+              (or (= i 5) (= i 6) (and (>= i 9) (<= i 15)) (= i 26) (= i 46) (= i 48)) (= n 2)
+              :else false) i -1)))
+(defn static-operation [(f u64) (casts u64) (n i64)] (-> i64)
+  (let [cls (v/string (fld f "class")) name (v/string (fld f "member"))]
+    (cond (and (or (= cls "Long") (= cls "java.lang.Long")) (= n 1))
+          (cond (= name "bitCount") POPCOUNT (= name "numberOfLeadingZeros") LEADING
+                (= name "numberOfTrailingZeros") TRAILING :else -1)
+          (and (= (col/count casts) n) (> n 0) (= "long" (v/string (nth casts 0))))
+          (kernel/math-id f casts n)
+          :else -1)))
+(defn operation [(node u64)] (-> i64)
+  (if (!= (fld node "op") (v/kw "invoke")) -1
+    (let [f (fld node "fn") op (fld f "op") n (col/count (fld node "args"))]
+      (cond (and (= op (v/kw "var")) (= "clojure.core" (v/string (fld f "ns")))) (core-operation (v/string (nm f)) n)
+            (= op (v/kw "host-static")) (static-operation f (fld node "arg-casts") n)
+            :else -1))))
+;;; Trees of operations on values at hand. Evaluating one has no effect but
+;;; its exceptions, and no other function runs meanwhile.
+(defn core? [(node u64)] (-> bool) (= (fld (fld node "fn") "op") (v/kw "var")))
+(defn leaf? [(node u64)] (-> bool)
+  (let [op (fld node "op")]
+    (or (= op (v/kw "const")) (= op (v/kw "local"))
+        (and (= op (v/kw "coerce")) (leaf? (fld node "expr"))))))
+(defn pure? [(node u64)] (-> bool)
+  (block :out
+    (let [xs (fld node "args")]
+      (unless (and (core? node) (>= (operation node) 0)) (return-from :out false))
+      (for [k (range 0 (col/count xs))]
+        (unless (or (leaf? (nth xs k)) (pure? (nth xs k))) (return-from :out false))) true)))
+(defn roots [(node u64)] (-> u64)
+  (let [xs (fld node "args") (mut all) (<< (: 1 u64) (cast u64 (operation node)))]
+    (for [k (range 0 (col/count xs))]
+      (unless (leaf? (nth xs k)) (set! all (| all (roots (nth xs k)))))) all))
+; The operation of a call whose operands are all primitive longs, or -1.
+(defn applies [(g (ptr Gen)) (env u64) (node u64)] (-> i64)
+  (block :out
+    (let [i (operation node) xs (fld node "args")]
+      (when (< i 0) (return-from :out -1))
+      (for [k (range 0 (col/count xs))]
+        (unless (= LONG (type g env (nth xs k))) (return-from :out -1)))
+      i)))
+;;; The methods whose result is an int, a long, a short or a byte on the JVM,
+;;; whichever of their overloads is called. A child of the class has them too.
+(defstruct Integers [(class String) (names String)])
+(def instances
+  [(Integers :class "java.lang.String" :names "length compareTo compareToIgnoreCase indexOf lastIndexOf hashCode codePointAt codePointCount")
+   (Integers :class "java.lang.CharSequence" :names "length") (Integers :class "java.lang.StringBuilder" :names "length indexOf lastIndexOf capacity codePointAt")
+   (Integers :class "java.lang.Number" :names "intValue longValue shortValue byteValue")
+   (Integers :class "java.util.Collection" :names "size") (Integers :class "java.util.Map" :names "size") (Integers :class "java.util.List" :names "indexOf lastIndexOf")
+   (Integers :class "java.util.ListIterator" :names "nextIndex previousIndex")
+   (Integers :class "java.io.DataInput" :names "readByte readUnsignedByte readShort readUnsignedShort readInt readLong skipBytes")
+   (Integers :class "java.io.InputStream" :names "read available skip") (Integers :class "java.io.Reader" :names "read skip")
+   (Integers :class "java.io.File" :names "length lastModified") (Integers :class "java.io.ByteArrayOutputStream" :names "size")
+   (Integers :class "java.nio.Buffer" :names "capacity remaining") (Integers :class "java.nio.ByteBuffer" :names "getInt getLong getShort")
+   (Integers :class "java.util.regex.MatchResult" :names "start end groupCount") (Integers :class "java.util.Random" :names "nextInt nextLong")])
+(def statics
+  [(Integers :class "java.lang.Long" :names "parseLong bitCount numberOfLeadingZeros numberOfTrailingZeros signum compare")
+   (Integers :class "java.lang.Integer" :names "parseInt bitCount compare") (Integers :class "java.lang.Character" :names "digit getNumericValue charCount")
+   (Integers :class "java.lang.System" :names "nanoTime currentTimeMillis identityHashCode")])
+(defn listed? [(names String) (name String)] (-> bool)
+  (block :found (for [x (split names " ")] (when (= x name) (return-from :found true))) false))
+(defn host-long? [(node u64)] (-> bool)
+  (let [cls (fld node "target-class") name (v/string (fld node "method"))]
+    (block :found
+      ; A class of the program can have another method with the same name.
+      (unless (and (!= cls 0) (utf/starts? (v/string cls) "java.")) (return-from :found false))
+      (for [row instances]
+        (when (and (listed? (.names row) name) (or (= (v/string cls) (.class row)) (ty/isa? (ty/named (v/string cls)) (.class row))))
+          (return-from :found true)))
+      false)))
+(defn static-long? [(f u64)] (-> bool)
+  (let [cls (v/string (fld f "class")) name (v/string (fld f "member"))]
+    (block :found
+      (for [row statics]
+        (when (and (listed? (.names row) name) (or (= cls (.class row)) (= cls (ty/bare (.class row))))) (return-from :found true)))
+      false)))
+; Calls with a result that is a primitive on the JVM, but is checked here
+; since the function can be replaced.
+(defn answers? [(node u64)] (-> bool)
+  (let [f (fld node "fn") name (v/string (nm f))]
+    (if (= (fld f "op") (v/kw "host-static")) (static-long? f)
+    (and (= (fld f "op") (v/kw "var"))
+         (or (= (fld f "num-ret") (v/kw "long"))
+             (and (= "clojure.core" (v/string (fld f "ns"))) (= 1 (col/count (fld node "args")))
+                  (or (= name "count") (= name "alength"))))))))
+;;; unchecked-int of a primitive long. Integers have one representation here,
+;;; so that the int is a primitive long as well.
+(defn narrows? [(g (ptr Gen)) (env u64) (node u64)] (-> bool)
+  (and (= (fld node "op") (v/kw "coerce")) (= "jolt-unchecked-int" (v/string (fld node "cast-fn")))
+       (= LONG (type g env (fld node "expr")))))
+(defn let-scope [(env u64) (node u64)] (-> u64)
+  (let [(mut scope) env bs (fld node "bindings")]
+    (for [i (range 0 (col/count bs))]
+      (let [b (nth bs i)] (set! scope (v/make v/BOX PENDING (nth b 0) (nth b 1) scope scope)))) scope))
+(defn type [(g (ptr Gen)) (env u64) (node u64)] (-> i64)
+  (let [op (fld node "op")]
+    (cond
+      (= node 0) ANY
+      (= op (v/kw "local")) (local-type g env (nm node))
+      (= op (v/kw "const")) (if (v/is? (fld node "val") v/LONG) LONG ANY)
+      (= op (v/kw "coerce")) (if (or (= (fld node "kind") (v/kw "long")) (narrows? g env node)) LONG ANY)
+      (= op (v/kw "invoke"))
+      (let [i (applies g env node)]
+        (cond (and (>= i 0) (not (test? i))) LONG (>= i 0) ANY (answers? node) LONG :else ANY))
+      (= op (v/kw "host-call")) (if (host-long? node) LONG ANY)
+      (= op (v/kw "if"))
+      (let [a (type g env (fld node "then"))]
+        (if (= a ANY) ANY (merge a (type g env (fld node "else")))))
+      (= op (v/kw "let"))
+      (if (v/truth? (fld node "letrec")) ANY (type g (let-scope env node) (fld node "body")))
+      (= op (v/kw "do")) (type g env (fld node "ret"))
+      (= op (v/kw "loop")) (type g (loop-scope g env node (parameters g env node)) (fld node "body"))
+      (or (= op (v/kw "recur")) (= op (v/kw "throw"))) NEVER
+      :else ANY)))
+
+(defn loop-scope [(g (ptr Gen)) (env u64) (node u64) (types u64)] (-> u64)
+  (let [(mut scope) env bs (fld node "bindings")]
+    (for [i (range 0 (v/length types))]
+      (set! scope (bound scope (nth (nth bs i) 0) (cast i64 (v/item types i)) 0))) scope))
+; Find the operands of each recur to the enclosing target. Take back the
+; types that do not hold. Whether any changed.
+(defn recurs! [(g (ptr Gen)) (env u64) (node u64) (types u64)] (-> bool)
+  (let [op (fld node "op")]
+    (cond
+      (= node 0) false
+      (= op (v/kw "if"))
+      (let [a (recurs! g env (fld node "then") types) b (recurs! g env (fld node "else") types)] (or a b))
+      (= op (v/kw "let")) (recurs! g (let-scope env node) (fld node "body") types)
+      (= op (v/kw "do")) (recurs! g env (fld node "ret") types)
+      (= op (v/kw "recur"))
+      (let [xs (fld node "args") (mut changed) false]
+        (for [i (range 0 (v/length types))]
+          (when (and (= LONG (cast i64 (v/item types i))) (= ANY (type g env (nth xs i))))
+            (v/put-item! types i (cast u64 ANY)) (set! changed true)))
+        changed)
+      :else false)))
+;;; The types of the locals of a loop.
+(defn parameters [(g (ptr Gen)) (env u64) (node u64)] (-> u64)
+  (let [bs (fld node "bindings") n (col/count bs) types (v/buffer n) (mut scope) env]
+    (for [i (range 0 n)]
+      (let [b (nth bs i) t (type g scope (nth b 1))]
+        (v/append! types (cast u64 (if (= t LONG) LONG ANY)))
+        (set! scope (bound scope (nth b 0) (if (= t LONG) LONG ANY) 0))))
+    (while (recurs! g (loop-scope g env node types) (fld node "body") types))
+    types))
+; Whether a function starts over with other arguments.
+(defn restarts? [(node u64)] (-> bool)
+  (let [op (fld node "op")]
+    (cond (= node 0) false
+          (= op (v/kw "if")) (or (restarts? (fld node "then")) (restarts? (fld node "else")))
+          (= op (v/kw "let")) (restarts? (fld node "body"))
+          (= op (v/kw "do")) (restarts? (fld node "ret"))
+          :else (= op (v/kw "recur")))))
+; Whether computing a primitive long leaves it unboxed. Otherwise the value
+; exists already, and boxing it again would be a waste.
+(defn computed? [(g (ptr Gen)) (node u64)] (-> bool)
+  (let [op (fld node "op")]
+    (cond (or (= op (v/kw "invoke")) (= op (v/kw "host-call"))) true
+          (= op (v/kw "local")) (let [i (e/local-index g (nm node))] (and (>= i 0) (= e/RAW (.form (get (.locals g) i)))))
+          (= op (v/kw "coerce")) (let [x (fld node "expr")] (and (= LONG (type g 0 x)) (computed? g x)))
+          (= op (v/kw "if")) (or (computed? g (fld node "then")) (computed? g (fld node "else")))
+          (= op (v/kw "do")) (computed? g (fld node "ret"))
+          :else (or (= op (v/kw "let")) (= op (v/kw "loop"))))))

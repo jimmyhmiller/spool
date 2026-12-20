@@ -51,6 +51,26 @@
             (v/append! table s) s)
           (<= k (p/cast u64 (v/length table))) (v/item table (- (p/cast i64 k) 1))
           :else (panic "forward string reference at {}" (.i in)))))
+(defn inside! [(in (ptr Input)) (offset i64) (length i64)] (-> void)
+  (when (or (< offset 0) (< length 1) (> offset (- (len (.code in)) length)))
+    (panic "function outside native text section")))
+; The functions that were copied into code: the places, and who is there.
+(defn copied! [(in (ptr Input))] (-> u64)
+  (let [n (p/cast i64 (unsigned! in)) k (p/cast i64 (unsigned! in)) rows (v/buffer n) copies (v/buffer k)]
+    (for [i (range 0 n)] (v/append! rows (v/small (p/cast i64 (unsigned! in)))))
+    (for [i (range 0 k)]
+      (let [place (p/cast i64 (unsigned! in)) name (text! in) file (value! in) line (value! in)]
+        (v/append! copies (v/make v/BOX place 0 name file line))))
+    (v/two v/BOX rows copies)))
+; The entry of a function for N arguments in registers. See image/entry!.
+(defn entry! [(in (ptr Input)) (pool u64) (n i64)] (-> u64)
+  (let [kind (byte! in)]
+    (if (= kind 0) (link/bridge n)
+      (let [offset (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in)) name (text! in)]
+        (inside! in offset length)
+        (let [f (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name))]
+          (when (= kind 2) (let [m (copied! in)] (frames/copies! f (v/a m) (v/b m) 0) (do)))
+          f)))))
 (defn value! [(in (ptr Input))] (-> u64)
   (let [op (byte! in)]
     (cond
@@ -77,21 +97,25 @@
       (= op 15) (v/one v/REGEX (text! in))
       (= op 28) (let [s (text! in)] (v/two v/REGEX s (unsigned! in)))
       (= op 29)
-      (let [idx (size! in)]
+      ; An index, which can exceed the number of bytes that are left.
+      (let [idx (p/cast i64 (unsigned! in))]
         (when (or (< idx 0) (>= idx (.functions in))) (panic "invalid native template reference"))
         (v/item (.refs in) idx))
+      (= op 31)
+      (let [m (copied! in) f (value! in)] (frames/copies! f (v/a m) (v/b m) 0) f)
       (or (= op 16) (= op 27))
       (let [offset (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in))
             name (text! in) rest (unsigned! in) arity (unsigned! in)
             file (if (= op 27) (value! in) 0) line (if (= op 27) (value! in) 0)
-            n (size! in) pool (v/buffer (+ n 1))]
-        (when (or (< offset 0) (< length 1) (> offset (- (len (.code in)) length)))
-          (panic "function outside native text section"))
+            pool (v/buffer 16)]
+        (inside! in offset length)
         (v/append! pool (load (link/entries)))
-        (for [i (range 0 n)] (v/append! pool (value! in)))
+        (v/set-meta! pool (v/two v/BOX file line))
+        (for [i (range 0 link/BRIDGES)] (v/append! pool (entry! in pool i)))
+        (let [n (size! in)]
+          (for [i (range 0 n)] (v/append! pool (value! in))))
         (v/put-c! pool rest) (v/put-d! pool arity)
         (set! (.functions in) (+ 1 (.functions in)))
-        (v/set-meta! pool (v/two v/BOX file line))
         (let [f (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name))]
           (v/append! (.refs in) f) f))
       (= op 17) (let [ns (text! in) name (text! in)] (reg/declare! (v/string ns) (v/string name)))

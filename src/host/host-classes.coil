@@ -1,0 +1,369 @@
+;;; What a library uses to provide Java classes: tagged tables for their
+;;; instances, and functions that register members, constructors, enums and
+;;; the meaning of =, hash, str and so on. See clj.tables and clj.providers.
+(module clj.host-classes)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.tables" :as tab)
+(import "clj.providers" :as prov)
+(import "clj.enums" :as enums)
+(import "clj.locale" :as locale)
+(import "clj.calendar" :as cal)
+(import "clj.core" :as core)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.vector" :as vec)
+(import "clj.numeric" :as num)
+(import "clj.print" :as pr)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.scheduler" :as sched)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(defn name? [(x u64)] (-> bool) (or (v/is? x v/KEY) (v/is? x v/STR) (v/is? x v/SYM)))
+(defn table-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (cond (!= n 1) (v/arity! n "tagged-table")
+          (not (name? x)) (v/illegal! "The tag of a table must be a keyword or a string")
+          :else (tab/create x (col/from-pairs [(v/keyword "jolt" "type") x] false)))))
+(defn table-test :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "table?") (v/boolean (tab/table? (load argv)))))
+(defn get-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 2) (tab/table? (load argv))) (col/get-key (v/b (load argv)) (load (index argv 1)) 0)
+      (core/references self n argv)))
+(defn put-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 3) (tab/table? (load argv))) (put! (load argv) (load (index argv 1)) (load (index argv 2)))
+      (inv/locked (fnptr-of core/references) self n argv)))
+; A nil value removes the field.
+(defn put! [(x u64) (key u64) (val u64)] (-> u64)
+  (block :done
+    (let [tag (= key (v/keyword "jolt" "type"))]
+      (when (and tag (not (name? val))) (return-from :done (v/illegal! "The tag of a table must be a keyword or a string")))
+      (while true
+        (let [old (v/b x) fields (if (= val 0) (col/dissoc old key) (col/assoc old key val))]
+          (when (= fields v/FAIL) (return-from :done v/FAIL))
+          (when (tab/replace! x old fields) (break))))
+      (when tag (v/put-c! x (tab/methods-of val)))
+      x)))
+
+; The entries of a map from names to functions or values.
+(defn each-member [(m u64) (f (fnptr (cc/NativeCc::C) [u64 u64 u64] void)) (to u64)] (-> u64)
+  (block :done
+    (let [(mut s) (col/seq m)]
+      (while (!= s 0)
+        (when (= s v/FAIL) (return-from :done v/FAIL))
+        (let [pair (col/first-of s) key (col/nth pair 0 0)]
+          (unless (name? key) (return-from :done (v/illegal! "The name of a member must be a string")))
+          (f to (v/intern (v/string key)) (col/nth pair 1 0)))
+        (set! s (col/next-of s))))
+    0))
+(defn add-method :cc (cc/NativeCc::C) [(to u64) (key u64) (val u64)] (-> void) (v/add! to key val) (do))
+(defn register-methods! [(tag u64) (members u64)] (-> u64)
+  (if (not (name? tag)) (v/illegal! "The tag of a table must be a keyword or a string")
+    (let [took (sched/take!) r (each-member members (fnptr-of add-method) (tab/methods-of tag))]
+      (sched/drop! took) r)))
+
+;;; Only tables ask the registered functions. A predicate that claims a value
+;;; of the runtime itself would never be asked about it, so refuse that.
+(defn samples [] (-> u64)
+  (let [b (v/buffer 24)]
+    (for [x [v/NIL v/TRUE v/FALSE (v/small 0) (v/floating 0.0) (v/character 97) (v/intern "") (v/kw "a") (v/symbol "" "a")
+             (vec/empty) (col/map-new) (col/set-new) (col/empty-list) (reg/core "hash") (ty/named "java.lang.Object")
+             (v/one v/ATOM 0) (v/one v/VOLATILE 0) (v/one v/DELAY 0) (reg/find-var "clojure.core" "hash")]]
+      (v/append! b x)) b))
+(defn claims? [(pred u64) (two bool)] (-> bool)
+  (block :done
+    (for [x (v/view (samples))]
+      (let [r (if two (inv/two pred x x) (inv/one pred x))]
+        ; A predicate that fails for a value does not claim it.
+        (if (= r v/FAIL) (do (v/take-error!) (do)) (when (v/truth? r) (return-from :done true)))))
+    false))
+(defn function? [(x u64)] (-> bool) (or (prov/method? x) (v/is? x v/VAR) (v/is? x v/MULTI)))
+(defn register-hook! [(name String) (kind i64) (pred u64) (f u64) (extra u64)] (-> u64)
+  (cond
+    (not (and (function? pred) (function? f) (or (!= kind tab/CLASS) (function? extra))))
+    (v/type-error! (v/string (v/join name ": expected functions")))
+    (claims? pred (or (= kind tab/EQ) (= kind tab/COMPARE)))
+    (v/illegal! (v/string (v/join name ": the predicate matches a value of the runtime, which never consults the functions of libraries. Narrow it to the type that it owns.")))
+    :else (do (tab/register! kind pred f extra) (ty/changed!) 0)))
+
+;;; Methods that a library adds to a class of the runtime which lacks them.
+(defn extensions [] (-> (ptr u64)) (p/alloc-static u64))
+(defn extensions? [] (-> bool) (!= 0 (v/length (load (extensions)))))
+(defn extension [(x u64) (nm String)] (-> u64)
+  (let [all (load (extensions))]
+    (if (= 0 (v/length all)) 0
+      (block :found
+        (let [cl (ty/of x) own (v/lookup (v/lookup all (ty/cls-name cl)) nm) rows (v/rows-of all)]
+          (when (!= own 0) (return-from :found own))
+          (for [i (range 0 (v/rows rows))]
+            (let [name (v/item rows (* 2 i))]
+              (when (and (!= name 0) (ty/isa? cl (v/string name)))
+                (let [f (v/lookup (v/item rows (+ 1 (* 2 i))) nm)] (when (!= f 0) (return-from :found f))))))
+          0)))))
+(defn extend! [(cl u64) (spec u64)] (-> u64)
+  (block :done
+    (let [name (if (v/is? cl v/CLASS) (v/a cl) cl)]
+      (unless (and (name? name) (v/is? spec v/MAP)) (return-from :done (v/illegal! "extend-class!: expected a class name and a map")))
+      (when (v/truth? (col/field-of spec "override"))
+        (return-from :done (bind/unimplemented! "extend-class!: :override is not implemented, for class " (v/string name))))
+      (let [methods (col/field-of spec "methods") statics (col/field-of spec "statics") ctor (col/field-of spec "ctor")]
+        (when (!= methods 0)
+          (let [took (sched/take!) all (load (extensions)) old (v/lookup all (v/string name))
+                table (if (= old 0) (v/add! all (v/intern (v/string name)) (v/table)) old)
+                r (each-member methods (fnptr-of add-method) table)]
+            (ty/changed!) (sched/drop! took)
+            (when (= r v/FAIL) (return-from :done r))))
+        (when (and (!= statics 0) (= v/FAIL (prov/register-statics! (v/string name) statics))) (return-from :done v/FAIL))
+        (if (= ctor 0) 0 (prov/register-constructor! (v/string name) ctor))))))
+
+;;; An extension point is a map of fields that the runtime or a library
+;;; declares, with defaults. Others register values for a key, which can
+;;; leave fields out. Each point is a box with its specification, a table of
+;;; the registered values, and its name.
+(defn points [] (-> (ptr u64)) (p/alloc-static u64))
+(defn point-epoch [] (-> (ptr i64)) (p/alloc-static i64))
+(defn bad! [(id u64) (what String) (about u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "extension point {} {}{}" (pr/text id) what (if (= about v/ABSENT) "" (pr/text about)))
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn fits? [(kind u64) (x u64)] (-> bool)
+  (let [k (v/string kind)]
+    (cond (= k "any") true (= k "string") (v/is? x v/STR) (= k "long") (num/int? x)
+          (= k "double") (num/float? x) (= k "boolean") (v/is? x v/BOOL) (= k "keyword") (v/is? x v/KEY) :else false)))
+(defn kind? [(x u64)] (-> bool)
+  (and (v/is? x v/KEY)
+       (let [k (v/string x)]
+         (or (= k "any") (= k "string") (= k "long") (= k "double") (= k "boolean") (= k "keyword")))))
+(defn check-fields! [(id u64) (fields u64)] (-> u64)
+  (block :done
+    (unless (v/is? fields v/MAP) (return-from :done (bad! id ":fields must be a map" v/ABSENT)))
+    (let [ps (col/pairs fields)]
+      (for [i (range 0 (v/length fields))]
+        (unless (v/is? (v/at ps (* 2 i)) v/KEY) (return-from :done (bad! id "field name must be a keyword, got " (v/at ps (* 2 i)))))
+        (unless (kind? (v/at ps (+ 1 (* 2 i)))) (return-from :done (bad! id "field has unknown type " (v/at ps (+ 1 (* 2 i))))))))
+    0))
+(defn misfit! [(what String) (id u64) (problem String) (field u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{} for extension point {} {}{}" what (pr/text id) problem (if (= field v/ABSENT) "" (pr/text field)))
+    (v/illegal! (v/string (v/finish! (mut b))))))
+(defn check-value! [(id u64) (fields u64) (m u64) (what String)] (-> u64)
+  (block :done
+    (unless (v/is? m v/MAP) (return-from :done (misfit! what id "must be a map" v/ABSENT)))
+    (let [ps (col/pairs m)]
+      (for [i (range 0 (v/length m))]
+        (let [key (v/at ps (* 2 i)) kind (col/get-key fields key 0)]
+          (when (= kind 0) (return-from :done (misfit! what id "has unknown field " key)))
+          (unless (fits? kind (v/at ps (+ 1 (* 2 i)))) 
+            (let [(mut b) (utf/builder)]
+              (format! (mut b) "field {} must be {}, got {}" (pr/text key) (pr/text kind) (pr/text (v/at ps (+ 1 (* 2 i)))))
+              (return-from :done (misfit! what id (v/string (v/finish! (mut b))) v/ABSENT)))))))
+    0))
+(defn total! [(id u64) (fields u64) (default u64)] (-> u64)
+  (block :done
+    (let [ps (col/pairs fields)]
+      (for [i (range 0 (v/length fields))]
+        (when (= v/ABSENT (col/get-key default (v/at ps (* 2 i)) v/ABSENT))
+          (return-from :done (misfit! ":default" id "must be total over :fields, it is missing field " (v/at ps (* 2 i)))))))
+    0))
+;;; The points that Jolt's runtime declares. Libraries register the data of
+;;; their locales here, and read it back for java.time.
+(defn texts [(names String)] (-> u64)
+  (let [b (v/buffer 12)] (for [s (split names " ")] (v/append! b (v/intern s))) (vec/from-buffer b)))
+(defn builtin-point! [(id String) (fields String) (kind String) (default u64) (fallback String) (parent u64) (data String)] (-> void)
+  (let [(mut fs) (col/map-new)]
+    (for [f (split fields " ")] (set! fs (col/field! fs f (v/kw kind))))
+    (let [(mut spec) (col/field! (col/field! (col/map-new) "key" (v/kw "string")) "root" (v/intern ""))
+          hint (v/join (v/string (v/join "The jolt-lang/time library carries per-locale " data)) ".")]
+      (set! spec (col/field! (col/field! spec "fields" fs) "default" default))
+      (set! spec (col/field! (col/field! spec "fallback" (v/kw fallback)) "hint" hint))
+      (when (!= parent 0) (set! spec (col/field! spec "parent" parent)))
+      (v/add! (load (points)) (v/intern id) (v/make v/BOX 0 spec (v/table) (v/kw id) 0)) (do))))
+(defn builtin-points! [] (-> void)
+  (let [months (texts "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec") days (texts "Mon Tue Wed Thu Fri Sat Sun")
+        extra "months-narrow days-narrow months-standalone months-short-standalone days-standalone days-short-standalone"
+        dash (v/intern "-") (mut dates) (col/map-new) (mut names) (col/map-new)
+        pairs ["SECOND_OF_MINUTE" "Second" "MINUTE_OF_HOUR" "Minute" "HOUR_OF_DAY" "Hour" "AMPM_OF_DAY" "Dayperiod"
+               "DAY_OF_WEEK" "Day of the Week" "MONTH_OF_YEAR" "Month"]]
+    (set! dates (col/field! (col/field! dates "months" months) "months-short" months))
+    (set! dates (col/field! (col/field! dates "days" days) "days-short" days))
+    (for [f (split extra " ")] (set! dates (col/field! dates f 0)))
+    (builtin-point! "date-names" (v/string (v/join "months months-short days days-short " extra)) "any" dates
+      "default" dash "month and day names")
+    (for [i (range 0 6)] (set! names (col/assoc names (v/intern (get pairs (* 2 i))) (v/intern (get pairs (+ 1 (* 2 i)))))))
+    (builtin-point! "field-names" "names" "any" (col/field! (col/map-new) "names" names) "default" dash "field names")
+    (builtin-point! "number-symbols" "decimal-sep grouping-sep" "string"
+      (col/field! (col/field! (col/map-new) "decimal-sep" (v/intern ".")) "grouping-sep" (v/intern ",")) "default" dash "number symbols")
+    (store! (locale/symbols) (v/b (v/lookup (load (points)) "number-symbols")))
+    (builtin-point! "currency-data" "symbol symbol-sep decimal-sep grouping-sep symbol-first? frac-digits" "string"
+      (col/field! (col/field! (money "symbol" "¤" "symbol-sep" "\xa0;" "decimal-sep" "." "grouping-sep" ",")
+                              "symbol-first?" v/TRUE) "frac-digits" (v/small 2)) "strict" 0 "currency data")
+    (let [p (v/lookup (load (points)) "currency-data") spec (v/a p) fields (col/field-of spec "fields")]
+      (v/put-a! p (col/field! spec "fields"
+        (col/field! (col/field! fields "symbol-first?" (v/kw "boolean")) "frac-digits" (v/kw "long")))) (do))))
+(defn money [(a String) (av String) (b String) (bv String) (c String) (cv String) (d String) (dv String)] (-> u64)
+  (let [m (col/field! (col/field! (col/map-new) a (v/intern av)) b (v/intern bv))]
+    (col/field! (col/field! m c (v/intern cv)) d (v/intern dv))))
+(defn point [(id u64) (who String)] (-> u64)
+  (if (not (v/is? id v/KEY)) (v/illegal! (v/string (v/join "extension point id must be a keyword, got " (pr/text id))))
+    (let [r (v/lookup (load (points)) (v/string id))]
+      (if (!= r 0) r
+        (let [(mut b) (utf/builder)]
+          (format! (mut b) "{}: no extension point {} is declared" who (pr/text id))
+          (v/illegal! (v/string (v/finish! (mut b)))))))))
+(defn declare-point! [(id u64) (spec u64)] (-> u64)
+  (block :done
+    (unless (v/is? id v/KEY) (return-from :done (v/illegal! "extension point id must be a keyword")))
+    (unless (v/is? spec v/MAP) (return-from :done (bad! id "spec must be a map, got " spec)))
+    (let [kind (col/field-of spec "key") fallback (col/field-of spec "fallback") root (col/field-of spec "root")
+          fields (col/field-of spec "fields") default (col/field-of spec "default")
+          hint (col/field-of spec "hint") parent (col/field-of spec "parent")]
+      (unless (or (= kind (v/kw "string")) (= kind (v/kw "keyword")))
+        (return-from :done (bad! id ":key must be :string or :keyword, got " kind)))
+      (unless (or (= fallback (v/kw "strict")) (= fallback (v/kw "default")))
+        (return-from :done (bad! id ":fallback must be :strict or :default, got " fallback)))
+      (unless (or (= hint 0) (v/is? hint v/STR)) (return-from :done (bad! id ":hint must be a string, got " hint)))
+      (unless (or (= parent 0) (and (= kind (v/kw "string")) (v/is? parent v/STR) (= 1 (v/length parent))))
+        (return-from :done (bad! id ":parent must be a separator of one character, with :key :string, got " parent)))
+      (when (and (= fallback (v/kw "strict")) (not (fits? kind root)))
+        (return-from :done (bad! id "is :strict and must declare the :root key that its :default answers for, got " root)))
+      (when (or (= v/FAIL (check-fields! id fields)) (= v/FAIL (check-value! id fields default ":default")) (= v/FAIL (total! id fields default)))
+        (return-from :done v/FAIL))
+      (let [took (sched/take!) old (v/lookup (load (points)) (v/string id))
+            same (and (!= old 0) (col/equal? spec (v/a old)))]
+        (when (= old 0)
+          (v/add! (load (points)) (v/intern (v/string id)) (v/make v/BOX 0 spec (v/table) id 0)) (bump!))
+        (sched/drop! took)
+        (if (or (= old 0) same) 0 (bad! id "is already declared with a different contract" v/ABSENT))))))
+(defn bump! [] (-> void) (store! (point-epoch) (+ 1 (load (point-epoch)))))
+(defn merge [(a u64) (b u64)] (-> u64)
+  (let [(mut out) a ps (col/pairs b)]
+    (for [i (range 0 (v/length b))] (set! out (col/assoc out (v/at ps (* 2 i)) (v/at ps (+ 1 (* 2 i)))))) out))
+; Add fields to a point, with defaults.
+(defn refine! [(id u64) (spec u64)] (-> u64)
+  (let [took (sched/take!)
+        r (block :done
+            (let [p (point id "refine-extension!")]
+              (when (= p v/FAIL) (return-from :done p))
+              (unless (v/is? spec v/MAP) (return-from :done (bad! id "spec must be a map, got " spec)))
+              (let [old (v/a p) had (col/field-of old "fields") more (col/field-of spec "fields") default (col/field-of spec "default")]
+                (when (= v/FAIL (check-fields! id more)) (return-from :done v/FAIL))
+                (let [ps (col/pairs more)]
+                  (for [i (range 0 (v/length more))]
+                    (let [kind (col/get-key had (v/at ps (* 2 i)) 0)]
+                      (unless (or (= kind 0) (= kind (v/at ps (+ 1 (* 2 i)))))
+                        (return-from :done (bad! id "already declares another type for the field " (v/at ps (* 2 i))))))))
+                (let [fields (merge had more)]
+                  (when (= v/FAIL (check-value! id fields default "refine-extension! :default")) (return-from :done v/FAIL))
+                  (let [all (merge (col/field-of old "default") default)]
+                    (when (= v/FAIL (total! id fields all)) (return-from :done v/FAIL))
+                    (v/put-a! p (col/field! (col/field! old "fields" fields) "default" all)) (bump!) 0)))))]
+    (sched/drop! took) r))
+(defn check-key! [(p u64) (key u64)] (-> u64)
+  (if (fits? (col/field-of (v/a p) "key") key) key 
+      (bad! (v/c p) (v/string (v/join (v/string (v/join "takes a " (v/string (col/field-of (v/a p) "key")))) " key, got ")) key)))
+(defn register-value! [(id u64) (key u64) (val u64)] (-> u64)
+  (let [p (point id "register-extension!")]
+    (if (or (= p v/FAIL) (= v/FAIL (check-key! p key)) (= v/FAIL (check-value! id (col/field-of (v/a p) "fields") val "provider"))) v/FAIL
+      (let [took (sched/take!)] (v/add! (v/b p) (v/intern (v/string key)) val) (bump!) (locale/forget!) (sched/drop! took) 0))))
+; The value for a key, or the nearest key that it narrows to.
+(defn provided [(p u64) (key u64)] (-> u64)
+  (let [parent (col/field-of (v/a p) "parent") (mut s) (v/string key) (mut r) (v/lookup (v/b p) s)]
+    (while (and (= r 0) (!= parent 0) (> (len s) 0))
+      (let [(mut i) (- (len s) 1)]
+        (while (and (> i 0) (!= (get s i) (get (v/string parent) 0))) (set! i (- i 1)))
+        (set! s (sub s 0 i))
+        (when (> i 0) (set! r (v/lookup (v/b p) s)))))
+    r))
+(defn value-at [(id u64) (key u64) (test bool)] (-> u64)
+  (block :done
+    (let [p (point id (if test "extension-has?" "extension-value"))]
+      (when (or (= p v/FAIL) (= v/FAIL (check-key! p key))) (return-from :done v/FAIL))
+      (let [spec (v/a p) found (provided p key) default (col/field-of spec "default") root (col/field-of spec "root") hint (col/field-of spec "hint")]
+        (cond (!= found 0) (if test v/TRUE (merge default found))
+              (or (= (col/field-of spec "fallback") (v/kw "default")) (col/equal? root key)) (if test v/TRUE default)
+              test v/FALSE
+              :else (let [(mut b) (utf/builder)]
+                      (format! (mut b) "No {} provider for key {}. The point carries a default for its root key {} only; a library must register this key.{}{}"
+                        (pr/text id) (pr/text key) (pr/text root) (if (= hint 0) "" " ") (if (= hint 0) "" (v/string hint)))
+                      (v/illegal! (v/string (v/finish! (mut b))))))))))
+
+;;; A date of the runtime becomes a java.time.Instant, which is a value of a
+;;; library. The library gives a function of the nanoseconds since the epoch.
+(defn instant-maker [] (-> (ptr u64)) (p/alloc-static u64))
+(defn instant [(ms i64) (ns i64)] (-> u64)
+  (block :done
+    (when (= 0 (load (instant-maker)))
+      (when (= v/FAIL (prov/install! "java.time.Instant")) (return-from :done v/FAIL))
+      (when (= 0 (load (instant-maker)))
+        (return-from :done (bind/unimplemented! "toInstant: no library provides " "java.time.Instant"))))
+    (let [whole (inv/two (reg/core "*'") (v/integer ms) (v/small 1000000))]
+      (inv/one (load (instant-maker)) (inv/two (reg/core "+'") whole (v/small ns))))))
+(defn to-instant [(x u64)] (-> u64)
+  (cond (v/is? x v/FILE-TIME) (instant (v/length x) (p/cast i64 (v/b x)))
+        (cal/timestamp? x) (instant (v/length x) (- (v/number (v/c x)) (* 1000000 (cal/offset (v/length x)))))
+        (or (= (v/string (v/b x)) "java.sql.Date") (= (v/string (v/b x)) "java.sql.Time"))
+        (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.UnsupportedOperationException") 0 0 0))
+        :else (instant (v/length x) 0)))
+; ICU knows the zone of the machine. Ask the library where it does not.
+(defn set-zone-provider! [(f u64)] (-> u64)
+  (if (or (= f 0) (not (cal/unknown-zone?))) 0
+    (let [id (inv/zero f)]
+      (cond (= id v/FAIL) id
+            (v/is? id v/STR) (do (store! (cal/fallback-zone) (v/one v/ZONE id)) (cal/reset-zone!) 0)
+            :else 0))))
+
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)
+        need (cond (= nm "extension-epoch") 0
+                   (or (= nm "set-instant-ctor!") (= nm "set-default-zone-provider!")) 1
+                   (or (= nm "register-class-provider!") (= nm "__register-class!") (= nm "register-extension!")) 3 :else 2)]
+    (cond
+      (!= n need) (v/arity! n nm)
+      (= nm "__register-class-methods!") (register-methods! x y)
+      (= nm "__register-class-statics!")
+      (if (not (name? x)) (v/illegal! "Expected a class name") (prov/register-statics! (v/string x) y))
+      (= nm "__register-class-ctor!")
+      (if (not (name? x)) (v/illegal! "Expected a class name") (prov/register-constructor! (v/string x) y))
+      (= nm "__register-eq!") (register-hook! nm tab/EQ x y 0)
+      (= nm "__register-hash!") (register-hook! nm tab/HASH x y 0)
+      (= nm "__register-str!") (register-hook! nm tab/STR x y 0)
+      (= nm "__register-pr!") (register-hook! nm tab/PR x y 0)
+      (= nm "__register-compare!") (register-hook! nm tab/COMPARE x y 0)
+      (= nm "__register-class!") (register-hook! nm tab/CLASS x y z)
+      (= nm "register-enum!")
+      (let [pairs (col/collect y)]
+        (cond (not (name? x)) (v/illegal! "Expected a class name") (= pairs v/FAIL) v/FAIL
+              :else (let [r (enums/declare! (v/string x) pairs)] (prov/forget!) r)))
+      (= nm "register-class-provider!")
+      (let [classes (col/collect z)]
+        (if (= classes v/FAIL) v/FAIL (do (prov/provide! (v/string x) (if (= y 0) (v/intern "declared") y) classes) 0)))
+      (= nm "extend-class!") (extend! x y)
+      (= nm "register-extension-point!") (declare-point! x y)
+      (= nm "refine-extension!") (refine! x y)
+      (= nm "register-extension!") (register-value! x y z)
+      (= nm "extension-value") (value-at x y false)
+      (= nm "extension-has?") (value-at x y true)
+      (= nm "catvec") (if (and (v/is? x v/VECTOR) (v/is? y v/VECTOR)) (vec/into x y) (v/illegal! "catvec: expected two vectors"))
+      (= nm "set-instant-ctor!") (do (store! (instant-maker) x) 0)
+      (= nm "set-default-zone-provider!") (set-zone-provider! x)
+      (= nm "tz-offset-seconds")
+      (if (not (v/is? y v/LONG)) (v/type-error! "Expected seconds of the epoch")
+        (let [r (cal/seconds-east (v/string (pr/string x)) (v/number y))] (if (= r v/ABSENT) 0 r)))
+      (= nm "extension-epoch") (v/small (load (point-epoch)))
+      :else (panic "unknown class operation {}" nm))))
+(defn init! [] (-> void)
+  (gc/root! (extensions)) (store! (extensions) (v/table))
+  (gc/root! (instant-maker))
+  (gc/root! (points)) (store! (points) (v/table)) (builtin-points!)
+  (prov/init!)
+  (bind/parallel-host! "tagged-table" (fnptr-of table-op))
+  (bind/parallel-host! "table?" (fnptr-of table-test))
+  (bind/parallel-host! "ref-get" (fnptr-of get-op))
+  (bind/parallel-host! "ref-put!" (fnptr-of put-op))
+  (bind/parallel-core! "__register-class-methods! __register-class-statics! __register-class-ctor! __register-eq! __register-hash! __register-str! __register-pr! __register-compare! __register-class!" (fnptr-of op))
+  (bind/parallel-host! "register-enum! register-class-provider! extend-class! register-extension-point! refine-extension! register-extension! extension-value extension-has? extension-epoch catvec set-instant-ctor! set-default-zone-provider! tz-offset-seconds" (fnptr-of op)))

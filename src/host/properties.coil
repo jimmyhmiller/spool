@@ -1,0 +1,128 @@
+;;; The text format of java.util.Properties.
+(module clj.properties)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.charset" :as cs)
+(import "clj.input" :as input)
+(import "clj.maps" :as maps)
+(import "clj.objects" :as obj)
+(import "clj.print" :as pr)
+(import "clj.streams" :as io)
+(import "clj.collections" :as col)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.bridge" :as bridge)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+
+(defn blank? [(c u8)] (-> bool) (or (= c 32) (= c 9) (= c 12)))
+(defn line-end? [(c u8)] (-> bool) (or (= c 10) (= c 13)))
+(defn skip-blank [(s String) (from i64)] (-> i64)
+  (let [(mut i) from] (while (and (< i (len s)) (blank? (get s i))) (set! i (+ i 1))) i))
+; The position after the line break at I.
+(defn after-break [(s String) (i i64)] (-> i64)
+  (if (and (= 13 (get s i)) (< (+ i 1) (len s)) (= 10 (get s (+ i 1)))) (+ i 2) (+ i 1)))
+(defn digit [(c u8)] (-> i64)
+  (cond (and (>= c 48) (<= c 57)) (- (p/cast i64 c) 48) (and (>= (| c 32) 97) (<= (| c 32) 102)) (- (p/cast i64 (| c 32)) 87) :else -1))
+; The value of the four hexadecimal digits at I, or -1.
+(defn code-unit [(s String) (i i64)] (-> i64)
+  (block :done
+    (when (> (+ i 4) (len s)) (return-from :done -1))
+    (let [(mut n) 0]
+      (for [k (range i (+ i 4))]
+        (let [d (digit (get s k))] (when (< d 0) (return-from :done -1)) (set! n (+ (* 16 n) d))))
+      n)))
+;;; The key or the value that starts at FROM goes to OUT, without the escapes.
+;;; The result is the position behind it, or -1 for a malformed escape.
+(defn piece! [(s String) (from i64) (key bool) (out (mut StringBuilder))] (-> i64)
+  (block :done
+    (let [(mut i) from n (len s) (mut high) 0]
+      (while (< i n)
+        (let [c (get s i)]
+          (cond
+            (or (line-end? c) (and key (or (blank? c) (= c 61) (= c 58)))) (return-from :done i)
+            (!= c 92) (do (push! (mut out) c) (set! i (+ i 1)))
+            (>= (+ i 1) n) (set! i n)
+            (line-end? (get s (+ i 1))) (set! i (skip-blank s (after-break s (+ i 1))))
+            (= 117 (get s (+ i 1)))
+            (let [u (code-unit s (+ i 2))]
+              (when (< u 0) (return-from :done -1))
+              (cond (and (>= u 55296) (< u 56320)) (set! high u)
+                    (and (>= u 56320) (< u 57344) (!= high 0))
+                    (do (utf/write! (mut out) (+ 65536 (+ (* 1024 (- high 55296)) (- u 56320)))) (set! high 0))
+                    :else (utf/write! (mut out) u))
+              (set! i (+ i 6)))
+            :else
+            (let [e (get s (+ i 1))]
+              (push! (mut out) (cond (= e 116) 9 (= e 110) 10 (= e 114) 13 (= e 102) 12 :else e))
+              (set! i (+ i 2))))))
+      i)))
+(defn load! [(props u64) (text u64)] (-> u64)
+  (block :done
+    (let [s (v/string text) n (len s) (mut i) 0]
+      (while (< i n)
+        (set! i (skip-blank s i))
+        (cond
+          (>= i n) (do)
+          (line-end? (get s i)) (set! i (after-break s i))
+          (or (= 35 (get s i)) (= 33 (get s i))) (while (and (< i n) (not (line-end? (get s i)))) (set! i (+ i 1)))
+          :else
+          (let [(mut key) (utf/builder) (mut val) (utf/builder) end (piece! s i true (mut key))]
+            (when (>= end 0)
+              (let [gap (skip-blank s end)
+                    start (if (and (< gap n) (or (= 61 (get s gap)) (= 58 (get s gap)))) (skip-blank s (+ gap 1)) gap)]
+                (set! i (piece! s start false (mut val)))))
+            (when (or (< end 0) (< i 0)) (return-from :done (v/illegal! "Malformed \\uxxxx encoding.")))
+            (when (= v/FAIL (obj/invoke props "put" [(v/finish! (mut key)) (v/finish! (mut val))])) (return-from :done v/FAIL)))))
+      0)))
+(defn hex! [(out (mut StringBuilder)) (u i64)] (-> void)
+  (push-str! (mut out) "\\u")
+  (for [shift [12 8 4 0]]
+    (let [d (& 15 (>> u shift))] (push! (mut out) (p/cast u8 (if (< d 10) (+ 48 d) (+ 55 d)))))))
+;;; A key or a value as it is stored. In a file of bytes all characters are
+;;; ASCII.
+(defn escape! [(out (mut StringBuilder)) (text u64) (key bool) (ascii bool)] (-> void)
+  (let [s (v/string text) (mut lead) true (mut i) 0]
+    (while (< i (len s))
+      (let [c (get s i)]
+        (cond
+          (>= c 128)
+          (let [r (rune-at s i) u (p/cast i64 (.value r)) next (next-boundary s i)]
+            (cond (not ascii) (push-str! (mut out) (sub s i next))
+                  (>= u 65536) (do (hex! (mut out) (+ 55296 (/ (- u 65536) 1024))) (hex! (mut out) (+ 56320 (% (- u 65536) 1024))))
+                  :else (hex! (mut out) u))
+            (set! i next))
+          :else
+          (do
+            (cond (= c 32) (push-str! (mut out) (if (or key lead) "\\ " " "))
+                  (= c 9) (push-str! (mut out) "\\t") (= c 10) (push-str! (mut out) "\\n")
+                  (= c 13) (push-str! (mut out) "\\r") (= c 12) (push-str! (mut out) "\\f")
+                  (or (= c 61) (= c 58) (= c 35) (= c 33) (= c 92)) (do (push! (mut out) 92) (push! (mut out) c))
+                  (and ascii (or (< c 32) (> c 126))) (hex! (mut out) (p/cast i64 c))
+                  :else (push! (mut out) c))
+            (set! i (+ i 1)))))
+      (set! lead false))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) to (arg xs 1) bytes (if (= nm "load") (io/in? to) (io/out? to))]
+      (cond
+        (!= n (if (= nm "load") 2 3)) (v/arity! (- n 1) nm)
+        (= to 0) (io/null!)
+        (= nm "load")
+        (let [text (if bytes
+                     (let [data (io/all! to)] (if (= data v/FAIL) data (cs/decode data (cs/resolve (v/text "ISO-8859-1")) false)))
+                     (input/drain! to false))]
+          (cond (= text v/FAIL) text (= text 0) 0 :else (load! x text)))
+        :else
+        (let [(mut out) (utf/builder) entries (obj/invoke x "snapshot" [])]
+          (when (= entries v/FAIL) (return-from :done entries))
+          (unless (= 0 (arg xs 2)) (format! (mut out) "#{}\n" (v/string (pr/string (arg xs 2)))))
+          (format! (mut out) "#{}\n" (v/string (pr/string (bridge/construct (ty/named "java.util.Date") []))))
+          (let [pairs (col/pairs entries)]
+            (for [i (range 0 (v/length entries))]
+              (escape! (mut out) (v/at pairs (* 2 i)) true bytes) (push! (mut out) 61)
+              (escape! (mut out) (v/at pairs (+ 1 (* 2 i))) false bytes) (push! (mut out) 10)))
+          (let [text (v/finish! (mut out))]
+            (if bytes (io/put! to (cs/encode text (cs/resolve (v/text "ISO-8859-1")) false)) (pr/append! to text))))))))
+(defn init! [] (-> void) (store! (maps/stored) (bind/address (fnptr-of op))))

@@ -19,8 +19,9 @@ fi
 if [ "$mode" = app ]; then
   ln -s "$3.data" "$dir/app.data"
   ln -s "$3.code" "$dir/app.code"
+  ln -s "$3.jar" "$dir/resources"
 else
-  touch "$dir/app.data" "$dir/app.code"
+  touch "$dir/app.data" "$dir/app.code" "$dir/resources"
 fi
 cat >"$dir/image.s" <<'ASM'
 .text
@@ -54,6 +55,9 @@ Lapp_data_end:
 Lcharacters:
 .incbin "characters"
 Lcharacters_end:
+Lresources:
+.incbin "resources"
+Lresources_end:
 
 .section __DATA_CONST,__const
 .p2align 3
@@ -64,6 +68,27 @@ Lsections:
 .quad Lapp_data, Lapp_data_end-Lapp_data
 .quad Lapp_text, Lapp_text_end-Lapp_text
 .quad Lcharacters, Lcharacters_end-Lcharacters
+.quad Lresources, Lresources_end-Lresources
 ASM
+# Name every compiled function for profilers and debuggers.
+if [ -n "${COIL_CLOJURE_SYMBOLS:-}" ]; then
+  symbols() {
+    # A numeric prefix keeps the names of separate closures distinct.
+    awk -v base="$1" '{ at = $1; sub(/^[0-9]+ /, ""); gsub(/[\\"]/, "_"); printf "\"%s:%s.%d\" = %s + %s\n", substr(base, 2, 1), $0, NR, base, at }' "$2"
+  }
+  [ "$mode" = stage0 ] || symbols Lkernel_text "$root/build/kernel.symbols" >>"$dir/image.s"
+  [ "$mode" != app ] || symbols Lapp_text "$3.symbols" >>"$dir/image.s"
+fi
 (cd "$dir" && /usr/bin/clang -c image.s -o image.o)
-/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" -licucore -lz -lffi -o "$target"
+# The static native libraries of a program, with one argument of the linker on
+# each line. The program looks their functions up by name.
+natives=${4:-}
+if [ -n "$natives" ]; then
+  IFS='
+'
+  set -f
+  set -- $natives -Wl,-export_dynamic
+else
+  set --
+fi
+/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" "$@" -licucore -lz -lffi -o "$target"

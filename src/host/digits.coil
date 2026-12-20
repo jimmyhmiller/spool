@@ -13,11 +13,13 @@
 (defn repeat! [(b (mut StringBuilder)) (c u8) (n i64)] (-> void)
   (for [i (range 0 n)] (push! (mut b) c)))
 (defn padded [(x String) (width i64) (c u8) (left bool)] (-> u64)
-  (let [n (- width (utf/units x)) (mut b) (utf/builder)]
-    (when (not left) (repeat! (mut b) c n))
-    (push-str! (mut b) x)
-    (when left (repeat! (mut b) c n))
-    (v/finish! (mut b))))
+  (let [n (if (<= width 0) 0 (- width (utf/units x)))]
+    (if (<= n 0) (v/text x)
+      (let [(mut b) (utf/builder-for (+ n (len x)))]
+        (when (not left) (repeat! (mut b) c n))
+        (push-str! (mut b) x)
+        (when left (repeat! (mut b) c n))
+        (v/finish! (mut b))))))
 (defn integer! [(b (mut StringBuilder)) (x i64) (width i64)] (-> void)
   (let [s (v/string (num/radix-text (v/integer x) 10))]
     (repeat! (mut b) 48 (- width (len s)))
@@ -136,7 +138,35 @@
 ;;; scientific notation. Use Coil's shortest round trip for the input width.
 ;;; At the bottom of the subnormal range, a single decimal digit can
 ;;; round-trip without being the closest two-digit decimal.
+;;; Doubles that are a decimal of at most fifteen digits, written without
+;;; an exponent. Two such decimals never round to the same double, so the
+;;; first scale that reproduces the value gives its shortest form. Both
+;;; operands of the division are exact and it is correctly rounded.
+;;; Returns false for every other value.
+(defn render-short! [(out (mut StringBuilder)) (value f64)] (-> bool)
+  (let [neg (< value 0.0) f (if neg (- 0.0 value) value) (mut scale) 1 (mut places) 0]
+    (if (or (not (>= f 0.001)) (>= f 10000000.0)) false
+      (block :done
+        (while (<= places 15)
+          (let [product (* f (cast f64 scale))]
+            (when (>= product 1000000000000000.0) (return-from :done false))
+            (let [m (cast i64 (+ 0.5 product))]
+              (when (= f (/ (cast f64 m) (cast f64 scale)))
+                (let [whole (/ m scale) (mut rest) (% m scale) (mut unit) (/ scale 10)]
+                  (when neg (push! (mut out) 45))
+                  (let [(mut top) 1]
+                    (while (>= (/ whole top) 10) (set! top (* top 10)))
+                    (while (> top 0) (push! (mut out) (cast u8 (+ 48 (% (/ whole top) 10)))) (set! top (/ top 10))))
+                  (push! (mut out) 46)
+                  (if (= unit 0) (push! (mut out) 48)
+                    (while (> unit 0)
+                      (push! (mut out) (cast u8 (+ 48 (/ rest unit)))) (set! rest (% rest unit)) (set! unit (/ unit 10)))))
+                (return-from :done true))))
+          (set! scale (* scale 10)) (set! places (+ places 1)))
+        false))))
 (defn render-real! [(out (mut StringBuilder)) (value f64) (fl bool)] (-> void)
+  (when (or fl (not (render-short! (mut out) value))) (render-general! (mut out) value fl)))
+(defn render-general! [(out (mut StringBuilder)) (value f64) (fl bool)] (-> void)
   (let [neg (!= 0 (>> (v/bits value) 63)) f (if neg (- 0.0 value) value)
         (mut buf) (utf/builder) (mut digits) (zeroed (array u8 32))
         (mut n) 0 (mut e) 0 (mut dot) false]

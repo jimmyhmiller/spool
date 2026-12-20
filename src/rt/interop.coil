@@ -1,7 +1,18 @@
 (module clj.interop)
 (import "clj.vars" :as vars)
 (import "clj.core" :as core)
+(import "clj.host-classes" :as ext)
+(import "clj.providers" :as prov)
+(import "clj.locale" :as locale)
+(import "clj.tables" :as tab)
 (import "clj.synchronizers" :as sync)
+(import "clj.stamped-lock" :as stamps)
+(import "clj.marked-references" :as marked)
+(import "clj.exchanger" :as exchanger)
+(import "clj.blocking-heaps" :as heaps)
+(import "clj.completion-service" :as completion)
+(import "clj.phaser" :as phaser)
+(import "clj.fork-join" :as fj)
 (import "clj.locks" :as locks)
 (import "clj.agents" :as ag)
 (import "clj.atomics" :as atomic)
@@ -9,6 +20,8 @@
 (import "clj.priority" :as pq)
 (import "clj.signatures" :as sig)
 (import "clj.clojure-rt" :as crt)
+(import "clj.static-fields" :as fields)
+(import "clj.persistent" :as persist)
 (import "clj.big-decimal" :as bd)
 (import "clj.scanner" :as scanner)
 (import "clj.random" :as rng)
@@ -43,17 +56,25 @@
 (import "clj.spliterators" :as sp)
 (import "clj.pipeline" :as pipeline)
 (import "clj.maps" :as maps)
+(import "clj.namespace" :as ns)
+(import "clj.properties" :as properties)
 (import "clj.navigable" :as nav)
 (import "clj.lists" :as jl)
 (import "clj.order" :as ord)
 (import "clj.tree" :as tree)
 (import "clj.objects" :as obj)
+(import "clj.quick" :as quick)
 (import "clj.enums" :as enums)
 (import "clj.system" :as sys)
 (import "clj.java-io" :as jio)
+(import "clj.loaders" :as loaders)
+(import "clj.members" :as members)
+(import "clj.packages" :as packages)
 (import "clj.files" :as files)
+(import "clj.archive-files" :as archive)
 (import "clj.paths" :as paths)
 (import "clj.address" :as uri)
+(import "clj.url-connection" :as conn)
 (import "clj.textio" :as textio)
 (import "clj.arrayops" :as ao)
 (import "clj.hash" :as h)
@@ -93,96 +114,138 @@
 (import "coil.slice" :use [subslice])
 
 (defn construct [(name String) (xs (slice u64))] (-> u64)
-  (let [cl (ty/resolve (reg/active) name)
+  ; These final JDK classes have already been resolved to their full names.
+  (if (or (= name "java.lang.StringBuilder") (= name "java.lang.StringBuffer"))
+    (js/construct (= name "java.lang.StringBuffer") xs)
+    (if (= name "java.lang.String") (if (v/is? (arg xs 0) v/STRING-BUILDER) (pr/captured (arg xs 0)) (cs/new-string xs))
+    (let [cl (ty/resolve (reg/active) name)
         f (if (= 0 (len xs)) (ty/function-constructor name) 0)]
-    (cond (and (!= cl 0) (!= 0 (v/d cl))) (ty/construct cl xs)
-          (!= 0 f) (v/clone f)
-          :else (construct-host cl name xs))))
-(defn construct-host [(cl u64) (name String) (xs (slice u64))] (-> u64)
-  (let [x (arg xs 0) y (arg xs 1) date (dates/make name xs) reader (input/construct name xs) stream (io/construct (ty/bare name) xs)
-        sync-ctor (sync/construct (ty/bare name) xs)
-        locks-ctor (locks/construct (ty/bare name) xs)
-        atomic-ctor (atomic/construct (ty/bare name) xs)
-        cf-ctor (cf/construct (ty/bare name) xs)
-        pq-ctor (pq/construct (ty/bare name) xs)
-        bd-ctor (bd/construct (ty/bare name) xs)
-        scanner-ctor (scanner/construct (ty/bare name) xs)
-        rng-ctor (rng/construct (ty/bare name) xs)
-        joiner-ctor (joiner/construct (ty/bare name) xs)
-        bits-ctor (bits/construct (ty/bare name) xs)
-        ec-ctor (ec/construct (ty/bare name) xs)
-        jref-ctor (jref/construct (ty/bare name) xs)
-        timers-ctor (timers/construct (ty/bare name) xs)
-        proc-ctor (proc/construct (ty/bare name) xs)
-        nf-ctor (nf/construct (ty/bare name) xs)
-        executor (pool/construct (ty/bare name) xs)
-        queue (q/construct (ty/bare name) xs)
-        thread (th/construct (ty/bare name) xs)
-        archive (archives/construct (ty/bare name) xs)
-        text (textio/construct (ty/bare name) xs)
-        list (jl/construct (ty/bare name) xs) map (maps/construct (ty/bare name) xs)]
+      (cond (and (!= cl 0) (!= 0 (v/d cl))) (ty/construct cl xs)
+            (!= 0 f) (v/clone f)
+            :else (construct-host cl name xs))))))
+(defn new-instance :cc (cc/NativeCc::C) [(cl u64) (n i64) (argv (ptr u64))] (-> u64)
+  (construct (v/string cl) (slice::new argv n)))
+; Try a host module. ABSENT means that it has no such member.
+(defn present [(call Code) (other Code)] (-> Code)
+  `(let [r ~call] (if (!= r v/ABSENT) r ~other)))
+;;; The host modules that can make objects, in the order in which they are
+;;; asked. ABSENT means that the module doesn't have the class.
+(const MAKERS 32)
+(defn make-with [(i i64) (cl u64) (name String) (short String) (xs (slice u64))] (-> u64)
+  (cond
+    (= i 0) (sync/construct short xs)
+    (= i 1) (locks/construct short xs)
+    (= i 2) (atomic/construct short xs)
+    (= i 3) (cf/construct short xs)
+    (= i 4) (pq/construct short xs)
+    (= i 5) (bd/construct short xs)
+    (= i 6) (scanner/construct short xs)
+    (= i 7) (rng/construct short xs)
+    (= i 8) (joiner/construct short xs)
+    (= i 9) (bits/construct short xs)
+    (= i 10) (ec/construct short xs)
+    (= i 11) (jref/construct short xs)
+    (= i 12) (timers/construct short xs)
+    (= i 13) (proc/construct short xs)
+    (= i 14) (nf/construct short xs)
+    (= i 15) (pool/construct short xs)
+    (= i 16) (q/construct short xs)
+    (= i 17) (if (= short "FutureTask") (task/construct xs) v/ABSENT)
+    (= i 18) (th/construct short xs)
+    (= i 19) (archives/construct short xs)
+    (= i 20) (maps/construct short xs)
+    (= i 21) (jl/construct short xs)
+    (= i 22) (textio/construct short xs)
+    (= i 23) (io/construct short xs)
+    (= i 24) (input/construct name xs)
+    (= i 25) (dates/make name xs)
+    (= i 26) (stamps/construct short xs)
+    (= i 27) (marked/construct short xs)
+    (= i 28) (exchanger/construct short xs)
+    (= i 29) (heaps/construct short xs)
+    (= i 30) (completion/construct short xs)
+    (= i 31) (phaser/construct short xs)
+    :else (make-other cl name short xs)))
+(defn make-other [(cl u64) (name String) (short String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1)]
     (cond
-      (!= v/ABSENT sync-ctor) sync-ctor
-      (!= v/ABSENT locks-ctor) locks-ctor
-      (!= v/ABSENT atomic-ctor) atomic-ctor
-      (!= v/ABSENT cf-ctor) cf-ctor
-      (!= v/ABSENT pq-ctor) pq-ctor
-      (!= v/ABSENT bd-ctor) bd-ctor
-      (!= v/ABSENT scanner-ctor) scanner-ctor
-      (!= v/ABSENT rng-ctor) rng-ctor
-      (!= v/ABSENT joiner-ctor) joiner-ctor
-      (!= v/ABSENT bits-ctor) bits-ctor
-      (!= v/ABSENT ec-ctor) ec-ctor
-      (!= v/ABSENT jref-ctor) jref-ctor
-      (!= v/ABSENT timers-ctor) timers-ctor
-      (!= v/ABSENT proc-ctor) proc-ctor
-      (!= v/ABSENT nf-ctor) nf-ctor
-      (!= v/ABSENT executor) executor
-      (!= v/ABSENT queue) queue
-      (= (ty/bare name) "FutureTask") (task/construct xs)
-      (!= v/ABSENT thread) thread
-      (!= v/ABSENT archive) archive
-      (!= v/ABSENT map) map
-      (!= v/ABSENT list) list
-      (!= v/ABSENT text) text
-      (!= v/ABSENT stream) stream
-      (!= v/ABSENT reader) reader
-      (!= v/ABSENT date) date
-      (= (ty/bare name) "ExceptionInfo") (v/make v/ERROR err/CAUSE-SET (v/intern "clojure.lang.ExceptionInfo") x y (arg xs 2))
-      (= (ty/bare name) "Character") (ub/char x)
-      (= (ty/bare name) "Delay") (v/one v/DELAY x)
-      (= (ty/bare name) "StackTraceElement") (err/element x y (arg xs 2) (arg xs 3))
-      (or (ty/suffix? name "Exception") (ty/suffix? name "Error") (= (ty/bare name) "Throwable") (err/sql-class? name))
+      (or (= short "DynamicClassLoader") (= short "URLClassLoader")) (loaders/construct short xs)
+      (= short "ExceptionInfo") (v/make v/ERROR err/CAUSE-SET (v/intern "clojure.lang.ExceptionInfo") x y (arg xs 2))
+      (= short "Character") (ub/char x)
+      (= short "Delay") (v/one v/DELAY x)
+      (= short "StackTraceElement") (err/element x y (arg xs 2) (arg xs 3))
+      (or (ty/suffix? name "Exception") (ty/suffix? name "Error") (= short "Throwable") (err/sql-class? name))
       (err/construct (if (= cl 0) name (ty/cls-name cl)) xs)
-      (= (ty/bare name) "StringTokenizer") (js/tokenizer xs)
-      (= (ty/bare name) "RandomAccessFile") (dio/open! x y)
-      (= (ty/bare name) "File") (files/file xs)
-      (= (ty/bare name) "URI") (uri/make-uri xs)
-      (= (ty/bare name) "URL") (uri/make-url xs)
-      (or (= (ty/bare name) "Double") (= (ty/bare name) "Float"))
-      (boxed/floating "valueOf" "constructor" (= (ty/bare name) "Float") xs)
-      (= (ty/bare name) "BigInteger") (ints/big-integer xs)
-      (= (ty/bare name) "LazySeq") (v/one v/LAZY x)
-      (= (ty/bare name) "SeqIterator") (obj/seq-iterator x)
-      (= (ty/bare name) "MapEntry") (if (= (len xs) 2) (vec/entry x y) (v/arity! (len xs) "MapEntry"))
-      (!= 0 (ints/width (ty/bare name))) (ints/static (ty/bare name) "valueOf" "constructor" xs)
-      (= (ty/bare name) "Boolean") (boxed/boolean-op "valueOf" xs)
-      (= (ty/bare name) "String") (if (v/is? x v/STRING-BUILDER) (pr/captured x) (cs/new-string xs))
-      (= (ty/bare name) "UUID")
+      (= short "StringTokenizer") (js/tokenizer xs)
+      (= short "RandomAccessFile") (dio/open! x y)
+      (= short "File") (files/file xs)
+      (= short "URI") (uri/make-uri xs)
+      (= short "URL") (uri/make-url xs)
+      (or (= short "Double") (= short "Float"))
+      (boxed/floating "valueOf" "constructor" (= short "Float") xs)
+      (= short "BigInteger") (ints/big-integer xs)
+      (= short "LazySeq") (v/one v/LAZY x)
+      (= short "SeqIterator") (obj/seq-iterator x)
+      (= short "MapEntry") (if (= (len xs) 2) (vec/entry x y) (v/arity! (len xs) "MapEntry"))
+      (!= 0 (ints/width short)) (ints/static short "valueOf" "constructor" xs)
+      (= short "Boolean") (boxed/boolean-op "valueOf" xs)
+      (= short "String") (if (v/is? x v/STRING-BUILDER) (pr/captured x) (cs/new-string xs))
+      (= short "UUID")
       (if (and (v/is? x v/LONG) (v/is? y v/LONG))
           (uuid/create (p/cast u64 (v/number x)) (p/cast u64 (v/number y)))
           (v/illegal! "UUID requires two longs"))
-      (= (ty/bare name) "APersistentVector$RSeq")
+      (= short "APersistentVector$RSeq")
       (let [i (input/num y -1)] (if (< i 0) 0 (v/make v/SEQ (+ i 1) x (p/cast u64 i) v/END 0)))
-      (or (= (ty/bare name) "AbstractMap$SimpleEntry") (= (ty/bare name) "AbstractMap$SimpleImmutableEntry"))
+      (or (= short "AbstractMap$SimpleEntry") (= short "AbstractMap$SimpleImmutableEntry"))
       (maps/entry name 0 (if (= 2 (len xs)) x (col/nth x 0 0)) (if (= 2 (len xs)) y (col/nth x 1 0))
-                  (= (ty/bare name) "AbstractMap$SimpleImmutableEntry"))
-      (= (ty/bare name) "Cons") (col/cons x y)
-      (= (ty/bare name) "Object") (v/two v/OBJECT (ty/named "java.lang.Object") (col/map-new))
-      (or (= (ty/bare name) "StringBuilder") (= (ty/bare name) "StringBuffer"))
-      (js/construct (= (ty/bare name) "StringBuffer") xs)
+                  (= short "AbstractMap$SimpleImmutableEntry"))
+      (= short "Cons") (col/cons x y)
+      (= short "Object") (v/two v/OBJECT (ty/named "java.lang.Object") (col/map-new))
+      (or (= short "StringBuilder") (= short "StringBuffer"))
+      (js/construct (= short "StringBuffer") xs)
       (= name "clojure.lang.Cons") (v/two v/CONS x y)
-      :else (bind/unimplemented! "No constructor for " name))))
+      ; One whose name doesn't say it, after all others as this is slow.
+      (ty/isa? (if (= cl 0) (ty/named name) cl) "java.lang.Throwable") (err/construct (if (= cl 0) name (ty/cls-name cl)) xs)
+      :else (prov/missing! name (v/string (v/join "No constructor for " name))))))
+(defn maker-of [(cl u64) (name String) (short String) (xs (slice u64)) (which (ptr i64))] (-> u64)
+  (block :done
+    (for [i (range 0 (+ MAKERS 1))]
+      (let [r (make-with i cl name short xs)]
+        (when (!= r v/ABSENT) (store! which i) (return-from :done r))))
+    v/ABSENT))
+(defn construct-host [(cl u64) (name String) (xs (slice u64))] (-> u64)
+  (let [(mut which) 0 f (prov/find-constructor name)]
+    (cond (= f v/FAIL) f (!= f 0) (inv/apply (v/a f) xs)
+          :else (maker-of cl name (ty/bare name) xs (mut which)))))
+;;; A call site names its class with a constant. Remember for each what the
+;;; name means in this epoch: the class, and who makes its instances.
+(const USER 100)
+(const GENERAL 101)
+(const LIBRARY 102)
+(defn makers [] (-> (ptr u64)) (p/alloc-static u64))
+(defn new-cached [(key u64) (xs (slice u64))] (-> u64)
+  (let [i (p/cast i64 (& (^ (>> key 4) (>> key 13)) (: 511 u64))) e (v/at (load (makers)) i)]
+    (if (or (= e 0) (!= key (v/a e)) (!= (ty/epoch) (v/c e))) (new-first key i xs)
+      (let [k (v/length e)]
+        (cond (= k USER) (ty/construct (v/b e) xs)
+              (= k LIBRARY) (inv/apply (v/b e) xs)
+              (= k GENERAL) (construct (v/string key) xs)
+              :else (let [r (make-with k (v/b e) (v/string key) (v/string (v/d e)) xs)]
+                      (if (= r v/ABSENT) (construct (v/string key) xs) r)))))))
+(defn new-first [(key u64) (i i64) (xs (slice u64))] (-> u64)
+  (let [name (v/string key) now (ty/epoch) cl (ty/resolve (reg/active) name) (mut which) GENERAL
+        special (or (= name "java.lang.StringBuilder") (= name "java.lang.StringBuffer") (= name "java.lang.String"))
+        user (and (!= cl 0) (!= 0 (v/d cl))) library (if (or user special) 0 (prov/find-constructor name))
+        r (cond (= library v/FAIL) library (!= library 0) (inv/apply (v/a library) xs)
+                (and (not special) (not user) (= 0 (ty/function-constructor name)))
+                (maker-of cl name (ty/bare name) xs (mut which))
+                :else (construct name xs))]
+    ; A lock that the class needs is not part of this.
+    ; Neither is the meaning of a user's short name in this namespace.
+    (when (and (!= library v/FAIL) (new-free? name) (or (not user) (>= (utf/find-byte name 46 0 (len name)) 0)))
+      (v/put! (load (makers)) i (v/make v/BOX (cond user USER (!= library 0) LIBRARY :else which)
+                                        key (if (= library 0) cl (v/a library)) now (v/text (ty/bare name)))))
+    r))
 (defn empty-cache [] (-> (ptr u64)) (p/alloc-static u64))
 (defn empty-field [(cl String)] (-> u64)
   (let [old (v/lookup (load (empty-cache)) cl)]
@@ -196,20 +259,34 @@
                       (= cl "PersistentTreeMap") (inv/zero (reg/core "sorted-map"))
                       (= cl "PersistentTreeSet") (inv/zero (reg/core "sorted-set"))
                       :else (bind/unimplemented! "Unknown EMPTY field on " cl))]
-          (if (= x v/FAIL) x (v/add! (load (empty-cache)) (v/intern cl) x))))))
+          (if (= x v/FAIL) x
+            (let [took (sched/take!) other (v/lookup (load (empty-cache)) cl)
+                  r (if (= 0 other) (v/add! (load (empty-cache)) (v/intern cl) x) other)]
+              (sched/drop! took) r))))))
 (defn static-value? [(name String) (member String)] (-> bool)
   (or (and (> (len member) 0) (>= (get member 0) 65) (<= (get member 0) 90))
       (and (= (ty/bare name) "ForkJoinPool") (= member "defaultForkJoinWorkerThreadFactory"))
       (and (= (ty/bare name) "Agent") (or (= member "pooledExecutor") (= member "soloExecutor")))
+      (and (= (ty/bare name) "File") (or (= member "separator") (= member "separatorChar") (= member "pathSeparator") (= member "pathSeparatorChar")))
       (and (= (ty/bare name) "System") (or (= member "in") (= member "out") (= member "err")))))
 (defn call-static :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
   (let [pair (v/c f)] (static (v/string (v/a pair)) (v/string (v/b pair)) (slice::new args n))))
+(defn static-op :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (let [pair (v/c f)]
+    (if (static-free? (v/string (v/a pair)) (v/string (v/b pair))) (call-static f n args)
+      (inv/locked (fnptr-of call-static) f n args))))
 (defn static-ref [(cls u64) (nm u64)] (-> u64)
+  (let [own (fields/cell (v/string cls) (v/string nm)) cell (if (= 0 own) (prov/find-static (v/string cls) (v/string nm)) own)]
+    (cond (= cell v/FAIL) cell (!= cell 0) (v/a cell) :else (native-ref cls nm))))
+(defn native-ref [(cls u64) (nm u64)] (-> u64)
   (if (static-value? (v/string cls) (v/string nm)) (static (v/string cls) (v/string nm) [])
-      (bind/builtin (bind/address (fnptr-of call-static)) (v/string nm) (v/two v/BOX cls nm))))
+      (bind/parallel (bind/address (fnptr-of static-op)) (v/string nm) (v/two v/BOX cls nm))))
 (defn static-member :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
   (if (!= n 2) (v/arity! n "static-member")
       (static (v/string (load args)) (v/string (load (index args 1))) [])))
+(defn static-member-op :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (and (= n 2) (static-free? (v/string (load args)) (v/string (load (index args 1))))) (static-member f n args)
+      (inv/locked (fnptr-of static-member) f n args)))
 (defn static [(name String) (member String) (xs (slice u64))] (-> u64)
   (static-entry name member "" xs))
 (defn class-for-name [(s String)] (-> u64)
@@ -223,7 +300,9 @@
                        (!= 0 (v/lookup (load (ty/classes)) (sub item 1 (- (len item) 1))))) (ty/named s)
                   (utf/starts? item "[") (if (= v/FAIL (class-for-name item)) v/FAIL (ty/named s))
                   :else (v/error! "java.lang.ClassNotFoundException" s)))
-          :else (v/error! "java.lang.ClassNotFoundException" s))))
+          :else (let [r (if (prov/pending? s) (prov/install! s) v/FALSE)]
+                  (cond (= r v/FAIL) r (!= 0 (v/lookup (load (ty/classes)) s)) (ty/named s)
+                        :else (v/error! "java.lang.ClassNotFoundException" s))))))
 (defn reflect-math [(cl String) (name String) (args (slice u64))] (-> u64)
   (block :done
     (let [full (v/string (v/join "java.lang." cl)) cs (sig/candidates full name true (len args))
@@ -263,30 +342,84 @@
               (return-from :done v/FALSE))
             (set! better v/TRUE))))
       better)))
+; The clock of the JVM. CLOCK_MONOTONIC only advances by microseconds.
+(const UPTIME 8)
+(defn nano-time [] (-> u64) (v/integer (p/cast i64 (sched/clock_gettime_nsec_np UPTIME))))
+(defn milli-time [] (-> u64) (let [t (time/SystemTime::now)] (v/integer (+ (* (.sec t) 1000) (/ (.nsec t) 1000000)))))
+;;; Static methods without arguments that call sites enter directly.
+(defn quick-nanos :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (nano-time))
+(defn quick-millis :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (milli-time))
+(defn quick-id :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (crt/next-id))
+; RT.map and RT.set of an array of objects. Those of other arguments, and the
+; message for what is not an array, are left to the general path.
+(defn quick-collection :inline (Always) [(x u64) (set bool)] (-> u64)
+  (if (and (v/is? x v/ARRAY) (not (v/packed? x))) (crt/checked [x] set) v/ABSENT))
+(defn quick-map :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (quick-collection x false))
+(defn quick-set :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (quick-collection x true))
 (defn static-entry [(name String) (member String) (entry String) (xs (slice u64))] (-> u64)
-  (let [cl (ty/bare name) x (arg xs 0) y (arg xs 1) date (dates/static cl member xs)
-        nav-static (nav/static cl member xs)
-        locks-static (locks/static cl member xs)
-        cf-static (cf/static cl member xs)
-        bd-static (bd/static cl member xs)
-        rng-static (rng/static cl member xs)
-        bits-static (bits/static cl member xs)
-        ec-static (ec/static cl member xs)
-        fi-static (fi/static cl member xs)
-        jc-static (jc/static cl member xs)
-        jref-static (jref/static cl member xs)
-        proc-static (proc/static cl member xs)
-        nf-static (nf/static cl member xs)
-        executor (pool/static cl member xs)
-        thread (th/static cl member xs)
-        zip (archives/static cl member xs)
-        buf (nb/static cl member xs)
-        scalar (cond (= cl "Boolean") (boxed/boolean-op member xs)
-                     (or (= cl "Float") (= cl "Double")) (boxed/floating member entry (= cl "Float") xs)
-                     :else (ints/static cl member entry xs))
-        system (if (= cl "System") (sys/op member xs) v/ABSENT)
-        enum (enums/static name member xs) maps-static (maps/static cl member xs) lists (jl/static cl member xs) streams (pipeline/static cl member xs)]
+  ;; Keep explicit GC out of the large general dispatch frame. Its
+  ;; unused spill slots can contain dead pointers from previous calls,
+  ;; which the conservative collector must otherwise treat as roots.
+  (let [cl (ty/bare name)]
+    (cond (and (= cl "System") (= member "gc")) (do (gc/collect!) 0)
+          (and (= cl "System") (= member "nanoTime")) (nano-time)
+          (and (= cl "System") (= member "currentTimeMillis")) (milli-time)
+          :else (dispatch-static name cl member entry xs))))
+;;; The static members by module, in the order in which the modules are
+;;; asked. ABSENT means that the module doesn't have the member.
+(const OWNERS 30)
+(defn static-with [(i i64) (name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0)]
     (cond
+      (= i 0) (static-names name cl member entry xs)
+      (= i 1) (nav/static cl member xs)
+      (= i 2) (locks/static cl member xs)
+      (= i 27) (stamps/static cl member xs)
+      (= i 28) (fj/static cl member xs)
+      (= i 29) (if (= cl "Numbers") (crt/number-static member xs) v/ABSENT)
+      (= i 3) (cf/static cl member xs)
+      (= i 4) (bd/static cl member xs)
+      (= i 5) (rng/static cl member xs)
+      (= i 6) (bits/static cl member xs)
+      (= i 7) (ec/static cl member xs)
+      (= i 8) (fi/static cl member xs)
+      (= i 9) (jc/static cl member xs)
+      (= i 10) (jref/static cl member xs)
+      (= i 11) (proc/static cl member xs)
+      (= i 12) (nf/static cl member xs)
+      (= i 13) (pool/static cl member xs)
+      (= i 14) (if (and (= cl "Thread") (= member "holdsLock")) (monitor/holds? x) v/ABSENT)
+      (= i 15) (th/static cl member xs)
+      (= i 16) (archives/static cl member xs)
+      (= i 17) (static-io name cl member entry xs)
+      (= i 18) (dates/static cl member xs)
+      (= i 19) (if (= cl "System") (sys/op member xs) v/ABSENT)
+      (= i 20) (nb/static cl member xs)
+      (= i 21) (cond (= cl "Boolean") (boxed/boolean-op member xs)
+                 (or (= cl "Float") (= cl "Double")) (boxed/floating member entry (= cl "Float") xs)
+                 :else (ints/static cl member entry xs))
+      (= i 22) (enums/static name member xs)
+      (= i 23) (maps/static cl member xs)
+      (= i 24) (jl/static cl member xs)
+      (= i 25) (static-files cl member xs)
+      (= i 26) (pipeline/static cl member xs)
+      :else (static-other name cl member entry xs))))
+(defn dispatch-static [(name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
+  (let [(mut which) 0] (owner-of name cl member entry xs (mut which))))
+(defn owner-of [(name String) (cl String) (member String) (entry String) (xs (slice u64)) (which (ptr i64))] (-> u64)
+  (block :done
+    (let [cell (prov/find-static name member)]
+      (when (!= cell 0)
+        (store! which LIBRARY)
+        (return-from :done (if (= cell v/FAIL) cell (prov/call cell name member xs)))))
+    (for [i (range 0 (+ OWNERS 1))]
+      (let [r (static-with i name cl member entry xs)]
+        (when (!= r v/ABSENT) (store! which i) (return-from :done r))))
+    v/ABSENT))
+(defn static-names [(name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) own (if (= 0 (len xs)) (fields/cell name member) 0)]
+    (cond
+      (!= 0 own) (v/a own)
       (or (and (= cl "Keyword") (or (= member "intern") (= member "find")))
           (and (= cl "Symbol") (or (= member "intern") (= member "create"))))
       (crt/intern-name cl member xs)
@@ -294,26 +427,15 @@
       (reflective-call x y (arg xs 2) (= member "invokeStaticMethod"))
       (and (= cl "Compiler") (= member "subsumes")) (subsumes x y)
       (and (= cl "Compiler") (= member "eval")) (inv/one (reg/core "eval") x)
+      (and (= cl "Compiler") (= member "load")) (inv/apply (reg/value (reg/find-var "jolt.host" "compiler-load")) xs)
       (and (= cl "LockingTransaction") (= member "isRunning")) (v/boolean (!= 0 (load (refs/txn))))
       (= cl "Var") (vars/static member xs)
-      (!= v/ABSENT nav-static) nav-static
-      (!= v/ABSENT locks-static) locks-static
-      (!= v/ABSENT cf-static) cf-static
-      (!= v/ABSENT bd-static) bd-static
-      (!= v/ABSENT rng-static) rng-static
-      (!= v/ABSENT bits-static) bits-static
-      (!= v/ABSENT ec-static) ec-static
-      (!= v/ABSENT fi-static) fi-static
-      (!= v/ABSENT jc-static) jc-static
-      (!= v/ABSENT jref-static) jref-static
-      (!= v/ABSENT proc-static) proc-static
-      (!= v/ABSENT nf-static) nf-static
-      (!= v/ABSENT executor) executor
-      (and (= cl "Thread") (= member "holdsLock")) (monitor/holds? x)
-      (!= v/ABSENT thread) thread
-      (!= v/ABSENT zip) zip
+      :else v/ABSENT)))
+(defn static-io [(name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1)]
+    (cond
       (or (and (= cl "FileChannel") (= member "open")) (and (= cl "Files") (= member "newByteChannel")))
-      (channels/open! x y (arg xs 2))
+      (if (= 0 (paths/system x)) (channels/open! x y (arg xs 2)) (archive/channel! x y))
       (or (= cl "FileChannel$MapMode") (= cl "MapMode"))
       (let [mode (v/lookup (load (channels/modes)) member)]
         (if (= 0 mode) (bind/unimplemented! "MapMode." member) mode))
@@ -321,16 +443,15 @@
       (cond (= 0 x) (io/null!) (io/stream? x) (dio/read-utf! x) :else (obj/invoke x "readUTF" []))
       (or (= cl "Pattern") (= cl "Matcher")) (let [r (rx/static member xs)]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown regex operation " member) r))
-      (!= v/ABSENT date) date
-      (!= v/ABSENT system) system
-      (!= v/ABSENT buf) buf
-      (!= v/ABSENT scalar) scalar
-      (!= v/ABSENT enum) enum
-      (!= maps-static v/ABSENT) maps-static
-      (!= lists v/ABSENT) lists
+      :else v/ABSENT)))
+(defn static-files [(cl String) (member String) (xs (slice u64))] (-> u64)
+  (cond
       (or (= cl "Files") (= cl "PosixFilePermissions") (= cl "FileTime") (and (= cl "URLConnection") (= member "guessContentTypeFromName")))
       (let [r (nio/static cl member xs)] (if (= v/ABSENT r) (bind/unimplemented! "Unknown NIO operation " member) r))
-      (!= v/ABSENT streams) streams
+      :else v/ABSENT))
+(defn static-other [(name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1)]
+    (cond
       (or (and (= cl "Long") (= member "getLong")) (and (= cl "Integer") (= member "getInteger"))
           (and (= cl "Boolean") (= member "getBoolean"))) (sys/number cl x y)
       (and (= cl "URI") (= member "create")) (uri/create-uri x)
@@ -340,8 +461,8 @@
       (and (= cl "File") (= member "separatorChar")) (v/character 47)
       (and (= cl "File") (= member "pathSeparator")) (v/text ":")
       (and (= cl "File") (= member "pathSeparatorChar")) (v/character 58)
-      (and (or (= cl "Paths") (= cl "Path")) (or (= member "get") (= member "of"))) (files/get-path xs)
-      (and (= cl "FileSystems") (= member "getDefault")) (load (paths/fs-cell))
+      (and (or (= cl "Paths") (= cl "Path")) (or (= member "get") (= member "of"))) (if (archive/archive-uri? x) (archive/path-at x) (files/get-path xs))
+      (= cl "FileSystems") (let [r (archive/static member xs)] (if (= r v/ABSENT) (bind/unimplemented! "FileSystems." member) r))
       (= cl "Objects") (ao/objects member entry xs)
       (= cl "Arrays") (ao/arrays member xs)
       (= cl "Array") (ao/reflect member xs)
@@ -360,8 +481,8 @@
       (= cl "Modifier") (reflect/modifier member x)
       (and (= cl "RT") (or (= member "classForName") (= member "classForNameNonLoading"))) (class-for-name (v/string x))
       (and (= cl "Class") (= member "forName")) (class-for-name (v/string x))
-      (and (= cl "URLEncoder") (= member "encode")) (cs/url-encode (v/string x) y)
-      (and (= cl "URLDecoder") (= member "decode")) (cs/url-decode (v/string x) y true)
+      (and (= cl "URLEncoder") (= member "encode")) (cs/encode-form x (if (= 1 (len xs)) (cs/resolve 0) y))
+      (and (= cl "URLDecoder") (= member "decode")) (cs/decode-form x (if (= 1 (len xs)) (cs/resolve 0) y))
       (= cl "CodingErrorAction") (cs/action member)
       (or (= cl "Charset") (= cl "StandardCharsets"))
       (let [r (cs/static cl member x)] (if (= r v/ABSENT) (bind/unimplemented! "Unknown charset member " member) r))
@@ -375,13 +496,11 @@
             (ub/npe! "Cannot read the array length because \"value\" is null")
             (= x 0) (v/intern "null") :else (pr/string x))
       (and (= cl "String") (= member "format"))
-      (if (v/is? y v/ARRAY) (fmt/format-args x (v/view y) "," ".")
-          (fmt/format-args x (subslice xs 1 (len xs)) "," "."))
-      (and (= cl "System") (= member "nanoTime"))
-      (let [t (time/Instant::now)] (v/integer (+ (* (.sec t) 1000000000) (.nsec t))))
-      (and (= cl "System") (= member "currentTimeMillis"))
-      (let [t (time/SystemTime::now)] (v/integer (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
-      (and (= cl "System") (= member "gc")) (do (gc/collect!) 0)
+      ; The method with a locale has three parameters, and the locale may be nil.
+      (let [local (or (locale/locale? x) (and (= x 0) (= 3 (len xs)) (v/is? y v/STR))) loc (if (and local (!= x 0)) (locale/of x) 0)
+            xs (if local (subslice xs 1 (len xs)) xs) y (arg xs 1)]
+        (if (= loc v/FAIL) loc
+          (fmt/format-args (arg xs 0) (if (v/is? y v/ARRAY) (v/view y) (subslice xs (min 1 (len xs)) (len xs))) loc)))
       (or (= cl "Math") (= cl "StrictMath"))
       (let [r (if (utf/ends? entry "(reflect)") (reflect-math cl member xs) (jm/call member entry xs))]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown Math method " member) r))
@@ -393,11 +512,19 @@
       (and (= cl "Compiler") (= member "demunge")) (strings/demunge (v/string x))
       (and (= cl "PersistentList") (= member "create"))
       (let [b (col/collect x)] (if (= v/FAIL b) b (col/list-of (v/view b))))
+      (and (= cl "BigInt") (= 1 (len xs)) (or (= member "fromBigInteger") (= member "fromLong") (= member "valueOf")))
+      (nums/casts "bigint" x)
+      (and (= cl "LazilyPersistentVector") (= member "createOwning"))
+      (cond (!= 1 (len xs)) (v/arity! (len xs) "createOwning")
+            (= x 0) (ub/npe! "Cannot read the array length because \"items\" is null")
+            (not (ao/ref-array? x)) (err/cast-error! x "[Ljava.lang.Object;")
+            :else (vec/from (v/view x)))
       (and (= cl "MapEntry") (= member "create"))
       (if (= (len xs) 2) (vec/entry x y)
           (if (and (= (len xs) 1) (vec/vector? x) (= (v/length x) 2))
               (vec/entry (vec/nth x 0) (vec/nth x 1)) (v/arity! (len xs) "MapEntry.create")))
-      (and (= member "create") (= 1 (len xs)) (= cl "PersistentVector"))
+      (and (= 1 (len xs)) (or (and (= member "create") (= cl "PersistentVector"))
+                             (and (= cl "LazilyPersistentVector") (or (= member "createOwning") (= member "create")))))
       (let [items (col/collect x)] (if (= v/FAIL items) items (vec/from-buffer items)))
       (and (= member "create") (= 1 (len xs)) (= cl "PersistentArrayMap"))
       (let [m (if (v/is? x v/MAP) x (inv/two (reg/core "into") (col/map-new) x))]
@@ -418,7 +545,15 @@
       (and (= member "createWithCheck")
            (or (= cl "PersistentHashSet") (= cl "PersistentHashMap") (= cl "PersistentArrayMap")))
       (crt/checked xs (= cl "PersistentHashSet"))
+      (and (= cl "ClassLoader") (= member "getSystemClassLoader")) (load (th/loader))
+      (and (= cl "RT") (= member "baseLoader")) (loaders/base)
       (and (= cl "RT") (= member "iter")) (obj/seq-iterator x)
+      (and (= cl "RT") (= member "DEFAULT_IMPORTS")) (load (ns/auto-imports))
+      (and (= cl "RT") (= member "boundedLength"))
+      (if (or (!= (len xs) 2) (not (v/is? x v/LONG))) (v/illegal! "boundedLength takes a limit and a sequence")
+        (let [(mut s) (col/seq y) (mut n) 0]
+          (while (and (!= s 0) (!= s v/FAIL) (<= n (v/number x))) (set! n (+ n 1)) (set! s (col/next-of s)))
+          (if (= s v/FAIL) s (v/small n))))
       (= cl "RT")
       (let [r (crt/static member xs)]
         (if (= r v/ABSENT) (bind/unimplemented! "Unknown RT method " member) r))
@@ -444,7 +579,33 @@
       (let [target (ty/resolve (reg/active) name)]
         (if (and (!= 0 target) (= 1 (v/length target))) (ty/from-map target x)
             (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member)))))
-      :else (bind/unimplemented! "Unknown static member " (v/string (ty/local-name name member))))))
+      :else (prov/missing! name (v/string (v/join "Unknown static member " (v/string (ty/local-name name member))))))))
+; The streams that decode or encode keep more state than the plain ones.
+; It belongs to the guard of the stream, too.
+(defn stream-member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [k (v/length x)]
+    (cond (and (= k io/FILE) (= nm "getChannel")) (channels/channel x (if (v/is? x v/BYTE-IN) nos/READ nos/WRITE))
+          (or (= k io/FILTER) (= k io/TRANSFORM))
+          (if (and (= k io/FILTER) (= nm "close") (v/is? x v/BYTE-IN)) (dio/stream-member x nm args)
+            (let [g (io/take! x) r (if (= k io/FILTER) (dio/stream-member x nm args) (archives/member x nm args))]
+              (io/give! g) r))
+          :else (io/member x nm args))))
+(defn read-buffer! [(x u64) (dest u64)] (-> u64)
+  (let [size (nb/remaining dest)]
+    (if (.ro (nb/state dest)) (nb/read-only!)
+      (let [chars (arr/allocate (v/intern "[C") size 0) r (input/transfer! x chars 0 size false)]
+        (if (and (!= r v/FAIL) (> (v/number r) 0)
+                 (= v/FAIL (nb/bulk dest true [chars (v/small 0) r]))) v/FAIL r)))))
+;;; The methods that every object has, and those of an enum constant, for an
+;;; instance of a library's class. Its own methods come first.
+(defn table-member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [r (enums/inherited x nm args) n (len args) y (arg args 0)]
+    (cond (!= r v/ABSENT) r
+          (and (= n 0) (= nm "toString")) (pr/string x)
+          (and (= n 0) (= nm "hashCode")) (hc/value x)
+          (and (= n 0) (= nm "getClass")) (ty/of x)
+          (and (= n 1) (= nm "equals")) (v/boolean (col/equal? x y))
+          :else (let [f (ext/extension x nm)] (if (= f 0) (js/bad-call! x nm n) (ty/call x f args))))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
         date (cond (or (= nm "wait") (= nm "notify") (= nm "notifyAll")) (monitor/member x nm args)
@@ -454,6 +615,7 @@
                    (and (num/number? x) (!= t v/OBJECT))
                    (let [r (boxed/member x nm y)] (if (= r v/ABSENT) (ints/extended x nm args) r))
                    (or (= t v/STR) (= t v/STRING-BUILDER)) (js/member x nm args)
+                   (and (= nm "toInstant") (= 0 (len args)) (or (= t v/INSTANT) (= t v/FILE-TIME))) (ext/to-instant x)
                    (= t v/FILE-TIME) (nos/time-member x nm y)
                    (and (= t v/ENUM) (= nm "sleep") (= (ty/cls-name (v/b x)) "java.util.concurrent.TimeUnit"))
                    (let [k (ub/integer y false)] (cond (= k v/FAIL) k (<= (v/number k) 0) 0
@@ -470,25 +632,16 @@
                    (= t v/ENUM) (enums/member x nm args)
                    (= t v/CLASS) (reflect/member x nm args)
                    (= t v/FILE) (files/file-member x nm args)
-                   (= t v/PATH) (files/path-member x nm args)
-                   (= t v/FILE-SYSTEM) (files/filesystem nm args)
+                   (= t v/PATH) (if (= 0 (paths/system x)) (files/path-member x nm args) (archive/path-member x nm args))
+                   (= t v/FILE-SYSTEM) (archive/filesystem x nm args)
                    (and (= t v/PATH-MATCHER) (= nm "matches")) (files/matches x y)
                    (and (= t v/URL) (= nm "openStream")) (jio/url-stream! x)
+                   (and (= t v/URL) (= nm "openConnection") (= 0 (.handler (uri/address x)))) (conn/open! x)
                    (or (= t v/URL) (= t v/URI)) (uri/member x nm args)
                    (= t v/WRITER) (textio/member x nm args)
-                   (and (io/stream? x) (= (v/length x) io/FILE) (= nm "getChannel"))
-                   (channels/channel x (if (= t v/BYTE-IN) nos/READ nos/WRITE))
-                   (and (io/stream? x) (= (v/length x) io/FILTER)) (dio/stream-member x nm args)
-                   (and (io/stream? x) (= (v/length x) io/TRANSFORM))
-                   (archives/member x nm args)
-                   (io/stream? x) (io/member x nm args)
+                   (io/stream? x) (stream-member x nm args)
                    (or (= t v/CHARSET) (= t v/CODER)) (cs/member x nm args)
-                   (and (= t v/READER) (= nm "read") (nb/char? y))
-                   (let [size (nb/remaining y)]
-                     (if (.ro (nb/state y)) (nb/read-only!)
-                       (let [chars (arr/allocate (v/intern "[C") size 0) r (input/transfer! x chars 0 size false)]
-                         (if (and (!= r v/FAIL) (> (v/number r) 0)
-                                  (= v/FAIL (nb/bulk y true [chars (v/small 0) r]))) v/FAIL r))))
+                   (and (= t v/READER) (= nm "read") (nb/char? y)) (read-buffer! x y)
                    (= t v/READER) (input/member x nm args)
                    (and (= m 0) (= t v/OBJECT) (or (= nm "negate") (= nm "and") (= nm "or") (= nm "compose") (= nm "andThen")))
                    (fi/member x nm args)
@@ -496,7 +649,8 @@
                    (or (= t v/INSTANT) (and (>= t v/CALENDAR) (<= t v/DATEFMT))) (dates/member x nm args)
                    :else v/ABSENT)
         var-result (cond (= t v/VAR) (vars/member x nm args)
-                         (= t v/MULTI) (multi/member x nm args) :else v/ABSENT)
+                         (= t v/MULTI) (multi/member x nm args)
+                         (= 0 m) (persist/member x nm args) :else v/ABSENT)
         ref-result (if (and (= 0 m) (or (refs/iref? x) (= t v/DELAY) (= t v/REDUCED) (= t v/VOLATILE)))
                        (refs/method x nm args) v/ABSENT)]
     (cond
@@ -505,6 +659,7 @@
       (let [r (ty/call x m args)]
         (if (and (or (= nm "hashCode") (= nm "hasheq")) (num/number? r))
           (v/small (num/int-value r)) r))
+      (and (tab/table? x) (= v/ABSENT date)) (table-member x nm args)
       (and (or (= t v/FN) (= t v/BUILTIN) (= t v/VAR)) (= nm "compare") (= (len args) 2))
       (ord/function-compare x y (arg args 1))
       (and (or (= t v/FN) (= t v/BUILTIN) (= t v/VAR)) (= nm "reversed")) (nav/reversed x)
@@ -574,8 +729,8 @@
       (and (col/dict? x) (= nm "get")) (col/get-key x y 0)
       (and (= t v/MAP) (or (= nm "entrySet") (= nm "keySet") (= nm "values")))
       (member (maps/map-of x) nm args)
-      (and (= t v/ENTRY) (= nm "getKey")) (vec/nth x 0)
-      (and (= t v/ENTRY) (= nm "getValue")) (vec/nth x 1)
+      (and (= t v/ENTRY) (or (= nm "getKey") (= nm "key"))) (vec/nth x 0)
+      (and (= t v/ENTRY) (or (= nm "getValue") (= nm "val"))) (vec/nth x 1)
       (and (= nm "spliterator") (col/seqable? x)) (sp/collection x)
       (and (or (= nm "stream") (= nm "parallelStream")) (col/seqable? x))
       (pipeline/from-split (sp/collection x) 0 (= nm "parallelStream"))
@@ -601,12 +756,12 @@
       (and (= nm "hashCode") (col/endless? x))
       (v/error! "java.lang.UnsupportedOperationException" "Cannot hash an infinite sequence")
       (= nm "hashCode") (hc/value x)
-      (and (= t v/KEY) (= nm "sym")) (v/symbol (v/string (v/b x)) (v/string (v/c x)))
+      (and (= t v/KEY) (= nm "sym")) (v/keyword-symbol x)
       (and (or (= t v/KEY) (= t v/SYM)) (= nm "getName")) (v/c x)
       (and (or (= t v/KEY) (= t v/SYM)) (= nm "getNamespace")) (v/b x)
       (and (= t v/NS) (or (= nm "getName") (= nm "name"))) (v/a x)
       (and (= t v/CLASS) (= nm "getName")) (v/a x)
-      (and (= t v/ERROR) (= nm "getDescription") (= "java.util.regex.PatternSyntaxException" (v/string (v/a x)))) (v/b x)
+      (!= 0 (ext/extension x nm)) (ty/call x (ext/extension x nm) args)
       (and (v/proxy? x) (!= 0 (v/base x))) (member (v/base x) nm args)
       (and (ty/instance? x) (= 0 (len args)))
       (ty/field! x (v/kw (if (utf/starts? nm "-") (sub nm 1 (len nm)) nm)) -1 v/ABSENT)
@@ -619,7 +774,9 @@
       (let [field (utf/starts? nm "-") name (if field (sub nm 1 (len nm)) nm)
             value (col/get-key x (v/kw name) v/ABSENT)]
         (cond (= value v/ABSENT) (js/bad-call! x name (len args))
-              field value :else (ty/call x value args)))
+              ; A function in a map is a method of it, any other value a field.
+              (or field (not (prov/method? value))) value
+              :else (ty/call x value args)))
       (or (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (and (io/stream? x) (= io/TRANSFORM (v/length x))) (js/bad-call! x nm (len args))
       :else (bind/unimplemented! "Unknown instance member " (v/string (ty/local-name (ty/cls-name (ty/of x)) nm))))))
@@ -628,6 +785,15 @@
 (defn invoke-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :fast
     (let [x (load argv) args (slice::new (index argv 1) (- n 1)) name (v/string method)]
+      (when (and (= n 1) (or (v/is? x v/KEY) (v/is? x v/SYM)))
+        (when (= name "getName") (return-from :fast (v/c x)))
+        (when (= name "getNamespace") (return-from :fast (v/b x)))
+        (when (and (= name "sym") (v/is? x v/KEY)) (return-from :fast (v/keyword-symbol x)))
+        (when (and (= name "toString") (v/is? x v/SYM)) (return-from :fast (v/a x))))
+      (when (and (= n 1) (v/is? x v/DOUBLE))
+        (let [f (v/as-float x)]
+          (when (= name "isNaN") (return-from :fast (v/boolean (!= f f))))
+          (when (= name "isInfinite") (return-from :fast (v/boolean (or (= f (/ 1.0 0.0)) (= f (/ -1.0 0.0))))))))
       (when (and (= n 2) (= name "compareTo"))
         (let [r (nav/compare-to x (get args 0) true)]
           (when (!= r v/ABSENT) (return-from :fast r))))
@@ -636,8 +802,202 @@
           (when (!= v/ABSENT r) (return-from :fast r))))
       (member x name args))))
 (defn reflect-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
-  (if (= v/FAIL (ub/reflect-args! (load argv) (v/string method) (index argv 1) (- n 1)))
+  (if (= v/FAIL (ub/reflect-args! (load argv) method (index argv 1) (- n 1)))
       v/FAIL (invoke-member method n argv)))
+;;; The decimal strings and boxed values most programs convert. Anything
+;;; else, including malformed text, is left to the general path.
+(defn quick-integer [(x u64) (wide bool)] (-> u64)
+  (block :done
+    (when (v/small? x) (return-from :done (if wide x v/ABSENT)))
+    (unless (v/is? x v/STR) (return-from :done v/ABSENT))
+    (let [s (v/string x) n (len s) neg (and (> n 0) (= 45 (get s 0))) start (if neg 1 0) (mut k) 0]
+      (when (or (= n start) (> n 18)) (return-from :done v/ABSENT))
+      (for [i (range start n)]
+        (let [c (cast i64 (get s i))]
+          (when (or (< c 48) (> c 57)) (return-from :done v/ABSENT))
+          (set! k (+ (* 10 k) (- c 48)))))
+      (when neg (set! k (- 0 k)))
+      (if (or wide (and (<= k 2147483647) (>= k -2147483648))) (v/small k) v/ABSENT))))
+(defn hex-integer [(x u64) (radix u64)] (-> u64)
+  (block :done
+    (unless (and (v/is? x v/STR) (= radix (v/small 16)) (> (v/length x) 0) (< (v/length x) 8)) (return-from :done v/ABSENT))
+    (let [(mut k) 0]
+      (for [b (v/string x)]
+        (let [c (cast i64 b) low (| c 32)
+              d (cond (and (>= c 48) (<= c 57)) (- c 48) (and (>= low 97) (<= low 102)) (- low 87) :else -1)]
+          (when (< d 0) (return-from :done v/ABSENT))
+          (set! k (+ (* 16 k) d))))
+      (v/small k))))
+;;; The same for call sites of one argument, which need no descriptor.
+(defn parse-long :cc (cc/NativeCc::C) [(x u64) (a i64) (b (ptr u64))] (-> u64) (if (v/small? x) v/ABSENT (quick-integer x true)))
+(defn long-of :cc (cc/NativeCc::C) [(x u64) (a i64) (b (ptr u64))] (-> u64) (quick-integer x true))
+(defn int-of :cc (cc/NativeCc::C) [(x u64) (a i64) (b (ptr u64))] (-> u64) (quick-integer x false))
+(defn quick-static [(desc u64) (argv (ptr u64))] (-> u64)
+  (let [id (v/number (vec/nth desc 3))
+        r (cond (= id 0) v/ABSENT
+                (= id 1) (quick-integer (load argv) true)
+                (= id 2) (quick-integer (load argv) false)
+                (= id 5) (hex-integer (load argv) (load (index argv 1)))
+                (= id 4) (if (v/small? (load argv)) v/ABSENT (quick-integer (load argv) true))
+                :else (if (v/is? (load argv) v/STR) (jm/parse (v/string (load argv)) false) v/ABSENT))]
+    (if (= r 0) v/ABSENT r)))
+;;; Give a call site the function that a library has registered.
+(defn static-site :cc (cc/NativeCc::C) [(desc u64) (cell i64) (unused (ptr u64))] (-> u64)
+  (let [now (ty/epoch) name (v/string (vec/nth desc 0)) member (v/string (vec/nth desc 1)) found (prov/static-cell name member)]
+    (when (and (!= found 0) (prov/method? (v/a found)) (static-free? name member))
+      (v/put-b! (p/cast u64 cell) (v/make v/BOX 0 (v/a found) now 0 0)))
+    0))
+;;; The module that has the member is remembered for each call site. Every
+;;; site has its own descriptor.
+(defn call-site :cc (cc/NativeCc::C) [(desc u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [i (p/cast i64 (& (^ (>> desc 4) (>> desc 13)) (: 511 u64))) sites (load (prov/sites)) e (v/at sites i)
+        xs (slice::new argv n)
+        name (v/string (vec/nth desc 0)) member (v/string (vec/nth desc 1)) entry (v/string (vec/nth desc 2))]
+    (if (and (!= e 0) (= desc (v/a e)))
+      (if (= LIBRARY (v/length e)) (prov/call (v/c e) name member xs)
+        (let [r (static-with (v/length e) name (v/string (v/b e)) member entry xs)]
+          (if (= r v/ABSENT) (static-entry name member entry xs) r)))
+      ; static-entry does these before it asks any module.
+      (if (and (= (ty/bare name) "System") (or (= member "gc") (= member "nanoTime") (= member "currentTimeMillis")))
+        (static-entry name member entry xs)
+        ; The registrations are read before the table of sites changes, so
+        ; an entry that is out of date is in a table which nobody reads.
+        (let [cl (ty/bare name) (mut which) 0 r (owner-of name cl member entry xs (mut which))
+              cell (if (= which LIBRARY) (prov/static-cell name member) 0)]
+          (unless (and (= which LIBRARY) (= cell 0))
+            (v/put! sites i (v/make v/BOX which desc (v/text cl) cell 0))) r)))))
+;;; What a method name means for a class: an immutable entry with the key of
+;;; the class, the function to call, the epoch and the name. Call sites
+;;; remember their last entry, and a table the recent ones.
+;;;
+;;; The general path treats some names specially. A user type's method with
+;;; the name of a host method is left to it too, since the signatures can
+;;; convert reflective arguments. For a host class there always is an entry.
+;;; If its method cannot be called directly, the function is a relay.
+(const ENTRIES 1024)
+(defn member-entries [] (-> (ptr u64)) (p/alloc-static u64))
+(defn special? [(nm String)] (-> bool)
+  (or (monitor? nm) (= nm "compareTo") (= nm "hashCode") (= nm "hasheq")))
+(defn general-relay :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (general-member (v/c self) n argv))
+(defn general-reflect-relay :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (general-reflect (v/c self) n argv))
+(defn reflect-relay :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [f (v/c self)]
+    (if (= v/FAIL (ub/reflect-args! (load argv) (v/b self) (index argv 1) (- n 1))) v/FAIL
+        (inv/execute (v/a f) f (slice::new argv n)))))
+; Whether some overload has a parameter that is not simply an Object.
+(defn converts? [(cl u64) (nm String)] (-> bool)
+  (block :done
+    (let [table (v/lookup (load (sig/methods)) nm)]
+      (when (!= 0 table)
+        (for [s (v/view table)]
+          (when (and (not (v/truth? (v/b s))) (ty/isa? cl (v/string (v/a s))))
+            (for [i (range 0 (v/length (v/c s)))]
+              (when (!= "java.lang.Object" (v/string (vec/nth (v/c s) i))) (return-from :done true)))))))
+    false))
+(defn host-function [(x u64) (method u64) (reflect bool)] (-> u64)
+  (let [cl (v/a x) nm (v/string method) f (v/lookup (v/b cl) nm)]
+    (cond (or (special? nm) (not (v/is? f v/BUILTIN)) (ty/varied? (ty/cls-name cl)))
+          (v/make v/BUILTIN 0 (bind/address (if reflect (fnptr-of general-reflect-relay) (fnptr-of general-relay))) method method 0)
+          (and reflect (converts? cl nm)) (v/make v/BUILTIN 0 (bind/address (fnptr-of reflect-relay)) method f 0)
+          :else f)))
+;;; What a name means for a user type: the method, or a field. An instance
+;;; of reify has its own table, where the names have the same places as in
+;;; those of the other instances.
+(defn own-relay :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [table (v/c (load argv)) nm (v/c self) i (v/number (v/d self))]
+    (if (or (= table 0) (>= i (gc/words-in (v/a table))) (!= nm (v/item table i))) (general-member (v/b self) n argv)
+      (let [f (v/item table (+ i 1))] (inv/execute (v/a f) f (slice::new argv n))))))
+(defn own-function [(x u64) (method u64)] (-> u64)
+  (let [nm (v/string method) f (v/lookup (v/c x) nm)]
+    (if (not (or (v/is? f v/FN) (v/is? f v/BUILTIN))) 0
+      (let [i (v/slot (v/a (v/c x)) nm)]
+        (v/make v/BUILTIN 0 (bind/address (fnptr-of own-relay)) method (v/item (v/c x) i) (v/small i))))))
+(defn field-relay :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) i (v/number (v/c self))]
+    (cond (!= n 1) (general-member (v/b self) n argv)
+          (v/is? x v/RECORD) (col/record-at x i) :else (v/at (v/d x) i))))
+; Names without a dash that the general path looks for before the fields.
+;;; A field that is a word of its own in the fields of an instance is read by
+;;; the call sites, at this offset in the instance. The fields follow the
+;;; header, so the load does not wait for another one. Zero for a method.
+(defn field-code [(x u64) (f u64)] (-> i64)
+  ; A record with one or two fields has them in the header.
+  (let [record (v/is? x v/RECORD) wide (or (not record) (> (v/length x) 2))]
+  (if (or (!= (v/a f) (bind/address (fnptr-of field-relay))) (and wide (!= (if record (v/c x) (v/d x)) (+ x (cast u64 (sizeof v/Obj)))))) 0
+    (+ (if wide (sizeof v/Obj) 40) (* 8 (v/number (v/c f)))))))
+(defn field-function [(x u64) (method u64)] (-> u64)
+  (let [nm (v/string method) dash (utf/starts? nm "-") name (if dash (sub nm 1 (len nm)) nm)]
+    (if (or (= 0 (len name)) (quick/reserved? (if dash "x" nm)) (quick/reserved? (if (utf/starts? name "__") name "x"))) 0
+      (let [i (ty/member-index (v/a x) (v/kw name) -1)]
+        (if (< i 0) 0 (v/make v/BUILTIN 0 (bind/address (fnptr-of field-relay)) method (v/small i) 0))))))
+(defn user-function [(x u64) (method u64) (reflect bool)] (-> u64)
+  (let [nm (v/string method) own (and (v/is? x v/OBJECT) (!= 0 (v/c x)))]
+    (if (special? nm) 0
+      (let [f (if own (own-function x method) (v/lookup (v/b (v/a x)) nm))]
+        (cond (= f 0) (if (or own (!= 0 (v/lookup (v/b (v/a x)) nm))) 0 (field-function x method))
+              (not (or (v/is? f v/FN) (v/is? f v/BUILTIN))) 0
+              (not (and reflect (converts? (v/a x) nm))) f
+              :else (v/make v/BUILTIN 0 (bind/address (fnptr-of reflect-relay)) method f 0))))))
+; An entry without a function says that the general path has to do the call.
+(defn member-entry [(x u64) (method u64) (reflect bool)] (-> u64)
+  (if (not (or (v/is? x v/RECORD) (and (v/is? x v/OBJECT) (or (= 0 (v/c x)) (!= 0 (v/d (v/a x))))))) 0
+    (let [key (v/a x) now (ty/epoch) table (load (member-entries))
+          i (p/cast i64 (& (^ (^ (>> key 4) (>> method 4)) (^ (>> method 13) (if reflect (: 512 u64) (: 0 u64)))) (: 1023 u64)))
+          old (v/at table i)]
+      (if (and (!= old 0) (= key (v/a old)) (= method (v/d old)) (= now (v/c old)) (= reflect (= 1 (& 1 (v/length old))))) (if (= 0 (v/b old)) 0 old)
+        (let [f (if (or (v/is? x v/RECORD) (!= 0 (v/d key))) (user-function x method reflect) (host-function x method reflect))]
+          (let [e (v/make v/BOX (| (if reflect 1 0) (if (= f 0) 0 (<< (field-code x f) 1))) key f now method)]
+            (v/put! table i e) (if (= f 0) 0 e)))))))
+;;; A constructor call of a user type, from a site that remembers it. The
+;;; entry is the same as for a method.
+(defn make-record :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (ty/call-ctor (v/c self) n argv))
+(defn make-instance :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  ; The size of most instances is known here.
+  (let [cl (v/c self) from (p/cast u64 argv)]
+    (cond (= n 1) (v/typed-object 1 cl false from) (= n 2) (v/typed-object 2 cl false from)
+          (= n 3) (v/typed-object 3 cl false from) (= n 4) (v/typed-object 4 cl false from)
+          :else (v/typed-object n cl false from))))
+(defn cache-constructor :cc (cc/NativeCc::C) [(cell u64) (n i64) (class (ptr u64))] (-> u64)
+  (let [key (p/cast u64 class) name (v/string key) now (ty/epoch) cl (ty/resolve (reg/active) name)]
+    ; A short name can mean another class in the next namespace.
+    (when (and (!= cl 0) (!= 0 (v/d cl)) (>= (utf/find-byte name 46 0 (len name)) 0) (= n (v/length (v/d cl))))
+      (let [plain (and (!= 1 (v/length cl)) (= 0 (v/b (v/meta (v/d cl)))))
+            f (v/make v/BUILTIN 0 (bind/address (if plain (fnptr-of make-instance) (fnptr-of make-record))) key cl 0)]
+        (v/put-b! cell (v/make v/BOX 0 key f now 0)))))
+  0)
+(defn cache-member :cc (cc/NativeCc::C) [(cell u64) (obj i64) (name (ptr u64))] (-> u64)
+  (when (< (v/length cell) link/CHANGES)
+    (let [e (member-entry (p/cast u64 obj) (p/cast u64 name) (= v/TRUE (v/a cell))) old (v/b cell)]
+      (when (!= 0 e)
+        (when (and (!= 0 old) (= (v/c old) (ty/epoch))) (v/set-length! cell (+ 1 (v/length cell))))
+        (v/put-b! cell e))))
+  0)
+; What deref and meta call for instances of a class. See site-method! in
+; clj.fast. A class without the method is left to the runtime.
+(defn cache-when [(yes bool) (cell u64) (obj i64) (name (ptr u64))] (-> u64)
+  (if yes (cache-member cell obj name) (do (v/set-length! cell (+ 1 (v/length cell))) 0)))
+(defn cache-deref :cc (cc/NativeCc::C) [(cell u64) (obj i64) (name (ptr u64))] (-> u64)
+  (let [x (p/cast u64 obj)]
+    (cache-when (and (v/implements? x "clojure.lang.IDeref") (!= 0 (v/object-method x "deref"))) cell obj name)))
+(defn cache-meta :cc (cc/NativeCc::C) [(cell u64) (obj i64) (name (ptr u64))] (-> u64)
+  (cache-when (!= 0 (v/object-method (p/cast u64 obj) "meta")) cell obj name))
+;;; The places of fields of an instance, 16 bits each, for the code that reads
+;;; them from one local. See known-field! in clj.fast.
+(defn cache-fields :cc (cc/NativeCc::C) [(cell u64) (obj i64) (fields (ptr u64))] (-> u64)
+  (when (< (v/length cell) link/CHANGES)
+    (let [x (p/cast u64 obj) names (p/cast u64 fields) now (ty/epoch) (mut all) (: 0 u64)]
+      (for [i (range 0 (v/length names))]
+        (let [e (member-entry x (vec/nth names i) false) at (if (= e 0) 0 (>> (v/length e) 1))]
+          (when (< at 65536) (set! all (| all (<< (cast u64 at) (cast u64 (* 16 i))))))))
+      (when (!= all 0)
+        (let [e (v/make v/BOX 0 (v/a x) all now 0) first (v/b cell) second (v/c cell)]
+          (cond (or (= 0 first) (!= now (v/c first))) (v/put-b! cell e)
+                (or (= 0 second) (!= now (v/c second))) (v/put-c! cell e)
+                ; The later one of two that are in use makes room.
+                :else (do (v/set-length! cell (+ 1 (v/length cell))) (v/put-c! cell first) (v/put-b! cell e)))))))
+  0)
 (defn host :cc (cc/NativeCc::C) [(desc u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (col/field-of desc "op") cls (v/string (col/field-of desc "class"))
         xs (slice::new argv n) x (arg xs 0)]
@@ -650,15 +1010,36 @@
       (let [key (v/kw (v/string (col/field-of desc "field"))) val (arg xs 1)]
         (ty/field! x key -1 val))
       :else (v/illegal! "Invalid host operation"))))
+;;; Conversions to a class or an array type leave the value alone. Each
+;;; site has its own literal for the type. Remember for it and the class of
+;;; a value that the test has passed. It compares the name as written, which
+;;; no namespace resolves. Numbers are different, as they can be out of range.
+(const PASSED 256)
+(defn passed [] (-> (ptr u64)) (p/alloc-static u64))
 (defn coerce :cc (cc/NativeCc::C) [(what u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (v/string what) kind (arr/hint name)]
+  (let [x (load argv) key (cond (v/is? x v/ARRAY) (v/b x) (or (not (v/ptr? x)) (num/number? x)) 0 :else (ty/class-key x))]
+    (if (= key 0) (convert what n argv)
+      (let [i (p/cast i64 (& (^ (^ (>> what 4) (>> what 12)) (>> key 4)) (: 255 u64))) now (ty/epoch) e (v/at (load (passed)) i)]
+        (if (and (!= e 0) (= what (v/a e)) (= key (v/b e)) (= now (v/c e))) x
+          (let [r (convert what n argv)]
+            (when (= r x) (v/put! (load (passed)) i (v/make v/BOX 0 what key now 0)))
+            r))))))
+; A double of this size has a place among the longs. NaN fails the test.
+(defn to-long :cc (cc/NativeCc::C) [(what u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (and (v/is? x v/DOUBLE) (< (math/abs (v/as-float x)) 9.0e18)) (v/integer (cast i64 (v/as-float x))) (coerce what n argv))))
+(defn to-double :cc (cc/NativeCc::C) [(what u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)] (if (v/small? x) (v/floating (cast f64 (v/number x))) (coerce what n argv))))
+(defn convert [(what u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (v/string what)]
     (cond (and (v/is? what v/KEY) (= (v/string (v/b what)) "result") (= (v/string (v/c what)) "long"))
           (let [x (load argv)] (if (num/number? x) (nums/casts "unchecked-long" x) (ub/param "long" x)))
           (and (v/is? what v/KEY) (or (= (v/string (v/b what)) "param") (= (v/string (v/b what)) "result")))
           (ub/param (v/string (v/c what)) (load argv))
           (and (v/is? what v/KEY) (= (v/string (v/b what)) "host")) (ub/param (v/string (v/c what)) (load argv))
           (and (v/is? what v/KEY) (= (v/string (v/b what)) "primitive")) (nums/cast-value (v/string (v/c what)) (load argv) true)
-          (= kind "") (nums/casts name (load argv)) :else (arr/check kind (load argv)))))
+          :else (let [kind (arr/hint name)]
+                  (if (= kind "") (nums/casts name (load argv)) (arr/check kind (load argv)))))))
 (defn close-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (!= n 1) (v/arity! n "__close")
       (let [x (load argv)]
@@ -669,14 +1050,138 @@
               :else (member x "close" [])))))
 (defn clock-ns :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 0) (v/integer (sched/now)) (v/arity! n "current-time-ns")))
+;;; What follows decides which calls still need the runtime lock. Objects
+;;; have locks, guards or atomic fields of their own, so it is only for the
+;;; list of threads, timers, and calendars, which consist of several values.
+(defn monitor? [(name String)] (-> bool) (or (= name "wait") (= name "notify") (= name "notifyAll")))
+(defn member-free? [(x u64) (name String)] (-> bool) (not (or (v/is? x v/CALENDAR) (monitor? name))))
+(defn static-free? [(name String) (member String)] (-> bool)
+  (or (!= "Thread" (ty/bare name)) (= member "currentThread") (= member "sleep") (= member "interrupted")
+      (= member "yield") (= member "onSpinWait")))
+(defn new-free? [(name String)] (-> bool)
+  (let [cl (ty/bare name)] (not (or (= cl "Thread") (= cl "ThreadGroup") (= cl "Timer")))))
+(link/guard locked-reflect reflect-member)
+(link/guard locked-static call-site)
+(link/guard locked-new new-instance)
+(link/guard locked-member invoke-member)
+(link/guard locked-host host)
+;;; String.getChars with arguments that need no conversion.
+(defn plain-copy? [(method u64) (n i64) (argv (ptr u64))] (-> bool)
+  (let [x (load argv)]
+    (and (= n 5) (v/is? x v/STR) (= (v/string method) "getChars")
+         (!= 0 (& 1 (load (index argv 1)) (load (index argv 2)) (load (index argv 4))))
+         (v/is? (load (index argv 3)) v/ARRAY) (= v/A-CHAR (v/c (load (index argv 3)))))))
+;;; A lookup in a persistent map by the method of java.util.Map or of ILookup.
+;;; The key is an Object, so there is nothing to convert.
+(defn map-lookup? [(method u64) (n i64) (argv (ptr u64))] (-> bool)
+  (and (= n 2) (v/is? (load argv) v/MAP) (or (= (v/string method) "get") (= (v/string method) "valAt"))))
+;;; The method of an instance of a library's class. The general path has the
+;;; names with a special meaning.
+(defn table-method [(x u64) (method u64)] (-> u64)
+  (if (tab/table? x)
+    (let [nm (v/string method) f (v/lookup (v/c x) nm)]
+      (if (or (= f 0) (special? nm) (not (prov/method? f))) 0 f)) 0))
+(defn reflect-link :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (map-lookup? method n argv) (col/get-key (load argv) (load (index argv 1)) 0)
+        (plain-copy? method n argv) (js/copy-chars (load argv) (slice::new (index argv 1) 4)) :else
+  (let [e (member-entry (load argv) method true)]
+    (if (= e 0)
+      (let [f (table-method (load argv) method)]
+        (if (= f 0) (general-reflect method n argv) (inv/apply f (slice::new argv n))))
+      (inv/execute (v/a (v/b e)) (v/b e) (slice::new argv n))))))
+;;; The value of a keyword of a map that a call site reads as a field. A
+;;; function is a method instead, unless the name has a dash. That, like a key
+;;; that is not there, is for the general path.
+(defn part-of [(x u64) (key u64) (cell u64)] (-> u64)
+  (let [epoch (ty/epoch)]
+    (if (ext/extensions?) v/ABSENT
+      (let [at (if (= 0 (| (v/b x) (v/c x))) (col/keyword-pair x key) 0)]
+        (if (= at 0) (col/get-key x key v/ABSENT)
+          (do (v/set-length! cell (p/cast i64 (- at (v/a x)))) (v/put-b! cell epoch) (v/at at 1)))))))
+(defn map-part :cc (cc/NativeCc::C) [(x u64) (key i64) (cell (ptr u64))] (-> u64)
+  (let [r (part-of x (p/cast u64 key) (p/cast u64 cell))] (if (prov/method? r) v/ABSENT r)))
+(defn map-dash-part :cc (cc/NativeCc::C) [(x u64) (key i64) (cell (ptr u64))] (-> u64)
+  (part-of x (p/cast u64 key) (p/cast u64 cell)))
+(defn member-link :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (map-lookup? method n argv) (col/get-key (load argv) (load (index argv 1)) 0)
+  (let [e (member-entry (load argv) method false)]
+    (if (= e 0)
+      (let [f (table-method (load argv) method)]
+        (if (= f 0) (general-member method n argv) (inv/apply f (slice::new argv n))))
+      (inv/execute (v/a (v/b e)) (v/b e) (slice::new argv n))))))
+(defn general-reflect :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (member-free? (load argv) (v/string method)) (reflect-member method n argv) (locked-reflect method n argv)))
+(defn general-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (member-free? (load argv) (v/string method)) (invoke-member method n argv) (locked-member method n argv)))
+(defn new-link :cc (cc/NativeCc::C) [(cl u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (v/string cl)]
+    (cond (= name "java.lang.StringBuilder") (js/construct false (slice::new argv n))
+          (= name "java.lang.String") (construct name (slice::new argv n))
+          (new-remembered? cl) (new-cached cl (slice::new argv n))
+          (new-free? name) (new-cached cl (slice::new argv n))
+          :else (locked-new cl n argv))))
+(defn new-remembered? [(key u64)] (-> bool)
+  (let [e (v/at (load (makers)) (p/cast i64 (& (^ (>> key 4) (>> key 13)) (: 511 u64))))]
+    (and (!= e 0) (= key (v/a e)))))
+;;; System.arraycopy, for compiled calls. See direct! in clj.fast.
+(defn copy-link :cc (cc/NativeCc::C) [(desc u64) (n i64) (argv (ptr u64))] (-> u64)
+  (ao/arraycopy (load argv) (input/num (load (index argv 1)) 0) (load (index argv 2))
+                (input/num (load (index argv 3)) 0) (input/num (load (index argv 4)) 0)))
+(defn static-link :cc (cc/NativeCc::C) [(desc u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [r (quick-static desc argv)]
+    (cond (!= r v/ABSENT) r
+          (static-free? (v/string (vec/nth desc 0)) (v/string (vec/nth desc 1))) (call-site desc n argv)
+          :else (locked-static desc n argv))))
+(defn host-link :cc (cc/NativeCc::C) [(desc u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (col/field-of desc "op")
+        free (cond (= op (v/kw "host-new")) (new-free? (v/string (col/field-of desc "class")))
+                   (= op (v/kw "host-static"))
+                   (static-free? (v/string (col/field-of desc "class")) (v/string (col/field-of desc "member")))
+                   (= op (v/kw "host-call")) (member-free? (load argv) (v/string (col/field-of desc "method")))
+                   :else (= op (v/kw "set-field")))]
+    (if free (host desc n argv) (locked-host desc n argv))))
 (defn init! [] (-> void)
-  (bind/core! "current-time-ns" (fnptr-of clock-ns))
-  (js/init!) (nb/init!) (channels/init!) (archives/init!) (th/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (proc/init!) (pool/init!) (cf/init!) (ag/init!) (cm/init!)
-  (bind/core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (enums/init!) (maps/init!) (jl/init!) (obj/init!) (sys/init!) (bd/init!)
-  (cs/init!) (paths/init!)
+  (bind/parallel-core! "current-time-ns" (fnptr-of clock-ns))
+  (ub/init!) (quick/init!) (link/quick! "System.arraycopy/5" (fnptr-of copy-link))
+  (link/quick! "System.nanoTime/0" (fnptr-of quick-nanos)) (link/quick! "System.currentTimeMillis/0" (fnptr-of quick-millis))
+  (link/quick! "clojure.lang.RT.nextID/0" (fnptr-of quick-id))
+  (link/quick! "clojure.lang.RT.map/1" (fnptr-of quick-map)) (link/quick! "clojure.lang.RT.set/1" (fnptr-of quick-set))
+  (link/quick! "site.deref/1" (fnptr-of cache-deref)) (link/quick! "site.meta/1" (fnptr-of cache-meta)) (dio/init!) (js/init!) (nb/init!) (channels/init!) (archives/init!) (conn/init!) (th/init!) (loaders/init!) (packages/init!) (members/init!) (reflect/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (stamps/init!) (heaps/init!) (completion/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (proc/init!) (pool/init!) (fj/init!) (cf/init!) (ag/init!) (cm/init!)
+  (bind/parallel-core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (enums/init!) (maps/init!) (properties/init!) (jl/init!) (obj/init!) (sys/init!) (bd/init!)
+  (locale/init!) (cs/init!) (paths/init!) (fields/init!) (ext/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
-  (bind/host! "static-member" (fnptr-of static-member))
-  (link/install! link/REFLECT-MEMBER (fnptr-of reflect-member))
-  (link/install! link/MEMBER (fnptr-of invoke-member))
-  (link/install! link/HOST (fnptr-of host))
-  (link/install! link/COERCE (fnptr-of coerce)))
+  (gc/root! (makers)) (store! (makers) (v/slots prov/SITES))
+  (gc/root! (passed)) (store! (passed) (v/slots PASSED))
+  (link/quick! "map.part/1" (fnptr-of map-part)) (link/quick! "map.dash-part/1" (fnptr-of map-dash-part))
+  (link/quick! "assoc.pairs/5" (fnptr-of core/assoc-pairs))
+  (link/quick! "core.make-lazy-seq/1" (fnptr-of core/quick-lazy)) (link/quick! "core.cons/2" (fnptr-of core/quick-cons))
+  (link/quick! "core.cells/1" (fnptr-of core/quick-cells)) (link/quick! "core.object-array/1" (fnptr-of arr/quick-objects))
+  (link/quick! "static.site/0" (fnptr-of static-site))
+  (link/quick! "Long.parseLong/1" (fnptr-of parse-long)) (link/quick! "Long.valueOf/1" (fnptr-of long-of))
+  (link/quick! "Integer.parseInt/1 Integer.valueOf/1" (fnptr-of int-of))
+  (bind/parallel-host! "static-member" (fnptr-of static-member-op))
+  (link/install! link/REFLECT-MEMBER (fnptr-of reflect-link))
+  (link/install! link/STRING-METHOD (fnptr-of js/direct))
+  (link/install! link/STRING-PART (fnptr-of js/substring))
+  (gc/root! (member-entries)) (store! (member-entries) (v/slots ENTRIES))
+  (link/install! link/CACHE-MEMBER (fnptr-of cache-member))
+  (link/install! link/CACHE-FIELDS (fnptr-of cache-fields))
+  (link/install! link/SITE (fnptr-of cache-constructor))
+  (link/install! link/TO-STRING (fnptr-of pr/to-string))
+  (link/install! link/STATIC (fnptr-of static-link))
+  (v/put! (load (link/entries)) link/ROUTED (p/cast u64 (pr/routed)))
+  (link/install! link/APPEND-TEXT (fnptr-of textio/append-value))
+  (link/install! link/NEW (fnptr-of new-link))
+  (link/install! link/MEMBER (fnptr-of member-link))
+  (link/install! link/HOST (fnptr-of host-link))
+  (link/install! link/COERCE (fnptr-of coerce))
+  (link/install! link/TO-LONG (fnptr-of to-long)) (link/install! link/TO-DOUBLE (fnptr-of to-double)))
+; These replace functions of the prelude that answer false, {} or nothing.
+(defn late-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) 0)]
+    (cond (!= n 1) (v/arity! n (opname self))
+          (= (opname self) "uri?") (v/boolean (v/is? x v/URI))
+          (or (= x 0) (v/is? x v/MAP) (v/is? x v/RECORD)) (if (= x 0) (col/map-new) x)
+          :else (bind/unimplemented! "bean cannot list the properties of a " (ty/cls-name (ty/of x))))))
+(defn install-late! [] (-> void)
+  (bind/parallel-core! "uri? bean" (fnptr-of late-op)) (proxy/install-mappings!))

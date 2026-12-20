@@ -1,11 +1,20 @@
-;;; Translate Pattern's Java flags, quoting and character classes before
-;;; compiling. The original source is retained for pattern() and printing.
+;;; Read a Pattern by Java's rules and write the same one in ICU's syntax.
+;;; The parser follows java.util.regex.Pattern (JDK 21) step by step, so that
+;;; it accepts the same patterns, and describes the same errors at the same
+;;; index. What it writes does not depend on a flag, except for Unicode case
+;;; folding: literals are escaped, classes are unions and intersections of
+;;; bracketed sets, and ^, $ and . say what they match. The original source
+;;; is retained for pattern() and printing.
 (module clj.pattern)
 (import "clj.unicode" :as uc)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
+(import "clj.look" :as look)
 (import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
 (import "coil.string" :use [StringBuilder format!])
+(extern uregex_open :cc (cc/NativeCc::C) [(ptr u16) i32 u32 (ptr i8) (ptr i32)] (-> (ptr i8)))
+(extern uregex_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 (const UNIX 1)
 (const CASELESS 2)
 (const COMMENTS 4)
@@ -20,10 +29,31 @@
         (= name "COMMENTS") COMMENTS (= name "MULTILINE") MULTILINE (= name "LITERAL") LITERAL
         (= name "DOTALL") DOTALL (= name "UNICODE_CASE") UNICODE-CASE (= name "CANON_EQ") CANON-EQ
         (= name "UNICODE_CHARACTER_CLASS") UNICODE-CLASS :else -1))
-(defn flag-code [(c u8)] (-> i64)
+(defn flag-code [(c i64)] (-> i64)
   (cond (= c 100) UNIX (= c 105) CASELESS (= c 120) COMMENTS (= c 109) MULTILINE
-        (= c 115) DOTALL (= c 117) UNICODE-CASE (= c 99) CANON-EQ (= c 85) UNICODE-CLASS :else 0))
-(defn syntax! [(msg String)] (-> u64) (v/error! "java.util.regex.PatternSyntaxException" msg))
+        (= c 115) DOTALL (= c 117) UNICODE-CASE (= c 99) CANON-EQ (= c 85) (| UNICODE-CLASS UNICODE-CASE) :else 0))
+;;; The description, the index and the pattern stay in the private state of
+;;; the exception. The index counts code points, while the caret below the
+;;; pattern is placed in UTF-16 units, as PatternSyntaxException does it.
+(defn syntax-error [(desc String) (source String) (at i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (push-str! (mut b) desc)
+    (when (>= at 0) (format! (mut b) " near index {}" at))
+    (push! (mut b) 10) (push-str! (mut b) source)
+    (when (and (>= at 0) (< at (utf/units source)))
+      (push! (mut b) 10)
+      (let [(mut u) 0]
+        (for [r (runes source)]
+          (when (>= u at) (break))
+          (push! (mut b) (if (= 9 (.value r)) 9 32))
+          (when (and (> (.value r) 65535) (< (+ u 1) at)) (push! (mut b) 32))
+          (set! u (+ u (if (> (.value r) 65535) 2 1)))))
+      (push! (mut b) 94))
+    (let [e (v/two v/ERROR (v/intern "java.util.regex.PatternSyntaxException") (v/finish! (mut b)))
+          state (.meta (v/obj e))]
+      (when (!= 0 state) (v/put-c! state (v/make v/BOX at (v/text desc) (v/text source) 0 0)))
+      e)))
+(defn syntax! [(desc String) (source String) (at i64)] (-> u64) (v/raise! (syntax-error desc source at)))
 (defn quote [(s String) (replacement bool)] (-> u64)
   (let [(mut b) (utf/builder) (mut i) 0]
     (unless replacement (push-str! (mut b) "\\Q"))
@@ -39,130 +69,589 @@
 (defn letter? [(c u8)] (-> bool)
   (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))
 (defn digit? [(c u8)] (-> bool) (and (>= c 48) (<= c 57)))
+(defn digit [(c i64)] (-> bool) (and (>= c 48) (<= c 57)))
+(defn letter [(c i64)] (-> bool) (and (>= (| c 32) 97) (<= (| c 32) 122)))
+(defn hex [(c i64)] (-> i64)
+  (cond (digit c) (- c 48) (and (>= (| c 32) 97) (<= (| c 32) 102)) (- (| c 32) 87) :else -1))
+(defn space? [(c i64)] (-> bool) (or (= c 32) (and (>= c 9) (<= c 13))))
+;;; Between \Q and \E, escape everything but letters and digits.
 (defn unquote [(s String)] (-> u64)
-  (let [(mut b) (utf/builder) (mut i) 0 (mut quoted) false]
-    (while (< i (len s))
-      (let [c (get s i) next (if (< (+ i 1) (len s)) (get s (+ i 1)) 0)]
-        (cond (and (= c 92) (= next (if quoted 69 81))) (do (set! quoted (not quoted)) (set! i (+ 1 i)))
-              quoted (do (when (and (< c 128) (not (or (letter? c) (digit? c)))) (push! (mut b) 92))
-                         (push! (mut b) c))
-              (and (= c 92) (= next 92)) (do (push-str! (mut b) "\\\\") (set! i (+ 1 i)))
-              :else (push! (mut b) c)))
-      (set! i (+ i 1)))
+  (let [n (len s) (mut b) (utf/builder) (mut i) 0 (mut quoted) false (mut begin) false]
+    (while (< i n)
+      (let [c (get s i) next (if (< (+ i 1) n) (get s (+ i 1)) 0) (mut start) false]
+        (set! i (+ i 1))
+        (cond (or (>= c 128) (letter? c)) (push! (mut b) c)
+              ; An escape in front of the quote must not continue with this digit.
+              (digit? c) (do (when begin (push-str! (mut b) "\\x3")) (push! (mut b) c))
+              (!= c 92) (do (when quoted (push! (mut b) 92)) (push! (mut b) c))
+              (and quoted (= next 69)) (do (set! i (+ i 1)) (set! quoted false))
+              quoted (push-str! (mut b) "\\\\")
+              (= next 81) (do (set! i (+ i 1)) (set! quoted true) (set! start true))
+              :else (do (push! (mut b) c) (when (< i n) (push! (mut b) next) (set! i (+ i 1)))))
+        (set! begin start)))
     (v/finish! (mut b))))
-(defn posix [(key String)] (-> String)
-  (cond (= key "Alpha") "a-zA-Z" (= key "Alnum") "a-zA-Z0-9" (= key "Digit") "0-9"
+
+;;; The cursor is a byte offset. text is the last predicate that escape! read,
+;;; and anchor tells that it consumes nothing. total is the number of groups in
+;;; the whole pattern, if it is known.
+(defstruct Parse
+  [(source String) (s String) (pos i64) (mask i64) (groups i64) (total i64) (previous i64) (depth i64)
+   (least i64) (most i64) (forward bool) (anchor bool) (text u64) (names u64) (out StringBuilder)])
+(defn fail! [(t (ptr Parse)) (desc String)] (-> u64)
+  (let [n (len (.s t)) over (- (.pos t) n)]
+    (syntax! desc (.source t) (- (if (> over 0) (+ over (utf/points (.s t))) (utf/points (sub (.s t) 0 (.pos t)))) 1))))
+(defn on? [(t (ptr Parse)) (bit i64)] (-> bool) (!= 0 (& bit (.mask t))))
+(defn rune [(t (ptr Parse)) (i i64)] (-> i64)
+  (cond (or (< i 0) (>= i (len (.s t)))) -1
+        (< (get (.s t) i) 128) (cast i64 (get (.s t) i))
+        :else (cast i64 (.value (rune-at (.s t) i)))))
+(defn here [(t (ptr Parse))] (-> i64) (rune t (.pos t)))
+(defn after [(t (ptr Parse)) (i i64)] (-> i64) (if (< i (len (.s t))) (next-boundary (.s t) i) (+ i 1)))
+(defn before [(t (ptr Parse))] (-> i64)
+  (let [(mut i) (- (.pos t) 1)]
+    (while (and (> i 0) (< i (len (.s t))) (= 128 (& 192 (get (.s t) i)))) (set! i (- i 1)))
+    i))
+(defn step! [(t (ptr Parse))] (-> void) (set! (.pos t) (after t (.pos t))))
+(defn unread! [(t (ptr Parse))] (-> void) (set! (.pos t) (before t)))
+(defn line-end? [(t (ptr Parse)) (c i64)] (-> bool)
+  (or (= c 10) (and (not (on? t UNIX)) (or (= c 13) (= c 0x85) (= c 0x2028) (= c 0x2029)))))
+;;; With COMMENTS, whitespace and comments in front of the cursor are skipped.
+(defn peek [(t (ptr Parse))] (-> i64)
+  (when (on? t COMMENTS)
+    (while (or (space? (here t)) (= (here t) 35))
+      (while (space? (here t)) (step! t))
+      (when (= (here t) 35)
+        (step! t)
+        (while (and (>= (here t) 0) (not (line-end? t (here t)))) (step! t)))))
+  (here t))
+(defn next! [(t (ptr Parse))] (-> i64) (step! t) (peek t))
+(defn raw-next! [(t (ptr Parse))] (-> i64) (step! t) (here t))
+(defn read! [(t (ptr Parse))] (-> i64) (let [c (peek t)] (step! t) c))
+;;; The character behind the cursor. Both are passed.
+(defn skip! [(t (ptr Parse))] (-> i64) (step! t) (let [c (here t)] (step! t) c))
+
+(defn surrogate? [(c i64)] (-> bool) (and (>= c 0xd800) (<= c 0xdfff)))
+(defn point! [(b (mut StringBuilder)) (c i64)] (-> void)
+  (cond (or (< c 32) (= c 127)) (format! (mut b) "\\x{:02x}" c)
+        (< c 128) (push! (mut b) (p/cast u8 c))
+        (or (surrogate? c) (<= c 0xa0)) (format! (mut b) "\\x{{{:x}}}" c)
+        :else (utf/write! (mut b) c)))
+(defn member-point! [(b (mut StringBuilder)) (c i64)] (-> void)
+  (when (and (> c 32) (< c 127) (not (digit c)) (not (letter c))) (push! (mut b) 92))
+  (point! (mut b) c))
+;;; Without UNICODE_CASE only ASCII letters have two cases, unlike in ICU.
+(defn two-cases? [(t (ptr Parse)) (c i64)] (-> bool)
+  (and (on? t CASELESS) (not (on? t UNICODE-CASE)) (letter c)))
+(defn icu-caseless? [(flags i64)] (-> bool) (= (| CASELESS UNICODE-CASE) (& flags (| CASELESS UNICODE-CASE))))
+(defn bit! [(t (ptr Parse)) (b (mut StringBuilder)) (c i64)] (-> void)
+  (member-point! (mut b) c)
+  (when (two-cases? t c) (member-point! (mut b) (^ c 32))))
+(defn literal! [(t (ptr Parse)) (c i64)] (-> void)
+  (if (two-cases? t c)
+      (do (push! (mut (.out t)) 91) (bit! t (mut (.out t)) c) (push! (mut (.out t)) 93))
+      (do (when (or (= c 92) (= c 94) (= c 36) (= c 46) (= c 124) (= c 63) (= c 42) (= c 43) (= c 40) (= c 41)
+                    (= c 91) (= c 93) (= c 123) (= c 125))
+            (push! (mut (.out t)) 92))
+          (point! (mut (.out t)) c))))
+(defn emit! [(t (ptr Parse)) (s String)] (-> void) (push-str! (mut (.out t)) s))
+
+;;; General categories come from the JDK's table, the binary properties from ICU.
+(defn categories [(key String) (bits String)] (-> u64)
+  (let [(mut all) 0]
+    (for [s (split bits " ")] (set! all (| all (uc/category s))))
+    (uc/category-class key all)))
+(defn ascii-class [(key String) (caseless bool)] (-> String)
+  (cond (or (= key "Alpha") (and caseless (or (= key "Lower") (= key "Upper")))) "a-zA-Z"
+        (= key "Alnum") "a-zA-Z0-9" (= key "Digit") "0-9"
         (= key "Lower") "a-z" (= key "Upper") "A-Z" (= key "ASCII") "\\x00-\\x7F"
         (= key "XDigit") "0-9a-fA-F" (= key "Blank") " \\t"
         (= key "Punct") "!-/:-@\\x5b-\\x60\\x7b-\\x7e"
         (= key "Print") "\\x20-\\x7e" (= key "Graph") "\\x21-\\x7e"
         (= key "Space") " \\t\\n\\x0B\\f\\r" (= key "Cntrl") "\\x00-\\x1F\\x7F"
+        (= key "L1") "\\x00-\\x{ff}" (= key "all") "\\x00-\\x{10ffff}"
         :else ""))
-(defn property! [(b (mut StringBuilder)) (key String) (negative bool) (unicode bool)] (-> void)
-  (let [ascii (if unicode "" (posix key)) bits (uc/category key)]
+(const CASED "\\p{Lowercase}\\p{Uppercase}\\p{Lt}")
+;;; POSIX names in UNICODE_CHARACTER_CLASS mode, and after Is also these.
+(defn unicode-class [(key String) (binary bool) (caseless bool)] (-> u64)
+  (let [k (v/string (utf/change-case key true))]
     (cond
-      (= key "javaWhitespace")
-      (format! (mut b) "[{}\\x09-\\x0d\\x1c-\\x20\\u1680\\u2000-\\u2006\\u2008-\\u200a\\u2028\\u2029\\u205f\\u3000]" (if negative "^" ""))
-      (!= bits 0) (format! (mut b) "[{}{}]" (if negative "^" "") (v/string (uc/category-class key bits)))
-      (or (= key "IsHex_Digit") (= key "IsHexDigit"))
-      (format! (mut b) "[{}\\p{{Nd}}\\p{{Hex_Digit}}]" (if negative "^" ""))
-      (!= ascii "") (format! (mut b) "[{}{}]" (if negative "^" "") ascii)
-      :else (do (push-str! (mut b) (if negative "\\P{" "\\p{"))
-                (push-str! (mut b) key) (push! (mut b) 125)))))
-(defn skip [(s String) (i i64) (comments bool)] (-> i64)
-  (let [(mut j) i]
-    (when comments
-      (while (< j (len s))
-        (let [c (get s j)]
-          (cond (or (= c 32) (and (>= c 9) (<= c 13))) (set! j (+ j 1))
-                (= c 35) (while (and (< j (len s)) (!= 10 (get s j)) (!= 13 (get s j))) (set! j (+ j 1)))
-                :else (break)))))
-    j))
-(defn boundary! [(b (mut StringBuilder)) (negative bool)] (-> void)
+      (or (= k "ALPHA") (and binary (= k "ALPHABETIC"))) (v/text "\\p{Alphabetic}")
+      (or (= k "LOWER") (and binary (= k "LOWERCASE"))) (v/text (if caseless CASED "\\p{Lowercase}"))
+      (or (= k "UPPER") (and binary (= k "UPPERCASE"))) (v/text (if caseless CASED "\\p{Uppercase}"))
+      (or (= k "SPACE") (and binary (or (= k "WHITESPACE") (= k "WHITE_SPACE")))) (v/text "\\x09-\\x0d\\x{85}\\p{Z}")
+      (or (= k "PUNCT") (and binary (= k "PUNCTUATION"))) (categories "P" "P")
+      (or (= k "XDIGIT") (and binary (or (= k "HEXDIGIT") (= k "HEX_DIGIT")))) (v/text "\\p{Nd}\\p{Hex_Digit}")
+      (= k "ALNUM") (v/text "\\p{Alphabetic}\\p{Nd}")
+      (or (= k "CNTRL") (and binary (= k "CONTROL"))) (categories "Cc" "Cc")
+      (= k "DIGIT") (categories "Nd" "Nd")
+      (= k "BLANK") (v/text "\\x09\\p{Zs}")
+      (= k "GRAPH") (categories "GRAPH" "L M N P S Cf Co")
+      (= k "PRINT") (categories "PRINT" "L M N P S Cf Co Zs")
+      (not binary) 0
+      (= k "ASSIGNED") (categories "ASSIGNED" "L M N P S Z Cc Cf Co Cs")
+      (= k "IDEOGRAPHIC") (v/text "\\p{Ideographic}")
+      (or (= k "JOINCONTROL") (= k "JOIN_CONTROL")) (v/text "\\x{200c}\\x{200d}")
+      (= k "LETTER") (categories "L" "L")
+      (or (= k "NONCHARACTERCODEPOINT") (= k "NONCHARACTER_CODE_POINT")) (v/text "\\p{Noncharacter_Code_Point}")
+      (= k "TITLECASE") (if caseless (v/text CASED) (categories "Lt" "Lt"))
+      (= k "WORD") (v/text "\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\x{200c}\\x{200d}")
+      (or (= k "EMOJI") (= k "EMOJI_PRESENTATION") (= k "EMOJI_MODIFIER") (= k "EMOJI_MODIFIER_BASE")
+          (= k "EMOJI_COMPONENT") (= k "EXTENDED_PICTOGRAPHIC"))
+      (v/join "\\p{" (v/string (v/join k "}")))
+      :else 0)))
+(defn plain-class [(key String) (caseless bool)] (-> u64)
+  (let [ascii (ascii-class key caseless) bits (uc/category key)
+        cased (or (= key "Lu") (= key "Ll") (= key "Lt"))]
+    (cond (!= ascii "") (v/text ascii)
+          (or (= key "LC") (and caseless cased)) (categories "LC" "Lu Ll Lt")
+          (= key "LD") (categories "LD" "L Nd")
+          (!= bits 0) (uc/category-class key bits)
+          (= key "javaWhitespace")
+          (v/text "\\x09-\\x0d\\x1c-\\x20\\u1680\\u2000-\\u2006\\u2008-\\u200a\\u2028\\u2029\\u205f\\u3000")
+          (and caseless (or (= key "javaLowerCase") (= key "javaUpperCase") (= key "javaTitleCase"))) (v/text CASED)
+          (= key "javaLowerCase") (v/text "\\p{Lowercase}") (= key "javaUpperCase") (v/text "\\p{Uppercase}")
+          (= key "javaTitleCase") (categories "Lt" "Lt")
+          (= key "javaAlphabetic") (v/text "\\p{Alphabetic}") (= key "javaIdeographic") (v/text "\\p{Ideographic}")
+          (= key "javaDigit") (categories "Nd" "Nd") (= key "javaLetter") (categories "L" "L")
+          (= key "javaLetterOrDigit") (categories "LD" "L Nd") (= key "javaSpaceChar") (categories "Z" "Z")
+          (= key "javaDefined") (categories "ASSIGNED" "L M N P S Z Cc Cf Co Cs")
+          (= key "javaISOControl") (v/text "\\x00-\\x1f\\x{7f}-\\x{9f}")
+          (or (= key "javaJavaIdentifierStart") (= key "javaJavaIdentifierPart") (= key "javaUnicodeIdentifierStart")
+              (= key "javaUnicodeIdentifierPart") (= key "javaIdentifierIgnorable") (= key "javaMirrored"))
+          (v/join "\\p{" (v/string (v/join key "}")))
+          :else 0)))
+;;; Scripts and blocks are ICU's.
+(defn known [(kind String) (name String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "\\p{{{}={}}}" kind name)
+    (let [text (v/finish! (mut b)) s (v/string text) (mut status) (: 0 i32)
+          plain (block :plain
+                  (for [c name] (unless (or (letter? c) (digit? c) (= c 95) (= c 45) (= c 32)) (return-from :plain false)))
+                  (> (len name) 0))]
+      (if (not plain) 0
+        (let [re (uregex_open (utf/encode s) (p/cast i32 (utf/units s)) 0 (p/cast (ptr i8) 0) (mut status))]
+          (when (!= 0 (p/cast u64 re)) (uregex_close re))
+          (if (> status 0) 0 text))))))
+(defn property-class [(key String) (unicode bool) (caseless bool)] (-> u64)
+  (cond (utf/starts? key "In") (known "blk" (sub key 2 (len key)))
+        (utf/starts? key "Is")
+        (let [name (sub key 2 (len key)) r (unicode-class name true caseless) q (if (= r 0) (plain-class name caseless) r)]
+          (if (= q 0) (known "sc" name) q))
+        :else (let [r (if unicode (unicode-class key false caseless) 0)] (if (= r 0) (plain-class key caseless) r))))
+(defn set-of [(negative bool) (members String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (push-str! (mut b) (if negative "[^" "[")) (push-str! (mut b) members) (push! (mut b) 93) (v/finish! (mut b))))
+;;; The cursor is at the p of \p or \P. The result is a set, or FAIL.
+(defn family! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (let [negative (= (here t) 80) caseless (on? t CASELESS) braced (= (next! t) 123) (mut key) (utf/builder)]
+      (unless braced (unread! t))
+      (next! t)
+      (if braced
+          (let [(mut c) (read! t)]
+            (while (and (>= c 0) (!= c 125)) (utf/write! (mut key) c) (set! c (read! t)))
+            (when (< c 0) (return-from :done (fail! t "Unclosed character family")))
+            (when (= 0 (len (as-str key))) (return-from :done (fail! t "Empty character family"))))
+          (let [c (here t)] (read! t) (utf/write! (mut key) (if (< c 0) 0 c))))
+      (let [name (v/string (v/finish! (mut key))) (mut msg) (utf/builder)
+            eq (match (find name "=") (Some [i] i) (None [] -1))]
+        (if (>= eq 0)
+          (let [kind (v/string (utf/change-case (sub name 0 eq) false)) value (sub name (+ eq 1) (len name))
+                r (cond (or (= kind "sc") (= kind "script")) (known "sc" value)
+                        (or (= kind "blk") (= kind "block")) (known "blk" value)
+                        (or (= kind "gc") (= kind "general_category")) (plain-class value caseless)
+                        :else 0)]
+            (when (= r 0)
+              (format! (mut msg) "Unknown Unicode property {{name=<{}>, value=<{}>}}" kind value)
+              (return-from :done (fail! t (v/string (v/finish! (mut msg))))))
+            (set-of negative (v/string r)))
+          (let [r (property-class name (on? t UNICODE-CLASS) caseless)]
+            (when (= r 0)
+              (format! (mut msg) "Unknown character property name {{{}}}" name)
+              (return-from :done (fail! t (v/string (v/finish! (mut msg))))))
+            (set-of negative (v/string r))))))))
+
+(defn boundary [(negative bool)] (-> u64)
   ;; A nonspacing mark inherits word membership from a preceding letter
   ;; or digit even with ASCII word classes. The right assertion must test
   ;; the base to the left of a mark at the current position.
-  (let [left "(?:(?<=[a-zA-Z_0-9])|(?<=[\\p{L}\\p{Nd}]\\p{Mn}+))"
+  (let [left "(?:(?<=[a-zA-Z_0-9])|(?<=[\\p{L}\\p{Nd}]\\p{Mn}+))" (mut b) (utf/builder)
         right "(?:(?=[a-zA-Z_0-9])|(?=\\p{Mn})(?<=[\\p{L}\\p{Nd}]\\p{Mn}*))"]
     (if negative (format! (mut b) "(?:{}{}|(?!{})(?!{}))" left right left right)
-        (format! (mut b) "(?:{}(?!{})|(?!{}){})" left right left right))))
-(defn translate [(raw String) (flags i64) (previous i64)] (-> u64)
+        (format! (mut b) "(?:{}(?!{})|(?!{}){})" left right left right))
+    (v/finish! (mut b))))
+; ICU also ends a line at a vertical tab and at a form feed.
+(defn dollar [(t (ptr Parse)) (multiline bool)] (-> String)
+  (cond (and multiline (on? t UNIX)) "(?md:$)" multiline "(?:(?m:$)(?![\\x0b\\x0c]))"
+        (on? t UNIX) "(?d:$)" :else "(?:$(?![\\x0b\\x0c]))"))
+(defn caret [(t (ptr Parse))] (-> String)
+  ; In Java no line starts at the end of the input.
+  (cond (not (on? t MULTILINE)) "^" (on? t UNIX) "(?:(?md:^)(?!\\z))" :else "(?:(?m:^)(?<![\\x0b\\x0c])(?!\\z))"))
+(defn hex4! [(t (ptr Parse))] (-> i64)
   (block :done
-    (when (!= 0 (& flags LITERAL)) (return-from :done (v/text raw)))
-    (let [s (v/string (unquote raw)) n (len s) (mut b) (utf/builder) (mut i) 0 (mut in-class) 0
-          (mut mask) flags stack (v/buffer 4)]
-      (while (< i n)
-        (let [comments (!= 0 (& mask COMMENTS)) unicode (!= 0 (& mask UNICODE-CLASS))]
-          (set! i (skip s i comments))
-          (when (>= i n) (break))
-          (let [c (get s i) next (if (< (+ i 1) n) (get s (+ i 1)) 0)]
-            (set! i (+ 1 i))
-            (cond
-              (= c 92)
-              (do (when (>= i n) (return-from :done (syntax! "Trailing backslash")))
-                  (set! i (+ i 1))
-                  (cond
-                    (and (> in-class 0) (or (= next 98) (= next 82)))
-                    (return-from :done (syntax! "Illegal/unsupported escape sequence"))
-                    (and (not unicode) (= in-class 0) (or (= next 98) (= next 66)))
-                    (boundary! (mut b) (= next 66))
-                    (and (>= previous 0) (= next 71) (= in-class 0))
-                    (format! (mut b) "(?<=\\A(?s:.{{{}}}))" previous)
-                    (= next 99)
-                    (do (set! i (skip s i comments))
-                        (when (>= i n) (return-from :done (syntax! "Illegal control escape sequence")))
-                        (format! (mut b) "\\x{:02x}" (^ (get s i) 64)) (set! i (+ i 1)))
-                    (or (= next 112) (= next 80))
-                    (let [(mut key) (utf/builder)]
-                      (set! i (skip s i comments))
-                      (when (>= i n) (return-from :done (syntax! "Missing character property")))
-                      (if (= (get s i) 123)
-                          (do (set! i (skip s (+ i 1) comments))
-                              (while (and (< i n) (!= (get s i) 125))
-                                (push! (mut key) (get s i)) (set! i (skip s (+ i 1) comments)))
-                              (when (>= i n) (return-from :done (syntax! "Unclosed character property"))))
-                          (push! (mut key) (get s i)))
-                      (set! i (+ 1 i)) (property! (mut b) (v/string (v/finish! (mut key))) (= next 80) unicode))
-                    (and (not unicode) (or (= next 100) (= next 68) (= next 115) (= next 83) (= next 119) (= next 87)))
-                    (do (push-str! (mut b) (if (<= next 90) "[^" "["))
-                        (push-str! (mut b) (cond (= (| next 32) 100) "0-9" (= (| next 32) 119) "a-zA-Z_0-9"
-                                                 :else " \\t\\n\\x0B\\f\\r")) (push! (mut b) 93))
-                    :else (do (push! (mut b) c) (push! (mut b) next))))
-              (= c 91) (do (set! in-class (+ in-class 1)) (push! (mut b) c))
-              (and (= c 93) (> in-class 0)) (do (set! in-class (- in-class 1)) (push! (mut b) c))
-              (and (> in-class 0) (= c 38) (= next 38))
-              (let [before (get s (- i 2))]
-                (while (and (< i n) (= 38 (get s i))) (set! i (+ 1 i)))
-                (when (and (!= before 91) (< i n) (!= 93 (get s i))) (push-str! (mut b) "&&")))
-              (> in-class 0) (push! (mut b) c)
-              (= c 40)
-              (let [(mut j) (+ i 1) (mut off) false (mut updated) mask (mut on) (utf/builder) (mut neg) (utf/builder)]
-                (when (= next 63)
-                  (while (< j n)
-                    (let [ch (get s j) bit (flag-code ch)]
-                      (cond (= ch 45) (set! off true)
-                            (= bit 0) (break)
-                            :else (do (set! updated (if off (& updated (^ bit -1)) (| updated bit)))
-                                      (when (!= 0 (& bit 43))
-                                        (if off (push! (mut neg) ch) (push! (mut on) ch))))))
-                    (set! j (+ j 1))))
-                (if (and (= next 63) (< j n) (or (= (get s j) 58) (= (get s j) 41)))
-                    (let [scope (= (get s j) 58) ons (v/string (v/finish! (mut on))) offs (v/string (v/finish! (mut neg)))]
-                      (when (and (not scope) (< (+ j 1) n)
-                                 (let [after (get s (+ j 1))] (or (= after 63) (= after 42) (= after 43))))
-                        (return-from :done (syntax! "Dangling meta character")))
-                      (when scope (v/append! stack (v/small mask)))
-                      (set! mask updated) (set! i (+ j 1))
-                      (cond (or (> (len ons) 0) (> (len offs) 0))
-                            (do (push-str! (mut b) "(?") (push-str! (mut b) ons)
-                                (when (> (len offs) 0) (push! (mut b) 45) (push-str! (mut b) offs))
-                                (push! (mut b) (if scope 58 41)))
-                            scope (push-str! (mut b) "(?:")
-                            :else (push-str! (mut b) "(?:)")))
-                    (do (v/append! stack (v/small mask)) (push! (mut b) c))))
-              (= c 41)
-              (do (when (> (v/length stack) 0)
-                    (v/set-length! stack (- (v/length stack) 1)) (set! mask (v/number (v/item stack (v/length stack)))))
-                  (push! (mut b) c))
-              :else (push! (mut b) c)))))
-      (v/finish! (mut b)))))
+    (let [(mut x) 0]
+      (for [i (range 0 4)]
+        (let [d (hex (read! t))]
+          (when (< d 0) (fail! t "Illegal Unicode escape sequence") (return-from :done -2))
+          (set! x (+ (* 16 x) d))))
+      x)))
+(defn reference! [(t (ptr Parse)) (first i64)] (-> void)
+  (let [(mut id) first (mut more) true]
+    (while more
+      (let [c (peek t) wide (+ (* 10 id) (- c 48))]
+        (if (and (digit c) (<= wide (.groups t))) (do (set! id wide) (read! t) (do)) (set! more false))))
+    (when (> id (.groups t)) (set! (.forward t) true))
+    (let [(mut b) (utf/builder)]
+      ; A group that does not exist never matches.
+      (if (and (>= (.total t) 0) (> id (.total t))) (push-str! (mut b) "(?:(?!))")
+          (do (format! (mut b) "{}\\{})" (if (and (on? t CASELESS) (not (on? t UNICODE-CASE))) "(?i:" "(?:") id) (do)))
+      (set! (.text t) (v/finish! (mut b))))))
+(defn group-name! [(t (ptr Parse)) (first i64)] (-> u64)
+  (if (or (< first 0) (not (letter first))) (fail! t "capturing group name does not start with a Latin letter")
+    (let [(mut b) (utf/builder) (mut c) first]
+      (while (or (letter c) (digit c)) (push! (mut b) (p/cast u8 c)) (set! c (read! t)))
+      (if (!= c 62) (fail! t "named capturing group is missing trailing '>'") (v/finish! (mut b))))))
+;;; The cursor is at a backslash. The result is the code point that the escape
+;;; denotes, or -1 for something else, which is left in text, or -2 on failure.
+(defn escape! [(t (ptr Parse)) (inside bool) (ranged bool)] (-> i64)
+  (block :done
+    (let [c (skip! t) unicode (on? t UNICODE-CLASS) low (| c 32)]
+      (set! (.anchor t) false)
+      (when (= c 48)
+        (let [x (- (read! t) 48)]
+          (unless (and (>= x 0) (< x 8)) (fail! t "Illegal octal escape sequence") (return-from :done -2))
+          (let [y (- (read! t) 48)]
+            (unless (and (>= y 0) (< y 8)) (unread! t) (return-from :done x))
+            (let [z (- (read! t) 48)]
+              (when (and (>= z 0) (< z 8) (< x 4)) (return-from :done (+ (* 64 x) (+ (* 8 y) z))))
+              (unread! t) (return-from :done (+ (* 8 x) y))))))
+      (when (and (not inside) (digit c)) (reference! t (- c 48)) (return-from :done -1))
+      (when (or (= low 100) (= low 115) (= low 119) (= low 104) (and (= low 118) (not (and ranged (= c 118)))))
+        (set! (.text t)
+          (set-of (< c 97)
+            (cond (= low 104) " \\x09\\x{a0}\\x{1680}\\x{180e}\\x{2000}-\\x{200a}\\x{202f}\\x{205f}\\x{3000}"
+                  (= low 118) "\\x0a-\\x0d\\x{85}\\x{2028}\\x{2029}"
+                  (not unicode) (cond (= low 100) "0-9" (= low 119) "a-zA-Z_0-9" :else " \\t\\n\\x0B\\f\\r")
+                  :else (v/string (unicode-class (cond (= low 100) "Digit" (= low 119) "Word" :else "Space") true false)))))
+        (return-from :done -1))
+      (unless inside
+        (let [text (cond (= c 65) "\\A" (= c 71) "\\G" (= c 122) "\\z" (= c 82) "(?:\\x0d\\x0a|[\\x0a-\\x0d\\x{85}\\x{2028}\\x{2029}])" (= c 88) "\\X"
+                         (= c 90) (dollar t false) (and unicode (= c 98)) "\\b" (and unicode (= c 66)) "\\B" :else "")]
+          (when (and (= c 98) (= (peek t) 123) (= (rune t (+ 1 (.pos t))) 103))
+            (fail! t "Grapheme cluster boundaries are not supported") (return-from :done -2))
+          (when (or (!= text "") (= low 98))
+            (set! (.anchor t) (not (or (= c 82) (= c 88))))
+            (set! (.text t)
+              (cond (and (= c 71) (>= (.previous t) 0))
+                    (let [(mut b) (utf/builder)] (format! (mut b) "(?<=\\A(?s:.{{{}}}))" (.previous t)) (v/finish! (mut b)))
+                    (!= text "") (v/text text) :else (boundary (= c 66))))
+            (return-from :done -1))
+          (when (= c 107)
+            (when (!= 60 (read! t))
+              (fail! t "\\k is not followed by '<' for named capturing group") (return-from :done -2))
+            (let [name (group-name! t (read! t)) (mut b) (utf/builder)]
+              (when (= name v/FAIL) (return-from :done -2))
+              (when (= 0 (v/lookup (.names t) (v/string name)))
+                (format! (mut b) "named capturing group <{}> does not exist" (v/string name))
+                (fail! t (v/string (v/finish! (mut b)))) (return-from :done -2))
+              (format! (mut b) "{}\\k<{}>)" (if (and (on? t CASELESS) (not (on? t UNICODE-CASE))) "(?i:" "(?:") (v/string name))
+              (set! (.text t) (v/finish! (mut b)))
+              (return-from :done -1)))))
+      (cond
+        (= c 97) 7 (= c 101) 27 (= c 102) 12 (= c 110) 10 (= c 114) 13 (= c 116) 9 (= c 118) 11
+        (= c 99)
+        (if (< (.pos t) (len (.s t))) (let [x (read! t)] (^ (if (< x 0) 0 x) 64))
+            (do (fail! t "Illegal control escape sequence") -2))
+        (= c 117)
+        (let [x (hex4! t) back (.pos t)]
+          (when (and (>= x 0xd800) (<= x 0xdbff))
+            (when (and (= 92 (read! t)) (= 117 (read! t)))
+              (let [y (hex4! t)]
+                (when (= y -2) (return-from :done -2))
+                (when (and (>= y 0xdc00) (<= y 0xdfff)) (return-from :done (uc/pair x y)))))
+            (set! (.pos t) back))
+          x)
+        (= c 120)
+        (let [first (read! t) a (hex first)]
+          (cond
+            (>= a 0)
+            (let [b (hex (read! t))]
+              (if (>= b 0) (+ (* 16 a) b) (do (fail! t "Illegal hexadecimal escape sequence") -2)))
+            (and (= first 123) (>= (hex (peek t)) 0))
+            (let [(mut x) 0 (mut ch) (read! t)]
+              (while (>= (hex ch) 0)
+                (set! x (+ (* 16 x) (hex ch)))
+                (when (> x 1114111) (fail! t "Hexadecimal codepoint is too big") (return-from :done -2))
+                (set! ch (read! t)))
+              (if (= ch 125) x (do (fail! t "Unclosed hexadecimal escape sequence") -2)))
+            :else (do (fail! t "Illegal hexadecimal escape sequence") -2)))
+        (= c 78)
+        (if (!= 123 (read! t)) (do (fail! t "Illegal character name escape sequence") -2)
+          (let [(mut b) (utf/builder) (mut ch) (read! t)]
+            (while (!= ch 125)
+              (when (or (< ch 0) (>= (.pos t) (len (.s t))))
+                (fail! t "Unclosed character name escape sequence") (return-from :done -2))
+              (utf/write! (mut b) ch) (set! ch (read! t)))
+            (let [name (v/finish! (mut b)) x (uc/code-of (v/string name)) (mut msg) (utf/builder)]
+              (if (!= x v/FAIL) (v/number x)
+                (do (v/take-error!) (format! (mut msg) "Unknown character name [{}]" (v/string name))
+                    (fail! t (v/string (v/finish! (mut msg)))) -2)))))
+        ; Java sees the zero behind the end of the pattern.
+        (< c 0) 0
+        (or (digit c) (letter c)) (do (fail! t "Illegal/unsupported escape sequence") -2)
+        :else c))))
+
+;;; One member of a class: 0 if it went into bits, or a text, or FAIL.
+(defn member! [(t (ptr Parse)) (bits (mut StringBuilder))] (-> u64)
+  (block :done
+    (let [(mut c) (peek t)]
+      (if (= c 92)
+        (let [e (raw-next! t)]
+          (when (or (= e 112) (= e 80)) (return-from :done (family! t)))
+          (let [ranged (= 45 (rune t (after t (.pos t))))]
+            (unread! t)
+            (set! c (escape! t true ranged))
+            (when (= c -2) (return-from :done v/FAIL))
+            (when (= c -1) (return-from :done (.text t)))))
+        (next! t))
+      (when (= 45 (peek t))
+        (let [end (rune t (+ 1 (.pos t)))]
+          (unless (or (= end 91) (= end 93))
+            (next! t)
+            (let [(mut m) (peek t) (mut out) (utf/builder)]
+              (if (= m 92)
+                (do (set! m (escape! t true true))
+                    (when (= m -2) (return-from :done v/FAIL)))
+                (do (next! t) (do)))
+              (when (< m c) (return-from :done (fail! t "Illegal character range")))
+              (member-point! (mut out) c) (push! (mut out) 45) (member-point! (mut out) m)
+              (when (and (on? t CASELESS) (not (on? t UNICODE-CASE)))
+                (for [x (range 65 123)]
+                  (let [y (^ x 32)]
+                    (when (and (letter x) (or (< x c) (> x m)) (>= y c) (<= y m)) (member-point! (mut out) x)))))
+              (return-from :done (v/finish! (mut out)))))))
+      (if (< c 256) (do (bit! t (mut bits) c) 0)
+          (let [(mut out) (utf/builder)] (member-point! (mut out) c) (v/finish! (mut out)))))))
+(defn intersect [(a String) (b String)] (-> u64)
+  (let [(mut out) (utf/builder)] (format! (mut out) "[[{}]&&[{}]]" a b) (v/finish! (mut out))))
+;;; The cursor is in front of the class: at its bracket, or at the second
+;;; ampersand of an intersection, whose right side ends with the whole class.
+;;; Single characters are collected apart, and belong to what follows an
+;;; intersection, too, if that has any more of them.
+(defn class! [(t (ptr Parse)) (consume bool)] (-> u64)
+  (block :done
+    (when (> (.depth t) 250) (return-from :done (fail! t "Stack overflow during pattern compilation")))
+    (set! (.depth t) (+ 1 (.depth t)))
+    (let [(mut prev) (utf/builder) (mut bits) (utf/builder) (mut some) false (mut single) false
+          (mut curr) (: 0 u64) (mut c) (next! t) negative (and (= c 94) (= 91 (rune t (before t))))]
+      (when negative (set! c (next! t)))
+      (while true
+        (block :continue
+          (cond
+            (= c 91)
+            (do (set! curr (class! t true))
+                (when (= curr v/FAIL) (return-from :done curr))
+                (push-str! (mut prev) (v/string curr)) (set! some true)
+                (set! c (peek t)) (return-from :continue (do)))
+            (= c 38)
+            (if (!= 38 (next! t)) (unread! t)
+              (let [(mut right) (utf/builder) (mut any) false]
+                (set! c (next! t))
+                (while (and (!= c 93) (!= c 38))
+                  (when (!= c 91) (unread! t))
+                  (let [r (class! t (= c 91))]
+                    (when (= r v/FAIL) (return-from :done r))
+                    (push-str! (mut right) (v/string r)) (set! any true))
+                  (set! c (peek t)))
+                (when single
+                  (unless some (set! curr (v/text (as-str bits))))
+                  (push-str! (mut prev) (as-str bits)) (set! some true) (set! single false))
+                (when any (set! curr (v/finish! (mut right))))
+                (cond (and (not some) (not any)) (return-from :done (fail! t "Bad class syntax"))
+                      (not some) (do (push-str! (mut prev) (v/string curr)) (set! some true))
+                      (= curr 0) (return-from :done (fail! t "Bad intersection syntax"))
+                      :else (let [both (intersect (as-str prev) (v/string curr)) (mut fresh) (utf/builder)]
+                              (push-str! (mut fresh) (v/string both)) (set! prev fresh)))
+                (return-from :continue (do))))
+            (< c 0) (return-from :done (fail! t "Unclosed character class"))
+            (and (= c 93) (or some single))
+            (do (when consume (next! t))
+                (when single (push-str! (mut prev) (as-str bits)))
+                (set! (.depth t) (- (.depth t) 1))
+                (return-from :done (set-of negative (as-str prev))))
+            :else (do))
+          (let [r (member! t (mut bits))]
+            (when (= r v/FAIL) (return-from :done r))
+            (set! curr r)
+            (if (= r 0) (set! single true)
+                (do (push-str! (mut prev) (v/string r)) (set! some true)))
+            (set! c (peek t)))))
+      v/FAIL)))
+
+(defn kind! [(t (ptr Parse))] (-> void)
+  (let [c (next! t)]
+    (when (or (= c 63) (= c 43)) (push! (mut (.out t)) (p/cast u8 c)) (next! t) (do))))
+(defn count! [(t (ptr Parse)) (first i64)] (-> i64)
+  (let [(mut n) 0 (mut c) first]
+    (while (and (digit c) (>= n 0))
+      (set! n (+ (* 10 n) (- c 48)))
+      (if (> n 2147483647) (set! n -1) (set! c (read! t))))
+    n))
+(defn quantified? [(t (ptr Parse))] (-> bool)
+  (let [c (peek t)] (or (= c 63) (= c 42) (= c 43) (= c 123))))
+;;; Read a quantifier, if there is any, and leave its bounds in least and most.
+(defn closure! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (let [c (peek t)]
+      (set! (.least t) (if (= c 43) 1 0)) (set! (.most t) (if (= c 63) 1 2147483647))
+      (cond
+        (or (= c 63) (= c 42) (= c 43)) (do (push! (mut (.out t)) (p/cast u8 c)) (kind! t) 0)
+        (!= c 123) 0
+        :else
+        (let [first (skip! t)]
+          (unless (digit first) (return-from :done (fail! t "Illegal repetition")))
+          (let [least (count! t first)]
+            (when (< least 0) (return-from :done (fail! t "Illegal repetition range")))
+            (format! (mut (.out t)) "{{{}" least)
+            (set! (.least t) least)
+            ; count! has read the character behind the number.
+            (let [(mut end) (rune t (before t))]
+              (when (!= end 44) (set! (.most t) least))
+              (when (= end 44)
+                (push! (mut (.out t)) 44)
+                (set! end (read! t))
+                (when (!= end 125)
+                  (let [most (count! t end)]
+                    (when (< most 0) (return-from :done (fail! t "Illegal repetition range")))
+                    (when (digit end) (set! end (rune t (before t))))
+                    (when (!= end 125) (return-from :done (fail! t "Unclosed counted closure")))
+                    (when (< most least) (return-from :done (fail! t "Illegal repetition range")))
+                    (set! (.most t) most)
+                    (format! (mut (.out t)) "{}" most))))
+              (when (!= end 125) (return-from :done (fail! t "Unclosed counted closure"))))
+            (push! (mut (.out t)) 125) (unread! t) (kind! t) 0))))))
+;;; ICU loops forever over a group that matches nothing and is repeated
+;;; without backtracking. An atomic group around a greedy loop is the same.
+(defn repeated! [(t (ptr Parse)) (start i64)] (-> u64)
+  (let [mid (len (as-str (.out t))) r (closure! t) s (as-str (.out t)) end (len s)]
+    (if (or (= r v/FAIL) (!= end (+ mid 2)) (!= 43 (get s (- end 1))) (= 63 (get s mid))) r
+      (let [(mut b) (utf/builder)]
+        (format! (mut b) "{}(?>{})" (sub s 0 start) (sub s start (- end 1)))
+        (set! (.out t) b) 0))))
+;;; ICU cannot repeat an assertion, and gets lost in an endless loop that
+;;; does not consume anything. Once is as good as any number of times.
+(defn once! [(t (ptr Parse)) (start i64)] (-> u64)
+  (if (not (quantified? t)) 0
+    (let [mid (len (as-str (.out t))) r (closure! t)]
+      (if (= r v/FAIL) r
+        (let [(mut b) (utf/builder) s (as-str (.out t)) last (get s (- (len s) 1)) kept (sub s start mid)]
+          (push-str! (mut b) (sub s 0 start))
+          (format! (mut b) "(?:{})" kept)
+          (cond (= 0 (.most t)) (push-str! (mut b) "{0}")
+                (= 0 (.least t))
+                (do (push! (mut b) 63)
+                    (when (and (> (- (len s) mid) 1) (or (= last 63) (= last 43))) (push! (mut b) last)))
+                :else (do))
+          (set! (.out t) b) 0)))))
+
+(defn group! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (let [save (.mask t) start (len (as-str (.out t))) (mut assertion) false (mut behind) false]
+      (when (> (.depth t) 250) (return-from :done (fail! t "Stack overflow during pattern compilation")))
+      (if (!= 63 (next! t)) (do (set! (.groups t) (+ 1 (.groups t))) (emit! t "("))
+        (let [c (skip! t)]
+          (cond
+            (or (= c 58) (= c 61) (= c 33) (= c 62)) (do (emit! t "(?") (push! (mut (.out t)) (p/cast u8 c)) (set! assertion (or (= c 61) (= c 33))))
+            (= c 60)
+            (let [d (read! t)]
+              (if (or (= d 61) (= d 33)) (do (emit! t "(?<") (push! (mut (.out t)) (p/cast u8 d)) (set! behind true) (set! assertion true))
+                (let [name (group-name! t d) (mut b) (utf/builder)]
+                  (when (= name v/FAIL) (return-from :done name))
+                  (unless (= 0 (v/lookup (.names t) (v/string name)))
+                    (format! (mut b) "Named capturing group <{}> is already defined" (v/string name))
+                    (return-from :done (fail! t (v/string (v/finish! (mut b))))))
+                  (set! (.groups t) (+ 1 (.groups t)))
+                  (v/fill! (.names t) name v/TRUE)
+                  (format! (mut (.out t)) "(?<{}>" (v/string name)))))
+            (or (= c 36) (= c 64)) (return-from :done (fail! t "Unknown group type"))
+            :else
+            (let [old (icu-caseless? (.mask t)) (mut ch) (do (unread! t) (peek t)) (mut off) false]
+              (while (or (!= 0 (flag-code ch)) (and (= ch 45) (not off)))
+                (if (= ch 45) (set! off true)
+                    (set! (.mask t) (if off (& (.mask t) (^ (flag-code ch) -1)) (| (.mask t) (flag-code ch)))))
+                (set! ch (next! t)))
+              (set! ch (read! t))
+              (let [now (icu-caseless? (.mask t))]
+                (when (= ch 41)
+                  (when (!= old now) (emit! t (if now "(?i)" "(?-i)")))
+                  (return-from :done 0))
+                (when (!= ch 58) (return-from :done (fail! t "Unknown inline modifier")))
+                (emit! t (cond (= old now) "(?:" now "(?i:" :else "(?-i:")))))))
+      (set! (.depth t) (+ 1 (.depth t)))
+      (when (= v/FAIL (alternatives! t)) (return-from :done v/FAIL))
+      (set! (.depth t) (- (.depth t) 1))
+      (when (and behind (= v/FAIL (look/rewrite (sub (as-str (.out t)) start (len (as-str (.out t)))) 1)))
+        (return-from :done (fail! t "Look-behind group does not have an obvious maximum length")))
+      (when (!= 41 (read! t)) (return-from :done (fail! t "Unclosed group")))
+      (push! (mut (.out t)) 41)
+      (set! (.mask t) save)
+      (if assertion (once! t start) (repeated! t start)))))
+(defn anchored! [(t (ptr Parse)) (text String)] (-> u64)
+  (let [start (len (as-str (.out t)))] (emit! t text) (once! t start)))
+(defn term! [(t (ptr Parse)) (c i64)] (-> u64)
+  (cond
+    (= c 40) (group! t)
+    (= c 91) (let [r (class! t true)] (if (= r v/FAIL) r (do (emit! t (v/string r)) (closure! t))))
+    (= c 92)
+    (let [e (raw-next! t)]
+      (if (or (= e 112) (= e 80))
+        (let [r (family! t)] (if (= r v/FAIL) r (do (emit! t (v/string r)) (closure! t))))
+        (do (unread! t)
+            (let [x (escape! t false false)]
+              (cond (= x -2) v/FAIL
+                    (>= x 0) (do (literal! t x) (closure! t))
+                    (.anchor t) (anchored! t (v/string (.text t)))
+                    ; A repeated line break never gives up the half of one.
+                    (and (= e 82) (quantified? t))
+                    (do (emit! t "(?>") (emit! t (v/string (.text t))) (push! (mut (.out t)) 41) (closure! t))
+                    :else (do (emit! t (v/string (.text t))) (closure! t)))))))
+    (= c 94) (do (next! t) (anchored! t (caret t)))
+    (= c 36) (do (next! t) (anchored! t (dollar t (on? t MULTILINE))))
+    (= c 46)
+    (do (next! t)
+        (emit! t (cond (on? t DOTALL) "[\\x00-\\x{10ffff}]" (on? t UNIX) "[^\\n]" :else "[^\\n\\r\\x{85}\\x{2028}\\x{2029}]"))
+        (closure! t))
+    (or (= c 63) (= c 42) (= c 43))
+    (do (next! t) (fail! t (cond (= c 63) "Dangling meta character '?'" (= c 42) "Dangling meta character '*'"
+                                 :else "Dangling meta character '+'")))
+    ; A number of repetitions can stand alone, and repeats nothing.
+    (= c 123) (do (emit! t "(?:)") (closure! t))
+    :else (do (literal! t c) (next! t) (closure! t))))
+(defn alternatives! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (while true
+      (let [c (peek t)]
+        (cond (or (< c 0) (= c 41)) (return-from :done 0)
+              (= c 124) (do (push! (mut (.out t)) 124) (next! t) (do))
+              (= v/FAIL (term! t c)) (return-from :done v/FAIL)
+              :else (do))))
+    0))
+(defn parse! [(raw String) (flags i64) (previous i64) (total i64)] (-> u64)
+  (block :done
+    (let [literal (!= 0 (& flags LITERAL)) s (if literal raw (v/string (unquote raw)))
+          (mut t) (Parse :source raw :s s :pos 0 :mask flags :groups 0 :total total :previous previous :depth 0 :least 0 :most 0
+                         :forward false :anchor false :text 0 :names (v/table) :out (utf/builder))]
+      (if literal (for [r (runes s)] (literal! (mut t) (cast i64 (.value r))))
+        (do
+          (when (= v/FAIL (alternatives! (mut t))) (return-from :done v/FAIL))
+          (when (!= (.pos t) (len s))
+            (return-from :done
+              (fail! (mut t) (cond (= 41 (peek (mut t))) "Unmatched closing ')'"
+                                   (and (= (.pos t) (+ 1 (len s))) (= 92 (get s (- (len s) 1)))) "Unescaped trailing backslash"
+                                   :else "Unexpected internal error"))))
+          ; A reference to a later group is only known to be valid now.
+          (when (and (.forward t) (< total 0)) (return-from :done (parse! raw flags previous (.groups t))))))
+      (v/finish! (mut (.out t))))))
+;;; The flags for ICU. With LITERAL they also apply, as in Java.
+(defn mask [(flags i64)] (-> i64) (if (icu-caseless? flags) CASELESS 0))
+(defn translate [(raw String) (flags i64) (previous i64)] (-> u64) (parse! raw flags previous -1))

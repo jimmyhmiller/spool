@@ -1,18 +1,27 @@
 ;;; Non-moving heap. Compiled functions and the Coil runtime use the same
 ;;; native stack. An interior pointer into a live buffer keeps its owner alive.
 ;;; Page descriptors and the mark stack are outside the traced heap.
+;;;
+;;; Each thread allocates from pages of its own, one for each size class,
+;;; without any synchronization. The heap lock guards the page table, the
+;;; lists of pages with free slots, and the lists of objects with special
+;;; treatment. Nothing is allocated, and no thread waits for a collection,
+;;; while it is held. A collection stops the world. It leaves the sweeping
+;;; of a page to the thread that next allocates from it.
 (module clj.heap)
 (import "clj.scheduler" :as sched)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
+(import "coil.atomic" :as atomic)
 (import "coil.libc" :as c)
 (import "coil.math" :use [max min])
 (import "coil.alloc" :use [malloc-allocator Allocator AllocRequest])
 (import "coil.result" :use *)
 (import "coil.arraylist" :use [ArrayList])
 
-(extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
-(extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+(extern os_unfair_lock_lock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+(extern os_unfair_lock_unlock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr isize) (ptr i8) isize] (-> i32))
 (extern _setjmp :cc (cc/NativeCc::C) [(ptr u8)] (-> i32))
 
 (const PAGE 65536)
@@ -34,14 +43,20 @@
     (store! h (| RANGE (load h))) (p/cast (ptr Range) addr)))
 
 ;;; A large block can occupy multiple pages. All its descriptors point to
-;;; the first page. Slots beyond issued have never been initialized.
-(defstruct Page [(first i64) (stride i64) (issued i64)])
+;;; the first page. Slots beyond issued have never been initialized. For a
+;;; page that a thread allocates from, its Bin has the actual limit.
+;;; Pages with free slots form a list for each size class. Until a page is
+;;; swept its dead slots still look used, and its live ones are marked.
+;;; The reciprocal is that of the stride, for slot-of.
+(defstruct Page [(first i64) (stride i64) (reciprocal u64) (issued i64) (next (ptr Page)) (free u64) (live bool) (unswept bool)])
+(defstruct Bin [(free u64) (at u64) (end u64) (page (ptr Page))])
+(defstruct Cache [(total i64) (bins (array Bin 70))])
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Weak [(slot u64) (owner u64) (notify u64)])
 (defstruct Heap
-  [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (bins (ptr u64)) (fresh (ptr u64))
-   (image-pages i64) (image-bytes i64) (remembered (ArrayList u64))
-   (limit i64) (bytes i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
+  [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (lists (array (ptr Page) 70)) (lock u32)
+   (image-pages i64) (image-bytes i64) (image-payload i64) (remembered (ArrayList u64))
+   (room i64) (limit i64) (bytes i64) (live i64) (payload i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
    (weak (ArrayList Weak)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
@@ -52,13 +67,27 @@
     (when (= -1 (p/cast i64 addr)) (panic "could not reserve {} bytes" size))
     (p/cast u64 addr)))
 
+;;; How much may be allocated between two collections, at the least. A cycle
+;;; traces all live objects, so more room makes collections cheaper, and the
+;;; process larger by as much.
+(const MIB 1048576)
+(const LEAST-ROOM 16)
+(const MOST-ROOM 128)
+(const ROOM-LIMIT 4096)
+(defn room! [(mib i64)] (-> void)
+  (let [s (state)] (set! (.room s) (* mib MIB)) (when (= 0 (.cycles s)) (set! (.limit s) (.room s)))))
+; A 128th of the physical memory, within bounds.
+(defn default-room [] (-> i64)
+  (let [(mut size) 0 (mut width) (p/cast isize 8)]
+    (if (!= 0 (sysctlbyname c"hw.memsize" (p/cast (ptr i8) (mut size)) (mut width) (p/cast (ptr i8) 0) 0)) LEAST-ROOM
+      (max LEAST-ROOM (min MOST-ROOM (/ size (* 128 MIB)))))))
 (defn start! [] (-> void)
   (sched/start!)
   (let [s (state)]
     (set! (.base s) (memory (* PAGE PAGES)))
     (set! (.table s) (p/cast (ptr Page) (memory (* (sizeof Page) PAGES))))
-    (set! (.fresh s) (p/cast (ptr u64) (memory PAGE)))
-    (set! (.bins s) (p/cast (ptr u64) (memory PAGE)))
+    (when (> (sizeof Cache) sched/CACHE-BYTES) (panic "allocation cache is too large"))
+    (sched/on-leave! (fnptr-of retire!))
     (set! (.remembered s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.weak s) (ArrayList::new [Weak] (malloc-allocator)))
     (set! (.guards s) (ArrayList::new [u64] (malloc-allocator)))
@@ -66,21 +95,48 @@
     (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
     (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
     (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
-    (set! (.limit s) (* 64 (* 1024 1024)))))
-(defn root! [(x (ptr u64))] (-> void) (push! (mut (.roots (state))) x))
-(defn defer! [] (-> void) (let [s (state)] (set! (.deferred s) (+ 1 (.deferred s)))))
+    (room! (default-room))))
+(defn lock! [] (-> void) (os_unfair_lock_lock (p/cast (ptr u32) (mut (.lock (state))))))
+(defn unlock! [] (-> void) (os_unfair_lock_unlock (p/cast (ptr u32) (mut (.lock (state))))))
+(defn cache :inline (Always) [] (-> (ptr Cache)) (p/cast (ptr Cache) (sched/cache)))
+(defn bin-at :inline (Always) [(c (ptr Cache)) (b i64)] (-> (ptr Bin))
+  (index (p/cast (ptr Bin) (mut (.bins c))) b))
+(defn list-at [(s (ptr Heap)) (b i64)] (-> (ptr (ptr Page)))
+  (index (p/cast (ptr (ptr Page)) (mut (.lists s))) b))
+(defn root! [(x (ptr u64))] (-> void) (lock!) (push! (mut (.roots (state))) x) (unlock!))
+(defn deferred [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.deferred (state)))))
+(defn defer! [] (-> void) (atomic/add (deferred) 1) (do))
 (defn resume! [] (-> void)
-  (let [s (state)]
-    (when (<= (.deferred s) 0) (panic "unbalanced GC scope"))
-    (set! (.deferred s) (- (.deferred s) 1))))
+  (when (<= (atomic/sub (deferred) 1) 0) (panic "unbalanced GC scope")))
+;;; Store a reference where other threads may already look. They must not
+;;; find it before they find the contents of the object it refers to.
+(defn publish! :inline (Always) [(cell (ptr u64)) (v u64)] (-> void)
+  (p/llvm-ir i64 [cell v] "store atomic i64 $1, ptr $0 release, align 8
+ret i64 0") (do))
+;;; Read a word that tells whether other words have been written.
+(defn acquire :inline (Always) [(cell (ptr u64))] (-> u64)
+  (p/llvm-ir u64 [cell] "%v = load atomic i64, ptr $0 acquire, align 8
+ret i64 %v"))
+;;; As publish!, for all the references written after this.
+(defn fence! :inline (Always) [] (-> void)
+  (p/llvm-ir i64 [] "fence release
+ret i64 0") (do))
+;;; The number of words in a block that was allocated as such.
+(defn words-in :inline (Always) [(x u64)] (-> i64)
+  (- (cast i64 (>> (load (p/cast (ptr u64) (- x 8))) 8)) 1))
 (defn base [(s (ptr Heap)) (i i64)] (-> u64)
   (+ (.base s) (p/cast u64 (* i PAGE))))
+; Division by a stride is a multiplication, rounded up. An offset into a page
+; is below 2^16, so the excess never reaches the next slot.
+(defn reciprocal [(stride i64)] (-> u64) (if (>= stride PAGE) 0 (+ 1 (/ (: 0xffffffff u64) (cast u64 stride)))))
+(defn slot-of :inline (Always) [(d (ptr Page)) (off u64)] (-> i64)
+  (p/cast i64 (>> (p/imul off (.reciprocal d)) 32)))
 ; Reject interior addresses in the unused suffix of a small page.
 ; A large run has one header regardless of which page holds the pointer.
 (defn header [(s (ptr Heap)) (d (ptr Page)) (v u64)] (-> (ptr u64))
   (let [stride (.stride d) start (base s (.first d))]
     (if (>= stride PAGE) (p/cast (ptr u64) start)
-      (let [i (/ (p/cast i64 (- v start)) stride)]
+      (let [i (slot-of d (- v start))]
         (if (>= i (.issued d)) (p/cast (ptr u64) 0)
           (p/cast (ptr u64) (+ start (p/cast u64 (* i stride)))))))))
 (defn remember! [(addr u64)] (-> void)
@@ -90,88 +146,125 @@
         (when (> (.stride d) 0)
           (let [h (header s d addr) bits (if (= 0 (p/cast u64 h)) 0 (load h))]
             (when (!= 0 (& BARRIER bits))
-              (store! h (^ bits BARRIER))
-              (push! (mut (.remembered s)) (p/cast u64 h)))))))))
+              (lock!)
+              (when (!= 0 (& BARRIER (load h)))
+                (store! h (^ (load h) BARRIER))
+                (push! (mut (.remembered s)) (p/cast u64 h)))
+              (unlock!))))))))
 (defn write! :inline (Always) [(addr u64)] (-> void)
   (when (< addr (load (boundary))) (remember! addr)))
-(defn mark! [(s (ptr Heap)) (v u64)] (-> void)
+; The header of the slot that a word points into, outside of the image, or 0.
+(defn target :inline (Always) [(s (ptr Heap)) (v u64)] (-> u64)
   (let [off (p/isub v (base s (.image-pages s)))]
-    (when (< off (p/cast u64 (* PAGE (- (.pages s) (.image-pages s)))))
+    (if (>= off (p/cast u64 (* PAGE (- (.pages s) (.image-pages s))))) 0
       (let [d (index (.table s) (+ (.image-pages s) (p/cast i64 (>> off 16))))]
-        (when (> (.stride d) 0)
-          (let [h (header s d v) bits (if (= 0 (p/cast u64 h)) 0 (load h))]
-            (when (= (& bits 3) USED)
-              (store! h (| bits MARK))
-              (when (= 0 (& bits ATOMIC)) (push! (mut (.gray s)) (p/cast u64 h))))))))))
+        (if (<= (.stride d) 0) 0 (p/cast u64 (header s d v)))))))
+; Mark what has this header, unless it already is.
+(defn visit! :inline (Always) [(s (ptr Heap)) (h u64)] (-> void)
+  (let [bits (load (p/cast (ptr u64) h))]
+    (when (= (& bits 3) USED)
+      ; A header is always on the first page of a run.
+      (let [d (index (.table s) (p/cast i64 (>> (- h (.base s)) 16)))]
+        (set! (.live d) true)
+        (store! (p/cast (ptr u64) h) (| bits MARK))
+        (set! (.live s) (+ (.live s) (.stride d)))
+        (set! (.payload s) (+ (.payload s) (cast i64 (>> bits 5))))
+        (when (= 0 (& bits ATOMIC)) (push! (mut (.gray s)) h))))))
+(defn mark! [(s (ptr Heap)) (v u64)] (-> void)
+  (let [h (target s v)] (when (!= 0 h) (visit! s h))))
 (defn scan! [(s (ptr Heap)) (start u64) (end u64)] (-> void)
   (let [(mut q) start]
     (while (< q end)
       (mark! s (load (p/cast (ptr u64) q)))
       (set! q (+ q 8)))))
 (defn shade-roots! [(s (ptr Heap))] (-> void)
-  ; The callee-save registers are part of the root set.
-  (let [(mut regs) (zeroed (array u64 64))
-        addr (p/cast u64 (p/cast (ptr u64) (mut regs)))]
-    (when (!= 0 (_setjmp (p/cast (ptr u8) addr))) (panic "unexpected GC jump"))
-    (scan! s addr (.high (sched/current)))
-    (let [(mut node) (.head (sched/runtime))]
-      (while (!= 0 node)
-        (let [t (p/cast (ptr sched/Thread) node) (mut local) (.locals t)]
-          (mark! s (.owner t)) (mark! s (.call t)) (mark! s (.lent t))
-          (when (!= 0 (.fiber t))
-            (mark! s (.fiber t)) (scan! s (.outer-low t) (.outer-high t)))
-          (while (!= 0 local)
-            (let [slot (p/cast (ptr sched/Local) local)]
-              (mark! s (load (.cell slot))) (set! local (.next slot))))
-          (when (!= 0 (.low t)) (scan! s (.low t) (.high t)))
-          (set! node (.next t)))))
-    (for [root (.roots s)] (mark! s (load root)))
-    (for [h (.remembered s)] (push! (mut (.gray s)) h))))
+  (let [(mut node) (.head (sched/runtime))]
+    (while (!= 0 node)
+      (let [t (p/cast (ptr sched/Thread) node) (mut local) (.locals t)]
+        (mark! s (.owner t)) (mark! s (.doom t)) (mark! s (.call t)) (mark! s (.lent t))
+        (when (!= 0 (.fiber t))
+          (mark! s (.fiber t)) (scan! s (.outer-low t) (.outer-high t)))
+        (while (!= 0 local)
+          (let [slot (p/cast (ptr sched/Local) local)]
+            (mark! s (load (.cell slot))) (set! local (.next slot))))
+        (when (!= 0 (.low t)) (scan! s (.low t) (.high t)))
+        (set! node (.next t)))))
+  (for [root (.roots s)] (mark! s (load root)))
+  (for [h (.remembered s)] (push! (mut (.gray s)) h)))
 (defn bin :inline (Always) [(size i64)] (-> i64)
   (if (<= size 1024) (>> (- size 1) 4)
       (+ 53 (- 64 (p/cast i64 (p/clz (p/cast u64 (- size 1))))))))
 (defn class-size :inline (Always) [(b i64)] (-> i64)
   (if (< b 64) (<< (+ b 1) 4) (<< 1 (- b 53))))
 (defn run-size [(stride i64)] (-> i64) (/ (+ stride (- PAGE 1)) PAGE))
-(defn add-free! [(head (ptr u64)) (h (ptr u64))] (-> void)
-  (store! h (load head))
-  (store! head (p/cast u64 h)))
-(defn sweep! [(s (ptr Heap))] (-> void)
-  (let [(mut i) (.image-pages s) (mut live) (.image-bytes s)]
-    (set! (.cursor s) (.image-pages s))
-    (for [b (range 0 (+ 1 MAX-BIN))]
-      (store! (index (.bins s) b) 0) (store! (index (.fresh s) b) 0))
+; Free the dead slots of a page. The list starts with the lowest address.
+(defn sweep-page! [(s (ptr Heap)) (page (ptr Page))] (-> i64)
+  (let [stride (.stride page) start (base s (.first page)) (mut j) (.issued page) (mut free) (: 0 u64) (mut n) 0]
+    (while (> j 0)
+      (set! j (- j 1))
+      (let [h (p/cast (ptr u64) (+ start (p/cast u64 (* j stride)))) flags (load h)]
+        (if (= (& flags 3) 3) (store! h (p/isub flags MARK))
+          (do (store! h free) (set! free (p/cast u64 h)) (set! n (+ n 1))))))
+    (set! (.free page) free) (set! (.unswept page) false)
+    n))
+(defn each-page! [(s (ptr Heap)) (f (fnptr (cc/NativeCc::C) [(ptr Heap) (ptr Page) i64] void))] (-> void)
+  (let [(mut i) (.image-pages s)]
     (while (< i (.pages s))
-      (let [stride (.stride (index (.table s) i))]
-        (if (= stride 0)
-            (set! i (+ i 1))
-            (let [n (run-size stride) start (base s i)
-                  head (index (.bins s) (min MAX-BIN (bin stride)))
-                  before (load head) (mut used) 0]
-              (for [j (range 0 (.issued (index (.table s) i)))]
-                (let [h (p/cast (ptr u64) (+ start (p/cast u64 (* j stride)))) flags (load h)]
-                  (if (= (& flags 3) 3)
-                      (do (store! h (p/isub flags MARK))
-                          (set! used (+ 1 used)) (set! live (+ live stride)))
-                      (do (when (!= 0 (& flags USED))
-                            (set! (.freed s) (+ (.freed s) (cast i64 (>> flags 5)))))
-                          (add-free! head h)))))
-              (if (= used 0)
-                (do
-                  (store! head before)
-                  (for [j (range i (+ i n))] (set! (.stride (index (.table s) j)) 0)))
-                (let [page (index (.table s) i)]
-                  (when (< (.issued page) (/ PAGE stride))
-                    (store! (index (.fresh s) (bin stride)) (p/cast u64 page)))))
-              (set! i (+ i n))))))
-    (set! (.bytes s) live)
-    (set! (.limit s) (+ live (max (* 32 (* 1024 1024)) live)))
-    (set! (.cycles s) (+ 1 (.cycles s)))))
+      (let [page (index (.table s) i) stride (.stride page)]
+        (if (= stride 0) (set! i (+ i 1))
+          (let [n (run-size stride)] (f s page i) (set! i (+ i n))))))))
+(defn finish-page! :cc (cc/NativeCc::C) [(s (ptr Heap)) (page (ptr Page)) (i i64)] (-> void)
+  (when (.unswept page) (sweep-page! s page) (do)))
+; After tracing. Most allocation pages die as a unit. Reclaim them in the
+; descriptor table without touching any of their cache lines.
+(defn sort-page! :cc (cc/NativeCc::C) [(s (ptr Heap)) (page (ptr Page)) (i i64)] (-> void)
+  (let [stride (.stride page)]
+    (cond
+      (not (.live page))
+      (for [j (range i (+ i (run-size stride)))] (set! (.stride (index (.table s) j)) 0))
+      (> (* 2 stride) PAGE)
+      (let [h (p/cast (ptr u64) (base s i))]
+        (set! (.live page) false) (store! h (& (load h) (^ MARK -1))))
+      :else
+      (let [head (list-at s (bin stride))]
+        (set! (.live page) false) (set! (.unswept page) true)
+        (set! (.next page) (load head)) (store! head page)))))
+; Take the pages back from a thread's cache.
+(defn flush! [(s (ptr Heap)) (c (ptr Cache)) (keep bool)] (-> void)
+  (set! (.total s) (+ (.total s) (.total c))) (set! (.total c) 0)
+  (for [b (range 0 (+ 1 MAX-BIN))]
+    (let [bn (bin-at c b) page (.page bn)]
+      (when (!= 0 (p/cast u64 page))
+        (set! (.issued page) (/ (cast i64 (- (.at bn) (base s (.first page)))) (.stride page)))
+        (when (and keep (or (!= 0 (.free bn)) (< (.at bn) (.end bn))))
+          (set! (.free page) (.free bn))
+          (let [head (list-at s b)] (set! (.next page) (load head)) (store! head page))))
+      (store! bn (Bin :free 0 :at 0 :end 0 :page (p/cast (ptr Page) 0))))))
+(defn retire! :cc (cc/NativeCc::C) [] (-> void)
+  (lock!) (flush! (state) (cache) true) (unlock!))
+(defn flush-all! [(s (ptr Heap))] (-> void)
+  (let [(mut node) (.head (sched/runtime))]
+    (while (!= 0 node)
+      (flush! s (p/cast (ptr Cache) (+ node (cast u64 (sizeof sched/Thread)))) false)
+      (set! node (.next (p/cast (ptr sched/Thread) node))))))
+(defn clear-lists! [(s (ptr Heap))] (-> void)
+  (for [b (range 0 (+ 1 MAX-BIN))] (store! (list-at s b) (p/cast (ptr Page) 0))))
+(defn reclaim! [(s (ptr Heap))] (-> void)
+  (set! (.cursor s) (.image-pages s))
+  (clear-lists! s)
+  (each-page! s (fnptr-of sort-page!))
+  (set! (.freed s) (- (.total s) (.payload s)))
+  (set! (.bytes s) (.live s))
+  ; Give a large live graph room for several updates before tracing it
+  ; again. The sealed image does not contribute to the tracing cost.
+  (let [room (.room s) live (.live s) working (- live (.image-bytes s))]
+    (set! (.limit s) (+ live (max (max room live) (min (* 2 room) (* 12 working))))))
+  (set! (.cycles s) (+ 1 (.cycles s))))
 ;;; Only non-allocating operations on external resources belong here. The
 ;;; list never marks an object. Release runs after tracing and before sweep,
 ;;; while both the unmarked object and its payload are still addressable.
 (defn on-free! [(obj u64) (f (fnptr (cc/NativeCc::C) [u64] void))] (-> void)
-  (push! (mut (.cleanup (state))) (Cleanup :object obj :release f)))
+  (lock!) (push! (mut (.cleanup (state))) (Cleanup :object obj :release f)) (unlock!))
 (defn release-unmarked! [(s (ptr Heap))] (-> void)
   (let [(mut retained) 0]
     (for [i (range 0 (len (.cleanup s)))]
@@ -179,22 +272,41 @@
         (if (= 0 (& MARK header)) (let [f (.release obj)] (f (.object obj)))
             (do (set! (mut (.cleanup s)) retained obj) (set! retained (+ retained 1))))))
     (while (> (len (.cleanup s)) retained) (pop! (mut (.cleanup s))))))
+;;; Trace what the gray objects refer to. Most headers aren't in a cache, so
+;;; each is fetched ahead and waits behind a few others. The object marked last
+;;; is scanned first, while it is still there.
+(const AHEAD 16)
+(defn prefetch! :inline (Always) [(at u64)] (-> void)
+  (p/llvm-ir i64 [at] "%p = inttoptr i64 $0 to ptr
+call void @llvm.prefetch.p0(ptr %p, i32 1, i32 3, i32 1)
+ret i64 0") (do))
 (defn trace! [(s (ptr Heap))] (-> void)
-      (let [(mut i) 0]
-        (while (< i (len (.gray s)))
-          (let [h (get (.gray s) i) bits (load (p/cast (ptr u64) h)) n (>> bits 5)]
-            (if (= 0 (& bits RANGE))
-                (scan! s (+ h 8) (+ h n))
-                (let [r (p/cast (ptr Range) (+ h 8))] (scan! s (.low r) (.high r)))))
-          (set! i (+ i 1))))
-      (clear! (mut (.gray s))))
+  (let [(mut waiting) (zeroed (array u64 AHEAD)) ring (p/cast (ptr u64) (mut waiting)) (mut at) 0]
+    (while (> (len (.gray s)) 0)
+      (while (> (len (.gray s)) 0)
+        (let [h (get (.gray s) (- (len (.gray s)) 1)) bits (load (p/cast (ptr u64) h)) r (p/cast (ptr Range) (+ h 8))
+              own (= 0 (& bits RANGE)) end (if own (+ h (>> bits 5)) (.high r)) (mut q) (if own (+ h 8) (.low r))]
+          (pop! (mut (.gray s)))
+          (while (< q end)
+            (let [x (target s (load (p/cast (ptr u64) q)))]
+              (when (!= 0 x)
+                (prefetch! x)
+                (let [cell (index ring at) next (load cell)]
+                  (store! cell x) (set! at (& (+ at 1) (- AHEAD 1)))
+                  (when (!= 0 next) (visit! s next)))))
+            (set! q (+ q 8)))))
+      (for [i (range 0 AHEAD)]
+        (let [cell (index ring i) next (load cell)]
+          (when (!= 0 next) (store! cell 0) (visit! s next)))))))
 ;;; Automatic foreign arenas must keep their state and any cleanup
 ;;; closures alive until ordinary application code can drain them.
-(defn guard! [(obj u64)] (-> void) (push! (mut (.guards (state))) obj))
+(defn guard! [(obj u64)] (-> void) (lock!) (push! (mut (.guards (state))) obj) (unlock!))
 (defn reclaimed! [] (-> u64)
   (let [s (state)]
-    (if (= 0 (len (.reclaimed s))) 0
-        (let [x (get (.reclaimed s) (- (len (.reclaimed s)) 1))] (pop! (mut (.reclaimed s))) x))))
+    (lock!)
+    (let [n (len (.reclaimed s)) x (if (= 0 n) 0 (get (.reclaimed s) (- n 1)))]
+      (when (> n 0) (pop! (mut (.reclaimed s))))
+      (unlock!) x)))
 (defn rescue! [(s (ptr Heap))] (-> void)
   (let [(mut kept) 0]
     (for [i (range 0 (len (.guards s)))]
@@ -208,12 +320,12 @@
 ; A weak reference is an atomic (untraced) word. The weak list itself
 ; lives outside the managed heap. After finalization roots are traced
 ; and before sweeping, discard dead slots and clear unmarked targets.
-; These callbacks only link already live objects. They run under
-; the mutator lock during collection and must not allocate or invoke user code.
+; These callbacks only link already live objects. They run while the
+; world is stopped and must not allocate or invoke user code.
 (defn watch-weak! [(key u64) (owner u64) (notify u64)] (-> u64)
   (let [ref (allocate 8 true)]
     (store! (p/cast (ptr u64) ref) key)
-    (push! (mut (.weak (state))) (Weak :slot ref :owner owner :notify notify)) ref))
+    (lock!) (push! (mut (.weak (state))) (Weak :slot ref :owner owner :notify notify)) (unlock!) ref))
 (defn weak! [(key u64)] (-> u64) (watch-weak! key 0 0))
 (defn weak-value [(slot u64)] (-> u64) (load (p/cast (ptr u64) slot)))
 (defn recorded? [(addr u64)] (-> bool)
@@ -234,19 +346,48 @@
                 (do (set! (mut (.weak s)) kept entry) (set! kept (+ 1 kept)))))))))
     (while (> (len (.weak s)) kept) (pop! (mut (.weak s))))))
 (defn cycles [] (-> i64) (.cycles (state)))
-(defn collect! [] (-> void)
+;;; The bytes allocated so far, by all threads.
+(defn add-total :cc (cc/NativeCc::C) [(node u64) (sum u64)] (-> void)
+  (let [c (p/cast (ptr Cache) (+ node (cast u64 (sizeof sched/Thread)))) out (p/cast (ptr i64) sum)]
+    (store! out (+ (load out) (.total c)))))
+(defn allocated [] (-> i64)
+  (let [(mut sum) (.total (state))]
+    (sched/each-thread! (fnptr-of add-total) (p/cast u64 (p/cast (ptr i64) (mut sum)))) sum))
+; Active native code gets a chance to return first. If allocation
+; cannot wait, all of its roots are also published at the call site.
+(defn ready? [(s (ptr Heap))] (-> bool)
+  (and (= 0 (atomic/read (deferred))) (or (= 0 (.foreign s)) (> (.bytes s) (+ (.limit s) 536870912)))))
+(defn cycle! [(s (ptr Heap))] (-> void)
+  (set! (.delayed s) 0)
+  (flush-all! s)
+  ; The marks of the previous cycle must be gone.
+  (each-page! s (fnptr-of finish-page!))
+  (set! (.live s) (.image-bytes s)) (set! (.payload s) (.image-payload s))
+  (shade-roots! s)
+  (trace! s)
+  (rescue! s)
+  (clear-weak! s)
+  (release-unmarked! s)
+  (reclaim! s))
+; Collect when the limit has been reached, or in any case when forced.
+; Another thread may have run the collection in the meantime.
+(defn run-cycle! :inline (Never) [(force bool)] (-> bool)
   (let [s (state)]
     (when (and (> (.foreign s) 0) (= 0 (.delayed s))) (set! (.delayed s) (sched/now)))
-    ; Active native code gets a chance to return first. If allocation
-    ; cannot wait, all of its roots are also published at the call site.
-    (when (and (= 0 (.deferred s)) (or (= 0 (.foreign s)) (> (.bytes s) (+ (.limit s) 536870912))))
-      (set! (.delayed s) 0)
-      (shade-roots! s)
-      (trace! s)
-      (rescue! s)
-      (clear-weak! s)
-      (release-unmarked! s)
-      (sweep! s))))
+    (cond (not (ready? s)) true
+          (not (sched/stop-world!)) (not force)
+          :else
+          (do (when (and (ready? s) (or force (>= (.bytes s) (.limit s)))) (cycle! s))
+              (sched/start-world!) true))))
+; The collecting thread publishes its stack from here, as others do. The
+; frames of the collector itself only contain what earlier calls left.
+(defn attempt! :inline (Never) [(force bool)] (-> bool)
+  (let [(mut regs) (zeroed (array u64 64)) addr (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+    ; The callee-save registers are part of the root set.
+    (when (!= 0 (_setjmp (p/cast (ptr u8) addr))) (panic "unexpected GC jump"))
+    (set! (.low (sched/current)) addr)
+    (let [done (run-cycle! force)] (set! (.low (sched/current)) 0) done)))
+(defn collect! [] (-> void) (while (not (attempt! true)) (do)))
 ; Seal the installed standard library once, before any application code
 ; runs. This generation lives for the life of the process. Static literal
 ; pools, interned text and type tables are no longer traced on each cycle.
@@ -258,6 +399,7 @@
     (when (or (!= 0 (load (boundary))) (> (.deferred s) 0) (> (.foreign s) 0))
       (panic "invalid heap image boundary"))
     (collect!)
+    (each-page! s (fnptr-of finish-page!))
     (while (< i (.pages s))
       (let [stride (.stride (index (.table s) i))]
         (if (= 0 stride) (set! i (+ 1 i))
@@ -269,12 +411,13 @@
                   (when (= 0 (& bits (| ATOMIC BARRIER)))
                     (push! (mut (.remembered s)) (p/cast u64 h))))))
             (set! i (+ i (run-size stride)))))))
-    (for [b (range 0 (+ 1 MAX-BIN))]
-      (store! (index (.bins s) b) 0) (store! (index (.fresh s) b) 0))
+    (clear-lists! s)
     (set! (.cursor s) (.pages s))
     (set! (.image-pages s) (.pages s))
     (set! (.image-bytes s) (.bytes s))
+    (set! (.image-payload s) (.payload s))
     (store! (boundary) (base s (.pages s)))))
+; With the heap lock held.
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)
   (let [n (run-size stride) (mut at) (.cursor s) (mut i) (.cursor s)]
     (while (and (< i (.pages s)) (< (- i at) n))
@@ -282,41 +425,99 @@
       (set! i (+ i 1)))
     (when (> (+ at n) PAGES) (panic "Clojure heap exhausted"))
     (for [j (range at (+ at n))]
-      (store! (index (.table s) j) (Page :first at :stride stride :issued (if (> stride PAGE) 1 0))))
+      (store! (index (.table s) j) (Page :first at :stride stride :reciprocal (reciprocal stride) :issued (if (> stride PAGE) 1 0) :next (p/cast (ptr Page) 0) :free 0 :live false :unswept false)))
     (set! (.cursor s) (+ at n))
     (set! (.pages s) (max (.pages s) (+ at n)))
     (base s at)))
-(defn take-slot! [(s (ptr Heap)) (size i64)] (-> (ptr u64))
-  (if (> size PAGE)
-      (let [stride (* PAGE (run-size size))]
-        (set! (.bytes s) (+ (.bytes s) stride))
-        (p/cast (ptr u64) (claim! s stride)))
-      (let [b (bin size) stride (class-size b) head (index (.bins s) b)]
-        (set! (.bytes s) (+ (.bytes s) stride))
-        (if (!= 0 (load head))
-            (let [h (p/cast (ptr u64) (load head))]
-              (store! head (load h)) h)
-            (let [entry (index (.fresh s) b)]
-              (when (= 0 (load entry))
-                (let [addr (claim! s stride) idx (p/cast i64 (>> (- addr (.base s)) 16))]
-                  (store! entry (p/cast u64 (index (.table s) idx)))))
-              (let [page (p/cast (ptr Page) (load entry)) offset (* stride (.issued page))]
-                (set! (.issued page) (+ 1 (.issued page)))
-                (when (> (+ offset (* 2 stride)) PAGE) (store! entry 0))
-                (p/cast (ptr u64) (+ (base s (.first page)) (p/cast u64 offset)))))))))
+; Give the cache another page with free slots and take the first. The
+; heap is charged for all of them at once.
+(defn refill! :inline (Never) [(b i64)] (-> (ptr u64))
+  (let [s (state) stride (class-size b) (mut found) (: 0 u64)]
+    (when (>= (.bytes s) (.limit s)) (attempt! false) (do))
+    ; A collection empties the cache, so look at it only from here on.
+    (let [bn (bin-at (cache) b) full (* stride (/ PAGE stride))]
+      (while (= 0 found)
+        (lock!)
+        (let [head (list-at s b) old (.page bn)]
+          (when (!= 0 (p/cast u64 old)) (set! (.issued old) (/ PAGE stride)))
+          (let [page (if (!= 0 (p/cast u64 (load head)))
+                       (let [x (load head)] (store! head (.next x)) x)
+                       (index (.table s) (cast i64 (>> (- (claim! s stride) (.base s)) 16))))
+                unswept (.unswept page) start (base s (.first page)) at (* stride (.issued page))]
+            (set! (.page bn) page)
+            (unlock!)
+            (let [n (if unswept (sweep-page! s page) 0)]
+              (set! (.at bn) (+ start (cast u64 at))) (set! (.end bn) (+ start (cast u64 full)))
+              (atomic/add (p/cast (ptr i64) (mut (.bytes s)))
+                          (if (or unswept (= 0 (.issued page))) (+ (* n stride) (- full at)) 0))
+              (cond (!= 0 (.free page))
+                    (do (set! found (.free page)) (set! (.free bn) (load (p/cast (ptr u64) found))))
+                    (< (.at bn) (.end bn))
+                    (do (set! found (.at bn)) (set! (.free bn) 0) (set! (.at bn) (+ found (cast u64 stride))))
+                    :else (do))))))
+      (p/cast (ptr u64) found))))
+(defn small-slot! :inline (Always) [(c (ptr Cache)) (b i64)] (-> (ptr u64))
+  (let [bn (bin-at c b) h (.free bn)]
+    (if (!= 0 h)
+      (do (set! (.free bn) (load (p/cast (ptr u64) h))) (p/cast (ptr u64) h))
+      (let [at (.at bn)]
+        (if (< at (.end bn))
+          (do (set! (.at bn) (+ at (cast u64 (class-size b)))) (p/cast (ptr u64) at))
+          (refill! b))))))
+(defn large-slot! [(size i64)] (-> (ptr u64))
+  (let [s (state) stride (* PAGE (run-size size))]
+    (when (>= (.bytes s) (.limit s)) (attempt! false) (do))
+    (lock!)
+    (let [h (claim! s stride)]
+      (unlock!)
+      (atomic/add (p/cast (ptr i64) (mut (.bytes s))) stride)
+      (p/cast (ptr u64) h))))
 (defn storage! [(bytes i64) (mode u64) (clear bool)] (-> u64)
   (when (or (< bytes 0) (> bytes (* PAGE PAGES))) (panic "invalid allocation size {}" bytes))
-  (let [s (state) size (* 8 (+ 1 (/ (+ (max 1 bytes) 7) 8)))]
-    (when (>= (.bytes s) (.limit s)) (collect!))
-    (let [h (take-slot! s size) x (index h 1)]
+  (let [size (* 8 (+ 1 (/ (+ (max 1 bytes) 7) 8))) c (cache)]
+    (let [h (if (> size PAGE) (large-slot! size) (small-slot! c (bin size))) x (index h 1)]
       (store! h (| (<< (p/cast u64 size) 5) (| USED mode)))
       (when clear (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8))))
-      (set! (.total s) (+ (.total s) size))
+      (set! (.total c) (+ (.total c) size))
       (p/cast u64 x))))
 (defn allocate [(bytes i64) (atomic bool)] (-> u64) (storage! bytes (if atomic ATOMIC 0) true))
 (defn values! [(size i64)] (-> u64) (storage! size BARRIER true))
-; Callers initialize the entire object before any further allocation.
-(defn overwrite! [(size i64)] (-> u64) (storage! size BARRIER false))
+; Callers initialize every word before any further allocation. The
+; header and compact arrays share the same small allocation path.
+(defn small-storage! :inline (Always) [(bytes i64) (mode u64)] (-> u64)
+  (let [size (+ bytes 8) c (cache)]
+    (let [h (small-slot! c (bin size))]
+      (store! h (| (<< (cast u64 size) 5) (| USED mode)))
+      (set! (.total c) (+ (.total c) size))
+      (p/cast u64 (index h 1)))))
+(defn object! :inline (Always) [(bytes i64)] (-> u64)
+  (small-storage! bytes BARRIER))
+; For pointer-free text storage whose visible bytes are all initialized
+; by the producer. bytes! continues to supply zeroed memory.
+(defn uninitialized-bytes! :inline (Always) [(size i64)] (-> u64)
+  (if (and (> size 0) (<= size 1016))
+    (small-storage! (& (+ size 7) -8) ATOMIC) (storage! size ATOMIC false)))
+; Storage for an object if the page for its size has room, or else 0. With a
+; function of its own for that case, the caller needs no stack frame.
+(defn ready! :inline (Always) [(bytes i64)] (-> u64) (ready-as! bytes BARRIER))
+(defn ready-as! :inline (Always) [(bytes i64) (mode u64)] (-> u64)
+  (let [size (+ bytes 8) c (cache) b (bin size) bn (bin-at c b) h (.free bn)
+        slot (if (!= 0 h) (do (set! (.free bn) (load (p/cast (ptr u64) h))) h)
+               (let [at (.at bn)]
+                 (if (< at (.end bn)) (do (set! (.at bn) (+ at (cast u64 (class-size b)))) at) 0)))]
+    (if (= 0 slot) 0
+      (do (store! (p/cast (ptr u64) slot) (| (<< (cast u64 size) 5) (| USED mode)))
+          (set! (.total c) (+ (.total c) size))
+          (+ slot 8)))))
+;;; Zeroed memory without references, for short arrays.
+(defn zeros! :inline (Always) [(size i64)] (-> u64)
+  (if (and (> size 0) (<= size 128))
+    (let [bytes (& (+ size 7) -8) x (small-storage! bytes ATOMIC) (mut i) 0]
+      (while (< i bytes) (store! (p/cast (ptr u64) (+ x (cast u64 i))) 0) (set! i (+ i 8))) x)
+    (p/cast u64 (bytes! size))))
+(defn overwrite! :inline (Always) [(size i64)] (-> u64)
+  (if (and (> size 0) (<= size 1016) (= 0 (& size 7)))
+    (object! size) (storage! size BARRIER false)))
 (defn words [(n i64)] (-> (ptr u64)) (p/cast (ptr u64) (allocate (* n 8) false)))
 
 ;;; Limb buffers and packed bytes contain no references. This allocator
@@ -326,12 +527,12 @@
 (defn bytes! [(size i64)] (-> (ptr i8)) (p/cast (ptr i8) (allocate size true)))
 (impl Allocator AtomicStorage
   (allocate [(self (ptr AtomicStorage)) (req (ref AllocRequest))] (-> (Option (ptr i8)))
-    (if (> (.align req) 8) (None) (Some (bytes! (.bytes req)))))
+    (if (> (.align req) 8) (None) (Some (p/cast (ptr i8) (uninitialized-bytes! (.bytes req))))))
   (resize [(self (ptr AtomicStorage)) (mem (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
     (and (<= (.align new) 8) (<= (.bytes new) (.bytes old))))
   (remap [(self (ptr AtomicStorage)) (mem (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
     (if (> (.align new) 8) (None)
-        (let [out (bytes! (.bytes new))]
+        (let [out (p/cast (ptr i8) (uninitialized-bytes! (.bytes new)))]
           (c/memcpy out mem (p/cast isize (min (.bytes old) (.bytes new)))) (Some out))))
   (deallocate [(self (ptr AtomicStorage)) (mem (ptr i8)) (req (ref AllocRequest))] (-> i64) 0))
 (defn byte-allocator [] (-> (dyn Allocator))

@@ -1,7 +1,8 @@
-;;; Atomic primitives and arrays. Native runtime access is serialized
-;;; between safepoints, stronger than opaque or acquire/release. A callback
-;;; may yield, so its result is installed only if the observed value still
-;;; matches. Primitive comparison is by value, reference CAS by identity.
+;;; Atomic primitives, arrays, adders and accumulators. Every operation is
+;;; one atomic instruction on a word, or a loop around one, and takes no
+;;; lock. All are sequentially consistent, stronger than opaque or
+;;; acquire/release. Primitive comparison is by value, reference CAS by
+;;; identity.
 (module clj.atomics)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
@@ -16,21 +17,23 @@
 (import "clj.numbers" :as nums)
 (import "clj.arrays" :as ar)
 (import "clj.bind" :as bind :use [arg opname])
+(import "clj.cells" :use [INT LONG BOOL REF word words meant fetch increase! sum])
+(import "clj.scheduler" :as sched)
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
-(const INT 1)
-(const LONG 2)
-(const BOOL 3)
-(const REF 4)
 (defn coerce [(kind i64) (x u64)] (-> u64)
   (cond (= kind REF) x
         (= kind BOOL) (cond (or (= x v/TRUE) (= x v/FALSE)) x (= x 0) (th/exception! "java.lang.NullPointerException")
                             :else (err/cast-error! x "java.lang.Boolean"))
         :else (ub/integer x (= kind INT))))
+(defn swap! [(cells u64) (at i64) (kind i64) (val u64)] (-> u64)
+  (if (<= kind LONG) (v/integer (meant kind (atomic/xchg (word cells at) (v/number val)))) (v/exchange-at! cells at val)))
 (defn same? [(kind i64) (a u64) (b u64)] (-> bool)
   (if (<= kind LONG) (= (v/number a) (v/number b)) (= a b)))
-(defn update! [(slot (ptr u64)) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
+; The function may run more than once, as another thread can be faster.
+(defn update! [(cells u64) (at i64) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
   (block :done
     (let [acc (or (= nm "accumulateAndGet") (= nm "getAndAccumulate"))
           op (if acc b a) value (if acc (coerce kind a) 0)
@@ -38,49 +41,64 @@
       (when (= value v/FAIL) (return-from :done v/FAIL))
       (when (= op 0) (return-from :done (th/exception! "java.lang.NullPointerException")))
       (while true
-        (let [old (load slot) r (if acc (obj/invoke op method [old value]) (obj/invoke op method [old]))]
+        (let [old (fetch cells at kind) r (if acc (obj/invoke op method [old value]) (obj/invoke op method [old]))]
           (when (= v/FAIL r) (return-from :done r))
           (let [val (coerce kind r)]
             (when (= v/FAIL val) (return-from :done val))
-            (when (same? kind old (load slot))
-              (store! slot val) (return-from :done (if (utf/starts? nm "getAnd") old val))))))
+            (when (= old (exchange! cells at kind old val))
+              (return-from :done (if (utf/starts? nm "getAnd") old val))))))
       0)))
-(defn one! [(slot (ptr u64)) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
-  (let [old (load slot)]
-    (cond (or (= nm "get") (= nm "getAcquire") (= nm "getPlain") (= nm "getOpaque")) old
-          (or (= nm "set") (= nm "lazySet") (= nm "setRelease") (= nm "setOpaque") (= nm "setPlain") (= nm "getAndSet"))
-          (let [val (coerce kind a)]
-            (if (= val v/FAIL) val (do (store! slot val) (if (= nm "getAndSet") old 0))))
-          (or (= nm "compareAndSet") (utf/starts? nm "weakCompareAndSet") (utf/starts? nm "compareAndExchange"))
-          (let [expected (coerce kind a) val (coerce kind b)]
-            (if (or (= expected v/FAIL) (= val v/FAIL)) v/FAIL
-              (let [matched (same? kind expected old)]
-                (when matched (store! slot val))
-                (if (utf/starts? nm "compareAndExchange") old (v/boolean matched)))))
-          (or (= nm "getAndAdd") (= nm "addAndGet") (= nm "incrementAndGet") (= nm "getAndIncrement")
-              (= nm "decrementAndGet") (= nm "getAndDecrement"))
-          (let [delta (cond (or (= nm "getAndAdd") (= nm "addAndGet")) (coerce kind a)
-                            (or (= nm "getAndDecrement") (= nm "decrementAndGet")) (v/small -1) :else (v/small 1))]
-            (if (= delta v/FAIL) delta
-              (let [sum (arith/binary num/PLUS num/WRAP old delta)
-                    val (if (= kind INT) (v/small (p/cast i64 (p/cast i32 (v/number sum)))) sum)]
-                (store! slot val) (if (utf/starts? nm "getAnd") old val))))
-          (or (= nm "updateAndGet") (= nm "getAndUpdate") (= nm "accumulateAndGet") (= nm "getAndAccumulate"))
-          (update! slot kind nm a b)
-          (= nm "intValue") (nums/casts "unchecked-int" old)
-          (= nm "longValue") old
-          (= nm "byteValue") (nums/casts "unchecked-byte" old)
-          (= nm "shortValue") (nums/casts "unchecked-short" old)
-          (= nm "doubleValue") (nums/casts "double" old)
-          (= nm "floatValue") (nums/casts "float" old)
-          :else (bind/unimplemented! "Unknown atomic operation " nm))))
+; Return the value found, which is the expected one if it was replaced.
+(defn exchange! [(cells u64) (at i64) (kind i64) (expected u64) (val u64)] (-> u64)
+  (block :done
+    (if (<= kind LONG)
+      (let [cell (word cells at) next (v/number val)]
+        (while true
+          (let [old (atomic/read cell)]
+            (when (!= (meant kind old) (v/number expected)) (return-from :done (v/integer (meant kind old))))
+            (when (= old (atomic/cas cell old next)) (return-from :done expected)))))
+      (while true
+        (let [old (v/at cells at)]
+          (when (or (!= old expected) (v/swap-at! cells at old val)) (return-from :done old)))))
+    0))
+(defn add! :inline (Always) [(cells u64) (at i64) (kind i64) (delta i64) (before bool)] (-> u64)
+  (let [old (atomic/add (word cells at) delta)]
+    (v/integer (meant kind (if before old (p/iadd old delta))))))
+(defn one! [(cells u64) (at i64) (kind i64) (nm String) (a u64) (b u64)] (-> u64)
+  (cond (or (= nm "get") (= nm "getAcquire") (= nm "getPlain") (= nm "getOpaque")) (fetch cells at kind)
+        (or (= nm "set") (= nm "lazySet") (= nm "setRelease") (= nm "setOpaque") (= nm "setPlain") (= nm "getAndSet"))
+        (let [val (coerce kind a)]
+          (cond (= val v/FAIL) val
+                (= nm "getAndSet") (swap! cells at kind val)
+                :else (do (swap! cells at kind val) 0)))
+        (or (= nm "compareAndSet") (utf/starts? nm "weakCompareAndSet") (utf/starts? nm "compareAndExchange"))
+        (let [expected (coerce kind a) val (coerce kind b)]
+          (if (or (= expected v/FAIL) (= val v/FAIL)) v/FAIL
+            (let [old (exchange! cells at kind expected val)]
+              (if (utf/starts? nm "compareAndExchange") old (v/boolean (same? kind expected old))))))
+        (or (= nm "getAndAdd") (= nm "addAndGet") (= nm "incrementAndGet") (= nm "getAndIncrement")
+            (= nm "decrementAndGet") (= nm "getAndDecrement"))
+        (let [delta (cond (or (= nm "getAndAdd") (= nm "addAndGet")) (coerce kind a)
+                          (or (= nm "getAndDecrement") (= nm "decrementAndGet")) (v/small -1) :else (v/small 1))]
+          (if (= delta v/FAIL) delta (add! cells at kind (v/number delta) (utf/starts? nm "getAnd"))))
+        (or (= nm "updateAndGet") (= nm "getAndUpdate") (= nm "accumulateAndGet") (= nm "getAndAccumulate"))
+        (update! cells at kind nm a b)
+        :else (convert nm (fetch cells at kind))))
+(defn convert [(nm String) (x u64)] (-> u64)
+  (cond (= nm "intValue") (nums/casts "unchecked-int" x)
+        (= nm "longValue") (nums/casts "unchecked-long" x)
+        (= nm "byteValue") (nums/casts "unchecked-byte" x)
+        (= nm "shortValue") (nums/casts "unchecked-short" x)
+        (= nm "doubleValue") (nums/casts "double" x)
+        (= nm "floatValue") (nums/casts "float" x)
+        :else (bind/unimplemented! "Unknown atomic operation " nm)))
 (defn text [(s u64) (array bool)] (-> u64)
   (block :done
     (let [(mut b) (utf/builder)]
       (when array (push! (mut b) 91))
       (for [i (range 0 (v/length s))]
         (when (> i 0) (push-str! (mut b) ", "))
-        (let [x (v/item s i) v (if (= x 0) (v/intern "null") (pr/string x))]
+        (let [x (fetch (v/a s) i (v/number (v/b s))) v (if (= x 0) (v/intern "null") (pr/string x))]
           (when (= v/FAIL v) (return-from :done v/FAIL))
           (push-str! (mut b) (v/string v))))
       (when array (push! (mut b) 93)) (v/finish! (mut b)))))
@@ -96,7 +114,7 @@
                   (let [(mut b) (utf/builder)]
                     (format! (mut b) "Index {} out of bounds for length {}" (v/number k) (v/length s))
                     (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
-                  :else (one! (index (v/raw (v/a s)) (v/number k)) kind nm (arg args offset) (arg args (+ offset 1))))))))
+                  :else (one! (v/a s) (v/number k) kind nm (arg args offset) (arg args (+ offset 1))))))))
 (defn make [(cl String) (kind i64) (args (slice u64))] (-> u64)
   (block :done
     (let [array (utf/ends? cl "Array") a (arg args 0) copy (and array (v/is? a v/ARRAY))
@@ -105,26 +123,121 @@
       (when (< (v/number k) 0) (return-from :done (v/error! "java.lang.NegativeArraySizeException" (v/string (pr/string k)))))
       (when (and copy (!= kind REF) (!= (v/string (v/b a)) (if (= kind INT) "[I" "[J")))
         (return-from :done (err/cast-error! a (if (= kind INT) "[I" "[J"))))
-      (let [size (v/number k) slots (v/slots size) s (v/make v/BOX size slots (v/small kind) (v/boolean array) 0)
+      (let [size (v/number k) slots (if (<= kind LONG) (words size) (v/slots size)) s (v/make v/BOX size slots (v/small kind) (v/boolean array) 0)
             val (cond (and (not array) (!= 0 (len args))) (coerce kind a)
                       (= kind REF) 0 (= kind BOOL) v/FALSE :else (v/small 0))]
         (when (= val v/FAIL) (return-from :done val))
-        (for [i (range 0 size)] (v/put! slots i (if copy (v/item a i) val)))
+        (for [i (range 0 size)]
+          (let [x (if copy (v/item a i) val)]
+            (if (<= kind LONG) (store! (word slots i) (v/number x)) (v/put! slots i x))))
         (let [basic (v/join "get getPlain getAcquire getOpaque set lazySet setPlain setRelease setOpaque getAndSet compareAndSet weakCompareAndSet weakCompareAndSetPlain weakCompareAndSetVolatile weakCompareAndSetAcquire weakCompareAndSetRelease compareAndExchange compareAndExchangeAcquire compareAndExchangeRelease toString"
                           (if array " length" ""))
               updates (if (= kind BOOL) basic (v/join (v/string basic) " updateAndGet getAndUpdate accumulateAndGet getAndAccumulate"))
               add (if (> kind LONG) updates (v/join (v/string updates) " incrementAndGet getAndIncrement decrementAndGet getAndDecrement getAndAdd addAndGet"))
               number (and (not array) (<= kind LONG))
               methods (if number (v/join (v/string add) " intValue longValue doubleValue floatValue byteValue shortValue") add)
-              x (obj/make (v/string (v/join "java.util.concurrent.atomic." cl)) s (v/string methods) (bind/address (fnptr-of method)))]
+              x (obj/parallel (v/string (v/join "java.util.concurrent.atomic." cl)) s (v/string methods) (bind/address (fnptr-of method)))]
+          (unless (or array (!= 0 (v/c (v/lookup (v/b (v/a x)) "get")))) (quicken! (v/a x) (<= kind LONG)))
           (when number (v/set-length! x v/JNUMBER)) x)))))
+;;; The usual methods of the scalar classes have an entry of their own.
+(defn quick-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv))] (if (= n 1) (fetch (v/a s) 0 (v/number (v/b s))) (obj/slower self n argv))))
+; A value that needs no conversion for this kind of cell.
+(defn plain? [(kind i64) (x u64)] (-> bool)
+  (cond (= kind LONG) (v/is? x v/LONG) (= kind REF) true :else false))
+(defn quick-set :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) kind (v/number (v/b s))]
+    (if (and (= n 2) (plain? kind (load (index argv 1)))) (do (swap! (v/a s) 0 kind (load (index argv 1))) 0)
+        (obj/slower self n argv))))
+(defn quick-cas :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv)) kind (v/number (v/b s))]
+    (if (and (= n 3) (plain? kind (load (index argv 1))) (plain? kind (load (index argv 2))))
+        (let [old (load (index argv 1))] (v/boolean (same? kind old (exchange! (v/a s) 0 kind old (load (index argv 2))))))
+        (obj/slower self n argv))))
+(defn quick-add :inline (Always) [(self u64) (n i64) (argv (ptr u64)) (one i64) (before bool)] (-> u64)
+  (let [s (v/d (load argv)) kind (v/number (v/b s))]
+    (cond (= n 1) (add! (v/a s) 0 kind one before)
+          (and (= n 2) (= kind LONG) (v/small? (load (index argv 1))))
+          (add! (v/a s) 0 kind (v/number (load (index argv 1))) before)
+          :else (obj/slower self n argv))))
+(defn add-then-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (quick-add self n argv 1 false))
+(defn get-then-add :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (quick-add self n argv 1 true))
+(defn sub-then-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (quick-add self n argv -1 false))
+(defn quicken! [(cl u64) (number bool)] (-> void)
+  (let [took (sched/take!)]
+    (obj/quicken! cl "set" (bind/address (fnptr-of quick-set)))
+    (obj/quicken! cl "compareAndSet" (bind/address (fnptr-of quick-cas)))
+    (when number
+      (obj/quicken! cl "incrementAndGet" (bind/address (fnptr-of add-then-get)))
+      (obj/quicken! cl "decrementAndGet" (bind/address (fnptr-of sub-then-get)))
+      (obj/quicken! cl "addAndGet" (bind/address (fnptr-of add-then-get)))
+      (obj/quicken! cl "getAndIncrement" (bind/address (fnptr-of get-then-add)))
+      (obj/quicken! cl "getAndAdd" (bind/address (fnptr-of get-then-add))))
+    (obj/quicken! cl "get" (bind/address (fnptr-of quick-get)))
+    (sched/drop! took)))
+;;; An accumulator has a function and an identity. The JVM combines several
+;;; cells in any order, so that its users cannot tell that from the single
+;;; one here.
+(defn raw [(x u64) (double bool)] (-> i64) (if double (p/cast i64 (v/bits (num/real x))) (v/number x)))
+(defn adder-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x) nm (opname self) double (= v/TRUE (v/c s))]
+    (cond (= nm "add")
+          (let [val (if (= n 2) (operand (load (index argv 1)) double) (v/illegal! "No matching method found"))]
+            (if (= val v/FAIL) val (increase! s (raw val double) double)))
+          (= nm "increment") (increase! s 1 false)
+          (= nm "decrement") (increase! s -1 false)
+          (= nm "sum") (sum s false)
+          (= nm "reset") (do (sum s true) 0)
+          (= nm "sumThenReset") (sum s true)
+          (= nm "toString") (pr/string (sum s false))
+          :else (convert nm (sum s false)))))
+(defn combine! [(s u64) (x u64)] (-> u64)
+  (block :done
+    (let [cells (v/a s) real (= v/TRUE (v/c s)) f (v/b s)]
+      (while true
+        (let [old (v/at cells 0)
+              r (obj/invoke f (if real "applyAsDouble" "applyAsLong") [old x])
+              val (if (= r v/FAIL) r (operand r real))]
+          (when (= val v/FAIL) (return-from :done val))
+          (when (v/swap-at! cells 0 old val) (return-from :done 0)))))
+    0))
+(defn operand [(x u64) (real bool)] (-> u64)
+  (cond (not real) (ub/integer x false)
+        (= x 0) (ub/npe! "Cannot unbox null")
+        (num/number? x) (nums/casts "double" x)
+        :else (err/cast-error! x "java.lang.Number")))
+(defn total :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x) nm (opname self) y (if (> n 1) (load (index argv 1)) v/ABSENT)]
+    (cond (= nm "accumulate")
+          (let [val (if (= y v/ABSENT) (v/illegal! "No matching method found") (operand y (= v/TRUE (v/c s))))]
+            (if (= val v/FAIL) val (combine! s val)))
+          (= nm "get") (v/at (v/a s) 0)
+          (= nm "reset") (do (v/exchange-at! (v/a s) 0 (v/d s)) 0)
+          (= nm "getThenReset") (v/exchange-at! (v/a s) 0 (v/d s))
+          (= nm "toString") (pr/string (v/at (v/a s) 0))
+          :else (convert nm (v/at (v/a s) 0)))))
+(defn adder [(cl String) (args (slice u64))] (-> u64)
+  (let [real (utf/starts? cl "Double") fn (utf/ends? cl "Accumulator") f (arg args 0)
+        zero (cond fn (operand (arg args 1) real) real (v/floating 0.0) :else (v/small 0))]
+    (cond (!= (len args) (if fn 2 0)) v/ABSENT
+          (= zero v/FAIL) zero
+          (and fn (= f 0)) (th/exception! "java.lang.NullPointerException")
+          :else
+          (let [cells (if fn (v/slots 1) (words 1)) s (v/make v/BOX 1 cells f (v/boolean real) (if fn zero 0))
+                own (cond fn "accumulate get getThenReset" real "add sum sumThenReset" :else "add increment decrement sum sumThenReset")
+                x (obj/parallel (v/string (v/join "java.util.concurrent.atomic." cl)) s
+                    (v/string (v/join own " reset toString intValue longValue doubleValue floatValue byteValue shortValue"))
+                    (bind/address (if fn (fnptr-of total) (fnptr-of adder-op))))]
+            (when fn (v/put! cells 0 zero))
+            (v/set-length! x v/JNUMBER) x))))
 (defn construct [(cl String) (args (slice u64))] (-> u64)
   (cond (or (= cl "AtomicInteger") (= cl "AtomicIntegerArray")) (make cl INT args)
         (or (= cl "AtomicLong") (= cl "AtomicLongArray")) (make cl LONG args)
         (= cl "AtomicBoolean") (make cl BOOL args)
         (or (= cl "AtomicReference") (= cl "AtomicReferenceArray")) (make cl REF args)
+        (or (= cl "LongAdder") (= cl "DoubleAdder") (= cl "LongAccumulator") (= cl "DoubleAccumulator")) (adder cl args)
         :else v/ABSENT))
 (defn init! [] (-> void)
-  (for [cl (split "AtomicLong AtomicInteger AtomicBoolean AtomicReference AtomicLongArray AtomicIntegerArray AtomicReferenceArray" " ")]
+  (for [cl (split "AtomicLong AtomicInteger AtomicBoolean AtomicReference AtomicLongArray AtomicIntegerArray AtomicReferenceArray LongAdder DoubleAdder LongAccumulator DoubleAccumulator" " ")]
     (obj/parents! (v/string (v/join "java.util.concurrent.atomic." cl))
-      (if (or (= cl "AtomicLong") (= cl "AtomicInteger")) "java.lang.Number java.io.Serializable" "java.io.Serializable"))))
+      (if (or (= cl "AtomicLong") (= cl "AtomicInteger") (utf/starts? cl "Long") (utf/starts? cl "Double")) "java.lang.Number java.io.Serializable" "java.io.Serializable"))))

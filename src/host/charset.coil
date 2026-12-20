@@ -3,13 +3,16 @@
 (module clj.charset)
 (import "clj.objects" :as obj)
 (import "clj.types" :as ty)
-(import "coil.string" :use [format!])
+(import "coil.string" :use [StringBuilder format!])
 (import "clj.bytes" :as bs)
+(import "clj.arrays" :as ar)
+(import "coil.libc" :as c)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.input" :as input)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
+(import "clj.unicode" :as uc)
 (import "clj.bind" :as bind :use [arg])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
@@ -42,7 +45,7 @@
   (gc/root! (actions)) (store! (actions) (v/table))
   (for [name (split "REPORT REPLACE IGNORE" " ")]
     (let [key (v/intern name)]
-      (v/add! (load (actions)) key (obj/make "java.nio.charset.CodingErrorAction" key "toString"
+      (v/add! (load (actions)) key (obj/parallel "java.nio.charset.CodingErrorAction" key "toString"
                                      (bind/address (fnptr-of action-name)))))))
 (defn canonical [(s String)] (-> String)
   (cond
@@ -86,8 +89,8 @@
           k (kind full) cached (v/lookup (load (cache)) full)]
       (when (and (= k EXT) (= 0 cached) (not (external? name)))
         (return-from :done (v/error! (if io "java.io.UnsupportedEncodingException" "java.nio.charset.UnsupportedCharsetException") s)))
-      (let [cs (if (= 0 cached) (v/add! (load (cache)) name (v/make v/CHARSET k name 0 0 0)) cached)]
-        (if (= full s) cs (v/add! (load (cache)) (v/intern s) cs))))))
+      (let [cs (if (= 0 cached) (v/memo! (load (cache)) name (v/make v/CHARSET k name 0 0 0)) cached)]
+        (if (= full s) cs (v/memo! (load (cache)) (v/intern s) cs))))))
 (defn resolve [(x u64)] (-> u64)
   (cond (or (= x v/FAIL) (v/is? x v/CHARSET)) x
         (v/is? x v/CODER) (v/a x)
@@ -158,6 +161,11 @@
                 :else (do (bs/push-uint! out 2 le (+ 55296 (>> (- c 65536) 10)))
                           (bs/push-uint! out 2 le (+ 56320 (& 1023 c)))))))
           out)))))
+(defn encode-array [(x u64) (encoding u64)] (-> u64)
+  (let [cs (resolve encoding)]
+    (if (or (= cs v/FAIL) (!= UTF8 (v/length cs))) (bs/to-array (encode x cs false))
+      (let [s (v/string x) arr (ar/allocate (ar/kind-at 1) (len s) 0)]
+        (c/memcpy (p/cast (ptr i8) (v/a arr)) (p/cast (ptr i8) (data s)) (p/cast isize (len s))) arr))))
 ;;; Decode one complete codepoint. Width zero requests another input chunk,
 ;;; negative width reports the length of the malformed prefix.
 (defn next [(b u64) (i i64) (end i64) (k i64) (final bool) (out (ptr i64))] (-> i64)
@@ -219,9 +227,17 @@
   (let [(mut b) (utf/builder)]
     (format! (mut b) "Range [{}, {} + {}) out of bounds for length {}" off off count n)
     (v/error! "java.lang.StringIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+; Most text is ASCII, and the bytes are those of the string. Another thread
+; may be writing to the array, so test the copy.
+(defn decode-part [(arr u64) (off i64) (n i64) (encoding u64)] (-> u64)
+  (let [cs (resolve encoding) k (if (= cs v/FAIL) EXT (v/length cs))
+        s (if (<= k LATIN1) (v/text (cast String (slice::new (index (bs/ptr-of arr) off) n))) 0)]
+    (cond (= cs v/FAIL) cs
+          (and (!= s 0) (utf/ascii-bytes? (data (v/string s)) n)) s
+          :else (decode (bs/from-array arr off n) cs false))))
 (defn from-array [(arr u64) (off i64) (n i64) (encoding u64)] (-> u64)
   (cond (not (bs/valid? (v/length arr) off n)) (string-range! (v/length arr) off n)
-        (bs/array? arr) (decode (bs/from-array arr off n) encoding false)
+        (bs/array? arr) (decode-part arr off n encoding)
         (input/is-chars? arr)
         (utf/decode (index (p/cast (ptr u16) (v/a arr)) off) n)
         (= (v/string (v/b arr)) "[I")
@@ -281,10 +297,48 @@
       (cond (!= v/FAIL cs) v/TRUE (not (legal? s)) v/FAIL :else (do (v/take-error!) v/FALSE)))
     :else v/ABSENT))
 (defn form-safe? [(c u8)] (-> bool) (or (alnum? c) (= c 45) (= c 95) (= c 46) (= c 42)))
-(defn url-encode [(s String) (enc u64)] (-> u64)
+(defn escape-byte! [(out (mut StringBuilder)) (x u8)] (-> void)
+  (let [digits "0123456789ABCDEF" code (p/cast i64 x)]
+    (push! (mut out) 37) (push! (mut out) (get digits (>> code 4))) (push! (mut out) (get digits (& code 15)))))
+; The value of the escape at i, or -1 after an error.
+(defn escaped-byte [(s String) (i i64)] (-> i64)
+  (if (> (+ i 3) (len s)) (do (v/illegal! "URLDecoder: Incomplete trailing escape (%) pattern") -1)
+    (let [hi (num/digit (get s (+ i 1))) lo (num/digit (get s (+ i 2)))]
+      (if (or (>= hi 16) (>= lo 16)) (do (v/illegal! "URLDecoder: Illegal hex characters in escape (%) pattern") -1)
+          (p/cast i64 (+ (* 16 hi) lo))))))
+;;; java.net.URLEncoder and URLDecoder. A text that stays the same is
+;;; returned itself. Our text is UTF-8, so that the escapes in this encoding
+;;; are those of its bytes.
+(defn encode-form [(x u64) (enc u64)] (-> u64)
+  (if (= enc 0) (v/error! "java.lang.NullPointerException" "charsetName")
+    (let [cs (resolve enc)]
+      (cond (= cs v/FAIL) cs
+            (not (v/is? x v/STR)) (null-text! x)
+            :else (let [s (v/string x) (mut plain) 0 (mut spaces) 0 n (len s)]
+                    (for [i (range 0 n)]
+                      (let [ch (get s i)] (cond (form-safe? ch) (set! plain (+ plain 1)) (= ch 32) (set! spaces (+ spaces 1)) :else (do))))
+                    (cond (= plain n) x
+                          (or (= UTF8 (v/length cs)) (= n (+ plain spaces))) (escape-bytes s (- (* 3 n) (* 2 (+ plain spaces))))
+                          :else (escape-runs s cs)))))))
+(defn null-text! [(x u64)] (-> u64)
+  (if (= x 0) (v/error! "java.lang.NullPointerException" "Cannot invoke \"String.length()\" because \"s\" is null")
+      (v/type-error! "Expected String")))
+(const HEX "0123456789ABCDEF")
+(defn escape-bytes [(s String) (size i64)] (-> u64)
+  (let [x (v/text-space size) out (p/cast (ptr u8) (+ x 16)) (mut k) 0]
+    (for [i (range 0 (len s))]
+      (let [ch (get s i)]
+        (if (or (form-safe? ch) (= ch 32))
+          (do (store! (index out k) (if (= ch 32) (: 43 u8) ch)) (set! k (+ k 1)))
+          (do (store! (index out k) (: 37 u8))
+              (store! (index out (+ k 1)) (get HEX (p/cast i64 (>> ch 4))))
+              (store! (index out (+ k 2)) (get HEX (p/cast i64 (& ch 15))))
+              (set! k (+ k 3))))))
+    x))
+; Another encoding converts the characters between two safe ones at once.
+(defn escape-runs [(s String) (cs u64)] (-> u64)
   (block :done
-    (let [cs (resolve enc) (mut out) (utf/builder) (mut i) 0 digits "0123456789ABCDEF"]
-      (when (= cs v/FAIL) (return-from :done v/FAIL))
+    (let [(mut out) (utf/builder) (mut i) 0]
       (while (< i (len s))
         (let [ch (get s i)]
           (if (or (form-safe? ch) (= ch 32))
@@ -295,23 +349,91 @@
                   (when (= blob v/FAIL) (return-from :done v/FAIL))
                   (for [j (range 0 (v/length blob))]
                     (let [code (p/cast i64 (bs/at blob j))]
-                      (push! (mut out) 37) (push! (mut out) (get digits (>> code 4))) (push! (mut out) (get digits (& code 15))))))))))
+                      (push! (mut out) 37) (push! (mut out) (get HEX (>> code 4))) (push! (mut out) (get HEX (& code 15))))))))))
       (v/finish! (mut out)))))
+(defn decode-form [(x u64) (enc u64)] (-> u64)
+  (cond (= enc 0) (v/error! "java.lang.NullPointerException" "Cannot invoke \"String.isEmpty()\" because \"enc\" is null")
+        (and (v/is? enc v/STR) (= 0 (v/length enc)))
+        (v/error! "java.io.UnsupportedEncodingException" "URLDecoder: empty string enc parameter")
+        :else
+        (let [cs (resolve enc)]
+          (cond (= cs v/FAIL) cs (not (v/is? x v/STR)) (null-text! x)
+                :else (let [r (unescape (v/string x) cs true)] (if (= r 0) x r))))))
 (defn url-decode [(s String) (enc u64) (plus bool)] (-> u64)
+  (let [cs (resolve enc) r (if (= cs v/FAIL) cs (unescape s cs plus))] (if (= r 0) (v/text s) r)))
+; The value of the escape at i, or -1 after an error. Like Integer.parseInt,
+; which the JVM uses for the two UTF-16 units, this takes a sign and the
+; digits of every script.
+(defn escaped! [(s String) (i i64) (width (ptr i64))] (-> i64)
   (block :done
-    (let [cs (resolve enc) (mut out) (utf/builder) (mut i) 0]
-      (when (= cs v/FAIL) (return-from :done v/FAIL))
-      (while (< i (len s))
-        (let [ch (get s i)]
-          (if (!= ch 37)
+    (when (<= (+ i 3) (len s))
+      (let [hi (num/digit (get s (+ i 1))) lo (num/digit (get s (+ i 2)))]
+        (when (and (< hi 16) (< lo 16)) (store! width 3) (return-from :done (cast i64 (+ (* 16 hi) lo))))))
+    (let [(mut units) 0 (mut size) 1 (mut first) 0 (mut second) 0]
+      (for [r (runes (sub s (+ i 1) (len s)))]
+        (when (< units 2)
+          (let [c (p/cast i64 (.value r))]
+            (if (= units 0) (set! first c) (set! second c))
+            (set! units (+ units (if (> c 65535) 2 1)))
+            (set! size (+ size (cond (< c 128) 1 (< c 2048) 2 (< c 65536) 3 :else 4))))))
+      (when (< units 2) (v/illegal! "URLDecoder: Incomplete trailing escape (%) pattern") (return-from :done -1))
+      (store! width size)
+      (let [sign (or (= first 43) (= first 45)) hi (if sign 0 (hex-value first)) lo (hex-value second)]
+        (when (and (>= hi 0) (>= lo 0))
+          (if (and (= first 45) (> lo 0))
+            (do (v/illegal! "URLDecoder: Illegal hex characters in escape (%) pattern - negative value") (return-from :done -1))
+            (return-from :done (+ (* 16 hi) lo))))
+        (let [(mut msg) (utf/builder) end (min (len s) (+ i size))]
+          (format! (mut msg) "URLDecoder: Illegal hex characters in escape (%) pattern - Error at index {} in: \"{}\"" (if (< hi 0) 0 1) (sub s (+ i 1) end))
+          (v/illegal! (v/string (v/finish! (mut msg)))) -1)))))
+(defn hex-value [(c i64)] (-> i64) (if (> c 65535) -1 (let [d (uc/property c 8)] (if (< d 16) d -1))))
+;;; The text without escapes, or 0 if it has none. The bytes of a run of
+;;; escapes are decoded by themselves.
+;;; The same for a short text whose escapes all have two digits, with the first
+;;; of them at i. Null if it has others, or bytes that are not UTF-8.
+(const SHORT 512)
+(defn unescape-short [(s String) (i i64) (plus bool) (utf8 bool)] (-> u64)
+  (let [out (p/cast (ptr u8) (p/alloc-stack (array u8 512))) n (len s) (mut from) i (mut to) i (mut wide) (: 0 u8)]
+    (block :done
+      (for [j (range 0 i)] (store! (index out j) (get s j)) (set! wide (| wide (get s j))))
+      (while (< from n)
+        (let [ch (get s from)]
+          (cond (!= ch 37) (do (store! (index out to) (if (and plus (= ch 43)) 32 ch)) (set! wide (| wide ch)) (set! from (+ from 1)))
+                (> (+ from 3) n) (return-from :done 0)
+                :else
+                (let [hi (num/digit (get s (+ from 1))) lo (num/digit (get s (+ from 2)))]
+                  (unless (and (< hi 16) (< lo 16)) (return-from :done 0))
+                  (let [b (cast u8 (+ (* 16 hi) lo))]
+                    (when (and (>= b 128) (not utf8)) (return-from :done 0))
+                    (store! (index out to) b) (set! wide (| wide b)))
+                  (set! from (+ from 3))))
+          (set! to (+ to 1))))
+      (let [bytes (slice::new out to)]
+        (if (< wide 128) (let [x (v/text (cast String bytes))] (v/cache-count! x to) x)
+          (match (String::from-utf8 bytes) (Ok [text] (v/text text)) (Err [_] 0)))))))
+(defn unescape [(s String) (cs u64) (plus bool)] (-> u64)
+  (block :done
+    (let [n (len s) (mut i) 0 (mut k) (v/length cs)]
+      (while (and (< i n) (!= 37 (get s i)) (not (and plus (= 43 (get s i))))) (set! i (+ i 1)))
+      (when (= i n) (return-from :done 0))
+      (when (and (<= n SHORT) (or (= k UTF8) (= k ASCII) (= k LATIN1)))
+        (let [x (unescape-short s i plus (= k UTF8))] (when (!= x 0) (return-from :done x))))
+      (let [same (or (= k UTF8) (= k ASCII) (= k LATIN1)) scratch (bs/buffer n) (mut out) (utf/builder) (mut wide) false]
+        (reserve! (mut out) n)
+        (push-str! (mut out) (sub s 0 i))
+        (while (< i n)
+          (let [ch (get s i)]
+            (if (!= ch 37)
               (do (push! (mut out) (if (and plus (= ch 43)) 32 ch)) (set! i (+ i 1)))
-              (let [buf (bs/buffer 16)]
-                (while (and (< i (len s)) (= 37 (get s i)))
-                  (when (> (+ i 3) (len s)) (return-from :done (v/illegal! "URLDecoder: Incomplete trailing escape (%) pattern")))
-                  (let [hi (num/digit (get s (+ i 1))) lo (num/digit (get s (+ i 2)))]
-                    (when (or (>= hi 16) (>= lo 16)) (return-from :done (v/illegal! "URLDecoder: Illegal hex characters in escape (%) pattern")))
-                    (bs/push! buf (p/cast u8 (+ (* 16 hi) lo))) (set! i (+ i 3))))
-                (let [part (decode buf cs false)]
-                  (when (= part v/FAIL) (return-from :done v/FAIL))
-                  (push-str! (mut out) (v/string part)))))))
-      (v/finish! (mut out)))))
+              (do
+                (v/set-length! scratch 0) (set! wide (not same))
+                (while (and (< i n) (= 37 (get s i)))
+                  (let [(mut width) 0 code (escaped! s i (mut width))]
+                    (when (< code 0) (return-from :done v/FAIL))
+                    (when (>= code 128) (set! wide true))
+                    (bs/push! scratch (p/cast u8 code)) (set! i (+ i width))))
+                (if (not wide) (push-str! (mut out) (cast String (slice::new (bs/ptr-of scratch) (v/length scratch))))
+                  (let [part (decode scratch cs false)]
+                    (when (= part v/FAIL) (return-from :done v/FAIL))
+                    (push-str! (mut out) (v/string part))))))))
+        (v/finish! (mut out))))))

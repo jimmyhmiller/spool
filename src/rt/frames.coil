@@ -30,6 +30,32 @@
           (when (and (>= pc (v/a entry)) (< (- pc (v/a entry)) (p/cast u64 (v/length entry))))
             (return-from :done entry))))
       0)))
+;;; Other functions can be copied into a procedure. ROWS has pairs of an
+;;; offset and the place that the code from there on belongs to. A place has a
+;;; number in its low half: 1 for the procedure itself, or 2 and more for an
+;;; item of COPIES, which is like an entry here, with the place of the call for
+;;; a length. The other half is the line, or 0 for that of the definition. HELD
+;;; stays alive as long as the code, which is for ever.
+(defn number [(place i64)] (-> i64) (& place 0xFFFFFFFF))
+(defn line [(place i64)] (-> i64) (>> place 32))
+(defn at-line [(number i64) (line i64)] (-> i64) (| number (<< line 32)))
+;;; An instruction has both in 32 bits.
+(const BITS 12)
+(defn narrow [(number i64) (line i64)] (-> i64) (| number (if (< line 1048576) (<< line BITS) 0)))
+(defn widen [(x i64)] (-> i64) (at-line (& x (- (<< 1 BITS) 1)) (>> x BITS)))
+(defn step! [(b u64) (entry u64) (line i64)] (-> void)
+  (v/append! b (if (= line 0) entry (v/make v/BOX (v/length entry) (v/a entry) (v/b entry) (v/c entry) (v/small line)))))
+(defn copies! [(f u64) (rows u64) (copies u64) (held u64)] (-> void) (v/set-meta! (find-frame (v/a f)) (v/make v/BOX 0 rows copies held 0)))
+; Add the functions that are active at a call, the innermost first.
+(defn add! [(b u64) (pc u64)] (-> void)
+  (let [entry (if (= pc 0) 0 (find-frame (- pc 1))) m (if (= entry 0) 0 (v/meta entry)) (mut place) 1]
+    (when (!= m 0)
+      (let [at (cast i64 (- (- pc 1) (v/a entry))) rows (v/a m)]
+        (for [i (range 0 (/ (v/length rows) 2))]
+          (when (<= (v/number (v/item rows (* 2 i))) at) (set! place (v/number (v/item rows (+ 1 (* 2 i)))))))
+        (while (> (number place) 1)
+          (let [copy (v/item (v/b m) (- (number place) 2))] (step! b copy (line place)) (set! place (v/length copy))))))
+    (when (!= entry 0) (step! b entry (line place)))))
 ;;; libc backtrace assumes a pthread's original stack. On an alternate
 ;;; stack start from the ABI frame pointer and stop at its actual limit.
 (extern unw_getcontext :cc (cc/NativeCc::C) [(ptr u64)] (-> i32))
@@ -48,8 +74,7 @@
 (defn capture [] (-> u64)
   (let [pcs (v/slots 512) n (if (= 0 (sched/fiber)) (p/cast i64 (backtrace (v/raw pcs) 512)) (fiber-trace pcs)) b (v/buffer 8)]
     (for [i (range 0 n)]
-      (let [pc (v/at pcs i) frame (if (= pc 0) 0 (find-frame (- pc 1)))]
-        (when (!= frame 0) (v/append! b frame))))
+      (add! b (v/at pcs i)))
     b))
 (defn attach :cc (cc/NativeCc::C) [(x u64)] (-> void)
   (set! (.meta (v/obj x)) (v/two v/BOX (if (= 0 (& 2 (v/length x))) (capture) (v/buffer 0)) (v/buffer 1))))

@@ -1,6 +1,19 @@
 ;;; Reference types share validators and watches. Versions of a Ref live
-;;; on an immutable history chain. Each transaction reads a fixed snapshot
-;;; and keeps private writes until all its validators have succeeded.
+;;; on a history chain. Each transaction reads a fixed snapshot and keeps
+;;; private writes until all its validators have succeeded. Transactions
+;;; run and commit in parallel, without the runtime lock.
+;;;
+;;; A Ref's d word is its history: the number of older versions (n), the
+;;; minimum (a) and maximum (b) number to keep, the current version (c),
+;;; whether a reader missed one (d), and the claim of a transaction (meta).
+;;; A version is (stamp, value, older version). The Ref's a word is the
+;;; current value too, and its n word is a latch.
+;;;
+;;; A commit latches its Refs, then advances the clock, checks that no
+;;; newer versions than it has read exist, and adds its own. A reader
+;;; whose snapshot is at least as new as a commit began after that commit
+;;; had latched its Refs. Once it sees a Ref without a latch, the version
+;;; it belongs to is there.
 (module clj.refs)
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
@@ -13,8 +26,10 @@
 (import "clj.vector" :as vec)
 (import "clj.collections" :as col)
 (import "clj.invoke" :as inv)
+(import "clj.monitors" :as monitor)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
 (import "coil.slice" :use [subslice])
 
 (defn hooks [] (-> (ptr u64)) (p/alloc-static u64))
@@ -24,13 +39,22 @@
 (defn null! [] (-> u64) (v/error! "java.lang.NullPointerException" "Reference is nil"))
 (defn iref? [(x u64)] (-> bool)
   (let [t (v/tag x)] (or (= t v/ATOM) (= t v/VAR) (= t v/REF) (= t v/AGENT))))
+;;; What holds the validator (b) and the map of watches (c) of a reference.
+;;; There is no map before the first watch.
 (defn aux [(x u64)] (-> u64)
   (if (v/is? x v/VAR) (col/lookup (load (hooks)) x 0) x))
 (defn ensure-aux! [(x u64)] (-> u64)
   (let [old (aux x)]
     (if (!= old 0) old
-        (let [h (v/make v/BOX 0 0 0 (v/one v/BOX (col/map-new)) 0)]
-          (store! (hooks) (col/assoc (load (hooks)) x h)) h))))
+      (let [took (sched/take!) again (aux x)
+            h (if (!= 0 again) again (v/make v/BOX 0 0 0 0 0))]
+        (when (= 0 again) (gc/publish! (hooks) (col/assoc (load (hooks)) x h)))
+        (sched/drop! took) h))))
+(defn watch! [(x u64) (key u64) (f u64)] (-> void)
+  (let [h (ensure-aux! x) (mut done) false]
+    (while (not done)
+      (let [old (v/c h) all (if (= old 0) (col/map-new) old)]
+        (set! done (v/swap-c! h old (if (= f v/ABSENT) (col/dissoc all key) (col/assoc all key f))))))))
 (defn validate! [(f u64) (val u64)] (-> u64)
   (if (= f 0) val
       (let [ok (inv/one f val)]
@@ -46,23 +70,31 @@
 (defn validate-ref! [(x u64) (val u64)] (-> u64)
   (let [h (aux x)] (if (= h 0) val (validate! (v/b h) val))))
 (defn watches [(x u64)] (-> u64)
-  (let [h (aux x)] (if (= h 0) (col/map-new) (v/a (v/c h)))))
+  (let [h (aux x)] (if (or (= h 0) (= 0 (v/c h))) (col/map-new) (v/c h))))
 (defn notify! [(x u64) (old u64) (val u64)] (-> u64)
   (block :done
-    (let [h (aux x)]
-      (when (= 0 h) (return-from :done 0))
-      (let [ws (v/a (v/c h)) kv (col/pairs ws)]
+    (let [h (aux x) ws (if (= 0 h) 0 (v/c h))]
+      (when (or (= 0 ws) (= 0 (v/length ws))) (return-from :done 0))
+      (let [kv (col/pairs ws)]
         (for [i (range 0 (v/length ws))]
           (let [k (v/at kv (* 2 i)) f (v/at kv (+ 1 (* 2 i)))]
             (when (= v/FAIL (inv/apply f [k x old val])) (return-from :done v/FAIL))))))
     0))
+; Install a value that was computed from an old one. FALSE if another
+; thread has installed a different value since. Watches run afterwards.
+(defn install-value! [(x u64) (old u64) (val u64)] (-> u64)
+  (cond (not (v/swap-a! x old val)) v/FALSE
+        (= v/FAIL (notify! x old val)) v/FAIL
+        :else v/TRUE))
 (defn publish! [(x u64) (val u64)] (-> u64)
-  (let [old (v/a x)]
-    (v/put-a! x val)
+  (let [old (v/exchange-a! x val)]
+    (when (v/is? x v/VAR) (reg/touch! x))
     (if (= v/FAIL (notify! x old val)) v/FAIL val)))
 (defn set-root :cc (cc/NativeCc::C) [(x u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [y (load argv)]
-    (if (= v/FAIL (validate-ref! x y)) v/FAIL (publish! x y))))
+    (monitor/enter! x)
+    (let [r (if (= v/FAIL (validate-ref! x y)) v/FAIL (publish! x y))]
+      (monitor/exit! x) r)))
 (defn check-bindings :cc (cc/NativeCc::C) [(bindings u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
     (when (= 1 n) (return-from :done (validate-ref! bindings (load argv))))
@@ -76,6 +108,7 @@
     0))
 (defn option [(xs (slice u64)) (nm String) (d u64)] (-> u64)
   (block :done
+    (when (= 0 (len xs)) (return-from :done d))
     (let [k (v/kw nm) (mut i) (len xs)]
       (when (!= 0 (% i 2))
         (set! i (- i 1))
@@ -85,6 +118,7 @@
         (set! i (- i 2))
         (when (= (get xs i) k) (return-from :done (get xs (+ i 1))))))
     d))
+(defn version [(stamp i64) (val u64) (older u64)] (-> u64) (v/make v/BOX stamp val older 0 0))
 (defn make-ref [(tag i64) (val u64) (opts (slice u64))] (-> u64)
   (let [md (option opts "meta" 0) validator (option opts "validator" 0)
         minimum (option opts "min-history" (v/small 0)) maximum (option opts "max-history" (v/small 10))]
@@ -93,8 +127,8 @@
       (and (= tag v/REF) (not (and (v/is? minimum v/LONG) (v/is? maximum v/LONG)))) (v/type-error! "Expected integer history")
       (= v/FAIL (validate! validator val)) v/FAIL
       :else
-      (let [history (if (= tag v/REF) (v/make v/BOX 0 minimum maximum 0 0) 0)
-            r (v/make tag (load (clock)) val validator (v/one v/BOX (col/map-new)) history)]
+      (let [history (if (= tag v/REF) (v/make v/BOX 0 minimum maximum (version 0 val 0) 0) 0)
+            r (v/make tag 0 val validator 0 history)]
         (v/set-meta! r md) r))))
 (defn method [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [y (arg args 0) z (arg args 1) t (v/tag x) n (len args)]
@@ -132,7 +166,9 @@
       (and (= t v/REF) (= nm "getHistoryCount")) (v/integer (v/length (v/d x)))
       (and (= t v/REF) (= nm "setMinHistory")) (inv/two (reg/core "ref-min-history") x y)
       (and (= t v/REF) (= nm "setMaxHistory")) (inv/two (reg/core "ref-max-history") x y)
-      (and (= t v/REF) (= nm "trimHistory")) (do (v/put-c! (v/d x) 0) (v/set-length! (v/d x) 0) 0)
+      (and (= t v/REF) (= nm "trimHistory")) (do (sched/latch! (v/phase-cell x))
+          (v/put-b! (v/c (v/d x)) 0) (v/set-length! (v/d x) 0)
+          (sched/unlatch! (v/phase-cell x)) 0)
       (not (iref? x)) v/ABSENT
       (or (and (or (= nm "addWatch") (= nm "notifyWatches")) (!= 2 n))
           (and (or (= nm "getValidator") (= nm "getWatches")) (!= 0 n))
@@ -141,8 +177,7 @@
       (= nm "getWatches") (watches x)
       (= nm "notifyWatches") (notify! x y z)
       (or (= nm "addWatch") (= nm "removeWatch"))
-      (let [w (v/c (ensure-aux! x))]
-        (v/put-a! w (if (= nm "removeWatch") (col/dissoc (v/a w) y) (col/assoc (v/a w) y z))) x)
+      (do (watch! x y (if (= nm "removeWatch") v/ABSENT z)) x)
       (= nm "getValidator") (let [h (aux x)] (if (= 0 h) 0 (v/b h)))
       (= nm "setValidator")
       (if (and (!= v/UNBOUND (v/a x)) (= v/FAIL (validate! y (v/a x)))) v/FAIL
@@ -151,6 +186,8 @@
 (defn transform [(f u64) (val u64) (args (slice u64))] (-> u64)
   (cond (= 0 (len args)) (inv/one f val)
         (= 1 (len args)) (inv/two f val (get args 0))
+        (= 2 (len args)) (inv/three f val (get args 0) (get args 1))
+        (= 3 (len args)) (inv/apply f [val (get args 0) (get args 1) (get args 2)])
         :else (let [buf (v/buffer (+ 1 (len args)))]
                 (v/append! buf val)
                 (for [a args] (v/append! buf a)) (inv/apply f (v/view buf)))))
@@ -165,30 +202,43 @@
           (when (and cas (!= old y)) (return-from :done v/FALSE))
           (let [val (cond swap (transform y old (subslice args 1 (len args))) cas (get args 1) :else y)]
             (when (or (= val v/FAIL) (= (validate! (v/b x) val) v/FAIL)) (return-from :done v/FAIL))
-            ; The user function or validator may itself have released the
-            ; runtime lock. A swap retries if the old identity has changed.
-            (when (or (and (not cas) (not swap)) (= (v/a x) old))
-              (let [prev (v/a x)]
-                (when (= v/FAIL (publish! x val)) (return-from :done v/FAIL))
-                (return-from :done (cond cas v/TRUE pair (vec/from [prev val]) :else val))))))))
+            ; Another thread may have changed the atom since. A swap
+            ; retries with the new value, and a reset too, to return it.
+            (let [r (install-value! x old val)]
+              (when (= r v/FAIL) (return-from :done v/FAIL))
+              (when (= r v/TRUE)
+                (return-from :done (cond cas v/TRUE pair (vec/from [old val]) :else val))))))))
     v/FAIL))
 
-; A transaction holds a vector of entries, post-commit actions, a retry flag
-; and its starting clock. Each entry retains the Ref, observed value, latest
-; local value, commute actions and mode (read, ensured, set, commute).
+; A transaction holds a vector of entries, post-commit actions, a retry flag,
+; its snapshot's clock and the claim of its thread. Each entry retains the
+; Ref, observed value, latest local value, commute actions and mode (read,
+; ensured, set, commute). For a commute, meta is the version it was applied to.
 (const READ 0)
 (const ENSURED 1)
 (const WRITE 2)
 (const COMMUTE 3)
+(defn current [(r u64)] (-> u64) (v/c (v/d r)))
+;;; Wait for a commit that is publishing.
+(defn settled! [(r u64)] (-> void)
+  (let [(mut tries) 0]
+    (while (!= 0 (atomic/read (v/phase-cell r)))
+      (set! tries (+ tries 1))
+      (if (< tries 200) (sched/pause-cpu!) (do (set! tries 0) (sched/relax!))))))
 (defn snapshot [(tx u64) (r u64)] (-> u64)
   (block :done
-    (let [(mut ver) (v/length r) (mut val) (v/a r) hist (v/d r) (mut h) (v/c hist)]
-      (while (> ver (v/length tx))
-        (when (= h 0)
-          (v/put-d! hist v/TRUE) (v/put-c! tx v/TRUE)
-          (return-from :done (illegal-state! "Stale transaction snapshot")))
-        (set! ver (v/length h)) (set! val (v/a h)) (set! h (v/b h)))
-      val)))
+    (settled! r)
+    (let [(mut ver) (current r)]
+      (while (> (v/length ver) (v/length tx))
+        (set! ver (v/b ver))
+        (when (= ver 0)
+          (v/put-d! (v/d r) v/TRUE)
+          (return-from :done (retry! tx v/TRUE "Stale transaction snapshot"))))
+      (v/a ver))))
+;;; Leave a transaction that cannot commit. It starts again, even if the
+;;; program catches this. The reason is TRUE or a claim to wait for.
+(defn retry! [(tx u64) (reason u64) (msg String)] (-> u64)
+  (v/put-c! tx reason) (illegal-state! msg))
 (defn entry! [(tx u64) (r u64)] (-> u64)
   (block :done
     (for [e (v/view (v/a tx))] (when (= r (v/a e)) (return-from :done e)))
@@ -205,27 +255,37 @@
       (for [e (v/view (v/a tx))]
         (when (= r (v/a e)) (return-from :done (v/c e))))
       (snapshot tx r))))
-;;; Prioritize long-running writers on retry. Each Ref has at most one
-;;; reservation. Older contenders can displace younger ones. Waiting is
-;;; outside the transaction after all its reservations have been dropped.
+;;; Prioritize long-running writers on retry. All attempts of a sync have
+;;; one claim: its time of birth (a), the histories of the Refs it has
+;;; reserved (b), and whether it is valid (d). Each Ref has at most one
+;;; reservation. Older contenders can displace younger ones. A claim keeps
+;;; its Refs while the transaction starts again, except to wait for an
+;;; older one, so the oldest always finishes.
+(defn claim-cell [(history u64)] (-> (ptr i64)) (p/cast (ptr i64) (+ history 16)))
+(defn claimant [(history u64)] (-> u64)
+  (let [claim (p/cast u64 (atomic/read (claim-cell history)))]
+    (if (or (= claim 0) (= 0 (v/settled-d claim))) 0 claim)))
 (defn reserve! [(tx u64) (r u64)] (-> bool)
-  (let [history (v/d r) owner (v/meta history) birth (v/number (v/d tx))
-        aged (>= (- (sched/now) birth) 10000000)]
-    (cond (= tx owner) true
-          (and (!= 0 owner) (or (not aged) (>= birth (v/number (v/d owner)))))
-          (do (v/put-c! tx owner) false)
-          aged (do (when (!= 0 owner) (v/put-c! owner tx))
-                   (v/set-meta! history tx) true)
-          :else true)))
-(defn release! [(tx u64)] (-> void)
-  (when (!= (v/d tx) 0)
-    (let [(mut changed) false]
-      (for [e (v/view (v/a tx))]
-        (let [history (v/d (v/a e))]
-          (when (= (v/meta history) tx)
-            (v/set-meta! history 0) (set! changed true))))
-      (v/put-d! tx 0)
-      (when changed (sched/signal!)))))
+  (block :done
+    (let [history (v/d r) claim (v/d tx) birth (v/number (v/a claim))
+          aged (>= (- (sched/now) birth) 10000000)]
+      (while true
+        (let [found (atomic/read (claim-cell history)) owner (claimant history)]
+          (cond (= owner claim) (return-from :done true)
+                (and (!= 0 owner) (or (not aged) (>= birth (v/number (v/a owner)))))
+                (do (v/put-c! tx owner) (return-from :done false))
+                (not aged) (return-from :done true)
+                (= found (atomic/cas (claim-cell history) found (p/cast i64 claim)))
+                (do (gc/write! history) (v/append! (v/b claim) history) (return-from :done true))
+                :else (do))))
+      false)))
+(defn release! [(claim u64)] (-> void)
+  (when (> (v/length (v/b claim)) 0)
+    (for [history (v/view (v/b claim))]
+      (atomic/cas (claim-cell history) (p/cast i64 claim) 0) (do))
+    (v/set-length! (v/b claim) 0))
+  (v/put-d! claim 0)
+  (sched/signal! claim))
 (defn after-commit! [(f u64)] (-> void) (v/append! (v/b (load (txn))) f))
 (defn write! [(r u64) (op String) (f u64) (args (slice u64))] (-> u64)
   (let [tx (load (txn))]
@@ -236,6 +296,8 @@
             (cond (= e v/FAIL) v/FAIL
                   (and (!= op "commute") (not (reserve! tx r)))
                   (illegal-state! "Conflicting transaction")
+                  (and (!= op "commute") (> (v/length (current r)) (v/length tx)))
+                  (retry! tx v/TRUE "Conflicting transaction")
                   (= op "ensure") (do (when (= READ (v/length e)) (v/set-length! e ENSURED)) (v/c e))
                   (and (!= op "commute") (!= (v/d e) 0)) (illegal-state! "Can't set after commute")
                   :else
@@ -251,47 +313,98 @@
                             (unless (= WRITE (v/length e)) (v/set-length! e COMMUTE)))
                           (v/set-length! e WRITE)))
                     val))))))
-(defn commit-value! [(r u64) (val u64) (stamp i64)] (-> void)
+;;; Apply the commutes to the newest values. TRUE or FAIL.
+(defn recompute! [(entries u64)] (-> u64)
+  (block :done
+    (for [e (v/view entries)]
+      (when (and (= COMMUTE (v/length e)) (!= (v/meta e) (current (v/a e))))
+        (let [ver (current (v/a e))]
+          (v/set-meta! e ver) (v/put-b! e (v/a ver)) (v/put-c! e (v/a ver))
+          (for [action (v/view (v/d e))]
+            (let [val (transform (v/a action) (v/c e) (v/view (v/b action)))]
+              (when (= v/FAIL val) (return-from :done v/FAIL))
+              (v/put-c! e val))))
+        (when (= v/FAIL (validate-ref! (v/a e) (v/c e))) (return-from :done v/FAIL))))
+    v/TRUE))
+;;; The entries a commit has to latch, in the order of the Refs' addresses.
+(defn ordered [(entries u64)] (-> u64)
+  (let [out (v/buffer (v/length entries))]
+    (for [e (v/view entries)]
+      (when (>= (v/length e) ENSURED)
+        (v/append! out e)
+        (let [(mut i) (- (v/length out) 1)]
+          (while (and (> i 0) (> (v/a (v/item out (- i 1))) (v/a e)))
+            (v/put-item! out i (v/item out (- i 1)))
+            (set! i (- i 1)))
+          (v/put-item! out i e))))
+    out))
+;;; Make a value the current version, and keep as many old ones as the
+;;; history needs. The caller has the Ref's latch.
+(defn commit-value! [(r u64) (ver u64) (stamp i64)] (-> void)
   (let [hist (v/d r) n (v/length hist)
         grow (or (< n (v/number (v/a hist))) (and (!= 0 (v/d hist)) (< n (v/number (v/b hist)))))
         cap (if grow (+ n 1) n)]
     (when grow (v/put-d! hist 0) (v/set-length! hist cap))
+    (v/set-length! ver stamp)
     (when (> cap 0)
-      (let [h (v/make v/BOX (v/length r) (v/a r) (v/c hist) 0 0) (mut tail) h]
-        (for [i (range 1 cap)] (set! tail (v/b tail)))
+      (let [old (v/c hist) (mut tail) old]
+        (for [i (range 1 cap)] (when (!= 0 (v/b tail)) (set! tail (v/b tail))))
         (v/put-b! tail 0)
-        (v/put-c! hist h)))
-    (v/set-length! r stamp) (v/put-a! r val)))
+        (v/put-b! ver old)))
+    (v/put-c! hist ver) (v/put-a! r (v/a ver))))
+;;; A commit of one value outside of any transaction, if the Ref still has
+;;; the version that the value was computed from.
+(defn supersede! [(r u64) (old u64) (val u64)] (-> bool)
+  (let [ver (version 0 val 0)]
+    (sched/latch! (v/phase-cell r))
+    (let [same (= old (current r))]
+      (when same (commit-value! r ver (+ 1 (atomic/add (clock) 1))))
+      (sched/unlatch! (v/phase-cell r))
+      same)))
+(const READY 0)
+(const MOVED 1)
+(const CONFLICT 2)
+;;; Whether the latched entries can be committed now.
+(defn check-entries [(tx u64) (latched u64)] (-> i64)
+  (block :done
+    (let [(mut result) READY]
+      (for [e (v/view latched)]
+        (let [r (v/a e) owner (claimant (v/d r))]
+          (when (and (!= 0 owner) (!= owner (v/d tx)))
+            (v/put-c! tx owner) (return-from :done CONFLICT))
+          (if (= COMMUTE (v/length e))
+              (when (!= (v/meta e) (current r)) (set! result MOVED))
+              (when (> (v/length (current r)) (v/length tx)) (return-from :done CONFLICT)))))
+      result)))
 (defn commit! [(tx u64)] (-> u64)
   (block :done
-    (let [entries (v/a tx) stamp (load (clock))]
+    (let [entries (v/a tx) (mut open) true]
       (for [e (v/view entries)]
-        (let [r (v/a e) mode (v/length e)]
-          (when (and (>= mode ENSURED) (not (reserve! tx r))) (return-from :done v/ABSENT))
-          (when (and (or (= mode WRITE) (= mode ENSURED)) (> (v/length r) (v/length tx)))
-            (return-from :done v/ABSENT))
-          (when (= mode COMMUTE)
-            (v/put-b! e (v/a r)) (v/put-c! e (v/a r))
-            (for [action (v/view (v/d e))]
-              (let [val (transform (v/a action) (v/c e) (v/view (v/b action)))]
-                (when (= v/FAIL val) (return-from :done v/FAIL))
-                (v/put-c! e val))))))
-      (for [e (v/view entries)]
-        (when (and (>= (v/length e) WRITE) (= v/FAIL (validate-ref! (v/a e) (v/c e))))
+        (when (and (= WRITE (v/length e)) (= v/FAIL (validate-ref! (v/a e) (v/c e))))
           (return-from :done v/FAIL)))
-      ;; A validator or commute may have run another transaction. Check
-      ;; the actual read dependencies, not unrelated changes to the clock.
-      ;; No user code runs between this check and publication.
-      (when (!= 0 (v/c tx)) (return-from :done v/ABSENT))
-      (when (!= stamp (load (clock)))
-        (for [e (v/view entries)]
-          (when (and (>= (v/length e) ENSURED) (> (v/length (v/a e)) stamp))
-            (return-from :done v/ABSENT))))
-      (let [point (+ 1 (load (clock)))]
-        (store! (clock) point)
-        (for [e (v/view entries)]
-          (when (>= (v/length e) WRITE) (commit-value! (v/a e) (v/c e) point))))
-      (release! tx)
+      (while open
+        (when (= v/FAIL (recompute! entries)) (return-from :done v/FAIL))
+        ; A validator or commute can have caused a conflict itself.
+        (when (!= 0 (v/c tx)) (return-from :done v/ABSENT))
+        (let [latched (ordered entries) fresh (v/buffer (v/length latched))]
+          (for [e (v/view latched)]
+            (v/append! fresh (if (>= (v/length e) WRITE) (version 0 (v/c e) 0) 0)))
+          ;; Nothing may allocate, wait or run user code until the Refs
+          ;; are released again.
+          (for [e (v/view latched)] (sched/latch! (v/phase-cell (v/a e))))
+          (let [verdict (check-entries tx latched)]
+            (when (and (= verdict READY) (> (v/length latched) 0))
+              (let [stamp (+ 1 (atomic/add (clock) 1))]
+                (for [i (range 0 (v/length latched))]
+                  (when (!= 0 (v/item fresh i)) (commit-value! (v/a (v/item latched i)) (v/item fresh i) stamp)))))
+            (for [e (v/view latched)] (sched/unlatch! (v/phase-cell (v/a e))))
+            (cond (= verdict READY) (set! open false)
+                  (= verdict CONFLICT) (return-from :done v/ABSENT)
+                  ; Only commutes have to be done again. Others must
+                  ; let us pass if that goes on for too long.
+                  :else (for [e (v/view latched)]
+                          (when (not (reserve! tx (v/a e))) (return-from :done v/ABSENT)))))))
+      (release! (v/d tx))
       (store! (txn) 0)
       (for [e (v/view entries)]
         (when (and (>= (v/length e) WRITE) (= v/FAIL (notify! (v/a e) (v/b e) (v/c e))))
@@ -301,21 +414,24 @@
 (defn sync! [(f u64)] (-> u64)
   (block :done
     (when (!= 0 (load (txn))) (return-from :done (inv/zero f)))
-    (let [birth (v/integer (sched/now))]
+    (let [claim (v/make v/BOX 0 (v/integer (sched/now)) (v/buffer 2) 0 v/TRUE)]
       (for [attempt (range 0 10000)]
-        (let [tx (v/make v/BOX (load (clock)) (v/buffer 4) (v/buffer 4) 0 birth)]
+        (v/put-d! claim v/TRUE)
+        (let [tx (v/make v/BOX (atomic/read (clock)) (v/buffer 4) (v/buffer 4) 0 claim)]
           (store! (txn) tx)
           (let [result (inv/zero f)
                 status (cond (!= 0 (v/c tx)) (do (v/take-error!) v/ABSENT)
-                             (= result v/FAIL) v/FAIL :else (commit! tx))]
+                             (= result v/FAIL) v/FAIL :else (commit! tx))
+                owner (v/c tx)]
             (store! (txn) 0)
-            (release! tx)
-            (when (!= status v/ABSENT) (return-from :done (if (= status v/FAIL) v/FAIL result)))
-            (let [owner (v/c tx)]
-              (when (v/is? owner v/BOX)
-                (let [until (sched/ms 100)]
-                  (while (and (!= 0 (v/d owner)) (not (sched/expired? until)))
-                    (sched/await! until)))))))))
+            (when (!= status v/ABSENT)
+              (release! claim)
+              (return-from :done (if (= status v/FAIL) v/FAIL result)))
+            (when (v/is? owner v/BOX)
+              (release! claim)
+              (sched/prepare! owner)
+              (if (!= 0 (v/settled-d owner)) (sched/commit! (sched/ms 100)) (sched/cancel!))))))
+      (release! claim))
     (illegal-state! "Transaction failed after reaching retry limit")))
 
 (defn deref [(x u64) (args (slice u64))] (-> u64)
@@ -396,7 +512,6 @@
       (if (or (and (= nm "ensure") (!= n 1)) (and (= nm "ref-set") (!= n 2))
               (and (!= nm "ensure") (< n 2))) (v/arity! n nm)
           (write! x nm y (if (< n 2) args (subslice xs 2 n))))
-      (= nm "vreset!") (if (= t v/VOLATILE) (do (v/put-a! x y) y) (v/type-error! "Expected volatile"))
       (and (= nm "reset-meta!") (!= 0 (ty/method x "resetMeta"))) (obj/invoke x "resetMeta" [y])
       (and (= nm "alter-meta!") (!= 0 (ty/method x "alterMeta")))
       (if (< n 2) (v/arity! n nm)
@@ -420,8 +535,55 @@
       (= nm "get-validator") (if (= n 1) (method x "getValidator" args) (v/arity! n nm))
       (= t v/ATOM) (atomic! x nm args)
       :else (v/type-error! "Expected Atom"))))
+; The common forms of the most used operations, without a name dispatch.
+(defn new-atom :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 1) (v/one v/ATOM (load argv)) (= n 0) (v/arity! n "atom")
+        :else (make-ref v/ATOM (load argv) (slice::new (index argv 1) (- n 1)))))
+(defn swap :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (< n 2) (not (v/is? (load argv) v/ATOM))) (op self n argv)
+    (let [x (load argv) args (slice::new (index argv 2) (- n 2))]
+      (block :done
+        (while true
+          (let [old (v/a x) val (transform (load (index argv 1)) old args)]
+            (when (or (= val v/FAIL) (= (validate! (v/b x) val) v/FAIL)) (return-from :done v/FAIL))
+            (let [r (install-value! x old val)]
+              (when (!= r v/FALSE) (return-from :done (if (= r v/FAIL) v/FAIL val))))))
+        v/FAIL))))
+(defn reset :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (!= n 2) (not (v/is? (load argv) v/ATOM))) (op self n argv)
+    (let [x (load argv) val (load (index argv 1))]
+      (if (= (validate! (v/b x) val) v/FAIL) v/FAIL (publish! x val)))))
+(defn vreset :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "vreset!")
+    (let [x (load argv) val (load (index argv 1))]
+      (cond (v/is? x v/VOLATILE) (do (v/put-a! x val) val)
+            (= x 0) (null!) :else (v/type-error! "Expected volatile")))))
+; The JVM keeps the monitor of a reference while it computes a new root or
+; new metadata, so that the function sees every earlier change and runs once.
+(defn exclusive-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 0) 0 (load argv))]
+    (if (not (or (iref? x) (v/is? x v/NS))) (op self n argv)
+      (if (= v/FAIL (monitor/enter! x)) v/FAIL
+        (let [r (op self n argv)]
+          (if (= v/FAIL (monitor/exit! x)) v/FAIL r))))))
+(defn read-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) 0) t (v/tag x)]
+    (cond (or (= t v/ATOM) (= t v/VOLATILE) (= t v/REDUCED) (= t v/AGENT)) (v/a x)
+          (= t v/DELAY) (col/delay! x)
+          (= t v/VAR) (reg/read-var x)
+          (= t v/REF) (read-ref x)
+          (and (or (= t v/OBJECT) (= t v/RECORD)) (v/implements? x "clojure.lang.IDeref") (!= 0 (v/object-method x "deref")))
+          (inv/one (v/object-method x "deref") x)
+          :else (op self n argv))))
 (defn install! [] (-> void)
-  (bind/core! "with-redefs-fn atom ref realized? future? ref? __sync-call __txn-running? ref-set ensure commute alter ref-min-history ref-max-history ref-history-count deref reset! swap! compare-and-set! swap-vals! reset-vals! vreset! alter-var-root reset-meta! alter-meta! add-watch remove-watch set-validator! get-validator __thread-bound? get-thread-bindings" (fnptr-of op)))
+  (bind/parallel-core! "deref" (fnptr-of read-op))
+  (bind/parallel-core! "compare-and-set! swap-vals! reset-vals!" (fnptr-of op))
+  (bind/parallel-core! "ref __sync-call ref-set ensure commute alter" (fnptr-of op))
+  (bind/parallel-core! "realized? future? ref? __thread-bound? get-thread-bindings __txn-running?" (fnptr-of op))
+  (bind/parallel-core! "vreset!" (fnptr-of vreset))
+  (bind/parallel-core! "atom" (fnptr-of new-atom)) (bind/parallel-core! "swap!" (fnptr-of swap)) (bind/parallel-core! "reset!" (fnptr-of reset))
+  (bind/parallel-core! "with-redefs-fn ref-min-history ref-max-history ref-history-count add-watch remove-watch set-validator! get-validator" (fnptr-of op))
+  (bind/parallel-core! "alter-var-root reset-meta! alter-meta!" (fnptr-of exclusive-op)))
 (defn init! [] (-> void)
   (gc/root! (hooks)) (gc/root! (txn))
   (store! (hooks) (col/map-new))

@@ -1,0 +1,288 @@
+;;; Fuse a finite, non-escaping numeric sequence with its consumer. Only
+;;; constants and plain local reads can cross the entry guards. A failing
+;;; arithmetic check can safely restart the ordinary Clojure expression
+;;; because no stage can have invoked user code or published a result.
+(module clj.fusion)
+(import "clj.cir" :as e :use [Gen])
+(import "clj.fast" :as fast :use [bin fld nm nth guard!])
+(import "clj.kernel" :as k)
+(import "clj.links" :as link)
+(import "clj.collections" :as col)
+(import "clj.registry" :as reg)
+(import "clj.value" :as v)
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+
+(defstruct Stream
+  [(plan k/Plan) (roots u64) (bound u64) (seed u64) (next u64) (stages u64)
+   (initial u64) (reducer u64) (outputs u64) (input u64)
+   (sites u64) (limit u64) (size u64)])
+
+(defn core-name [(f u64)] (-> String)
+  (if (and (= (fld f "op") (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
+    (v/string (nm f)) ""))
+(defn called [(node u64)] (-> String)
+  (if (= (fld node "op") (v/kw "invoke")) (core-name (fld node "fn")) ""))
+(defn plain? [(node u64)] (-> bool)
+  (or (and (= (fld node "op") (v/kw "local")) (= 0 (fld node "dcast")))
+      (and (= (fld node "op") (v/kw "const")) (v/small? (fld node "val")))))
+(defn require! [(s (ptr Stream)) (name String)] (-> void)
+  (let [i (fast/index-of name)]
+    (when (< i 0) (panic "missing canonical stream root {}" name))
+    (v/put! (.roots s) i v/TRUE)))
+(defn local [] (-> u64) (k/make k/INT (v/kw "local") 0 0))
+(defn closed-arity [(f u64) (n i64)] (-> u64)
+  (block :found
+    (let [ars (fld f "arities")]
+      (unless (and (= (fld f "op") (v/kw "fn")) (= 0 (col/count (fld f "free-names")))
+                   (not (v/truth? (fld f "once")))) (return-from :found 0))
+      (for [i (range 0 (col/count ars))]
+        (let [ar (nth ars i)]
+          (when (and (= 0 (fld ar "rest")) (= n (col/count (fld ar "params")))
+                     (= 0 (fld ar "nhints")) (= 0 (fld ar "ret-nhint")))
+            (return-from :found ar))))
+      0)))
+(defn init! [(s (ptr Stream))] (-> void)
+  (set! (.globals (.plan s)) (v/buffer 4))
+  (set! (.stages s) (v/buffer 4))
+  (set! (.roots s) (v/slots link/ROOT-LIMIT)))
+(defn pure? [(s (ptr Stream))] (-> bool)
+  (let [p (p/cast (ptr k/Plan) (mut (.plan s)))]
+    (and (not (.reads p)) (not (.writes p)) (not (.recur p)) (= 0 (.hoists p)))))
+
+;;; A stage binds one unboxed input, or two for a reducing function.
+(defn stage! [(s (ptr Stream)) (f u64) (n i64) (kind i64)] (-> u64)
+  (block :out
+    (let [p (p/cast (ptr k/Plan) (mut (.plan s))) x (local) y (if (= n 2) (local) 0)
+          ar (closed-arity f n) (mut body) (: 0 u64)]
+      (if (!= ar 0)
+        (let [names (fld ar "params") env (col/assoc (col/map-new) (nth names 0) x)]
+          (set! body (k/plan! p (fld ar "body") (if (= n 1) env (col/assoc env (nth names 1) y)) 0)))
+        (let [id (fast/index-of (core-name f)) args (v/buffer n)]
+          (unless (fast/applicable? id n) (return-from :out 0))
+          (v/append! args x) (when (= n 2) (v/append! args y))
+          (require! s (core-name f))
+          (set! body (k/make (k/result! p id args) (v/small id) args 0))))
+      (if (= kind (k/kind body)) (v/make v/BOX kind x y body 0) 0))))
+(defn outputs! [(s (ptr Stream)) (f u64)] (-> bool)
+  (block :out
+    (let [ar (closed-arity f 1) body (fld ar "body") list (= (called body) "list")
+          xs (if list (fld body "args") (fld body "items")) n (col/count xs)]
+      (unless (and (!= ar 0) (or list (= (fld body "op") (v/kw "vector"))) (> n 0) (<= n 16))
+        (return-from :out false))
+      (for [name ["mapcat" "apply" "map" "concat"]] (require! s name))
+      (when list (require! s "list"))
+      (set! (.input s) (local))
+      (set! (.outputs s) (v/buffer n))
+      (let [env (col/assoc (col/map-new) (nth (fld ar "params") 0) (.input s))]
+        (for [i (range 0 n)]
+          (let [value (k/plan! (p/cast (ptr k/Plan) (mut (.plan s))) (nth xs i) env 0)]
+            (unless (= k/INT (k/kind value)) (return-from :out false))
+            (v/append! (.outputs s) value))))
+      true)))
+(defn source! [(s (ptr Stream)) (node u64)] (-> bool)
+  (block :out
+    (let [name (called node) args (fld node "args") n (col/count args) a (nth args 0)]
+      (cond
+        (and (= name "range") (= n 1) (plain? a))
+        (do (set! (.bound s) a) (require! s name) true)
+        (and (= name "take") (= n 2) (plain? a) (= "iterate" (called (nth args 1))))
+        (let [args (fld (nth args 1) "args") initial (nth args 1)]
+          (when (or (!= 2 (col/count args)) (not (plain? initial))) (return-from :out false))
+          (require! s name) (require! s "iterate")
+          (set! (.bound s) a) (set! (.seed s) initial)
+          (set! (.next s) (stage! s (nth args 0) 1 k/INT))
+          (!= 0 (.next s)))
+        (and (or (= name "map") (= name "filter")) (= n 2))
+        (let [step (stage! s a 1 (if (= name "filter") k/PRED k/INT))]
+          (when (or (= step 0) (not (source! s (nth args 1)))) (return-from :out false))
+          (require! s name) (v/append! (.stages s) step) true)
+        :else false))))
+; The unary arity of the reducing function must be a true identity.
+; Otherwise completion remains an observable operation in transduce.
+(defn completes? [(f u64)] (-> bool)
+  (or (= (core-name f) "+")
+      (let [ar (closed-arity f 1) body (fld ar "body")]
+        (and (!= ar 0) (= (fld body "op") (v/kw "local")) (= 0 (fld body "dcast"))
+             (col/equal? (nm body) (nth (fld ar "params") 0))))))
+(defn defined! [(s (ptr Stream)) (f u64)] (-> bool)
+  (block :out
+    (let [cell (reg/find-var (v/string (fld f "ns")) (v/string (nm f)))]
+      (when (or (= cell 0) (!= 0 (& reg/DYNAMIC (v/length cell))) (not (v/is? (v/a cell) v/FN)))
+        (return-from :out false))
+      (let [pos (v/meta (v/b (v/a cell))) site (if (= 0 pos) 0 (v/d pos))]
+        (unless (and (v/is? site v/BOX) (= (v/b site) (v/a cell)) (v/is? (v/c site) v/FN)
+                     (= 0 (v/c (v/c site)))) (return-from :out false))
+        (when (= 0 (.sites s)) (set! (.sites s) (v/buffer 2)))
+        (v/append! (.sites s) (v/two v/BOX cell site))
+        ; A saved transformer is closed. Do not recursively follow Vars
+        ; into mutable definitions or capture caller locals.
+        (transform! s (v/a site) false)))))
+(defn transform! [(s (ptr Stream)) (node u64) (use-site bool)] (-> bool)
+  (block :out
+    (when (!= 0 (.limit s)) (return-from :out false))
+    (let [name (called node) xs (fld node "args") n (col/count xs)]
+      (cond
+        (and use-site (= (fld node "op") (v/kw "var"))) (defined! s node)
+        (and (= name "comp") (>= n 2))
+        (do (require! s name) (require! s "reduce")
+            (for [i (range 0 n)]
+              (unless (transform! s (nth xs i) use-site) (return-from :out false)))
+            true)
+        (and (or (= name "map") (= name "filter")) (= n 1))
+        (let [step (stage! s (nth xs 0) 1 (if (= name "filter") k/PRED k/INT))]
+          (when (= step 0) (return-from :out false))
+          (require! s name) (v/append! (.stages s) step) true)
+        ; A terminal take counts emitted values, including when filters
+        ; upstream reject some inputs. Its bound may depend on the source
+        ; length, but may not introduce any other lexical dependency.
+        (and use-site (= name "take") (= n 1))
+        (let [bound (.bound s) x (local) env (col/map-new)
+              scope (if (= (fld bound "op") (v/kw "local")) (col/assoc env (nm bound) x) env)
+              limit (k/plan! (p/cast (ptr k/Plan) (mut (.plan s))) (nth xs 0) scope 0)]
+          (unless (= k/INT (k/kind limit)) (return-from :out false))
+          (for [k ["take" "volatile!" "deref" "vreset!" "pos?" "dec" "ensure-reduced" "reduced?" "reduced"]]
+            (require! s k))
+          (set! (.size s) x) (set! (.limit s) limit) true)
+        :else false))))
+; Preserve the complete Clojure initializer. Register the result only
+; when all the functions it is about to capture have their usual roots.
+; If construction happened under with-redefs, restoring those roots
+; later cannot mistakenly enable the specialization.
+(defn capture! [(g (ptr Gen)) (init u64)] (-> u32)
+  (block :done
+    (let [name (called init)]
+      (unless (and (= 0 (p/cast u64 (.parent g)))
+                   (or (= name "map") (= name "filter") (= name "comp")))
+        (return-from :done (cir/none))))
+    (let [(mut state) (zeroed Stream) s (p/cast (ptr Stream) (mut state))]
+      (init! s)
+      (unless (and (transform! s init false) (pure? s)) (return-from :done (cir/none)))
+      (let [(mut ok) (e/iconst g 1)]
+        (for [j (range 0 link/ROOT-LIMIT)]
+          (when (!= 0 (v/at (.roots s) j))
+            (set! ok (bin g op/OP-AND ok (fast/original? g j)))))
+        ok))))
+(defn save! [(g (ptr Gen)) (init u64) (ok u32) (val u32)] (-> void)
+  (when (!= ok (cir/none))
+    (let [save (e/block! g) done (e/block! g) slot (v/length (.constants g))]
+      (v/append! (.constants g) (v/one v/BOX init))
+      (e/branch! g ok save done) (e/at! g save)
+      (e/raw-call! g link/SAVE-XFORM (.self g) (e/iconst g slot) val)
+      (e/jump! g done) (e/at! g done))))
+(defn plan! [(s (ptr Stream)) (node u64)] (-> bool)
+  (block :out
+    (let [op (called node) td (= op "transduce") args (fld node "args") n (col/count args)
+          (mut src) (if (> n 0) (nth args (- n 1)) 0) (mut xf) (: 0 u64)]
+      (init! s)
+      (cond
+        (or (and (= op "reduce") (= n 3)) (and td (= n 4)))
+        (let [init (nth args (- n 2)) f (nth args (- n 3))]
+          (unless (and (= (fld init "op") (v/kw "const")) (v/small? (fld init "val")))
+            (return-from :out false))
+          (cond td
+                (do (unless (completes? f) (return-from :out false))
+                    (require! s "reduce") (set! xf (nth args 0)))
+                (= (called src) "eduction")
+                (let [xs (fld src "args")]
+                  (unless (= 2 (col/count xs)) (return-from :out false))
+                  (for [k ["eduction" "transduce" "completing" "->Eduction" "apply" "comp" "butlast" "last"]]
+                    (require! s k))
+                  (set! xf (nth xs 0)) (set! src (nth xs 1)))
+                :else (do))
+          (set! (.initial s) (fld init "val"))
+          (set! (.reducer s) (stage! s f 2 k/INT))
+          (when (= 0 (.reducer s)) (return-from :out false)))
+        (and (= op "into") (or (= n 2) (= n 3)) (= (fld (nth args 0) "op") (v/kw "vector"))
+             (= 0 (col/count (fld (nth args 0) "items"))))
+        (do
+          (require! s "conj!")
+          (when (= n 3) (set! xf (nth args 1)))
+          (when (and (= n 2) (= (called src) "mapcat"))
+            (let [args (fld src "args")]
+              (unless (and (= (col/count args) 2) (outputs! s (nth args 0))) (return-from :out false))
+              (set! src (nth args 1)))))
+        (and (= op "vec") (= n 1)) (do)
+        :else (return-from :out false))
+      (require! s op)
+      (unless (source! s src) (return-from :out false))
+      ;; A lazy map or filter over a range realizes its whole input
+      ;; chunk, even when a transducer takes only the first output. A
+      ;; later element of that chunk might throw. Keep that boundary
+      ;; distinct from map/filter inside a short-circuiting transducer.
+      (let [chunked (and (= 0 (.next s)) (> (v/length (.stages s)) 0))]
+        (and (or (= 0 xf) (transform! s xf true))
+             (not (and chunked (!= 0 (.limit s)))) (pure? s))))))
+(defn apply! [(p (ptr k/Plan)) (g (ptr Gen)) (step u64) (x u32) (y u32)] (-> u32)
+  (k/bind! g (v/a step) x)
+  (when (!= (v/b step) 0) (k/bind! g (v/b step) y))
+  (k/expr! p g (v/c step)))
+(defn append! [(g (ptr Gen)) (s (ptr Stream)) (data u32) (index u32) (x u32)] (-> void)
+  (let [p (p/cast (ptr k/Plan) (mut (.plan s))) i (e/use! g index)
+        addr (bin g op/OP-ADD data (bin g op/OP-SHL i (e/iconst g 3)))]
+    (if (= (.outputs s) 0)
+      (do (e/st! g addr 0 (k/tag! g x (.slow p))) (e/assign! g index (e/add g i 1)))
+      (do (k/bind! g (.input s) x)
+          (for [j (range 0 (v/length (.outputs s)))]
+            (let [value (k/expr! p g (v/item (.outputs s) j))]
+              (e/st! g addr (* 8 j) (k/tag! g value (.slow p)))))
+          (e/assign! g index (e/add g i (v/length (.outputs s))))))))
+(defn emit! [(s (ptr Stream)) (g (ptr Gen)) (bound u32) (seed u32) (slow u32)] (-> u32)
+  (set! (.optimize g) true)
+  (let [p (p/cast (ptr k/Plan) (mut (.plan s))) reduce (!= 0 (.reducer s))
+        zero (e/iconst g 0) counter (e/local! g) acc (e/local! g) value (e/local! g) i (e/local! g)
+        head (e/block! g) after (e/block! g) next (e/block! g) done (e/block! g)]
+    (set! (.slow p) slow)
+    (guard! g (k/guards! p g) slow)
+    (for [j (range 0 link/ROOT-LIMIT)]
+      (when (!= 0 (v/at (.roots s) j)) (guard! g (fast/original? g j) slow)))
+    (when (!= 0 (.sites s))
+      (for [pair (v/view (.sites s))]
+        (let [cell (e/lit g (v/a pair)) site (v/b pair) owner (e/lit g (v/c site))
+              pool (e/ld g (e/ld g owner 32) 24) cache (e/ld g pool (* 8 (v/length site)))
+              expected (e/ld g cache 32)]
+          (guard! g (e/cmp g cir/P-NE expected zero) slow)
+          (guard! g (e/cmp g cir/P-EQ (e/ld g cell 24) expected) slow)
+          (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND (e/ld g cell 8) (e/iconst g reg/DYNAMIC)) zero) slow))))
+    (let [n (k/int! g bound slow) first (if (= 0 (.next s)) zero (k/int! g seed slow))
+          width (if (= (.outputs s) 0) 1 (v/length (.outputs s)))
+          limited (!= (.limit s) 0) remaining (if limited (e/local! g) (cir/none))]
+      (guard! g (e/cmp g cir/P-SGT n zero) slow)
+      (when limited
+        (k/bind! g (.size s) n)
+        (let [limit (k/expr! p g (.limit s))]
+          (guard! g (e/cmp g cir/P-SGT limit zero) slow)
+          (e/assign! g remaining limit)))
+      (e/assign! g value first) (e/assign! g i zero)
+      (e/assign! g acc (if reduce (e/iconst g (v/number (.initial s))) zero))
+      ;; Bound speculative storage to 8 MiB. Larger results, including
+      ;; sparse filters with large upper bounds, use the growing builder.
+      (let [data (if reduce (cir/none)
+                    (do (guard! g (e/cmp g cir/P-SLE n (e/iconst g (/ 1048576 width))) slow)
+                        (e/raw-call! g link/SLOTS zero (bin g op/OP-MUL n (e/iconst g width)) zero)))]
+        (e/assign! g counter (e/iconst g e/STRIDE))
+        (e/jump! g head) (e/at! g head)
+        (e/stopover! g counter slow) (e/count! g)
+        (let [current (e/use! g value) (mut x) current]
+          (for [step (v/view (.stages s))]
+            (let [y (apply! p g step x (cir/none))]
+              (if (= k/PRED (v/length step)) (fast/only! g y after) (set! x y))))
+          (if reduce
+            (e/assign! g acc (apply! p g (.reducer s) (e/use! g acc) x))
+            (append! g s data acc x))
+          (if limited
+            (let [left (e/add g (e/use! g remaining) -1)]
+              (e/assign! g remaining left)
+              (e/branch! g (e/cmp g cir/P-EQ left zero) done after))
+            (e/jump! g after))
+          (e/at! g after)
+          (let [j (e/add g (e/use! g i) 1)]
+            (e/assign! g i j)
+            (e/branch! g (e/cmp g cir/P-EQ j n) done next)
+            (e/at! g next)
+            (e/assign! g value (if (= 0 (.next s)) j (apply! p g (.next s) current (cir/none))))
+            (e/jump! g head)))
+        (e/at! g done)
+        (let [r (e/use! g acc)]
+          (if reduce (e/raw-call! g link/INTEGER r r r) (e/raw-call! g link/VECTOR zero r data)))))))

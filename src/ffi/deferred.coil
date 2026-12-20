@@ -1,0 +1,85 @@
+;;; Native libraries that are opened later. Those of a dependency are opened
+;;; before the first of its namespaces runs, or when the program calls a
+;;; foreign function that no open library has: it may use the library without
+;;; any of the dependency's namespaces. An executable knows the libraries of
+;;; its project from when it was built.
+(module clj.ffi-deferred)
+(import "clj.ffi-library" :as lib)
+(import "clj.ffi-memory" :as mem)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.print" :as pr)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format! StringBuilder])
+
+;;; Each group has its source roots, a delay, and in the d word the name of
+;;; the namespace that came first.
+(defn groups [] (-> (ptr u64)) (p/alloc-static u64))
+(defn any? [] (-> bool) (> (v/length (load (groups))) 0))
+(defn defer! [(roots u64) (open u64)] (-> u64)
+  (let [paths (col/collect roots) all (v/buffer 4) g (v/two v/BOX paths 0)]
+    (if (= paths v/FAIL) paths
+      (do (v/put-b! g (v/one v/DELAY (bind/parallel (bind/address (fnptr-of open-op)) "open" (v/two v/BOX open g))))
+          (for [old (v/view (load (groups)))] (v/append! all old))
+          (v/append! all g) (gc/publish! (groups) all) 0))))
+(defn open-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cap (v/c self)] (inv/one (v/a cap) (v/d (v/b cap)))))
+(defn within? [(file String) (root String)] (-> bool)
+  (let [f (if (utf/starts? file "jar:file:") (sub file 9 (len file)) file) n (len root)]
+    (and (> (len f) n) (= (sub f 0 n) root) (or (= 47 (get f n)) (= 33 (get f n)) (and (> n 0) (= 47 (get root (- n 1))))))))
+;;; Open the libraries that belong to the file of a namespace.
+(defn open-for! [(file String) (name u64)] (-> u64)
+  (block :done
+    (for [g (v/view (load (groups)))]
+      (when (!= 2 (v/phase (v/b g)))
+        (for [root (v/view (v/a g))]
+          (when (within? file (v/string root))
+            (when (= 0 (v/d g)) (v/put-d! g name))
+            (when (= v/FAIL (col/delay! (v/b g))) (return-from :done v/FAIL))))))
+    0))
+;;; Open all the others. One that fails doesn't keep the rest from opening.
+(defn open-all! [] (-> void)
+  (for [g (v/view (load (groups)))]
+    (when (and (!= 2 (v/phase (v/b g))) (= v/FAIL (col/delay! (v/b g)))) (v/take-error!) (do))))
+;;; Why some could not be opened, or 0.
+(defn failures [] (-> u64)
+  (let [(mut out) (utf/builder) (mut found) false]
+    (for [g (v/view (load (groups)))]
+      (when (= 3 (v/phase (v/b g)))
+        (let [e (v/b (v/b g))]
+          (when found (push-str! (mut out) "; "))
+          (push-str! (mut out) (if (and (v/is? e v/ERROR) (!= 0 (v/b e))) (v/string (pr/string (v/b e))) (pr/text e)))
+          (set! found true))))
+    (if found (v/finish! (mut out)) 0)))
+
+;;; Open the first library of some that there is, in an executable.
+(defn open! [(kind String) (name u64) (given u64)] (-> u64)
+  (block :done
+    (let [paths (col/collect given) (mut msg) (utf/builder)]
+      (when (= paths v/FAIL) (return-from :done paths))
+      (for [path (v/view paths)] (when (!= v/FALSE (lib/load! path)) (return-from :done v/TRUE)))
+      (when (= kind "opt") (return-from :done 0))
+      (let [why (lib/note paths)]
+        (if (!= 0 why) (format! (mut msg) "required native library {} did not load — {}" (v/string name) (v/string why))
+          (format! (mut msg) "required native library {} not found — tried {}" (v/string name) (pr/text (vec/from-buffer paths)))))
+      (mem/info! (v/string (v/finish! (mut msg))) (col/field! (col/map-new) "candidates" (vec/from-buffer paths))))))
+
+;;; What the executable that is being built has to open and to link. See
+;;; jolt.main.natives/bundle.
+(defn bundle [] (-> (ptr u64)) (p/alloc-static u64))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) args (slice::new argv n) x (arg args 0) y (arg args 1) z (arg args 2)]
+    (cond (= nm "defer-natives!") (if (!= n 2) (v/arity! n nm) (defer! x y))
+          (= nm "open-native!") (if (!= n 3) (v/arity! n nm) (open! (v/string x) y z))
+          (!= n 1) (v/arity! n nm)
+          :else (let [all (col/collect x)] (if (= all v/FAIL) all (do (store! (bundle) all) 0))))))
+(defn init! [] (-> void)
+  (gc/root! (groups)) (store! (groups) (v/buffer 0))
+  (gc/root! (bundle)) (store! (bundle) (v/buffer 0))
+  (bind/host! "defer-natives! open-native! bundle-natives!" (fnptr-of op)))

@@ -20,7 +20,7 @@
         (v/set-length! s 1)
         (if (= tail 0) (v/put-a! q ref) (v/put-c! (v/d tail) ref))
         (v/put-b! q ref)
-        (sched/signal!) true))))
+        (sched/signal! q) true))))
 (defn reclaimed :cc (cc/NativeCc::C) [(ref u64)] (-> void) (enqueue! ref) (do))
 (defn reference-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) s (v/d x) name (opname self)]
@@ -30,6 +30,9 @@
           (= name "isEnqueued") (v/boolean (= 1 (v/length s)))
           (= name "enqueue") (do (clear! x) (v/boolean (enqueue! x)))
           :else (panic "unknown reference method {}" name))))
+; The slot belongs to this reference alone, and only ever becomes empty.
+(defn quick-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv))] (if (and (= n 1) (= 0 (v/d s))) (gc/weak-value (v/a s)) (obj/slower self n argv))))
 (defn poll! [(q u64)] (-> u64)
   (let [ref (v/a q)]
     (when (!= ref 0)
@@ -45,7 +48,7 @@
         (when (< until 0) (return-from :done v/FAIL))
         (while (and (= 0 (v/a q)) (not (sched/expired? until)))
           (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
-          (th/await! until))
+          (th/await! q until))
         (poll! q)))))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (cond (= cl "ReferenceQueue") (obj/make "java.lang.ref.ReferenceQueue" (v/one v/BOX 0) "poll remove" (bind/address (fnptr-of queue-op)))
@@ -57,7 +60,10 @@
                 (let [s (v/make v/BOX 0 0 q 0 (if phantom v/TRUE 0))
                       ref (obj/make (v/string (v/join "java.lang.ref." cl)) s "get clear refersTo isEnqueued enqueue"
                                     (bind/address (fnptr-of reference-op)))]
-                  (v/put-a! s (gc/watch-weak! (arg xs 0) ref (p/cast u64 (p/cast (ptr i8) (fnptr-of reclaimed))))) ref)))
+                  (v/put-a! s (gc/watch-weak! (arg xs 0) ref (p/cast u64 (p/cast (ptr i8) (fnptr-of reclaimed)))))
+                  (when (= 0 (v/c (v/lookup (v/b (v/a ref)) "get")))
+                    (obj/quicken! (v/a ref) "get" (bind/address (fnptr-of quick-get))))
+                  ref)))
         :else v/ABSENT))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   ; Passing the argument through the call keeps the reference visible to the conservative stack walk

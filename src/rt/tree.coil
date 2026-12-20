@@ -9,12 +9,16 @@
 (import "coil.math" :use [max])
 
 (defn default-comparator [] (-> (ptr u64)) (p/alloc-static u64))
-(defn cmp [(f u64) (a u64) (b u64)] (-> u64)
-  (inv/two (if (= f 0) (load (default-comparator)) f) a b))
+(defn compare-ints :inline (Always) [(a u64) (b u64)] (-> u64)
+  ; Sign and order are preserved by the tagged integer representation.
+  (v/small (cond (= a b) 0 (< (p/cast i64 a) (p/cast i64 b)) -1 :else 1)))
+(defn cmp :inline (Always) [(f u64) (a u64) (b u64)] (-> u64)
+  (if (and (= f 0) (v/small? a) (v/small? b)) (compare-ints a b)
+    (inv/two (if (= f 0) (load (default-comparator)) f) a b)))
 (defn height [(t u64)] (-> i64) (if (= t 0) 0 (v/length t)))
 (defn size [(t u64)] (-> i64) (if (= t 0) 0 (p/cast i64 (v/d t))))
-(defn key [(t u64)] (-> u64) (v/item t 0))
-(defn value [(t u64)] (-> u64) (v/item t 1))
+(defn key :inline (Always) [(t u64)] (-> u64) (v/at (v/a t) 0))
+(defn value :inline (Always) [(t u64)] (-> u64) (v/at (v/a t) 1))
 (defn entry [(t u64) (mode i64)] (-> u64)
   (cond (= t 0) 0 (= mode 1) (key t) (= mode 2) (value t) :else (vec/entry (key t) (value t))))
 (defn pair [(k u64) (x u64)] (-> u64)
@@ -91,6 +95,46 @@
   (let [stack (v/b s) top (v/a stack) asc (= (v/d s) v/TRUE)]
     (step (descend (if asc (v/c top) (v/b top)) (v/b stack) asc)
           (- (v/length s) 1) (p/cast i64 (v/c s)) asc)))
+
+;;; Walk AVL subtrees on the native stack. A partially consumed tree
+;;; sequence already has a persistent stack: visit just the far subtree
+;;; of each frame, retaining the identity of the first materialized entry.
+(const KV 3)
+(defstruct Fold [(f u64) (acc u64) (mode i64) (asc bool) (add bool)])
+(defn visit! :inline (Always) [(s (ptr Fold)) (t u64) (first u64)] (-> bool)
+  (block :more
+    (let [acc (.acc s) mode (.mode s)]
+      (if (= mode KV)
+        (set! (.acc s) (inv/three (.f s) acc (key t) (value t)))
+        (let [item (if (= first v/ABSENT) (entry t mode) first)]
+          (when (= acc v/ABSENT)
+            (set! (.acc s) item) (return-from :more true))
+          (when (and (.add s) (v/small? acc) (v/small? item))
+            (set! (.acc s) (v/integer (+ (v/number acc) (v/number item))))
+            (return-from :more true))
+          (set! (.acc s) (inv/two (.f s) acc item))))
+      (cond (= (.acc s) v/FAIL) false
+            (v/is? (.acc s) v/REDUCED) (do (set! (.acc s) (v/a (.acc s))) false)
+            :else true))))
+(defn traverse! [(s (ptr Fold)) (t u64)] (-> bool)
+  (or (= t 0)
+      (and (traverse! s (if (.asc s) (v/b t) (v/c t)))
+           (visit! s t v/ABSENT)
+           (traverse! s (if (.asc s) (v/c t) (v/b t))))))
+(defn reduce [(coll u64) (f u64) (init u64) (kv bool) (add bool)] (-> u64)
+  (let [seq (v/is? coll v/TREE-SEQ) asc (or (not seq) (= v/TRUE (v/d coll)))
+        mode (cond kv KV seq (p/cast i64 (v/c coll)) (v/is? coll v/SET) 1 :else 0)
+        (mut state) (Fold :f f :acc init :mode mode :asc asc :add add)
+        s (p/cast (ptr Fold) (mut state))]
+    (if seq
+      (let [(mut stack) (v/b coll) (mut first) (v/a coll)]
+        (while (!= stack 0)
+          (let [t (v/a stack)]
+            (if (and (visit! s t first) (traverse! s (if asc (v/c t) (v/b t))))
+              (do (set! first v/ABSENT) (set! stack (v/b stack)))
+              (set! stack 0)))))
+      (do (traverse! s (v/a coll)) (do)))
+    (if (= v/ABSENT (.acc s)) (inv/zero f) (.acc s))))
 (defn seek [(root u64) (mode i64) (asc bool) (f u64) (k u64)] (-> u64)
   (block :done
     (let [(mut t) root (mut stack) (: 0 u64) (mut n) 0]

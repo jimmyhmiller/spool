@@ -2,6 +2,7 @@
 ;;; references already held by compiled code. Thread bindings shadow roots.
 (module clj.registry)
 (import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.collections" :as coll)
 (import "clj.heap" :as gc)
@@ -12,6 +13,19 @@
 (const DYNAMIC 1)
 (const MACRO 2)
 (const PRIVATE 4)
+; Call sites assume its value. See expect!.
+(const EXPECTED 8)
+; Some thread has bound it at some time, as Var.threadBound of the JVM. A
+; dynamic Var that none did is read like any other.
+(const BOUND 16)
+; A Var of clojure.core that Clojure does not have. See clj.public. Also a
+; namespace that this runtime consists of, which all-ns leaves out.
+(const HIDDEN 32)
+; Replace the flags in the mask, and keep those that other threads change.
+(defn flags! [(var u64) (mask i64) (bits i64)] (-> void)
+  (let [took (sched/take!)]
+    (v/set-length! var (| bits (& (v/length var) (^ mask -1)))) (sched/drop! took)))
+(const KINDS 7)
 
 ; Private dynamic Vars have the same thread binding and conveyance
 ; semantics as named Vars without becoming namespace intern entries.
@@ -21,14 +35,23 @@
 (defn line [] (-> (ptr u64)) (p/alloc-static u64))
 (defn column [] (-> (ptr u64)) (p/alloc-static u64))
 (defn namespaces [] (-> (ptr u64)) (p/alloc-static u64))
+; clojure.core cannot be removed. Keep its table, not individual Var
+; roots: ns-unmap and intern can still change any of its entries.
+(defn core-vars [] (-> (ptr u64)) (p/alloc-static u64))
 (defn current [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn stack [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn ensure-ns [(name String)] (-> u64)
   (let [db (load (namespaces)) old (v/lookup db name)]
     (if (!= 0 old) old
-        (let [nm (v/symbol "" name)
-              ns (v/make v/NS 0 nm (v/table) (v/table) (v/table))]
-          (v/add! db (v/a nm) ns)))))
+        (let [nm (v/symbol "" name)]
+          (v/memo! db (v/a nm) (v/make v/NS (if (runtime? name) HIDDEN 0) nm (v/table) (v/table) (v/table)))))))
+;;; Namespaces with these names can be part of the runtime. One that a program
+;;; has in its own sources is shown.
+(defn runtime? [(name String)] (-> bool)
+  (block :done
+    (for [p ["jolt." "coil.java" "grenadine."]]
+      (when (and (> (len name) (len p)) (= p (sub name 0 (len p)))) (return-from :done true)))
+    (= name "coil.java")))
 (defn ns-name [(x u64)] (-> String) (v/string (v/a x)))
 (defn active [] (-> String) (ns-name (load (current))))
 (defn find-var [(ns String) (name String)] (-> u64)
@@ -40,39 +63,113 @@
         (let [nm (v/symbol "" name) id (v/qualified ns name)
               var (v/make v/VAR 0 v/UNBOUND space nm id)]
           (v/set-meta! var (coll/field! (coll/field! (coll/map-new) "ns" space) "name" nm))
-          (v/add! table (v/a nm) var)))))
+          (v/memo! table (v/a nm) var)))))
+;;; Compiled code assumes the original roots of a fixed set of core Vars.
+;;; A bitmap records which of them are in place. Every change to a core
+;;; Var's root or dynamic flag audits the set again, so a temporary
+;;; redefinition only disables its own specializations, while it lasts.
+(defn pins [] (-> (ptr u64)) (p/alloc-static u64))
+(defn intact [] (-> (ptr (ptr u64))) (p/alloc-static (ptr u64)))
+(defn intact-more [] (-> (ptr (ptr u64))) (p/alloc-static (ptr u64)))
+(defn intact-tests [] (-> (ptr (ptr u64))) (p/alloc-static (ptr u64)))
+(defn watch! [(cell (ptr u64)) (more (ptr u64)) (tests (ptr u64)) (changed (ptr u64))] (-> void)
+  (gc/root! (expected)) (store! (expected) (v/table)) (store! (changed-roots) changed) (store! changed 0)
+  (gc/root! (pins)) (store! (pins) (v/buffer 512))
+  (store! (intact) cell) (store! (intact-more) more) (store! (intact-tests) tests))
+(defn audit! [] (-> void)
+  (let [ps (load (pins)) (mut low) (: 0 u64) (mut high) (: 0 u64) (mut more) (: 0 u64) (mut tests) (: 0 u64)]
+    (for [i (range 0 (/ (v/length ps) 2))]
+      (let [var (v/item ps (* 2 i))]
+        (when (and (!= 0 var) (= (v/a var) (v/item ps (+ 1 (* 2 i)))) (= 0 (& DYNAMIC (v/length var))))
+          (let [bit (<< (: 1 u64) (cast u64 (& i 63)))]
+            (cond (< i 64) (set! low (| low bit)) (< i 128) (set! high (| high bit)) (< i 192) (set! more (| more bit)) :else (set! tests (| tests bit)))))))
+    (store! (load (intact)) low) (store! (index (load (intact)) 1) high) (store! (load (intact-more)) more) (store! (load (intact-tests)) tests)))
+; The pins from a certain position on, after the ones so far.
+(defn pin-from! [(i i64)] (-> void)
+  (while (< (v/length (load (pins))) (* 2 i)) (v/append! (load (pins)) 0)))
+(defn pin! [(name String)] (-> void)
+  (let [var (v/lookup (load (core-vars)) name)]
+    (when (or (= 0 var) (= v/UNBOUND (v/a var))) (panic "missing core primitive {}" name))
+    (v/append! (load (pins)) var) (v/append! (load (pins)) (v/a var))))
+; A call site in JIT code that has copied a function, or knows what it does,
+; does not read the Var. It asks whether any of the Vars with such a function
+; has changed, and only then looks at its own. An entry has a Var, what it
+; should hold, and in N whether it does.
+(defn expected [] (-> (ptr u64)) (p/alloc-static u64))
+(defn changed-roots [] (-> (ptr (ptr u64))) (p/alloc-static (ptr u64)))
+(defn expect! [(var u64) (value u64)] (-> void)
+  (let [took (sched/take!) table (load (expected)) id (v/d var) old (v/lookup table (v/string id)) entries (if (= 0 old) (v/buffer 1) old) (mut known) false]
+    (when (= 0 old) (v/memo! table id entries))
+    (for [e (v/view entries)] (when (and (= var (v/a e)) (= value (v/b e))) (set! known true)))
+    (unless known
+      (flags! var EXPECTED EXPECTED)
+      (v/append! entries (v/make v/BOX 1 var value 0 0)) (recheck! var))
+    (sched/drop! took)))
+(defn recheck! [(var u64)] (-> void)
+  (let [took (sched/take!) count (load (changed-roots))]
+    (for [e (v/view (v/lookup (load (expected)) (v/string (v/d var))))]
+      (when (= var (v/a e))
+        (let [now (if (and (= (v/a var) (v/b e)) (= 0 (& DYNAMIC (v/length var)))) 1 0)]
+          (store! count (+ (load count) (cast u64 (- (v/length e) now))))
+          (v/set-length! e now))))
+    (sched/drop! took)))
+(defn touch! [(var u64)] (-> void)
+  (when (!= 0 (& EXPECTED (v/length var))) (recheck! var))
+  (when (and (!= 0 (load (pins))) (!= 0 (v/length (load (pins)))) (!= 0 (v/b var))
+             (= (v/b (v/b var)) (load (core-vars))))
+    (let [took (sched/take!)] (audit!) (sched/drop! took))))
 ; Optional Var hooks allow root installation and thread binding to use
 ; the same validator as alter-var-root. The hooks are installed at startup.
 (defn root-hook [] (-> (ptr u64)) (p/alloc-static u64))
 (defn binding-hook [] (-> (ptr u64)) (p/alloc-static u64))
 (defn set-root! [(var u64) (value u64)] (-> u64)
-  (if (= 0 (load (root-hook))) (do (v/put-a! var value) value)
+  (if (= 0 (load (root-hook))) (do (v/put-a! var value) (touch! var) value)
       (inv/execute (load (root-hook)) var [value])))
+;;; The qualified name of a Var. One without a namespace has none.
+(defn var-symbol [(var u64)] (-> u64)
+  (if (= 0 (v/b var)) (v/error! "java.lang.NullPointerException" "Cannot read field \"name\" because \"this.ns\" is null")
+      (v/symbol (ns-name (v/b var)) (v/string (v/c var)))))
 (defn define! [(var u64) (value u64) (meta u64) (macro bool)] (-> u64)
   (let [m (if (v/is? meta v/MAP) meta (coll/map-new))
-        mm (coll/field! (coll/field! m "ns" (v/b var)) "name" (v/c var))
+        mm (coll/field! (coll/field! m "name" (v/c var)) "ns" (v/b var))
         dyn (v/truth? (coll/field-of mm "dynamic"))
         is-macro (or macro (v/truth? (coll/field-of mm "macro")))
         private (v/truth? (coll/field-of mm "private"))]
     (v/set-meta! var (if macro (coll/field! mm "macro" v/TRUE) mm))
-    (v/set-length! var (+ (if dyn DYNAMIC 0) (+ (if is-macro MACRO 0) (if private PRIVATE 0))))
+    (flags! var KINDS (+ (if dyn DYNAMIC 0) (+ (if is-macro MACRO 0) (if private PRIVATE 0))))
+    (touch! var)
     (if (and (!= v/ABSENT value) (= v/FAIL (set-root! var value))) v/FAIL var)))
 (defn root! [(ns String) (nm String) (value u64)] (-> u64)
-  (let [var (declare! ns nm)] (v/put-a! var value) var))
+  (let [var (declare! ns nm)] (v/put-a! var value) (touch! var) var))
+;;; A Var of clojure.core that only tools like SCI refer to, as #'name.
+(defn private! [(nm String) (value u64)] (-> u64)
+  (let [var (root! "clojure.core" nm value)]
+    (flags! var KINDS PRIVATE) (touch! var)
+    (v/set-meta! var (coll/field! (v/meta var) "private" v/TRUE)) var))
 (defn dynamic! [(nm String) (value u64)] (-> u64)
   (let [var (root! "clojure.core" nm value)]
-    (v/set-length! var DYNAMIC)
+    (flags! var KINDS DYNAMIC) (touch! var)
     (v/set-meta! var (coll/field! (v/meta var) "dynamic" v/TRUE)) var))
+; Other threads only see a binding once it is conveyed to them, after this.
+(defn shadow! [(bindings u64)] (-> void)
+  (let [kv (coll/pairs bindings)]
+    (for [i (range 0 (v/length bindings))]
+      (let [var (v/at kv (* 2 i))]
+        (when (and (v/is? var v/VAR) (= 0 (& BOUND (v/length var)))) (flags! var BOUND BOUND))))))
+; The Var of the namespace, which the runtime keeps when a program unmaps it.
+(defn ns-var [] (-> (ptr u64)) (p/alloc-static u64))
 (defn push-frame! [(bindings u64)] (-> u64)
   (if (not (v/is? bindings v/MAP)) (v/type-error! "Expected map of thread bindings")
     (if (and (!= 0 (load (binding-hook))) (= v/FAIL (inv/execute (load (binding-hook)) bindings []))) v/FAIL
-    (let [ns (find-var "clojure.core" "*ns*") val (coll/lookup bindings ns 0)]
+    (let [val (coll/lookup bindings (load (ns-var)) 0)]
+      (shadow! bindings)
       (store! (stack) (v/make v/BOX 0 bindings (load (stack)) (if (v/is? val v/NS) (load (current)) 0) 0))
       (when (v/is? val v/NS) (store! (current) val)) v/NIL))))
 ;;; A conveyed frame is a snapshot of another thread's bindings. It
 ;;; participates in lookup but only a new local frame can take set!.
 (defn convey! [(bindings u64)] (-> void)
-  (let [ns (find-var "clojure.core" "*ns*") val (coll/lookup bindings ns 0)]
+  (let [ns (load (ns-var)) val (coll/lookup bindings ns 0)]
+    (shadow! bindings)
     (store! (stack) (v/make v/BOX 1 bindings 0 0 0))
     (store! (current) (if (v/is? val v/NS) val (v/a ns)))))
 (defn bindings [] (-> u64)
@@ -97,10 +194,26 @@
         (when (!= 0 (coll/find-pair (v/a node) var)) (return-from :found node))
         (set! node (v/b node))))
     0))
+(defn dynamic-value [(var u64) (top u64)] (-> u64)
+  (block :found
+    (let [(mut node) top]
+      (while (!= 0 node)
+        (let [m (v/a node)]
+          ; Binding maps contain only Vars. Probe the common small
+          ; frame by identity and read the associated value just once.
+          (if (= 0 (| (v/b m) (v/c m)))
+            (for [i (range 0 (v/length m))]
+              (when (= var (v/at (v/a m) (* 2 i)))
+                (return-from :found (v/at (v/a m) (+ 1 (* 2 i))))))
+            (let [p (coll/find-pair m var)]
+              (when (= p v/FAIL) (return-from :found v/FAIL))
+              (when (!= p 0) (return-from :found (v/at p 1))))))
+        (set! node (v/b node))))
+    (v/a var)))
 (defn value [(var u64)] (-> u64)
-  (if (= 0 var) v/UNBOUND
-      (let [binding (if (= 0 (& (v/length var) DYNAMIC)) 0 (frame var))]
-        (if (= binding 0) (v/a var) (coll/lookup (v/a binding) var v/UNBOUND)))))
+  (cond (= 0 var) v/UNBOUND
+        (!= (| DYNAMIC BOUND) (& (v/length var) (| DYNAMIC BOUND))) (v/a var)
+        :else (dynamic-value var (load (stack)))))
 (defn set-binding! [(var u64) (val u64)] (-> u64)
   (let [f (frame var)]
     (cond (and (!= 0 (load (binding-hook))) (= v/FAIL (inv/execute (load (binding-hook)) var [val]))) v/FAIL
@@ -109,11 +222,33 @@
           (= (v/length f) 1) (v/error! "java.lang.IllegalStateException" (v/string
             (v/join (v/string (v/join "Can't set!: " (v/string (v/c var)))) " from non-binding thread")))
           :else (do (v/put-a! f (coll/assoc (v/a f) var val))
-            (when (and (v/is? val v/NS) (= var (find-var "clojure.core" "*ns*"))) (store! (current) val))
+            (when (and (v/is? val v/NS) (= var (load (ns-var)))) (store! (current) val))
             val))))
 (defn read-var [(var u64)] (-> u64)
   (let [x (value var)] (if (= x v/UNBOUND) (v/one v/UNBOUND-VAR var) x)))
-(defn core [(name String)] (-> u64) (value (find-var "clojure.core" name)))
+;;; The value of a Var of clojure.core. The table keeps the Vars that the
+;;; runtime asks for all the time in its memo, as tables of methods do. See
+;;; value/remember!. A memo is only good for the version of the table which
+;;; was read before making it.
+(const KNOWN 20)
+(defn known-name [(i i64)] (-> String)
+  (let [names ["print-method" "*print-dup*" "*print-meta*" "*print-level*" "*print-length*" "*print-namespace-maps*" "*print-readably*"
+               "*out*" "conj" "conj!" "deref" "realized?" "key" "val" "meta" "with-meta" "str" "isa?"]]
+    (if (< i (len names)) (get names i) "")))
+(defn known-number [(name String)] (-> i64)
+  (block :found (for [i (range 0 KNOWN)] (when (= name (known-name i)) (return-from :found i))) -1))
+(defn remember-known! :inline (Never) [(t u64)] (-> u64)
+  (let [version (gc/acquire (index (v/raw t) v/VERSION)) memo (v/slots (+ 1 KNOWN))]
+    (v/put! memo 0 version)
+    (for [i (range 0 KNOWN)] (unless (= "" (known-name i)) (v/put! memo (+ i 1) (v/lookup t (known-name i)))))
+    (v/put! t v/MEMO memo) memo))
+(defn core-at [(i i64)] (-> u64)
+  (let [t (load (core-vars)) memo (v/at t v/MEMO)]
+    (value (v/at (if (and (!= memo 0) (= (v/at memo 0) (gc/acquire (index (v/raw t) v/VERSION)))) memo (remember-known! t)) (+ i 1)))))
+(defn core-named [(name String)] (-> u64) (value (v/lookup (load (core-vars)) name)))
+(defn core [(name Code)] (-> Code)
+  (let [i (if (p/code-string? name) (known-number (p/code-str name)) -1)]
+    (if (< i 0) `(core-named ~name) `(core-at ~i))))
 (defn enter! [(name String)] (-> u64)
   (let [space (ensure-ns name) var (declare! "clojure.core" "*ns*")]
     (store! (current) space)
@@ -125,9 +260,10 @@
   (private-dynamic! (line) "clojure.lang.Compiler/LINE" (v/small 0))
   (private-dynamic! (column) "clojure.lang.Compiler/COLUMN" (v/small 0))
   (let [core (ensure-ns "clojure.core")]
+    (gc/root! (core-vars)) (store! (core-vars) (v/b core))
     (store! (current) core)
-    (dynamic! "*ns*" core)
-    (dynamic! "*file*" v/NIL)
+    (gc/root! (ns-var)) (store! (ns-var) (dynamic! "*ns*" core))
+    (dynamic! "*file*" (v/intern "NO_SOURCE_PATH"))
     (dynamic! "*repl*" v/FALSE)
     (dynamic! "*source-path*" (v/intern "NO_SOURCE_FILE"))
     (dynamic! "*compiler-options*" v/NIL)
@@ -146,6 +282,7 @@
     (dynamic! "*print-level*" v/NIL)
     (dynamic! "*print-length*" v/NIL)
     (dynamic! "*assert*" v/TRUE)
+    (private! "system-newline" (v/intern "\n"))
     (do)))
 
 (defn resolve-ns [(here String) (name String)] (-> u64)
@@ -174,9 +311,9 @@
 (defn resolve [(here String) (sym u64)] (-> u64)
   (if (v/is? sym v/SYM) (resolve-name here (v/string (v/b sym)) (v/string (v/c sym))) 0))
 
-(defn each [(table u64)] (-> u64)
-  (let [buf (v/buffer (v/length table))]
-    (for [i (range 0 (p/cast i64 (v/b table)))]
+(defn each [(all u64)] (-> u64)
+  (let [table (v/rows-of all) buf (v/buffer (v/length table))]
+    (for [i (range 0 (v/rows table))]
       (let [k (v/item table (* 2 i)) val (v/item table (+ 1 (* 2 i)))]
         (when (and (!= 0 k) (!= 0 val)) (v/append! buf val)))) buf))
 (defn owner [(x u64)] (-> u64)

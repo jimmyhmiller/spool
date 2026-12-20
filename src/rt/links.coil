@@ -3,6 +3,8 @@
 ;;; address. Each callee takes an operand and a borrowed slice of arguments.
 (module clj.links)
 (import "clj.utf" :as utf)
+(import "clj.text-buffer" :as tb)
+(import "clj.hash" :as h)
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
@@ -13,6 +15,7 @@
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
 (import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
 
 (const CALL 0)
 (const READ 1)
@@ -47,20 +50,177 @@
 (const INT-DIVISION 28)
 (const FP-DIVISION 29)
 (const REFLECT-MEMBER 30)
-(const MATH 31)
+(const RECORD-CLASS 31)
+(const VECTOR-LEAF 32)
+(const SLOTS 33)
+(const INDEX-BYTE 34)
+(const CONSTRUCTOR 35)
+(const NEW 36)
+(const REST-STOP 37)
+; Go through a collection in spans, and add to a private collection.
+(const SPANS 70)
+(const GATHER 38)
+(const HASH-DECIMAL 39)
+(const COUNT-DECIMAL 40)
+(const SEARCH-DECIMAL 41)
+(const RECORD-FIELD 42)
+(const SMALL-RECORD 43)
+(const TEXT-COUNT 44)
+(const SAVE-XFORM 45)
+(const APPEND-TEXT 46)
+(const HASH-NAMED 47)
+(const SYMBOL 48)
+(const PLAIN-CTOR 49)
+(const STRING-METHOD 50)
+(const STRING-PART 51)
+(const APPEND-ALL 52)
+(const BEGIN-EDITS 53)
+(const EDIT 54)
+(const END-EDITS 55)
+(const CONJ 56)
+(const ASSOC 57)
+; Two words with a bit for each core Var assumed by compiled code, set
+; while it holds its original root, in slots 58 and 59. EPOCH counts
+; method table changes.
+(const INTACT 58)
+(const EPOCH 60)
+(const SET-SLOT 61)
+(const CACHE-MEMBER 62)
+(const PROTOCOL 63)
+(const ELEMENT 64)
+(const STATIC 65)
+(const EQUAL 66)
+; The address of the scheduler's crowd. It is 1 when nobody needs a poll.
+(const CROWD 67)
+(const TO-STRING 68)
+; The address of a word that is 0 until output is routed to a hook.
+(const ROUTED 69)
+; Remember where a record class keeps a field for a keyword call site.
+(const CACHE-FIELD 71)
+; Arithmetic on two operands that are not both small integers. BINARY takes
+; the index of the operation in the table of primitives.
+(const PLUS 72)
+(const MINUS 73)
+(const TIMES 74)
+(const LESS 75)
+(const LESS-EQUAL 76)
+(const GREATER 77)
+(const GREATER-EQUAL 78)
+(const BINARY 79)
+(const VRESET 80)
+; Call what a Var holds now.
+(const CALL-VAR 81)
+; A class test.
+(const INSTANCE-SITE 82)
+; Call an object that is not a function.
+(const CALL-OTHER 83)
+(const DISPATCH-META 84)
+; As INTACT, for the type tests. Their bits follow the ones of the primitives.
+(const TESTS-INTACT 85)
+; The steps of a sequence, for receivers without an inline form.
+(const FIRST 86)
+(const NEXT 87)
+(const TAIL 88)
+(const SEQUENCE 89)
+; Arithmetic on two primitive longs which overflows, or divides by zero.
+(const WIDE 90)
+; The type name of Object[], to which the arrays of that type refer. A
+; literal in an image is another string.
+(const OBJECTS-NAME 91)
+(const STORE 92)
+; Fills the cache of a call site of a protocol function.
+(const PROTOCOL-SITE 93)
+; A call site that sees different classes all the time stops to remember.
+(const CHANGES 16)
+; As INTACT, for the primitives from 128 on.
+(const MORE-INTACT 94)
+; How many functions that call sites assume in a Var are not there now.
+(const CHANGED-ROOTS 95)
+; The value of a keyword in a flat map, for a call site.
+(const MAP-FIELD 96)
+; Vectors of two and of three values, which are in registers.
+(const PAIR 99)
+(const TRIPLE 100)
+(const PEEK 101)
+(const POP 102)
+; The addresses of the words with the classes ArrayList and its Iterator.
+(const LIST-CLASS 104)
+(const ITERATOR-CLASS 105)
+; The iterator of a plain ArrayList, and functions with none to three captures.
+(const ITERATE 107)
+(const CLOSURE-1 108)
+(const CLOSURE-2 106)
+; Remembers the places of the fields that a function reads from a local.
+(const CACHE-FIELDS 110)
+; Casts of a number to long and double, which get the name for the general case.
+(const TO-LONG 97)
+(const TO-DOUBLE 98)
+; Code that counts its runs calls this when there were many. See clj.tier.
+(const HOT 103)
+; Where the address of the stack limit of the only thread is.
+(const SOLE 111)
+; The slots from 112 to the one before this are free for further entries.
+(const MATH 130)
 (const MATH-COUNT 24)
-(const ROOTS (+ MATH MATH-COUNT))
-(const ROOT-LIMIT 96)
+; Functions with none and with three captures, and a vector of one value.
+(const CLOSURE-0 120)
+(const CLOSURE-3 121)
+(const SINGLE 122)
+; Fills the cache of a constructor call site.
+(const SITE (+ MATH MATH-COUNT))
+; As LOOKUP, where the code gives a default itself.
+(const LOOKUP-OR (+ SITE 1))
+; A function whose entries call any value, and one for each kind of object.
+; No tag of value.coil is above this number of kinds. See also types/TAGS.
+(const STAND-IN (+ SITE 2))
+(const STAND-INS (+ SITE 3))
+(const KINDS 96)
+;;; Functions for one host method or static each, which take up to three
+;;; values in registers: the receiver and its arguments. ABSENT means that
+;;; the general path has to do the call.
+(const QUICK (+ STAND-INS KINDS))
+(const QUICK-COUNT 224)
+(const ROOTS (+ QUICK QUICK-COUNT))
+(const ROOT-LIMIT 192)
 (const COUNT (+ ROOTS ROOT-LIMIT))
 
 (defn entries [] (-> (ptr u64)) (p/alloc-static u64))
+;;; Define a link entry that takes the runtime lock around another one.
+(defn guard [(name Code) (proc Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+     (let [took (sched/take!) r (~proc x n args)] (sched/drop! took) r)))
 (defn install! [(op i64) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
-  (v/put! (load (entries)) op (p/cast u64 (p/cast (ptr i8) proc))))
+  (let [old (v/at (load (entries)) op) new (p/cast u64 (p/cast (ptr i8) proc))]
+    (when (and (!= 0 old) (!= old new)) (panic "two entries for the runtime slot {}" op))
+    (v/put! (load (entries)) op new)))
+(defn quick-names [] (-> (ptr u64)) (p/alloc-static u64))
+;;; The place in the table depends on the order of the calls, which is the
+;;; same in the compiler and in the programs that it makes.
+(defn quick! [(names String) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
+  (for [name (split names " ")]
+    (let [i (v/length (load (quick-names)))]
+      (when (>= i QUICK-COUNT) (panic "too many quick functions"))
+      (when (!= 0 (v/lookup (load (quick-names)) name)) (panic "quick function {} exists" name))
+      (v/fill! (load (quick-names)) (v/intern name) (v/small (+ QUICK i)))
+      (install! (+ QUICK i) proc))))
+;;; The slot of "method/arguments" or "Class.method/arguments", or -1.
+(defn quick-slot [(kind String) (name String) (n i64)] (-> i64)
+  (let [(mut b) (utf/builder)]
+    (if (= kind "") (format! (mut b) "{}/{}" name n) (format! (mut b) "{}.{}/{}" kind name n))
+    (let [x (v/finish! (mut b)) i (v/lookup (load (quick-names)) (v/string x))] (if (= i 0) -1 (v/number i)))))
 (defn read-root :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (reg/read-var x))
+(defn call-var :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (inv/invoke (reg/read-var x) n args))
+(defn vreset :cc (cc/NativeCc::C) [(x u64) (unused i64) (val (ptr u64))] (-> u64)
+  (v/put-a! x (p/cast u64 val)) (p/cast u64 val))
+(defn store :cc (cc/NativeCc::C) [(data u64) (i i64) (val (ptr u64))] (-> u64)
+  (v/put! data i (p/cast u64 val)) (p/cast u64 val))
 (defn define :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (reg/define! x (load args) (load (index args 1)) false))
 (defn macro :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (reg/define! x (load args) (load (index args 1)) true) v/NIL)
+(guard locked-define define)
+(guard locked-macro macro)
 (defn rest-args :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   ; A spread call ends in [END, already-seqed-tail]. END cannot be
   ; expressed as a Clojure value. A direct call is always a plain range.
@@ -68,12 +228,121 @@
         (and (= n 2) (= v/END (load args))) (load (index args 1))
         :else (col/list-of (slice::new args n))))
 (defn close :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
-  (let [f (v/clone x)]
-    (v/put-c! f (v/duplicate (p/cast u64 args) n n))
+  (v/closure x n (p/cast u64 args)))
+(defn close-0 :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (v/closure-of x 0 0 0 0))
+(defn close-1 :cc (cc/NativeCc::C) [(x u64) (a i64) (args (ptr u64))] (-> u64)
+  (v/closure-of x 1 (p/cast u64 a) 0 0))
+(defn close-2 :cc (cc/NativeCc::C) [(x u64) (a i64) (b (ptr u64))] (-> u64)
+  (v/closure-of x 2 (p/cast u64 a) (p/cast u64 b) 0))
+(defn close-3 :cc (cc/NativeCc::C) [(x u64) (a u64) (b u64) (c u64)] (-> u64)
+  (v/closure-of x 3 a b c))
+;;; The defining initializer owns this cache slot. Save the actual
+;;; transformer, including all of its captures, for an identity guard.
+;;; Only the compiler needs its source. AOT loads BOX literals empty,
+;;; and fills the cache when the same definition runs on the target.
+;;; The entries of every function for the numbers of arguments that it has no
+;;; code for: enter it with an array. See cir/begin!.
+(const BRIDGES 5)
+(defn enter-array :inline (Always) [(f u64) (xs (slice u64))] (-> u64) (inv/execute (v/a f) f xs))
+(defn bridge0 :cc (cc/NativeCc::C) [(f u64)] (-> u64) (enter-array f []))
+(defn bridge1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (enter-array f [a]))
+(defn bridge2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (enter-array f [a b]))
+(defn bridge3 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64)] (-> u64) (enter-array f [a b c]))
+(defn bridge4 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64) (d u64)] (-> u64) (enter-array f [a b c d]))
+(defn bridges [] (-> (ptr u64)) (p/alloc-static u64))
+(defn bridge [(n i64)] (-> u64)
+  (when (= 0 (load (bridges)))
+    (gc/root! (bridges)) (store! (bridges) (v/buffer BRIDGES))
+    (for [pc [(p/cast u64 (p/cast (ptr i8) (fnptr-of bridge0))) (p/cast u64 (p/cast (ptr i8) (fnptr-of bridge1))) (p/cast u64 (p/cast (ptr i8) (fnptr-of bridge2)))
+              (p/cast u64 (p/cast (ptr i8) (fnptr-of bridge3))) (p/cast u64 (p/cast (ptr i8) (fnptr-of bridge4)))]]
+      (v/append! (load (bridges)) (v/make v/FN 0 pc 0 0 0))))
+  (v/item (load (bridges)) n))
+;;; Whether a function has no code of its own for N arguments.
+(defn bridged? [(f u64) (n i64)] (-> bool) (= (v/item (v/b f) (+ 1 n)) (bridge n)))
+;;; Compiled code enters one of these functions in place of what it calls, if
+;;; that is not a function, or if somebody waits for a poll. They get the value
+;;; itself. The first is for anything. The others are for a kind of object
+;;; each, when nobody waits.
+(defn stand-in [(pcs (slice (ptr i8)))] (-> u64)
+  (let [pool (v/buffer (+ 1 BRIDGES))]
+    (v/append! pool (load (entries)))
+    (for [pc pcs] (v/append! pool (v/make v/FN 0 (p/cast u64 pc) pool 0 0)))
+    (v/make v/FN 0 0 pool 0 0)))
+(defn enter-any :inline (Always) [(f u64) (xs (slice u64))] (-> u64) (inv/invoke f (len xs) (data xs)))
+(defn enter-native :inline (Always) [(f u64) (xs (slice u64))] (-> u64) (inv/execute (v/a f) f xs))
+(defn enter-odd :inline (Always) [(f u64) (xs (slice u64))] (-> u64) (inv/execute (v/at (load (entries)) CALL-OTHER) f xs))
+(defn any0 :cc (cc/NativeCc::C) [(f u64)] (-> u64) (enter-any f []))
+(defn any1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (enter-any f [a]))
+(defn any2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (enter-any f [a b]))
+(defn any3 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64)] (-> u64) (enter-any f [a b c]))
+(defn any4 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64) (d u64)] (-> u64) (enter-any f [a b c d]))
+(defn native0 :cc (cc/NativeCc::C) [(f u64)] (-> u64) (enter-native f []))
+;;; Predicates are often passed as values. Those have an entry for this.
+(defn native1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64)
+  (if (= v/DIRECT-WORDS (gc/words-in f))
+    (let [one (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr i8) (v/at f 9)))] (one f a))
+    (enter-native f [a])))
+(defn native2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (enter-native f [a b]))
+(defn native3 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64)] (-> u64) (enter-native f [a b c]))
+(defn native4 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64) (d u64)] (-> u64) (enter-native f [a b c d]))
+(defn odd0 :cc (cc/NativeCc::C) [(f u64)] (-> u64) (enter-odd f []))
+(defn odd1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (enter-odd f [a]))
+(defn odd2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (enter-odd f [a b]))
+(defn odd3 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64)] (-> u64) (enter-odd f [a b c]))
+(defn odd4 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64) (d u64)] (-> u64) (enter-odd f [a b c d]))
+; Keywords, symbols and maps look up a key, with a default or without.
+(defn name1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (col/get-key a f 0))
+; A small map is one row of pairs.
+(defn key1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64)
+  (if (and (v/is? a v/MAP) (= 0 (| (v/b a) (v/c a))))
+    (let [at (col/keyword-pair a f)] (if (= at 0) v/NIL (v/at at 1)))
+    (col/get-key a f v/NIL)))
+(defn name2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (col/get-or a f b))
+(defn map1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (col/get-key f a 0))
+(defn set1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64) (col/lookup f a 0))
+(defn map2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64) (col/get-key f a b))
+(defn object0 :cc (cc/NativeCc::C) [(f u64)] (-> u64)
+  (let [m (inv/invoke-method f)] (if (= m 0) (enter-odd f []) (inv/enter1 m f))))
+(defn object1 :cc (cc/NativeCc::C) [(f u64) (a u64)] (-> u64)
+  (let [m (inv/invoke-method f)] (if (= m 0) (enter-odd f [a]) (inv/enter2 m f a))))
+(defn object2 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64)] (-> u64)
+  (let [m (inv/invoke-method f)] (if (= m 0) (enter-odd f [a b]) (inv/enter3 m f a b))))
+(defn object3 :cc (cc/NativeCc::C) [(f u64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [m (inv/invoke-method f)] (if (= m 0) (enter-odd f [a b c]) (inv/enter4 m f a b c))))
+;;; The addresses of native functions, as a slice.
+(defn addresses [& (procs Code)] (-> Code)
+  (let [(mut out) `[]]
+    (for [i (range 0 (p/code-count procs))]
+      (set! out `[~@out (p/cast (ptr i8) (fnptr-of ~(p/code-nth procs i)))]))
+    out))
+(defn stand-ins! [] (-> void)
+  (let [any (stand-in (addresses any0 any1 any2 any3 any4)) odd (stand-in (addresses odd0 odd1 odd2 odd3 odd4)) table (load (entries))]
+    (v/put! table STAND-IN any)
+    (for [i (range 0 KINDS)] (v/put! table (+ STAND-INS i) odd))
+    ; A function is entered itself, unless somebody waits.
+    (v/put! table (+ STAND-INS v/FN) 0)
+    (sched/on-crowd! (index (v/raw table) (+ STAND-INS v/FN)) any)
+    (v/put! table (+ STAND-INS v/BUILTIN) (stand-in (addresses native0 native1 native2 native3 native4)))
+    (sched/on-overflow! (index (v/raw table) (+ STAND-INS v/BUILTIN)) (v/at table (+ STAND-INS v/BUILTIN)) any)
+    (v/put! table (+ STAND-INS v/KEY) (stand-in (addresses odd0 key1 name2 odd3 odd4)))
+    (v/put! table (+ STAND-INS v/SYM) (stand-in (addresses odd0 name1 name2 odd3 odd4)))
+    (v/put! table (+ STAND-INS v/MAP) (stand-in (addresses odd0 map1 map2 odd3 odd4)))
+    (v/put! table (+ STAND-INS v/SET) (stand-in (addresses odd0 set1 odd2 odd3 odd4)))
+    (let [object (stand-in (addresses object0 object1 object2 object3 odd4))]
+      (v/put! table (+ STAND-INS v/OBJECT) object) (v/put! table (+ STAND-INS v/RECORD) object))))
+(defn save-xform :cc (cc/NativeCc::C) [(owner u64) (slot i64) (result (ptr u64))] (-> u64)
+  (let [f (p/cast u64 result) site (v/item (v/b owner) slot)]
+    (when (v/is? f v/FN)
+      (v/put-b! site f)
+      (when (!= v/UNBOUND (v/a site))
+        (v/put-c! site owner) (v/set-length! site slot)
+        (let [pool (v/b f) pos (v/meta pool)]
+          ; The fresh closure still shares its code and constants with
+          ; the original template. Only its private provenance differs.
+          (v/put-b! f (v/with-meta pool (v/make v/BOX 0 (v/a pos) (v/b pos) 0 site))))))
     f))
+(guard locked-save-xform save-xform)
 (defn box :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64) (v/one v/BOX x))
-(defn wrong-arity :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
-  (v/arity! n (v/string (v/d x))))
 (defn raise :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (if (= x 0) (v/error! "java.lang.NullPointerException" "Cannot throw nil") (v/raise! x)))
 (defn take-error :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
@@ -81,8 +350,15 @@
            (= (load (v/pending)) (.unwind (sched/active)))) v/FAIL (v/take-error!)))
 (defn vector :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (vec/from (slice::new args n)))
+(defn pair :cc (cc/NativeCc::C) [(x u64) (y i64) (unused (ptr u64))] (-> u64)
+  (v/flat-of v/VECTOR 2 x (p/cast u64 y) 0))
+(defn triple :cc (cc/NativeCc::C) [(x u64) (y i64) (z (ptr u64))] (-> u64)
+  (v/flat-of v/VECTOR 3 x (p/cast u64 y) (p/cast u64 z)))
+(defn single :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (v/flat-of v/VECTOR 1 x 0 0))
+(defn slots :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (v/slots n))
 (defn map :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
-  (col/from-pairs (slice::new args n) true))
+  (if (= x v/TRUE) (col/flat-map (slice::new args n)) (col/from-pairs (slice::new args n) true)))
 (defn set :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (col/from-set (slice::new args n) true))
 (defn assign :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
@@ -97,44 +373,218 @@
 (defn integer :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (v/integer (p/cast i64 x)))
 (defn object-array :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
-  (if (= "[Ljava.lang.Object;" (v/string (v/b x))) 1 0))
+  ;; A compiled fill can store references. Mark the backing storage
+  ;; before the first direct write, including for a sealed image array.
+  (if (= "[Ljava.lang.Object;" (v/string (v/b x))) (do (gc/write! (v/a x)) 1) 0))
 ; An ASCII-only string's byte offsets coincide with its UTF-16 offsets.
 (defn ascii :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (if (utf/ascii? x) 1 0))
-(defn lookup :cc (cc/NativeCc::C) [(key u64) (n i64) (args (ptr u64))] (-> u64)
-  (col/get-key (load args) key (if (= n 1) 0 (load (index args 1)))))
+(defn text-count :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (= 0 x) 0 (p/cast u64 (utf/size x))))
+(defn hash-named :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64)
+  (p/cast u64 (p/cast i64 (p/cast i32 (h/named x)))))
+; The compiler supplies interned name and namespace fields. Only the
+; one-argument constructor splits a slash in its argument.
+(defn symbol :cc (cc/NativeCc::C) [(ns u64) (n i64) (text (ptr u64))] (-> u64)
+  (let [name (p/cast u64 text)]
+    (cond (= name 0) v/ABSENT
+          (= n 1) (v/symbol-from-string name)
+          (= ns 0) (v/make v/SYM 0 name 0 name 0)
+          :else (v/symbol (v/string ns) (v/string name)))))
+(defn append-all :cc (cc/NativeCc::C) [(x u64) (items i64) (unused (ptr u64))] (-> u64)
+  (let [xs (p/cast u64 items)]
+    (if (and (v/is? x v/STRING-BUILDER) (v/is? xs v/VECTOR)
+             (> (v/length xs) 0)
+             (do (tb/enter! x) (let [done (tb/append-all! x xs)] (tb/leave! x) done)))
+      x v/ABSENT)))
+(defn index-byte :cc (cc/NativeCc::C) [(x u64) (ch i64) (args (ptr u64))] (-> u64)
+  (p/cast u64 (utf/find-byte (v/string x) (cast u8 ch) 0 (v/length x))))
+; The method valAt of an instance of a class. Nothing for a proxy, which can
+; have a collection of the runtime, and for a class without one.
+(defn val-at :inline (Always) [(x u64)] (-> u64)
+  (if (and (v/is? x v/OBJECT) (not (v/proxy? x))) (v/object-method x "valAt") 0))
+; Pass these three Clojure values directly, without an argument vector.
+(defn look :inline (Always) [(key u64) (x u64) (default u64)] (-> u64)
+  (let [t (v/tag x)]
+    (cond (= t v/MAP)
+          (if (and (= 0 (| (v/b x) (v/c x))) (v/is? key v/KEY))
+            (let [at (col/keyword-pair x key)] (if (= at 0) default (v/at at 1)))
+            (col/lookup x key default))
+          (= t v/RECORD) (col/record-get x key default)
+          (and (= t v/TRANSIENT) (and (= 0 (v/b x)) (v/is? (v/a x) v/MAP))) (col/lookup (v/a x) key default)
+          :else (col/get-key x key default))))
+(defn lookup :cc (cc/NativeCc::C) [(key u64) (receiver i64) (other (ptr u64))] (-> u64)
+  (let [x (p/cast u64 receiver) default (p/cast u64 other)]
+    (if (not (v/is? x v/OBJECT)) (look key x default)
+      (let [m (val-at x)]
+        (cond (= m 0) (col/get-key x key default) (= default 0) (inv/two m x key) :else (inv/three m x key default))))))
+(defn lookup-or :cc (cc/NativeCc::C) [(key u64) (receiver i64) (other (ptr u64))] (-> u64)
+  (let [x (p/cast u64 receiver) default (p/cast u64 other)]
+    (if (not (v/is? x v/OBJECT)) (look key x default)
+      (let [m (val-at x)]
+        (cond (!= m 0) (inv/three m x key default) (= 0 default) (col/get-or-nil x key)
+              :else (col/get-key x key default))))))
+;;; Recursive workers can only read a declared record field. Extension
+;;; maps and other ILookup implementations need normal dispatch. ABSENT
+;;; is private to the runtime, so a nil field is still a successful read.
+(defn record-field :cc (cc/NativeCc::C) [(key u64) (receiver i64) (unused (ptr u64))] (-> u64)
+  (block :done
+    (let [x (p/cast u64 receiver)]
+      (unless (v/is? x v/RECORD) (return-from :done v/ABSENT))
+      (let [ks (v/d (v/a x)) n (v/length x)]
+        (when (<= n 32)
+          (when (and (> n 0) (= key (v/at (v/a ks) 0))) (return-from :done (col/record-at x 0)))
+          (when (and (> n 1) (= key (v/at (v/a ks) 1))) (return-from :done (col/record-at x 1)))
+          (for [i (range 2 n)]
+            (when (= key (v/at (v/a ks) i)) (return-from :done (col/record-at x i))))))
+      v/ABSENT)))
+; The site keeps an immutable entry with the first class it sees, and the
+; offset of the field in its instances. Other classes take the general path.
+; A key that is not a field gets an entry that no class matches.
+(defn cache-field :cc (cc/NativeCc::C) [(cell u64) (receiver i64) (key (ptr u64))] (-> u64)
+  (let [x (p/cast u64 receiver) cl (v/a x) i (col/field-index cl (p/cast u64 key) -1)]
+    (v/put-a! cell (if (< i 0) (v/one v/BOX v/UNBOUND)
+                     (v/make v/BOX (+ (if (> (v/length x) 2) 56 40) (* 8 i)) cl 0 0 0))) 0))
+; The site remembers in N where the pair was: maps that a place makes have
+; their keys in the same order.
+(defn map-field :cc (cc/NativeCc::C) [(cell u64) (receiver i64) (key (ptr u64))] (-> u64)
+  (let [x (p/cast u64 receiver) at (col/keyword-pair x (p/cast u64 key))]
+    (if (= at 0) v/ABSENT (do (v/set-length! cell (p/cast i64 (- at (v/a x)))) (v/at at 1)))))
+; The header can carry up to two fields. Check the live Var before
+; entering the worker, including its arity and field conversions.
+(defn plain-ctor :cc (cc/NativeCc::C) [(cell u64) (n i64) (unused (ptr u64))] (-> u64)
+  (let [cl (v/a cell)]
+    (if (and (= 0 (& (v/length cell) reg/DYNAMIC)) (v/is? cl v/CLASS) (= 1 (v/length cl))
+             (!= 0 (v/d cl)) (= n (v/length (v/d cl))) (= 0 (v/length (v/meta (v/d cl)))))
+      1 0)))
+(defn small-record :cc (cc/NativeCc::C) [(cell u64) (first i64) (second (ptr u64))] (-> u64)
+  ; Another thread can change the Var after that check.
+  (let [cl (v/a cell)]
+    (if (and (v/is? cl v/CLASS) (!= 0 (v/d cl)) (<= (v/length (v/d cl)) 2))
+      (v/make v/RECORD (v/length (v/d cl)) cl 0 (p/cast u64 first) (p/cast u64 second))
+      v/ABSENT)))
 (defn vector-at :cc (cc/NativeCc::C) [(x u64) (i i64) (args (ptr u64))] (-> u64)
   (vec/get-or x i v/ABSENT))
+(defn vector-leaf :cc (cc/NativeCc::C) [(x u64) (i i64) (args (ptr u64))] (-> u64)
+  (vec/branch x i 0))
+; Private transient for a single loop. The compiler proves the initial
+; collection is empty and no intermediate version escapes the loop.
+(defn begin-edits :cc (cc/NativeCc::C) [(tag u64) (n i64) (unused (ptr u64))] (-> u64)
+  (col/transient! (v/singleton (p/cast i64 tag))))
+(defn edit :cc (cc/NativeCc::C) [(x u64) (key i64) (val (ptr u64))] (-> u64)
+  (if (v/is? (v/a x) v/VECTOR)
+    (v/append! (v/c x) (p/cast u64 key))
+    (col/edit-map! x (p/cast u64 key) (p/cast u64 val)))
+  x)
+(defn end-edits :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64)
+  (if (= 0 (col/transient-size x)) (v/singleton (v/tag (v/a x))) (col/persistent! x)))
 (defn math-name [(id i64)] (-> String)
   (let [names ["sin" "cos" "tan" "asin" "acos" "atan" "sinh" "cosh" "tanh" "exp" "expm1" "log"
                "log1p" "log10" "cbrt" "floor" "ceil" "rint" "sqrt" "fabs" "atan2" "pow" "hypot" "remainder"]]
     (get names id)))
 (defn poll :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
   (sched/poll!)
-  (if (sched/interrupted?) (v/raise! (sched/take-interrupt!)) 0))
+  (if (sched/interrupted?) (v/interrupted!) 0))
+;;; A poll in a specialized loop. Zero asks it to give up, because of an
+;;; interrupt that the next ordinary poll raises.
+(defn rest-stop :cc (cc/NativeCc::C) [(x u64) (n i64) (args (ptr u64))] (-> u64)
+  (sched/poll!) (if (sched/interrupted?) 0 1))
+;;; Pure helpers used by scalar replacement. They cannot inspect or
+;;; allocate any Clojure value.
+(defn hash-decimal :cc (cc/NativeCc::C) [(bits u64) (prefix i64) (args (ptr u64))] (-> u64)
+  (p/cast u64 (p/cast i64 (p/cast i32 (h/decimal (p/cast u32 prefix) (p/cast i64 bits))))))
+(defn count-decimal :cc (cc/NativeCc::C) [(bits u64) (prefix i64) (args (ptr u64))] (-> u64)
+  (let [negative (< (p/cast i64 bits) 0) (mut n) (if negative (p/isub (: 0 u64) bits) bits)
+        (mut count) (+ prefix (if negative 2 1))]
+    (while (>= n 10) (set! count (+ count 1)) (set! n (/ n 10)))
+    (cast u64 count)))
+(defn search-decimal :cc (cc/NativeCc::C) [(bits u64) (mask i64) (args (ptr u64))] (-> u64)
+  (let [negative (< (p/cast i64 bits) 0) (mut n) (if negative (p/isub (: 0 u64) bits) bits)]
+    (block :done
+      (when (and negative (!= 0 (& mask 1024))) (return-from :done 1))
+      (while true
+        (when (!= 0 (& mask (<< 1 (cast i64 (% n 10))))) (return-from :done 1))
+        (when (< n 10) (return-from :done 0))
+        (set! n (/ n 10))) 0)))
+(defn set-slot :cc (cc/NativeCc::C) [(x u64) (i i64) (val (ptr u64))] (-> u64)
+  (v/put! (v/d x) i (p/cast u64 val)) (p/cast u64 val))
+(defn named? [(x u64)] (-> bool) (or (v/is? x v/KEY) (v/is? x v/SYM)))
+; Types without a value that equals a number, character or boolean.
+(defn compound? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= t v/KEY) (= t v/SYM) (= t v/STR) (= t v/LIST) (= t v/VECTOR) (= t v/MAP) (= t v/SET))))
+(defn equal :cc (cc/NativeCc::C) [(x u64) (other i64) (unused (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (= x y) v/TRUE
+          ; Both are immediate values, and not the same.
+          (and (!= 0 (& x 7)) (!= 0 (& y 7))) v/FALSE
+          (and (v/is? x v/STR) (v/is? y v/STR)) (v/boolean (= (v/string x) (v/string y)))
+          ; The names of symbols and keywords are canonical.
+          (and (named? x) (named? y)) (v/boolean (and (= (v/tag x) (v/tag y)) (= (v/b x) (v/b y)) (= (v/c x) (v/c y))))
+          (or (and (!= 0 (& x 7)) (compound? y)) (and (!= 0 (& y 7)) (compound? x))) v/FALSE
+      :else (let [r (col/equal? x y)] (if (!= 0 (load (v/pending))) v/FAIL (v/boolean r))))))
+(defn element :cc (cc/NativeCc::C) [(x u64) (i i64) (unused (ptr u64))] (-> u64) (v/item x i))
+(defn first-item :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (col/first x))
+(defn next-seq :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (col/next x))
+(defn rest-seq :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (col/rest x))
+(defn sequence :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (col/seq x))
 (defn start! [] (-> void)
   (gc/root! (entries))
   (store! (entries) (v/slots COUNT))
+  (gc/root! (quick-names)) (store! (quick-names) (v/table))
+  (let [slots (v/raw (load (entries)))] (reg/watch! (index slots INTACT) (index slots MORE-INTACT) (index slots TESTS-INTACT) (index slots CHANGED-ROOTS)))
+  (v/put! (load (entries)) EPOCH (v/small 0))
+  (v/put! (load (entries)) OBJECTS-NAME (v/intern "[Ljava.lang.Object;"))
+  (install! SET-SLOT (fnptr-of set-slot))
+  (install! ELEMENT (fnptr-of element))
+  (install! EQUAL (fnptr-of equal))
+  (install! FIRST (fnptr-of first-item)) (install! NEXT (fnptr-of next-seq))
+  (install! TAIL (fnptr-of rest-seq)) (install! SEQUENCE (fnptr-of sequence))
+  (install! VECTOR-LEAF (fnptr-of vector-leaf))
+  (v/put! (load (entries)) CROWD (p/cast u64 (sched/crowd)))
   (v/put! (load (entries)) THREADS (p/cast u64 (field (sched/runtime) count)))
+  (v/put! (load (entries)) SOLE (p/cast u64 (sched/sole)))
   (install! POLL (fnptr-of poll))
+  (install! REST-STOP (fnptr-of rest-stop))
+  (install! HASH-DECIMAL (fnptr-of hash-decimal))
+  (install! COUNT-DECIMAL (fnptr-of count-decimal))
+  (install! SEARCH-DECIMAL (fnptr-of search-decimal))
+  (install! RECORD-FIELD (fnptr-of record-field))
+  (install! SMALL-RECORD (fnptr-of small-record))
+  (install! PLAIN-CTOR (fnptr-of plain-ctor))
   (install! CALL (fnptr-of inv/invoke))
+  (stand-ins!)
+  (install! CALL-VAR (fnptr-of call-var))
+  (install! VRESET (fnptr-of vreset))
+  (install! STORE (fnptr-of store)) (install! CACHE-FIELD (fnptr-of cache-field)) (install! MAP-FIELD (fnptr-of map-field))
   (install! READ (fnptr-of read-root))
-  (install! DEFINE (fnptr-of define))
-  (install! MACRO (fnptr-of macro))
+  (install! DEFINE (fnptr-of locked-define))
+  (install! MACRO (fnptr-of locked-macro))
   (install! REST (fnptr-of rest-args))
-  (install! CLOSURE (fnptr-of close))
+  (install! CLOSURE (fnptr-of close)) (install! CLOSURE-1 (fnptr-of close-1)) (install! CLOSURE-2 (fnptr-of close-2))
+  (install! CLOSURE-0 (fnptr-of close-0))
+  (install! CLOSURE-3 (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) (fnptr-of close-3))))
+  (install! SAVE-XFORM (fnptr-of locked-save-xform))
   (install! BOX (fnptr-of box))
-  (install! ARITY (fnptr-of wrong-arity))
   (install! THROW (fnptr-of raise))
   (install! CATCH (fnptr-of take-error))
-  (install! VECTOR (fnptr-of vector))
+  (install! VECTOR (fnptr-of vector)) (install! PAIR (fnptr-of pair)) (install! TRIPLE (fnptr-of triple)) (install! SINGLE (fnptr-of single))
+  (install! SLOTS (fnptr-of slots))
   (install! MAP (fnptr-of map))
   (install! SET (fnptr-of set))
   (install! SET-VAR (fnptr-of assign))
   (install! ONCE (fnptr-of once))
   (install! VECTOR-AT (fnptr-of vector-at))
-  (install! LOOKUP (fnptr-of lookup))
+  (install! LOOKUP (fnptr-of lookup)) (install! LOOKUP-OR (fnptr-of lookup-or))
   (install! ASCII (fnptr-of ascii))
+  (install! TEXT-COUNT (fnptr-of text-count))
+  (install! HASH-NAMED (fnptr-of hash-named))
+  (install! SYMBOL (fnptr-of symbol))
+  (install! APPEND-ALL (fnptr-of append-all))
+  (install! BEGIN-EDITS (fnptr-of begin-edits))
+  (install! EDIT (fnptr-of edit))
+  (install! END-EDITS (fnptr-of end-edits))
+  (install! INDEX-BYTE (fnptr-of index-byte))
   (install! FLOAT (fnptr-of floating))
   (install! INTEGER (fnptr-of integer))
   (install! OBJECT-ARRAY (fnptr-of object-array))

@@ -18,4 +18,21 @@
 (assert (= "java.util.Map.Entry" (.getCanonicalName java.util.Map$Entry)))
 (assert (= "core$inc" (.getSimpleName (class inc))))
 (assert (class? (get (ns-imports 'user) 'String)))
+
+;; Exercise nil shadowing, both representations of binding frames, and
+;; lookup through successive frames while printing.
+(binding [*subject* nil]
+  (binding [*print-level* 1 *print-length* 2 *print-meta* false *print-dup* false
+            *print-readably* true *flush-on-newline* false *warn-on-reflection* false
+            *file* "bindings" *assert* true]
+    (assert (nil? *subject*))
+    (assert (= "[# 2 ...]" (pr-str [[1] 2 3])))
+    (assert (= ["\"x\"" "x" "\\z" "\\tab" "\\λ"]
+               [(pr-str "x") (binding [*print-readably* false] (pr-str "x"))
+                (pr-str \z) (pr-str \tab) (pr-str \λ)]))
+    (set! *subject* :nested)
+    (assert (= :nested *subject*)))
+  (assert (= :nested *subject*)))
+(assert (= :outer *subject*))
+(assert (= "^{:private true} sym" (binding [*print-meta* true] (pr-str (with-meta 'sym {:private true})))))
 (println "Vars OK")

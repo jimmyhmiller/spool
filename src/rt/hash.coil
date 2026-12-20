@@ -16,10 +16,21 @@
         z (p/imul (^ y (>> y 13)) 0xc2b2ae35)]
     (^ z (>> z 16))))
 (defn coll [(h u32) (n i64)] (-> u32) (final (mix 0 h) n))
-(defn long-hash [(x i64)] (-> u32)
+(defn mixed-long [(x i64)] (-> u32)
   (if (= x 0) 0 (final (mix (mix 0 (p/cast u32 x)) (p/cast u32 (>> x 32))) 8)))
-(defn java [(s String)] (-> u32)
-  (let [(mut h) (: 0 u32)]
+;;; The hashes of the numbers below KNOWN, which most keys that are numbers
+;;; are. Everything that a map does with a key waits for the hash, and a load
+;;; is ready much sooner than the product of five multiplications.
+(const KNOWN 1024)
+(defn known-hashes [] (-> (array u32 1024))
+  (let [(mut t) (p/zeroed (array u32 1024))]
+    (for [i (range 0 KNOWN)] (store! (index (mut t) i) (mixed-long i)))
+    (load t)))
+(def HASHES (comptime (known-hashes)))
+(defn long-hash :inline (Always) [(x i64)] (-> u32)
+  (if (< (p/cast u64 x) (p/cast u64 KNOWN)) (load (index HASHES x)) (mixed-long x)))
+(defn java-suffix [(s String) (prefix u32)] (-> u32)
+  (let [(mut h) prefix]
     (for [r (runes s)]
       (let [n (.value r)]
         (if (< n 65536)
@@ -27,11 +38,51 @@
             (do (set! h (p/iadd (p/imul h 31) (+ 55296 (>> (- n 65536) 10))))
                 (set! h (p/iadd (p/imul h 31) (+ 56320 (& n 1023))))))))
     h))
+;;; Fold ASCII in groups of four using the powers of 31. Resume the
+;;; UTF-16 fold at the first group that might include a multibyte rune.
+(defn java [(s String)] (-> u32)
+  (block :done
+    (let [(mut h) (: 0 u32) (mut i) 0 n (len s)]
+      (while (<= (+ i 4) n)
+        (let [a (cast u32 (get s i)) b (cast u32 (get s (+ i 1)))
+              c (cast u32 (get s (+ i 2))) d (cast u32 (get s (+ i 3)))]
+          (when (>= (| (| a b) (| c d)) 128) (return-from :done (java-suffix (sub s i n) h)))
+          (set! h (p/iadd (p/imul h 923521)
+                   (+ (+ (p/imul a 29791) (p/imul b 961)) (+ (p/imul c 31) d))))
+          (set! i (+ 4 i))))
+      (while (< i n)
+        (let [c (cast u32 (get s i))]
+          (when (>= c 128) (return-from :done (java-suffix (sub s i n) h)))
+          (set! h (step h c)) (set! i (+ 1 i))))
+      h)))
+;;; A text keeps the hash that persistent maps ask for. Every step from the
+;;; one of Java to it can be undone, so that it also tells that one. Zero
+;;; stands for no hash yet.
+(defn mixed [(h u32)] (-> u32) (if (= h 0) 0 (final (mix 0 h) 4)))
+(defn unmixed [(r u32)] (-> u32)
+  (let [a (p/imul (^ r (>> r 16)) 0x7ed1b41d)
+        b (p/imul (^ (^ a (>> a 13)) (>> a 26)) 0xa5cb9243)
+        k (rotl (p/imul (p/isub (^ (^ b (>> b 16)) 4) 0xe6546b64) 0xcccccccd) 19)]
+    (p/imul (rotl (p/imul k 0x56ed309b) 17) 0xdee13bb1)))
+(defn keep-hash! :inline (Never) [(x u64)] (-> u32)
+  (let [h (java (v/string x))] (store! (index (v/text-cache x) 1) (mixed h)) h))
 (defn text-hash [(x u64)] (-> u32)
-  (let [slot (index (v/text-cache x) 1) cached (load slot)]
-    (if (!= cached 0) cached (let [h (java (v/string x))] (store! slot h) h))))
+  (let [cached (load (index (v/text-cache x) 1))] (if (!= cached 0) (unmixed cached) (keep-hash! x))))
 (defn string-hash [(x u64)] (-> u32)
-  (let [h (text-hash x)] (if (= h 0) 0 (final (mix 0 h) 4))))
+  (let [cached (load (index (v/text-cache x) 1))] (if (!= cached 0) cached (mixed (keep-hash! x)))))
+;;; Consume signed decimal text without allocating it. Build the Java
+;;; polynomial from right to left and prepend a pre-hashed constant.
+(defn decimal [(prefix u32) (value i64)] (-> u32)
+  (let [(mut h) (: 0 u32) (mut power) (: 1 u32)
+        (mut n) (if (< value 0) (p/isub (: 0 u64) (p/cast u64 value)) (p/cast u64 value))]
+    (block :done
+      (while true
+        (set! h (p/iadd h (p/imul power (+ 48 (cast u32 (% n 10))))))
+        (set! power (p/imul power 31))
+        (when (< n 10) (return-from :done (do)))
+        (set! n (/ n 10))))
+    (let [code (p/iadd h (p/imul power (if (< value 0) (step prefix 45) prefix)))]
+      (if (= code 0) 0 (final (mix 0 code) 4)))))
 (defstruct Pairing [(h u32) (pending u32) (n i64)])
 (defn unit! [(st (ptr Pairing)) (x u32)] (-> void)
   (if (= 0 (& 1 (.n st))) (set! (.pending st) x)
@@ -39,7 +90,13 @@
   (set! (.n st) (+ 1 (.n st))))
 (defn unencoded [(s String)] (-> u32)
   (let [(mut st) (zeroed Pairing)]
-    (for [r (runes s)]
+    ; ASCII pairs are already UTF-16 code units. Resume the general
+    ; decoder on a pair boundary, including any odd trailing character.
+    (while (and (< (+ 1 (.n st)) (len s)) (< (| (get s (.n st)) (get s (+ 1 (.n st)))) 128))
+      (let [i (.n st)]
+        (set! (.h st) (mix (.h st) (| (cast u32 (get s i)) (<< (cast u32 (get s (+ 1 i))) 16))))
+        (set! (.n st) (+ i 2))))
+    (for [r (runes (sub s (.n st) (len s)))]
       (let [n (.value r)]
         (if (< n 65536) (unit! (mut st) n)
             (do (unit! (mut st) (+ 55296 (>> (- n 65536) 10)))
@@ -49,11 +106,11 @@
   (let [extra (p/iadd (<< seed 6) (p/cast u32 (>> (p/cast i32 seed) 2)))]
     (^ seed (p/iadd (p/iadd hash 0x9e3779b9) extra))))
 (defn named [(v u64)] (-> u32)
-  (if (!= (v/d v) 0) (p/cast u32 (v/d v))
+  (if (!= (v/length v) 0) (p/cast u32 (v/length v))
       (let [s (unencoded (v/string (v/c v))) space (java (v/string (v/b v)))
             base (combine s space)
             hash (if (v/is? v v/KEY) (p/iadd base 0x9e3779b9) base)]
-        (v/put-d! v (p/cast u64 hash)) hash)))
+        (v/set-length! v (p/cast i64 hash)) hash)))
 (defn step [(x u32) (y u32)] (-> u32) (p/iadd (p/imul x 31) y))
 (defn entry [(key u32) (val u32)] (-> u32) (coll (step (step 1 key) val) 2))
 (defn big-hash [(n b/Big)] (-> u32)

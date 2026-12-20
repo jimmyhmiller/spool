@@ -4,6 +4,8 @@
 (module clj.calendar)
 (import "clj.zones" :as zones)
 (import "clj.value" :as v)
+(import "clj.bind" :as bind)
+(import "clj.locale" :as locale)
 (import "clj.heap" :as gc)
 (import "clj.numeric" :as num)
 (import "clj.digits" :as dg)
@@ -35,12 +37,16 @@
 (defn offset [(ms i64)] (-> i64) (% (+ (% ms 1000) 1000) 1000))
 (defn default-zone [] (-> (ptr u64)) (p/alloc-static u64))
 (defn zone [(id String)] (-> u64) (v/one v/ZONE (v/intern id)))
+;;; The zone that a library names, for a system where ICU finds none.
+(defn fallback-zone [] (-> (ptr u64)) (p/alloc-static u64))
+(defn unknown-zone? [] (-> bool) (= "Etc/Unknown" (zone-id 0)))
 (defn reset-zone! [] (-> void)
   (let [(mut error) (: 0 i32) buf (p/cast (ptr u16) (gc/bytes! 1024))
         n (ucal_getDefaultTimeZone buf 512 (mut error))]
     (when (> error 0) (panic "could not resolve platform time zone"))
-    (store! (default-zone) (v/one v/ZONE (utf/decode buf (p/cast i64 n))))))
-(defn init! [] (-> void) (zones/init!) (gc/root! (default-zone)) (reset-zone!))
+    (store! (default-zone) (v/one v/ZONE (utf/decode buf (p/cast i64 n))))
+    (when (and (unknown-zone?) (!= 0 (load (fallback-zone)))) (store! (default-zone) (load (fallback-zone))))))
+(defn init! [] (-> void) (zones/init!) (gc/root! (default-zone)) (gc/root! (fallback-zone)) (reset-zone!))
 (defn zone-id [(z u64)] (-> String)
   (v/string (v/a (if (v/is? z v/ZONE) z (load (default-zone))))))
 (defn open [(z u64) (ms i64)] (-> (ptr i8))
@@ -53,6 +59,17 @@
   (let [(mut err) (: 0 i32)] (p/cast i64 (ucal_get cal (p/cast i32 field) (mut err)))))
 (defn part [(ms i64) (z u64) (field i64)] (-> i64)
   (let [cal (open z ms) result (field-at cal field)] (ucal_close cal) result))
+;;; Seconds east of UTC in a zone at a second of the epoch, or ABSENT if the
+;;; system has no such zone. The rules after the last transition on file
+;;; repeat with the Gregorian cycle of 400 years, so ICU gets a time that it
+;;; can represent.
+(const CYCLE 12622780800)
+(defn seconds-east [(name String) (time i64)] (-> u64)
+  (let [s (zones/zone-data name) (mut last) 0 (mut names) 0 at (zones/type-at s time (mut last) (mut names))]
+    (cond (< at 0) v/ABSENT
+          (or (< time last) (zones/settled? s)) (v/small (p/cast i64 (p/cast i32 (zones/be s at 4))))
+          :else (let [ms (* 1000 (if (> time (* 4 CYCLE)) (+ (* 3 CYCLE) (% time CYCLE)) time)) z (zone name)]
+                  (v/small (/ (+ (part ms z 15) (part ms z 16)) 1000))))))
 (defn time-from [(cal (ptr i8))] (-> i64)
   (let [(mut err) (: 0 i32) time (ucal_getMillis cal (mut err))] (ucal_close cal) (cast i64 time)))
 (defn get-ms [(x u64)] (-> i64)
@@ -76,29 +93,31 @@
           (if (> status 0) (do (ucal_close cal) (v/illegal! "Invalid calendar adjustment"))
               (do (v/set-length! x (time-from cal)) 0)))))
 ; Jolt's ROOT date symbols use the abbreviated month and weekday names
-; for both widths. Quoted pattern text is literal.
-(defn sdf-pattern [(fmt String)] (-> u64)
+; for both widths, unless a locale was given. Quoted pattern text is literal.
+(defn sdf-pattern [(fmt String) (full bool)] (-> u64)
   (let [(mut out) (utf/builder) (mut quoted) false (mut i) 0]
     (while (< i (len fmt))
       (let [c (get fmt i)]
-        (if (and (not quoted) (or (= c 77) (= c 69) (= c 76)))
+        (if (and (not full) (not quoted) (or (= c 77) (= c 69) (= c 76)))
           (let [start i]
             (while (and (< i (len fmt)) (= c (get fmt i))) (set! i (+ 1 i)))
             (push-str! (mut out) (sub fmt start (min i (+ start 3)))))
           (do (when (= c 39) (set! quoted (not quoted))) (push! (mut out) c) (set! i (+ 1 i))))))
     (if quoted (v/illegal! "Unterminated quote") (v/finish! (mut out)))))
-(defn parse-sdf [(fmt String) (z u64) (input String) (lenient bool) (pos (ptr i32))] (-> u64)
+(defn parse-sdf [(fmt String) (z u64) (input String) (lenient bool) (pos (ptr i32)) (loc u64)] (-> u64)
   (let [zone (zone-id z) (mut status) (: 0 i32)
-        h (udat_open -2 -2 c"en_US" (utf/encode zone) (p/cast i32 (utf/units zone))
+        h (udat_open -2 -2 (place loc) (utf/encode zone) (p/cast i32 (utf/units zone))
                      (utf/encode fmt) (p/cast i32 (utf/units fmt)) (mut status))]
     (if (> status 0) (v/illegal! "Invalid date pattern")
         (do (udat_setLenient h (if lenient 1 0))
             (let [ms (udat_parse h (utf/encode input) (p/cast i32 (utf/units input)) pos (mut status))]
               (udat_close h)
               (if (or (> status 0) (<= (load pos) 0)) 0 (stamp (cast i64 ms) "java.util.Date")))))))
-(defn icu-pattern [(ms i64) (z u64) (fmt String)] (-> u64)
+; A locale for ICU, where 0 is the one of the United States.
+(defn place [(loc u64)] (-> (ptr i8)) (if (= loc 0) c"en_US" (p/cast (ptr i8) (data (v/string (locale/dated loc))))))
+(defn icu-pattern [(ms i64) (z u64) (fmt String) (loc u64)] (-> u64)
   (let [zone (zone-id z) (mut status) (: 0 i32)
-        h (udat_open -2 -2 c"en_US" (utf/encode zone) (p/cast i32 (utf/units zone))
+        h (udat_open -2 -2 (place loc) (utf/encode zone) (p/cast i32 (utf/units zone))
                      (utf/encode fmt) (p/cast i32 (utf/units fmt)) (mut status))]
     (if (> status 0) (v/illegal! "Invalid date pattern")
         (let [(mut buf) (p/cast (ptr u16) (gc/bytes! 512))
@@ -109,28 +128,53 @@
             (set! n (udat_format h (cast f64 ms) buf (+ n 1) (p/cast (ptr i8) 0) (mut status))))
           (udat_close h)
           (if (> status 0) (v/illegal! "Invalid date") (utf/decode buf (p/cast i64 n)))))))
-(defn printf-date [(x u64) (c u8)] (-> u64)
-  (let [ms (get-ms x) z (if (v/is? x v/CALENDAR) (v/a x) 0)]
-    (cond (= c 81) (num/radix-text (v/integer ms) 10)
-          (= c 115) (num/radix-text (v/integer (/ ms 1000)) 10)
-          (= c 78) (dg/unsigned (p/cast u64 (* 1000000 (offset ms))) 10 9)
-          (= c 67) (dg/unsigned (p/cast u64 (/ (part ms z 1) 100)) 10 2)
-          (= c 112) (v/intern (if (< (part ms z 11) 12) "am" "pm"))
-          :else
-          (pattern ms z
-            (cond (= c 72) "HH" (= c 73) "hh" (= c 107) "H" (= c 108) "h"
+(defn digits [(s u64) (loc u64)] (-> u64) (if (or (= s v/FAIL) (= loc 0)) s (locale/number (v/string s) false loc)))
+; The names of ROOT are the short ones of English.
+(defn printf-date [(x u64) (c u8) (given u64)] (-> u64)
+  (let [root (locale/root? given) loc (if root 0 given) c (cond (and root (= c 66)) (: 98 u8) (and root (= c 65)) (: 97 u8) :else c)
+        ms (get-ms x) z (if (v/is? x v/CALENDAR) (v/a x) 0)
+        ; A calendar that is an argument keeps its own years.
+        thai (and (!= loc 0) (locale/thai? loc) (not (v/is? x v/CALENDAR)))
+        fmt (cond (= c 72) "HH" (= c 73) "hh" (= c 107) "H" (= c 108) "h"
                   (= c 77) "mm" (= c 83) "ss" (= c 76) "SSS" (= c 122) "Z" (= c 90) "z"
                   (= c 66) "MMMM" (or (= c 98) (= c 104)) "MMM" (= c 65) "EEEE" (= c 97) "EEE"
                   (= c 89) "yyyy" (= c 121) "yy" (= c 106) "DDD" (= c 109) "MM"
                   (= c 100) "dd" (= c 101) "d" (= c 82) "HH:mm" (= c 84) "HH:mm:ss"
                   (= c 114) "hh:mm:ss a" (= c 68) "MM/dd/yy" (= c 70) "yyyy-MM-dd"
-                  :else "EEE MMM dd HH:mm:ss z yyyy")))))
+                  :else "EEE MMM dd HH:mm:ss z yyyy")]
+    (cond (= c 81) (digits (num/radix-text (v/integer ms) 10) loc)
+          (= c 115) (digits (num/radix-text (v/integer (/ ms 1000)) 10) loc)
+          (= c 78) (digits (dg/unsigned (p/cast u64 (* 1000000 (offset ms))) 10 9) loc)
+          (= c 67) (digits (dg/unsigned (p/cast u64 (/ (+ (part ms z 1) (if thai 543 0)) 100)) 10 2) loc)
+          (= c 112) (if (= loc 0) (v/intern (if (< (part ms z 11) 12) "am" "pm"))
+                      (let [s (icu-pattern ms z "a" loc)] (if (= s v/FAIL) s (locale/change-case (v/string s) false loc))))
+          (= loc 0) (pattern ms z fmt 0)
+          (= c 90) (pattern ms z "z" loc)
+          (or (= c 66) (= c 98) (= c 104) (= c 65) (= c 97)) (icu-pattern ms z fmt loc)
+          :else (local-date ms z fmt thai loc))))
+;;; Each part of a date as the locale writes it, with the text between them.
+(defn local-date [(ms i64) (z u64) (fmt String) (thai bool) (loc u64)] (-> u64)
+  (let [(mut b) (utf/builder) (mut i) 0 (mut bad) false]
+    (while (and (< i (len fmt)) (not bad))
+      (let [start i c (get fmt i)]
+        (while (and (< i (len fmt)) (= c (get fmt i))) (set! i (+ i 1)))
+        (let [item (sub fmt start i) n (- i start)
+              s (cond (or (= c 69) (and (= c 77) (> n 2))) (icu-pattern ms z item loc)
+                      (= c 97) (let [s (icu-pattern ms z item loc)] (if (= s v/FAIL) s (locale/change-case (v/string s) true loc)))
+                      (= c 122) (pattern ms z item loc)
+                      (= c 121) (let [year (+ (part ms z 1) (if thai 543 0))]
+                                  (locale/number (v/string (dg/unsigned (p/cast u64 (if (= n 2) (% year 100) year)) 10 n)) false loc))
+                      (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)))
+                      (let [s (icu-pattern ms z item 0)] (if (= s v/FAIL) s (locale/number (v/string s) false loc)))
+                      :else (v/text item))]
+          (if (= s v/FAIL) (set! bad true) (push-str! (mut b) (v/string s))))))
+    (if bad v/FAIL (v/finish! (mut b)))))
 (defn stamp [(ms i64) (name String)] (-> u64)
   (v/make v/INSTANT ms 0 (v/intern name) (v/small (* (offset ms) 1000000)) 0))
 (defn timestamp? [(x u64)] (-> bool) (= (v/string (v/b x)) "java.sql.Timestamp"))
 (defn literal [(x u64)] (-> u64)
   (if (!= 0 (v/a x)) (v/a x)
-      (let [time (v/string (pattern (v/length x) (zone "UTC") "yyyy-MM-dd'T'HH:mm:ss."))
+      (let [time (v/string (pattern (v/length x) (zone "UTC") "yyyy-MM-dd'T'HH:mm:ss." 0))
             nanos (v/number (v/c x)) fraction (if (timestamp? x) (dg/unsigned (p/cast u64 nanos) 10 9)
                                                  (dg/unsigned (p/cast u64 (/ nanos 1000000)) 10 3))
             result (v/join time (v/string (v/join (v/string fraction) "-00:00")))]
@@ -140,9 +184,9 @@
     (cond (timestamp? x)
           (let [s (v/string (dg/unsigned (p/cast u64 (v/number (v/c x))) 10 9)) (mut end) 9]
             (while (and (> end 1) (= (get s (- end 1)) 48)) (set! end (- end 1)))
-            (v/join (v/string (pattern ms 0 "yyyy-MM-dd HH:mm:ss.")) (sub s 0 end)))
-          (= (v/string (v/b x)) "java.sql.Date") (pattern ms 0 "yyyy-MM-dd")
-          :else (pattern ms 0 "EEE MMM dd HH:mm:ss z yyyy"))))
+            (v/join (v/string (pattern ms 0 "yyyy-MM-dd HH:mm:ss." 0)) (sub s 0 end)))
+          (= (v/string (v/b x)) "java.sql.Date") (pattern ms 0 "yyyy-MM-dd" 0)
+          :else (pattern ms 0 "EEE MMM dd HH:mm:ss z yyyy" 0))))
 
 (defn decimal-char? [(c u8)] (-> bool) (and (>= c 48) (<= c 57)))
 (defn read-digits! [(s String) (index (ptr i64)) (count i64)] (-> i64)
@@ -199,9 +243,13 @@
               days (- (+ (* era 146097) (+ (* yoe 365) (+ (- (/ yoe 4) (/ yoe 100)) doy))) 719468)
               instant (- (+ (* days 86400000) (+ (* 3600000 h) (+ (* 60000 min) (+ (* 1000 sec) ms)))) tz)]
           (stamp instant "java.util.Date"))))))
-(defn pattern [(ms i64) (z u64) (fmt String)] (-> u64)
+; ICU has other names for time zones than Java in most locales.
+(defn foreign-zone [(ms i64) (z u64) (fmt String) (index i64) (loc u64)] (-> u64)
+  (if (and (>= index 0) (not (= "UTC" (zone-id z))))
+    (bind/unimplemented! "The names of time zones are not implemented for the locale " (v/string (locale/icu-name loc))) (icu-pattern ms z fmt loc)))
+(defn pattern [(ms i64) (z u64) (fmt String) (loc u64)] (-> u64)
   (let [index (utf/search fmt "z" 0 false)]
-    (if (< index 0) (icu-pattern ms z fmt)
+    (if (or (< index 0) (and (!= loc 0) (not (locale/american? loc)))) (foreign-zone ms z fmt index loc)
         (let [abbr (zones/abbreviation (zone-id z) ms) (mut b) (utf/builder) (mut quote) false (mut i) 0]
           (while (< i (len fmt))
             (let [c (get fmt i)]
@@ -211,4 +259,4 @@
                     (if (> (- i start) 3) (push-str! (mut b) (sub fmt start i))
                         (do (push! (mut b) 39) (push-str! (mut b) abbr) (push! (mut b) 39) (do))))
                   (do (when (= c 39) (set! quote (not quote))) (push! (mut b) c) (set! i (+ i 1))))))
-          (icu-pattern ms z (v/string (v/finish! (mut b))))))))
+          (icu-pattern ms z (v/string (v/finish! (mut b))) loc)))))

@@ -4,6 +4,8 @@
 (import "clj.mime" :as mime)
 (import "clj.paths" :as path)
 (import "clj.files" :as files)
+(import "clj.throwable" :as err)
+(import "clj.archive-files" :as archive)
 (import "clj.enums" :as en)
 (import "clj.objects" :as obj)
 (import "clj.lists" :as jl)
@@ -25,7 +27,7 @@
 (import "coil.primitive" :as p)
 (import "coil.math" :use [min])
 
-(defn exists-error! [(name u64)] (-> u64) (v/error! "java.nio.file.FileAlreadyExistsException" (v/string name)))
+(defn exists-error! [(name u64)] (-> u64) (path/file-error! "FileAlreadyExistsException" name))
 (defn attr! [(x u64) (attrs u64)] (-> u64)
   (block :done
     (when (or (= x v/FAIL) (= 0 attrs)) (return-from :done x))
@@ -59,11 +61,14 @@
     (cond (path/remove! name) (if quiet v/TRUE 0)
           (and quiet (= (os/errno) 2)) v/FALSE
           :else (path/nio-error! name))))
+; The stream that reads a file, which can be in an archive.
+(defn input! [(file u64) (opts u64)] (-> u64)
+  (if (= 0 (path/system file)) (sys/open! file false opts) (archive/open! file opts)))
 (defn data! [(file u64)] (-> u64)
-  (let [in (sys/open! file false 0)]
+  (let [in (input! file 0)]
     (if (= v/FAIL in) in (jio/finish! in (io/all! in)))))
 (defn reader! [(file u64) (enc u64)] (-> u64)
-  (let [in (sys/open! file false 0)]
+  (let [in (input! file 0)]
     (if (= in v/FAIL) in
         (let [codec (cs/resolve enc) r (if (= v/FAIL codec) codec (txt/reader in (cs/coder codec false) "java.io.InputStreamReader"))]
           (if (= r v/FAIL) (jio/finish! in r) (input/wrapper input/BUFFERED "java.io.BufferedReader" r 8192))))))
@@ -104,7 +109,8 @@
         (if (= out v/FAIL) out (jio/finish! out (if (= v/FAIL (io/put! out b)) v/FAIL file)))))))
 (defn same? [(x u64) (y u64)] (-> u64)
   (let [a (path/raw x) b (path/raw y) (mut one) (p/zeroed path/Stat) (mut two) (p/zeroed path/Stat)]
-    (cond (col/equal? a b) v/TRUE
+    (cond (!= (path/system x) (path/system y)) v/FALSE
+          (col/equal? a b) v/TRUE
           (not (path/attribute a true (mut one))) (path/nio-error! a)
           (not (path/attribute b true (mut two))) (path/nio-error! b)
           :else (v/boolean (and (= (.dev one) (.dev two)) (= (.inode one) (.inode two)))))))
@@ -120,12 +126,12 @@
               (when (!= (bs/at x i) (bs/at y i)) (return-from :done (v/integer (+ start i)))))
             (set! start (+ start len)) (when (!= n k) (return-from :done (v/integer start)))))) (v/small -1))))
 (defn mismatch [(x u64) (y u64)] (-> u64)
-  (let [a (sys/open! x false 0)]
+  (let [a (input! x 0)]
     (if (= a v/FAIL) a
-        (let [b (sys/open! y false 0)]
+        (let [b (input! y 0)]
           (jio/finish! a (if (= b v/FAIL) b (jio/finish! b (mismatch! a b))))))))
 (defn transfer! [(src u64) (dest u64)] (-> u64)
-  (let [input (io/in? src) output (io/out? dest) in (if input src (sys/open! src false 0))]
+  (let [input (io/in? src) output (io/out? dest) in (if input src (input! src 0))]
     (if (= v/FAIL in) v/FAIL
         (let [out (if output dest (sys/open! dest true (en/constant "StandardOpenOption" "CREATE_NEW")))
               r (if (= out v/FAIL) v/FAIL (io/transfer! in out))
@@ -135,30 +141,36 @@
   (block :done
     (when (io/out? y) (return-from :done (transfer! x y)))
     (let [a (path/raw x) b (path/raw y) input (io/in? x) follow (not (sys/option? opts "NOFOLLOW_LINKS"))
-          kind (if input 0 (path/file-kind a follow)) replace (sys/option? opts "REPLACE_EXISTING")]
-      (when (and (not input) (= kind 0)) (return-from :done (path/nio-error! a)))
-      (when (!= 0 (path/file-kind b false))
+          kind (if input 0 (path/kind-of x follow)) replace (sys/option? opts "REPLACE_EXISTING")
+          existed (and (or input (!= kind 0)) (!= 0 (path/file-kind b false)))]
+      (when (and (not input) (= kind 0))
+        (return-from :done (if (and move (sys/option? opts "ATOMIC_MOVE")) (path/nio-errors! a b) (path/missing! x))))
+      (when existed
         (when (and (not input) (path/exists? b) (= v/TRUE (same? x y))) (return-from :done y))
         (unless (or replace (and move (sys/option? opts "ATOMIC_MOVE"))) (return-from :done (exists-error! b)))
         (when (and (not move) (= v/FAIL (delete! y false))) (return-from :done v/FAIL)))
       (when move
         (when (= 0 (c/rename (path/ptr-of a) (path/ptr-of b))) (return-from :done y))
-        (when (!= (os/errno) 18) (return-from :done (path/nio-error! b)))
+        (when (!= (os/errno) 18)
+          (return-from :done (if (and existed (not (sys/option? opts "ATOMIC_MOVE"))) (path/nio-error! b) (path/nio-errors! a b))))
         (when (sys/option? opts "ATOMIC_MOVE")
-          (return-from :done (v/error! "java.nio.file.AtomicMoveNotSupportedException" (path/text x)))))
+          (return-from :done (v/raise! (err/file-exception "java.nio.file.AtomicMoveNotSupportedException" a b
+                                         (v/text (os/errno-message 18)))))))
       (let [r (cond (= kind 16384) (create! "createDirectory" [y])
                     (= kind 40960) (let [target (sys/link-target x)] (if (= v/FAIL target) target (sys/link! y target true)))
                     :else (transfer! x y))]
         (when (or input (= v/FAIL r)) (return-from :done r))
         (when (and (!= kind 40960) (or move (sys/option? opts "COPY_ATTRIBUTES")))
           (let [(mut s) (p/zeroed path/Stat)]
-            (when (path/attribute a follow (mut s))
+            (when (path/state-of x follow (mut s))
               (unless (and (= 0 (path/chmod (path/ptr-of b) (& (.mode s) 511))) (files/set-ms! b (files/time-ms (mut s))))
                 (return-from :done (path/nio-error! b))))))
         (if (and move (= v/FAIL (delete! x false))) v/FAIL y)))))
 (defn file-op [(nm String) (xs (slice u64))] (-> u64)
-  (let [x (arg xs 0) y (arg xs 1) z (arg xs 2) name (path/raw x)]
+  (let [x (arg xs 0) y (arg xs 1) z (arg xs 2) name (path/raw x)
+        r (if (and (= 0 (path/system x)) (= 0 (path/system y))) v/ABSENT (archive/file-op nm xs))]
     (cond
+      (!= r v/ABSENT) r
       (utf/starts? nm "create") (create! nm xs)
       (= x 0) (io/null!)
       (= nm "copy") (copy! x y z false)
@@ -169,7 +181,7 @@
       (= nm "readString") (cs/decode (data! x) y true)
       (= nm "newBufferedReader") (reader! x y)
       (= nm "newBufferedWriter") (if (v/is? y v/CHARSET) (writer! x y z) (writer! x 0 y))
-      (= nm "newInputStream") (sys/open! x false y)
+      (= nm "newInputStream") (input! x y)
       (= nm "newOutputStream") (sys/open! x true y)
       (or (= nm "write") (= nm "writeString"))
       (if (v/is? z v/CHARSET) (write! x y z (arg xs 3) (= nm "writeString")) (write! x y 0 z (= nm "writeString")))
@@ -185,8 +197,8 @@
       (or (= nm "isReadable") (= nm "isWritable") (= nm "isExecutable"))
       (v/boolean (= 0 (c/access (path/ptr-of name) (cond (= nm "isReadable") 4 (= nm "isWritable") 2 :else 1))))
       (or (= nm "exists") (= nm "notExists") (= nm "isDirectory") (= nm "isRegularFile"))
-      (let [k (path/file-kind name (not (sys/option? y "NOFOLLOW_LINKS")))]
-        (v/boolean (cond (= nm "exists") (!= 0 k) (= nm "notExists") (and (= k 0) (= 2 (os/errno)))
+      (let [k (path/kind-of x (not (sys/option? y "NOFOLLOW_LINKS")))]
+        (v/boolean (cond (= nm "exists") (!= 0 k) (= nm "notExists") (and (= k 0) (or (!= 0 (path/system x)) (= 2 (os/errno))))
                          (= nm "isDirectory") (= k 16384) :else (= k 32768))))
       (= nm "getFileStore") (sys/file-store x)
       (= nm "getFileAttributeView") (sys/view x y z)
@@ -199,7 +211,7 @@
       (let [attr (cond (= nm "getAttribute") (sys/field-name (v/string y)) (= nm "getLastModifiedTime") "lastModifiedTime"
                        (= nm "getOwner") "owner" (= nm "getPosixFilePermissions") "permissions" :else "size")
             ptr (sys/stat x (not (sys/option? (if (= nm "getAttribute") z y) "NOFOLLOW_LINKS")))]
-        (if (= ptr 0) (path/nio-error! name) (sys/query ptr attr)))
+        (if (= ptr 0) (path/missing! x) (sys/query ptr attr)))
       :else v/ABSENT)))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0) y (arg args 1)]
@@ -210,6 +222,6 @@
           (and (= cl "URLConnection") (= nm "guessContentTypeFromName")) (mime/lookup (v/string x) false)
           :else v/ABSENT)))
 (defn init! [] (-> void)
-  (walk/init!)
+  (walk/init!) (archive/init!)
   (obj/parents! "sun.nio.ch.ChannelOutputStream" "java.io.OutputStream java.io.Closeable java.lang.AutoCloseable")
   (obj/parents! "sun.nio.ch.ChannelInputStream" "java.io.InputStream java.io.Closeable java.lang.AutoCloseable"))

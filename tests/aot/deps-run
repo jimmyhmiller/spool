@@ -1,0 +1,106 @@
+#!/bin/sh
+# deps-run COMPILER: projects whose libraries are named in deps.edn. Nothing
+# outside the temporary folder is read, and nothing is downloaded.
+set -eu
+compiler=$1
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-deps.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+unset CLJ_CONFIG XDG_CONFIG_HOME GITLIBS JOLT_GITLIBS_DIR GRENADINE_GITLIBS_DIR || true
+export HOME="$work/home" JOLT_NO_USER_DEPS=1
+mkdir -p "$HOME"
+cd "$work"
+expect() {
+    wanted=$1; shift
+    found=$("$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$found"; exit 1; }
+    [ "$found" = "$wanted" ] || { echo "Expected: $wanted"; echo "Found: $found"; exit 1; }
+}
+expect_error() {
+    wanted=$1; shift
+    if found=$("$@" 2>&1 </dev/null); then echo "Did not fail: $*"; exit 1; fi
+    case $found in *"$wanted"*) ;; *) echo "Expected an error with: $wanted"; echo "Found: $found"; exit 1 ;; esac
+}
+# The linker's and the builder's notes matter only if the build fails.
+build() {
+    notes=$("$compiler" "$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$notes"; exit 1; }
+}
+# A library in a JAR file, which needs another one according to its POM.
+artifact() { # NAME VERSION POM-DEPENDENCIES
+    mkdir -p "m2/org/shapes/$1/$2"
+    (cd "jar/$1" && zip -qr "$work/m2/org/shapes/$1/$2/$1-$2.jar" .)
+    echo "<project><modelVersion>4.0.0</modelVersion><groupId>org.shapes</groupId><artifactId>$1</artifactId><version>$2</version><dependencies>$3</dependencies></project>" \
+        > "m2/org/shapes/$1/$2/$1-$2.pom"
+}
+mkdir -p jar/area/shapes jar/units/shapes
+echo '(ns shapes.units) (defn label [n] (str n " m2"))' > jar/units/shapes/units.cljc
+echo 'four corners' > jar/area/shapes/note.txt
+echo '(ns shapes.area (:require [clojure.java.io :as io] [shapes.units :as u])) (defn square [n] (u/label (* n n))) (defn note [] (slurp (io/resource "shapes/note.txt")))' > jar/area/shapes/area.clj
+artifact units 1.0 ''
+artifact area 2.0 '<dependency><groupId>org.shapes</groupId><artifactId>units</artifactId><version>1.0</version></dependency>'
+# A library in a folder, which supplies a Java class.
+mkdir -p host/src/host other/src/shapes app/src app/extra
+cat > host/deps.edn <<'EOF'
+{:paths ["src"] :jolt/provides {host.install ["org.shapes.Corner"]}}
+EOF
+echo '(ns host.install) (__register-class-statics! "org.shapes.Corner" {"count" (fn [] 4)})' > host/src/host/install.clj
+echo '{:paths ["src"]}' > other/deps.edn
+echo '(ns shapes.units) (defn label [n] (str n " other"))' > other/src/shapes/units.clj
+# A library that supplies a reader and a macro for its tag.
+mkdir -p tagged/src
+echo '{:paths ["src"]}' > tagged/deps.edn
+echo '{shapes/corner shapes-tagged/corner}' > tagged/src/data_readers.clj
+echo '(ns shapes-tagged) (defn corner [x] (list (quote +) x 1))' > tagged/src/shapes_tagged.clj
+echo '(ns marked (:require [shapes-tagged])) (defn -main [& _] (println #shapes/corner 4))' > tagged/src/marked.clj
+cat > app/deps.edn <<'EOF'
+{:mvn/local-repo "../m2"
+ :deps {org.shapes/area {:mvn/version "2.0"}}
+ :aliases {:main {:main-opts ["-m" "app.main"]}
+           :host {:extra-deps {shapes/host {:local/root "../host"}} :extra-paths ["extra"]}
+           :other {:override-deps {org.shapes/units {:local/root "../other"}}}
+           :eval {:main-opts ["-e" "(prn :first *command-line-args*)"]}
+           :native {:extra-deps {shapes/native {:local/root "../native"}}}
+           :jar {:extra-deps {org.shapes/absent {:mvn/version "3.1"}}}
+           :git {:extra-deps {org.shapes/remote {:git/url "https://example.invalid/remote" :git/sha "0123456789012345678901234567890123456789"}}}
+           :tag {:extra-deps {org.shapes/remote {:git/url "https://example.invalid/remote" :git/tag "v1" :git/sha "0123456"}}}
+           :folder {:extra-deps {org.shapes/folder {:local/root "../absent"}}}}}
+EOF
+mkdir -p app/src/app native/src linked/src
+# A library of the system, which the first namespace of the folder opens.
+echo '{:paths ["src"] :jolt/native [{:name "z" :darwin ["libz.dylib"] :linux ["libz.so.1"]}]}' > native/deps.edn
+echo '(ns native (:require [jolt.ffi :as ffi])) (defn -main [] (println (some? (ffi/find-symbol "zlibVersion"))))' > native/src/native.clj
+cp native/deps.edn linked/deps.edn
+cp native/src/native.clj linked/src/
+echo '(ns app.main (:require [shapes.area :as a]) (:gen-class)) (defn -main [& args] (println (a/square 3) args))' > app/src/app/main.clj
+echo '(ns corners) (defn -main [] (println (org.shapes.Corner/count)))' > app/extra/corners.clj
+cd app
+expect "9 m2 (a b)" "$compiler" -M:main a b
+# The second time, the resolution comes from the project's cache.
+expect "9 m2 nil" "$compiler" -M:main
+expect "9 other nil" "$compiler" -M:other:main
+expect "four corners" "$compiler" -e "(do (require 'shapes.area) (println (clojure.string/trim (shapes.area/note))))"
+expect "4" "$compiler" -A:host -m corners
+expect "4" "$compiler" -M:host -m corners
+expect ":first nil" "$compiler" -M:eval
+# The arguments are those of the main option, as on the JVM.
+expect ':first ("x")
+9 m2 (x)' "$compiler" -M:eval -m app.main x
+expect "(1 2)" "$compiler" -e '(println *command-line-args*)' 1 2
+expect "9 m2 nil" "$compiler" -Sdeps '{:deps {shapes/host {:local/root "../host"}}}' -M:main
+expect_error "/m2/org/shapes/absent/3.1/absent-3.1.jar" "$compiler" -M:jar:main
+expect_error "0123456789012345678901234567890123456789 is in no local cache" "$compiler" -M:git:main
+expect_error "at tag v1 (0123456) is in no local cache" "$compiler" -M:tag:main
+expect_error "Local lib org.shapes/folder not found: ./../absent" "$compiler" -M:folder:main
+expect_error "-X:main is not supported" "$compiler" -X:main
+expect "true" "$compiler" -A:native -m native
+(cd ../tagged && expect "5" "$compiler" -m marked && build build -m marked -o "$work/marked")
+build -A:native build -m native -o "$work/native-app"
+(cd ../linked && build build -m native -o "$work/linked-app")
+build -A:native build -m app.main -o "$work/unlinked"
+"$compiler" -A:host build -m corners -o "$work/corners" </dev/null
+"$compiler" -A:other build -m app.main -o "$work/areas" </dev/null
+cd /
+expect "5" env -u COIL_CLOJURE_HOME "$work/marked"
+expect "4" env -u COIL_CLOJURE_HOME "$work/corners"
+expect "true" env -u COIL_CLOJURE_HOME "$work/native-app"
+expect "true" env -u COIL_CLOJURE_HOME "$work/linked-app"
+expect "9 other (z)" env -u COIL_CLOJURE_HOME "$work/areas" z
+echo "Dependencies OK"

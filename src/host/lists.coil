@@ -3,6 +3,8 @@
 ;;; saw on creation and refresh it after edits through the iterator itself.
 (module clj.lists)
 (import "clj.deque" :as dq)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
 (import "clj.monitors" :as mon)
 (import "clj.hash" :as h)
 (import "clj.hashcode" :as hc)
@@ -74,13 +76,17 @@
           :else (format! (mut msg) "Index {} out of bounds for length {}" i n))
     (v/error! (if array "java.lang.ArrayIndexOutOfBoundsException" "java.lang.IndexOutOfBoundsException")
               (v/string (v/finish! (mut msg))))))
+;;; The first storage of a list can be in one block with it, see empty-array.
+;;; It stays with the list, and may not keep its items alive.
 (defn resize! [(b u64) (n i64)] (-> void)
-  (v/put-a! b (v/duplicate (v/a b) (v/length b) n))
+  (let [old (v/a b) new (v/duplicate old (v/length b) n)]
+    (v/put-a! b new)
+    (v/vacate! b old))
   (v/put-b! b (p/cast u64 n)))
 (defn ensure! [(x u64) (minimum i64)] (-> void)
   (let [b (buffer x) cap (p/cast i64 (v/b b)) inc (num (v/c (v/d x)) 0)]
     (when (> minimum cap)
-      (resize! b (max minimum (+ cap (if (has? x VECTOR) (if (> inc 0) inc cap) (/ cap 2))))))))
+      (resize! b (max minimum (+ cap (cond (has? x VECTOR) (if (> inc 0) inc cap) (< cap 10) (- 10 cap) :else (/ cap 2))))))))
 (defn array [(buf u64) (target u64)] (-> u64)
   (block :done
     (let [n (v/length buf) dest (if (v/is? target v/ARRAY) target 0)
@@ -151,11 +157,13 @@
                       (do (for [j (range (+ 1 i) n)] (v/put! (v/a buf) (- j 1) (v/item buf j)))
                           (v/put! (v/a buf) (- n 1) 0) (v/set-length! buf (- n 1)) (bump! buf))
                       (v/put! (v/a buf) i val)) r))))
+; The equals method of an item can change the list.
 (defn find [(buf u64) (key u64) (rev bool)] (-> i64)
   (block :found
-    (for [j (range 0 (v/length buf))]
-      (let [i (if rev (- (- (v/length buf) j) 1) j)]
-        (when (col/equal? (v/item buf i) key) (return-from :found i)))) -1))
+    (let [n (v/length buf)]
+      (for [j (range 0 n)]
+        (let [i (if rev (- (- n j) 1) j)]
+          (when (and (< i (v/length buf)) (col/equal? (v/item buf i) key)) (return-from :found i))))) -1))
 (defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) it (arg xs 0) a (arg xs 1) state (v/d it) x (v/a state)
         buf (buffer x) size (v/length buf) i (v/length state) rev (= (v/d state) v/TRUE) pos (if rev (- i 1) i)
@@ -184,12 +192,58 @@
                   (if (or (< idx 0) (>= idx size)) (obj/exhausted!)
                       (do (v/set-length! state (if (or rev (= nm "previous")) (- i 1) (+ i 1)))
                           (v/put-c! state (v/small idx)) (at x idx)))))))
+;;; Sublists, reversed views and iterators have the lock of the buffer
+;;; which they share in the end.
+(defn state [(x u64)] (-> u64)
+  (let [(mut y) x]
+    (while (!= 0 (v/b (v/d y))) (set! y (v/b (v/d y))))
+    (buffer y)))
+(defn own :cc (cc/NativeCc::C) [(x u64)] (-> u64) (state x))
+(defn own-iter :cc (cc/NativeCc::C) [(it u64)] (-> u64) (state (v/a (v/d it))))
 (defn cow-iterator [(snapshot u64) (idx i64)] (-> u64)
   (let [x (immutable snapshot)]
-    (obj/make "java.util.concurrent.CopyOnWriteArrayList$COWIterator"
+    (obj/create "java.util.concurrent.CopyOnWriteArrayList$COWIterator"
       (v/make v/BOX idx x (v/c snapshot) (v/small -1) v/FALSE)
       "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
-      (bind/address (fnptr-of iter-op)))))
+      (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own-iter)))))
+;;; The two methods that a loop calls, without looking at their names. A
+;;; list that stores its items in order is all that they deal with.
+(const UNORDERED (| COPIES (| REVERSE DEQUE)))
+(defn in-order? [(state u64) (x u64) (n i64)] (-> bool)
+  (and (= n 1) (= (v/d state) v/FALSE) (= 0 (v/b (v/d x))) (not (has? x UNORDERED))))
+(defn has-next-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [state (v/d (load argv)) x (v/a state)]
+    ; Past the end, the answer depends on the kind of list.
+    (if (and (in-order? state x n) (<= (v/length state) (v/length (buffer x))))
+      (v/boolean (< (v/length state) (v/length (buffer x))))
+      (iter-op self n argv))))
+(defn next-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [state (v/d (load argv)) x (v/a state) buf (buffer x) i (v/length state)]
+    (if (and (in-order? state x n) (= (v/b state) (v/c buf)) (< i (v/length buf)))
+      (do (v/set-length! state (+ i 1)) (v/put-c! state (v/small i)) (v/item buf i))
+      (iter-op self n argv))))
+;;; While one thread runs, these do their work without the lock: neither has
+;;; a safepoint before its end.
+(defn quick-has-next :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [state (v/d (load argv)) x (v/a state)]
+    (if (and (in-order? state x n) (<= (v/length state) (v/length (buffer x))) (sched/unlocked? (buffer x)))
+      (v/boolean (< (v/length state) (v/length (buffer x))))
+      (obj/slower self n argv))))
+(defn quick-next :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [state (v/d (load argv)) x (v/a state) buf (buffer x) i (v/length state)]
+    (if (and (in-order? state x n) (= (v/b state) (v/c buf)) (< i (v/length buf)) (sched/unlocked? buf))
+      (do (v/set-length! state (+ i 1)) (v/put-c! state (v/small i)) (v/item buf i))
+      (obj/slower self n argv))))
+(defn iterator-class! [(name String) (names String)] (-> void)
+  (let [cl (ty/named name) guard (bind/finder (fnptr-of own-iter))]
+    (when (= 0 (v/length (v/b cl)))
+      (let [took (sched/take!)]
+        (when (= 0 (v/length (v/b cl)))
+          (let [table (obj/method-table names (bind/address (fnptr-of iter-op)) guard)]
+            (v/fill! table (v/intern "hasNext") (bind/parallel (bind/address (fnptr-of quick-has-next)) "hasNext" (bind/owned (bind/address (fnptr-of has-next-op)) "hasNext" 0 guard)))
+            (v/fill! table (v/intern "next") (bind/parallel (bind/address (fnptr-of quick-next)) "next" (bind/owned (bind/address (fnptr-of next-op)) "next" 0 guard)))
+            (ty/methods! cl table)))
+        (sched/drop! took)))))
 (defn iterator [(x u64) (nm String) (idx i64)] (-> u64)
   (if (has? x DEQUE) (dq/iterator (buffer x) (!= (has? x REVERSE) (= nm "descendingIterator")))
   (let [b (buffer x) rev (= nm "descendingIterator") list (= nm "listIterator") size (v/length b)
@@ -206,9 +260,11 @@
     (if (or (< i 0) (> i size)) (let [(mut b) (utf/builder)]
       (format! (mut b) "Index: {}, Size: {}" i size)
       (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b)))))
-        (obj/make name (v/make v/BOX i x (v/c b) (v/small -1) (v/boolean rev))
-          (if (or list (= name "java.util.LinkedList$ListItr") (= name "java.util.ImmutableCollections$ListItr")) "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
-                   "hasNext next remove forEachRemaining") (bind/address (fnptr-of iter-op)))))))
+        (let [names (if (or list (= name "java.util.LinkedList$ListItr") (= name "java.util.ImmutableCollections$ListItr")) "hasNext next hasPrevious previous nextIndex previousIndex remove set add forEachRemaining"
+                      "hasNext next remove forEachRemaining")]
+          (iterator-class! name names)
+          (obj/create name (v/make v/BOX i x (v/c b) (v/small -1) (v/boolean rev))
+            names (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own-iter))))))))
 (defn range-copy [(b u64) (lo i64) (hi i64)] (-> u64)
   (let [out (v/buffer (- hi lo))] (v/block-copy! (v/a out) 0 (v/a b) lo (- hi lo))
     (v/set-length! out (- hi lo)) out))
@@ -247,9 +303,11 @@
               (when (and (= nm "replaceAll") (or (= "java.util.ArrayList" (ty/cls-name (v/a x))) (ty/isa? (v/a x) "java.util.Vector"))) (bump! buf))
               (if (or (= nm "replaceAll") (= nm "forEach")) 0 (v/boolean (!= init (v/length buf)))))))))
 (defn enum-next :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [s (v/c f) x (v/a s) i (v/length s)]
-    (if (>= i (v/length (buffer x))) v/END
-        (do (v/set-length! s (+ i 1)) (at x i)))))
+  (let [s (v/c f) x (v/a s)]
+    (sched/owning (state x)
+      (let [i (v/length s)]
+        (if (>= i (v/length (buffer x))) v/END
+            (do (v/set-length! s (+ i 1)) (at x i)))))))
 (defn index-from [(x u64) (key u64) (backward bool) (start i64)] (-> u64)
   (block :end
     (let [size (v/length (buffer x)) (mut j) start]
@@ -261,9 +319,28 @@
       (v/small -1))))
 (defn list-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) nm (opname self)]
-    (if (not (has? x LOCKED)) (list-method nm xs)
-      (if (= v/FAIL (mon/enter! x)) v/FAIL
-        (let [r (list-method nm xs) done (mon/exit! x)] (if (= v/FAIL done) done r))))))
+    (cond (has? x LOCKED) (alone! x nm xs)
+          (has? x SNAPSHOT) (snapshot-method nm xs)
+          :else (list-method nm xs))))
+(defn alone! [(lock u64) (nm String) (xs (slice u64))] (-> u64)
+  (if (= v/FAIL (mon/enter! lock)) v/FAIL
+    (let [r (list-method nm xs) done (mon/exit! lock)] (if (= v/FAIL done) done r))))
+;;; A CopyOnWriteArrayList. The lock of an object's state is let go while a
+;;; method of an item runs, so writers also have the monitor of the state,
+;;; which no program can see. Readers that call methods of the items do it
+;;; for a copy, and the others are done before anyone can interfere.
+(defn snapshot-method [(nm String) (xs (slice u64))] (-> u64)
+  (let [x (get xs 0)]
+    (cond (or (= nm "size") (= nm "count") (= nm "isEmpty") (= nm "get") (= nm "nth") (= nm "getFirst") (= nm "getLast")
+              (= nm "seq") (= nm "iterator") (= nm "listIterator") (= nm "toArray") (= nm "subList") (= nm "reversed") (= nm "clone"))
+          (list-method nm xs)
+          (or (= nm "contains") (= nm "indexOf") (= nm "lastIndexOf") (= nm "containsAll") (= nm "forEach"))
+          (if (not (valid? x)) (cme!)
+            (let [copy (wrap (ty/cls-name (v/a x)) (range-copy (contents x) 0 (v/length (buffer x))) SNAPSHOT)
+                  b (arg xs 1) c (arg xs 2)]
+              (cond (= 1 (len xs)) (list-method nm [copy]) (= 2 (len xs)) (list-method nm [copy b])
+                    (= 3 (len xs)) (list-method nm [copy b c]) :else (v/arity! (len xs) nm))))
+          :else (alone! (state x) nm xs))))
 (defn list-method [(nm String) (xs (slice u64))] (-> u64)
   (let [n (len xs) x (arg xs 0) a (arg xs 1) z (arg xs 2)
         b (buffer x) size (v/length b) i (num a -1) tail (or (and (= "java.util.Stack" (ty/cls-name (v/a x))) (or (= nm "peek") (= nm "pop"))) (= nm "pollLast") (= nm "removeLast")
@@ -290,7 +367,7 @@
         (do (ensure! x i) (for [j (range i size)] (v/put! (v/a b) j 0))
             (v/set-length! b i) (bump! b) 0))
       (= nm "elements")
-      (obj/enumeration "java.util.Vector$1" (bind/builtin (bind/address (fnptr-of enum-next)) "elements" (v/one v/BOX x)))
+      (obj/enumeration "java.util.Vector$1" (bind/parallel (bind/address (fnptr-of enum-next)) "elements" (v/one v/BOX x)))
       (= nm "addIfAbsent")
       (cond (>= (find b a false) 0) v/FALSE (= v/FAIL (change! x size a true)) v/FAIL :else v/TRUE)
       (= nm "addAllAbsent")
@@ -381,23 +458,120 @@
     (let [(mut b) (utf/builder)]
       (format! (mut b) "List length = {}" n) (v/illegal! (v/string (v/finish! (mut b)))))
     (wrap "java.util.Collections$CopiesList" (v/make v/BOX n item 0 0 0) (| READONLY COPIES))))
+; Other threads only see a class with all its methods.
+(defn install! :inline (Never) [(cl u64) (cls String) (flags i64)] (-> void)
+  (let [took (sched/take!) op (bind/address (fnptr-of list-op)) find (bind/finder (fnptr-of own)) staged (v/one v/BOX 0)]
+    (when (= 0 (v/length (v/b cl)))
+      (v/put-b! staged (v/b cl))
+      (obj/extend! staged "seq count hashCode size reversed subList isEmpty get nth getFirst getLast set add addAll addFirst addLast push offer offerFirst offerLast remove removeFirst removeLast removeFirstOccurrence removeLastOccurrence peek peekFirst peekLast poll pollFirst pollLast pop element contains containsAll indexOf lastIndexOf removeIf removeAll retainAll replaceAll sort clear clone forEach iterator listIterator descendingIterator toArray toString" op find)
+      (when (or (!= 0 (& flags VECTOR)) (= cls "java.util.ArrayList"))
+        (obj/extend! staged "trimToSize ensureCapacity" op find))
+      (when (!= 0 (& flags VECTOR))
+        (obj/extend! staged "capacity elements copyInto setSize addElement insertElementAt setElementAt removeElementAt removeElement removeAllElements firstElement lastElement elementAt" op find))
+      (when (= cls "java.util.concurrent.CopyOnWriteArrayList") (obj/extend! staged "addIfAbsent addAllAbsent" op find))
+      (when (= cls "java.util.Stack") (obj/extend! staged "search empty" op find))
+      (obj/extend! staged "add" (bind/address (fnptr-of quick-add)) find)
+      (obj/quicken! staged "add" (bind/address (fnptr-of add-there)))
+      (obj/extend! staged "iterator" (bind/address (fnptr-of quick-iterator)) find)
+      (obj/quicken! staged "iterator" (bind/address (fnptr-of iterator-there)))
+      (obj/extend! staged "seq" (bind/address (fnptr-of quick-seq)) find)
+      (obj/quicken! staged "seq" (bind/address (fnptr-of empty-seq)))
+      (obj/quicken! staged "get" (bind/address (fnptr-of quick-get)))
+      (obj/quicken! staged "nth" (bind/address (fnptr-of quick-get)))
+      (obj/quicken! staged "size" (bind/address (fnptr-of quick-size)))
+      (obj/quicken! staged "count" (bind/address (fnptr-of quick-size)))
+      (ty/methods! cl (v/b staged)))
+    (sched/drop! took)))
+; A list that stores its own elements in order can be read without a
+; lock. The storage knows its size, in case another thread shrinks it.
+(defn plain? [(x u64)] (-> bool)
+  (let [s (v/d x)] (and (= 0 (v/b s)) (= 0 (& (v/length s) (| COPIES (| REVERSE (| DEQUE LOCKED))))))))
+(defn quick-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) i (load (index argv 1))]
+    (if (and (= n 2) (v/small? i) (plain? x))
+      (let [b (buffer x) k (v/number i) size (v/phase b) items (v/a b)]
+        (if (and (>= k 0) (< k size) (< k (gc/words-in items))) (v/at items k) (obj/slower self n argv)))
+      (obj/slower self n argv))))
+(defn quick-size :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)] (if (and (= n 1) (plain? x)) (v/small (v/length (buffer x))) (obj/slower self n argv))))
+;;; Add to a list with room for the item. The lock is not needed while one
+;;; thread runs, as there is no safepoint.
+(defn add-there :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x)]
+    (if (and (= n 2) (= 0 (v/length s)) (= 0 (v/b s)))
+      (let [b (v/a s) size (v/length b)]
+        (if (and (< size (p/cast i64 (v/b b))) (!= 0 (v/a b)) (< size (gc/words-in (v/a b))) (sched/unlocked? b))
+          (do (v/put! (v/a b) size (load (index argv 1))) (v/set-length! b (+ size 1)) (bump! b) v/TRUE)
+          (obj/slower self n argv)))
+      (obj/slower self n argv))))
+(defn quick-add :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x)]
+    (if (and (= n 2) (= 0 (v/length s)) (= 0 (v/b s)))
+      (let [b (v/a s)] (ensure! x (+ 1 (v/length b))) (v/append! b (load (index argv 1))) (bump! b) v/TRUE)
+      (list-op self n argv))))
+; Programs ask with seq whether a queue has something.
+(defn empty-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/d (load argv))]
+    (if (and (= n 1) (= 0 (v/b s)) (= 0 (& (v/length s) (^ DEQUE -1))) (= 0 (v/length (v/a s)))) 0
+      (obj/slower self n argv))))
+;;; A seq takes the items of a list in chunks of 32, like one that calls the
+;;; iterator. Only a list with more items needs that iterator for the rest.
+(defn quick-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x)]
+    (if (not (and (= n 1) (= 0 (v/length s)) (= 0 (v/b s)))) (list-op self n argv)
+      (let [b (v/a s) size (v/length b) k (min size 32)]
+        (if (= 0 size) 0
+          (let [items (range-copy b 0 k) tail (if (= k size) 0 (col/iterator-seq (iterator x "iterator" k)))]
+            (if (= tail v/FAIL) tail (v/make v/CHUNK k (v/item items 0) tail items 0))))))))
 (defn wrap [(cls String) (buf u64) (flags i64)] (-> u64)
-  (let [x (obj/make cls (v/make v/BOX flags buf 0 0 0)
-            "seq count hashCode size reversed subList isEmpty get nth getFirst getLast set add addAll addFirst addLast push offer offerFirst offerLast remove removeFirst removeLast removeFirstOccurrence removeLastOccurrence peek peekFirst peekLast poll pollFirst pollLast pop element contains containsAll indexOf lastIndexOf removeIf removeAll retainAll replaceAll sort clear clone forEach iterator listIterator descendingIterator toArray toString"
-            (bind/address (fnptr-of list-op)))]
-    (when (or (!= 0 (& flags VECTOR)) (= cls "java.util.ArrayList"))
-      (obj/methods! (v/a x) "trimToSize ensureCapacity" (bind/address (fnptr-of list-op))))
-    (when (!= 0 (& flags VECTOR))
-      (obj/methods! (v/a x) "capacity elements copyInto setSize addElement insertElementAt setElementAt removeElementAt removeElement removeAllElements firstElement lastElement elementAt"
-                    (bind/address (fnptr-of list-op))))
-    (when (= cls "java.util.concurrent.CopyOnWriteArrayList")
-      (obj/methods! (v/a x) "addIfAbsent addAllAbsent" (bind/address (fnptr-of list-op))))
-    (when (= cls "java.util.Stack")
-      (obj/methods! (v/a x) "search empty" (bind/address (fnptr-of list-op))))
-    (v/set-length! x (if (!= 0 (& flags DEQUE)) v/JCOLLECTION v/JLIST)) x))
+  (let [cl (ty/named cls)]
+    (when (= 0 (v/length (v/b cl))) (install! cl cls flags))
+    (let [x (v/make v/OBJECT 0 cl (col/map-new) 0 (v/make v/BOX flags buf 0 0 0))]
+      (v/set-length! x (if (!= 0 (& flags DEQUE)) v/JCOLLECTION v/JLIST)) x)))
 (defn immutable [(buf u64)] (-> u64)
   (wrap "java.util.ImmutableCollections$ListN" buf READONLY))
-(defn mutable [(buf u64)] (-> u64) (wrap "java.util.ArrayList" buf 0))
+;;; ArrayList and its iterator, which programs make most often. Their classes
+;;; have all methods since the first instance.
+(defn array-class [] (-> (ptr u64)) (p/alloc-static u64))
+(defn iter-class [] (-> (ptr u64)) (p/alloc-static u64))
+(defn mutable [(buf u64)] (-> u64)
+  (let [cl (load (array-class))]
+    (if (= 0 cl) (let [x (wrap "java.util.ArrayList" buf 0)] (store! (array-class) (v/a x)) x)
+      (v/make v/OBJECT v/JLIST cl (col/map-new) 0 (v/make v/BOX 0 buf 0 0 0)))))
+;;; A new ArrayList with a capacity. The list, its state, its buffer and the
+;;; first storage are one block, with the size of the storage before it.
+(const JOINED 64)
+(defn empty-array :inline (Always) [(capacity i64)] (-> u64)
+  (let [cl (load (array-class)) size (sizeof v/Obj)]
+    (if (or (= 0 cl) (> capacity JOINED)) (mutable (v/buffer capacity))
+      (let [x (gc/overwrite! (+ (* 3 size) (* 8 (+ 1 capacity)))) state (+ x (cast u64 size)) buf (+ state (cast u64 size)) items (+ buf (cast u64 (+ 8 size)))]
+        (store! (v/obj x) (v/Obj :tag v/OBJECT :n v/JLIST :meta 0 :a cl :b (col/map-new) :c 0 :d state))
+        (store! (v/obj state) (v/Obj :tag v/BOX :n 0 :meta 0 :a buf :b 0 :c 0 :d 0))
+        (store! (v/obj buf) (v/Obj :tag v/BUFFER :n 0 :meta 0 :a items :b (cast u64 capacity) :c 0 :d 0))
+        (store! (index (v/raw items) -1) (<< (cast u64 (+ 1 capacity)) 8))
+        (for [i (range 0 capacity)] (store! (index (v/raw items) i) 0))
+        x))))
+;;; An iterator that starts at the front of a plain list. Its state has the
+;;; buffer in the meta word, which tells compiled code that there is nothing
+;;; else to look at. A list keeps its buffer as long as it lives.
+(defn front [(cl u64) (x u64) (buffer u64)] (-> u64)
+  (let [it (v/stateful 0 cl 0 x (v/c buffer) (v/small -1) v/FALSE)]
+    (when (v/is? buffer v/BUFFER) (set! (.meta (v/obj (v/d it))) buffer)) it))
+(defn quick-iterator :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x) cl (load (iter-class))]
+    (cond (not (and (= n 1) (= 0 (v/length s)) (= 0 (v/b s)) (= (v/a x) (load (array-class))))) (list-op self n argv)
+          (= cl 0) (let [it (list-op self n argv)] (when (!= it v/FAIL) (store! (iter-class) (v/a it))) it)
+          :else (front cl x (v/a s)))))
+;;; The same for a list that nobody has locked, while one thread runs.
+(defn iterator-there :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) s (v/d x) cl (load (iter-class))]
+    (if (and (= n 1) (= 0 (v/length s)) (= 0 (v/b s)) (= (v/a x) (load (array-class))) (!= cl 0) (sched/unlocked? (v/a s)))
+      (front cl x (v/a s))
+      (obj/slower self n argv))))
+;;; The same for compiled code, which has seen that the list is a plain one.
+(defn iterate :cc (cc/NativeCc::C) [(x u64) (buffer i64) (unused (ptr u64))] (-> u64)
+  (let [cl (load (iter-class))]
+    (if (= cl 0) v/ABSENT (front cl x (p/cast u64 buffer)))))
 ; java.util.List and Set methods exposed by persistent collections.
 ; Distinguish overload resolution from a supported method which
 ; attempts an edit. Default methods can finish without any edits.
@@ -457,6 +631,7 @@
             (let [y (wrap (v/string (v/join "java.util." cl)) b (| VECTOR LOCKED))]
               (when (and (!= 0 (len xs)) (not cap)) (resize! b (v/length b)))
               (v/put-c! (v/d y) (arg xs 1)) y)
+            (= cl "ArrayList") (mutable b)
             :else (wrap (v/string (v/join "java.util." cl)) b 0)))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (let [x (arg xs 0) args (if (and (= 1 (len xs)) (v/is? x v/ARRAY) (> (len (v/string (v/b x))) 2)) (v/view x) xs)]

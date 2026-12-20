@@ -1,0 +1,106 @@
+#!/bin/sh
+# natives-run COMPILER: the :jolt/native libraries of a project and of its
+# dependencies, when it runs and in executables.
+set -eu
+compiler=$1
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-natives.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+unset CLJ_CONFIG XDG_CONFIG_HOME JOLT_NATIVE_BUILD || true
+export HOME="$work/home" JOLT_NO_USER_DEPS=1 JOLT_NATIVE_DISCOVER=0
+mkdir -p "$HOME" "$work/app/src" "$work/dep/src" "$work/dep/native" "$work/other/src" "$work/lib"
+cd "$work"
+expect() {
+    wanted=$1; shift
+    found=$("$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$found"; exit 1; }
+    [ "$found" = "$wanted" ] || { echo "Expected: $wanted"; echo "Found: $found"; exit 1; }
+}
+expect_error() {
+    wanted=$1; shift
+    if found=$("$@" 2>&1 </dev/null); then echo "Did not fail: $*"; exit 1; fi
+    case $found in *"$wanted"*) ;; *) echo "Expected an error with: $wanted"; echo "Found: $found"; exit 1 ;; esac
+}
+shared() { # FILE NAME VALUE
+    echo "int $2(void) { return $3; }" > "$work/lib/$2.c"
+    /usr/bin/clang -dynamiclib "$work/lib/$2.c" -o "$1"
+}
+build() {
+    notes=$("$compiler" "$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$notes"; exit 1; }
+}
+# The library of the app, one of a dependency that the app requires, one of
+# another that it only calls, and one that nobody has.
+shared "app/libown.dylib" own_answer 1
+shared "dep/native/libdep.dylib" dep_answer 2
+shared "other/libother.dylib" other_answer 3
+cat > dep/deps.edn <<'EOF'
+{:paths ["src"] :jolt/native [{:name "dep" :darwin ["native/libdep.dylib"]}]}
+EOF
+echo '(ns dep (:require [jolt.ffi :as ffi])) (ffi/defcfn answer "dep_answer" [] :int)' > dep/src/dep.clj
+cat > other/deps.edn <<'EOF'
+{:paths ["src"] :jolt/native [{:name "other" :darwin "libother.dylib"}]}
+EOF
+echo '(ns other)' > other/src/other.clj
+cat > app/deps.edn <<'EOF'
+{:paths ["src"]
+ :deps {shapes/dep {:local/root "../dep"} shapes/other {:local/root "../other"}}
+ :jolt/native [{:name "own" :darwin ["absent.dylib" "libown.dylib"]}
+               {:name "absent" :optional true :darwin ["native/absent.dylib"]}
+               {:name "libc" :process true}]}
+EOF
+cat > app/src/app.clj <<'EOF'
+(ns app (:require [jolt.ffi :as ffi] [dep]) (:gen-class))
+(ffi/defcfn own "own_answer" [] :int)
+(ffi/defcfn other "other_answer" [] :int)
+(ffi/defcfn absent "absent_answer" [] :int)
+(defn -main [& args]
+  (println (own) (dep/answer) (boolean (ffi/find-symbol "other_answer")) (other) (boolean (ffi/find-symbol "other_answer")))
+  (when (seq args) (absent)))
+EOF
+line='1 2 false 3 true'
+(cd app && expect "$line" "$compiler" -m app)
+(cd app && expect_error "No foreign entry for absent_answer" "$compiler" -m app x)
+# An executable opens the same ones, from any folder.
+cd app
+build build -m app -o "$work/built"
+cd ..
+case $notes in *"4 :jolt/native libraries are loaded at runtime"*"own — "*"absent (optional) — "*"dep (declared by dependency shapes/dep) (loaded at startup if"*) ;;
+  *) echo "Found: $notes"; exit 1 ;; esac
+expect "$line" env -u COIL_CLOJURE_HOME "$work/built"
+expect_error "No foreign entry for absent_answer" env -u COIL_CLOJURE_HOME "$work/built" x
+# The library that only a call needs is missing, and then one that the
+# program needs from the beginning.
+mv other/libother.dylib lib/
+expect_error "No foreign entry for other_answer — a dependency's native library that may define it did not load: required native library other (declared by dependency shapes/other) not found" env -u COIL_CLOJURE_HOME "$work/built"
+(cd app && expect_error "a dependency's native library that may define it did not load: required native library other not found" "$compiler" -m app)
+mv dep/native/libdep.dylib lib/
+expect_error "required native library dep (declared by dependency shapes/dep) not found — tried" env -u COIL_CLOJURE_HOME "$work/built"
+echo "not a library" > dep/native/libdep.dylib
+expect_error "required native library dep (declared by dependency shapes/dep) did not load — " env -u COIL_CLOJURE_HOME "$work/built"
+# Archives are in the executable, which needs no file afterwards. The program
+# can call them while it is compiled. One archive refers to another.
+mkdir -p fixed/src "fixed/some libs"
+echo 'int base_answer(void) { return 40; }' > lib/base.c
+echo 'extern int base_answer(void); int top_answer(void) { return base_answer() + 2; }' > lib/top.c
+for name in base top; do
+    /usr/bin/clang -c "lib/$name.c" -o "lib/$name.o"
+    /usr/bin/ar rcs "fixed/some libs/lib$name.a" "lib/$name.o"
+done
+cat > fixed/deps.edn <<'EOF'
+{:paths ["src"]
+ :jolt/native [{:name "top" :static {:archive "some libs/libtop.a"}}
+               {:name "base" :static {:darwin {:archive "some libs/libbase.a"}}}
+               {:name "z" :static {:lib "z"}}
+               {:name "gone" :optional true :static {:archive "gone.a"} :darwin "gone.dylib"}]}
+EOF
+cat > fixed/src/fixed.clj <<'EOF'
+(ns fixed (:require [jolt.ffi :as ffi]) (:gen-class))
+(ffi/defcfn top "top_answer" [] :int)
+(ffi/defcfn crc "crc32" [:ulong :pointer :uint] :ulong)
+(defmacro early [] (top))
+(defn -main [] (println (early) (top) (crc 0 ffi/null 0)))
+EOF
+(cd fixed && build build -m fixed -o "$work/fixed-app")
+mv fixed/some\ libs/libtop.a lib/
+(cd fixed && expect_error "static archive ./some libs/libtop.a for :jolt/native top not found" "$compiler" build -m fixed -o "$work/no-app")
+rm -r fixed
+expect "42 42 0" env -u COIL_CLOJURE_HOME "$work/fixed-app"
+echo "Natives OK"

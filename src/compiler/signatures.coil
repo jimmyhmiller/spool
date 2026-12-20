@@ -33,18 +33,34 @@
           (when (= 0 (v/lookup (v/c cl) s))
             (v/add! (v/c cl) k v/TRUE)
             (ancestry! cl s)))))))
+; The table also has the name by which a type of the program refers to an
+; interface. It is not another class.
+(defn alias? [(tab u64) (k u64)] (-> bool)
+  (let [name (v/string k)]
+    (block :done
+      (when (< (utf/find-byte name 46 0 (len name)) 0)
+        (for [i (range 0 (v/rows tab))]
+          (let [x (v/item tab (* 2 i))]
+            (when (and (!= x 0) (!= x k) (= name (ty/bare (v/string x)))) (return-from :done true)))))
+      false)))
 (defn supers [(cl u64) (direct bool)] (-> u64)
   (if (not (v/is? cl v/CLASS)) 0
       (let [out (v/buffer 8)]
+        (when (and (= 0 (v/lookup (load (parents)) (ty/cls-name cl))) (utf/starts? (ty/cls-name cl) "["))
+          (for [s ["java.lang.Object" "java.lang.Cloneable" "java.io.Serializable"]] (v/append! out (ty/named s))))
         (if direct
           (let [ps (v/lookup (load (parents)) (ty/cls-name cl))]
             (when (!= 0 ps)
               (for [i (range 0 (v/length ps))] (v/append! out (ty/named (v/string (vec/nth ps i)))))))
-          (let [tab (v/c cl)]
-            (for [i (range 0 (p/cast i64 (v/b tab)))]
+          (let [tab (v/rows-of (v/c cl))]
+            (for [i (range 0 (v/rows tab))]
               (let [k (v/item tab (* 2 i))]
-                (when (!= k 0) (v/append! out (ty/named (v/string k))))))))
-        (col/seq (vec/from-buffer out)))))
+                (when (and (!= k 0) (not (alias? tab k))) (v/append! out (ty/named (v/string k))))))))
+        ; The table leaves out Object, which a class extends when it names no other.
+        (let [object (ty/named "java.lang.Object") name (ty/cls-name cl)
+              (mut has) (or (= cl object) (ty/primitive? name) (ty/interface? cl))]
+          (for [x (v/view out)] (when (if direct (not (ty/interface? x)) (= x object)) (set! has true)))
+          (if has (col/seq (vec/from-buffer out)) (col/cons object (col/seq (vec/from-buffer out))))))))
 (defn fits? [(p String) (a String)] (-> bool)
   (cond (= p a) true
         (= p "int") (or (= a "java.lang.Integer") (= a "long") (= a "java.lang.Long") (= a "short") (= a "byte"))
@@ -141,13 +157,34 @@
   (gc/root! cell) (store! cell (v/table))
   (for [i (range 0 (v/length items))]
     (let [row (vec/nth items i)] (v/add! (load cell) (vec/nth row 0) (vec/nth row 1)))))
+;;; The class graph with the interfaces of Clojure's collections that the
+;;; export lacks, either as types of their own or as a parent of a class.
+(defn extended [(graph u64) (name String) (parent String)] (-> u64)
+  (block :done
+    (for [i (range 0 (v/length graph))]
+      (let [row (vec/nth graph i)]
+        (when (= name (v/string (vec/nth row 0)))
+          (return-from :done (vec/assoc graph i (vec/assoc row 1 (vec/conj (vec/nth row 1) (v/intern parent))))))))
+    (panic "The class graph lacks {}" name)))
+(defn completed [(start u64)] (-> u64)
+  (let [(mut graph) start]
+    (for [name ["IEditableCollection" "IMapIterable" "IPending" "Reversible" "Sorted"]]
+      (set! graph (vec/conj graph (vec/from [(v/join "clojure.lang." name) (vec/empty)]))))
+    (for [name ["PersistentArrayMap" "PersistentHashMap" "PersistentHashSet" "PersistentVector"]]
+      (set! graph (extended graph (v/string (v/join "clojure.lang." name)) "clojure.lang.IEditableCollection")))
+    (for [name ["PersistentArrayMap" "PersistentHashMap"]]
+      (set! graph (extended graph (v/string (v/join "clojure.lang." name)) "clojure.lang.IMapIterable")))
+    (set! graph (extended graph "clojure.lang.LazySeq" "clojure.lang.IPending"))
+    (extended graph "clojure.lang.PersistentQueue" "clojure.lang.Counted")))
 (defn init! [(bytes (slice u8))] (-> void)
-  (let [(mut in) (wire/seed bytes) graph (wire/value! (mut in))]
+  (let [(mut in) (wire/seed bytes) graph (completed (wire/value! (mut in)))]
     (table! (parents) graph)
     (table! (hints) (wire/value! (mut in)))
     (table! (entries) (wire/value! (mut in)))
     (table! (ty/flags) (wire/value! (mut in)))
     (table! (constructors) (wire/value! (mut in)))
+    ; Classes that the export lacks. Bit n stands for n arguments.
+    (v/add! (load (constructors)) (v/intern "java.util.concurrent.Phaser") (v/small 7))
     (for [i (range 0 (v/length graph))]
       (let [row (vec/nth graph i) nm (v/string (vec/nth row 0)) cl (ty/named nm)]
         (ancestry! cl nm)
@@ -161,5 +198,5 @@
             params (wire/value! (mut in)) ret (wire/value! (mut in)) tab (load (methods))
             old (v/lookup tab (v/string nm)) buf (if (= old 0) (v/add! tab nm (v/buffer 2)) old)]
         (v/append! buf (v/make v/METHOD 0 cls static params ret)))))
-  (bind/core! "bases" (fnptr-of op))
-  (bind/host! "resolve-class-hint class-bases class-supers method-return-class method-param-classes method-sig-registered? method-overload-entry method-instance-overload-entry" (fnptr-of op)))
+  (bind/parallel-core! "bases" (fnptr-of op))
+  (bind/parallel-host! "resolve-class-hint class-bases class-supers method-return-class method-param-classes method-sig-registered? method-overload-entry method-instance-overload-entry" (fnptr-of op)))

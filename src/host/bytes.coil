@@ -4,15 +4,21 @@
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.arrays" :as ar)
+(import "clj.utf" :as utf)
+(import "coil.string" :use [format!])
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
 (import "coil.math" :use [min max])
-(defn array? [(x u64)] (-> bool)
-  (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
+(defn array? [(x u64)] (-> bool) (ar/bytes-array? x))
 (defn signed [(n u8)] (-> u64) (v/small (p/cast i64 (p/cast i8 n))))
 (defn byte [(n u64)] (-> u8) (p/cast u8 (v/number n)))
 (defn valid? [(n i64) (off i64) (k i64)] (-> bool) (and (>= k 0) (>= off 0) (<= off (- n k))))
 (defn bounds! [] (-> u64) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds"))
+; The message of Objects.checkFromIndexSize.
+(defn range! [(size i64) (off i64) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Range [{}, {} + {}) out of bounds for length {}" off off n size)
+    (v/error! "java.lang.IndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
 (defn ptr-of [(x u64)] (-> (ptr u8)) (p/cast (ptr u8) (v/a x)))
 (defn at [(x u64) (i i64)] (-> u8) (load (index (ptr-of x) i)))
 (defn put! [(x u64) (i i64) (ch u8)] (-> void) (store! (index (ptr-of x) i) ch))
@@ -35,8 +41,7 @@
 (defn append! [(buf u64) (src u64) (off i64) (n i64)] (-> void)
   (let [start (v/length buf)]
     (reserve! buf (+ start n))
-    (when (> n 0)
-      (c/memcpy (p/cast (ptr i8) (index (ptr-of buf) start)) (p/cast (ptr i8) (index (ptr-of src) off)) (p/cast isize n)))
+    (copy-short! src off buf start n)
     (v/set-length! buf (+ start n))))
 (defn extend! [(buf u64) (source u64)] (-> void) (append! buf source 0 (v/length source)))
 (defn from-array [(x u64) (off i64) (n i64)] (-> u64)
@@ -48,10 +53,32 @@
   (when (> n 0)
     (c/memmove (p/cast (ptr i8) (index (ptr-of arr) off))
                (p/cast (ptr i8) (index (ptr-of buf) i)) (cast isize n))))
+(defn move! :inline (Always) [(to u64) (from u64) (n i64)] (-> void) (v/move-bytes! to from n))
+(defn fill! :inline (Always) [(arr u64) (off i64) (from u64) (n i64)] (-> void) (move! (+ (v/a arr) (cast u64 off)) from n))
+(defn copy-short! :inline (Always) [(buf u64) (i i64) (arr u64) (off i64) (n i64)] (-> void)
+  (move! (+ (v/a arr) (cast u64 off)) (+ (v/a buf) (cast u64 i)) n))
+;;; A new byte[] with a copy of some memory.
+(defn new-array [(src (ptr u8)) (n i64)] (-> u64)
+  (if (< n v/SHORT-ARRAY) (let [arr (v/short-bytes n (ar/kind-at (cast i64 v/A-BYTE)))] (move! (v/a arr) (p/cast u64 src) n) arr)
+    (let [space (gc/uninitialized-bytes! (+ 1 n)) arr (v/make v/ARRAY n space (ar/kind-at (cast i64 v/A-BYTE)) v/A-BYTE 0)]
+      (move! space (p/cast u64 src) n)
+      (store! (p/cast (ptr u8) (+ space (cast u64 n))) (: 0 u8))
+      arr)))
+;;; The bytes of a text. A short text and a short array have their bytes in
+;;; their own allocation, and zeros after them up to a whole word. Copy them
+;;; with the zeros, by the word.
+(defn text-array [(x u64)] (-> u64)
+  (let [n (v/length x) arr (if (and (v/is? x v/STR) (< n v/SHORT-ARRAY)) (v/ready-short-bytes n (ar/kind-at (cast i64 v/A-BYTE))) 0)]
+    (if (= arr 0) (new-text-array x)
+      (do (v/copy-words! (v/a arr) (+ x 16) (+ 1 (>> n 3))) arr))))
+(defn new-text-array :inline (Never) [(x u64)] (-> u64)
+  (let [n (v/length x) s (v/string x)]
+    (if (>= n v/SHORT-ARRAY) (new-array (data s) n)
+      (let [arr (v/short-bytes n (ar/kind-at (cast i64 v/A-BYTE)))]
+        (v/copy-words! (v/a arr) (p/cast u64 (data s)) (+ 1 (/ n 8))) arr))))
+(defn own-bytes? :inline (Always) [(arr u64)] (-> bool) (= (v/a arr) (+ arr (cast u64 (sizeof v/Obj)))))
 (defn to-array [(buf u64)] (-> u64)
-  (if (= buf v/FAIL) v/FAIL
-    (let [n (v/length buf) dest (ar/allocate (v/intern "[B") n 0)]
-      (copy! buf 0 dest 0 n) dest)))
+  (if (= buf v/FAIL) v/FAIL (new-array (ptr-of buf) (v/length buf))))
 (defn unpack [(arr u64)] (-> u64)
   (cond (= arr v/FAIL) arr (array? arr) (from-array arr 0 (v/length arr))
         :else (v/type-error! "Expected a byte array")))

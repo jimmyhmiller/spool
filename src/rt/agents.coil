@@ -1,3 +1,10 @@
+;;; The queue of an Agent begins with the action that is scheduled or
+;;; running, if there is any. Whoever changes the queue or the error has the
+;;; lock of the Agent's state, which is never held while user code runs. An
+;;; action replaces the value before it leaves the queue, so that there is
+;;; a single writer. Counting the sent and the finished actions tells those
+;;; who wait when the ones sent before have run.
+;;;
 ;;; A single action is scheduled at a time on each Agent. Sends made
 ;;; during an action are staged locally until that action succeeds.
 ;;; Sends within a transaction are queued only after a successful commit.
@@ -17,13 +24,15 @@
 (import "clj.unbox" :as ub)
 (import "clj.throwable" :as err)
 (import "clj.bind" :as bind :use [arg opname])
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
 
-(defstruct Agent [(mode u64) (handler u64) (error u64) (queue u64) (active bool)])
+(defstruct Agent [(mode u64) (handler u64) (error u64) (queue u64) (sent i64) (finished i64)])
 (defn state [(x u64)] (-> (ptr Agent)) (p/cast (ptr Agent) (v/d x)))
 (defn pending [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+(defn self [] (-> (ptr u64)) (p/alloc-static u64))
 (defn mode! [(s (ptr Agent)) (k u64)] (-> u64)
   (if (or (= k (v/kw "fail")) (= k (v/kw "continue"))) (do (set! (.mode s) k) 0)
     (v/illegal! "Invalid error mode")))
@@ -46,8 +55,9 @@
         (store! (pending) (v/buffer 2))
         (for [act (v/view b)] (when (= v/FAIL (enqueue! act)) (return-from :done v/FAIL)))
         (v/small (v/length b))))))
-(defn run-action! [(act u64)] (-> void)
-  (let [a (v/a act) s (state a) old-stack (load (reg/stack)) old-ns (load (reg/current)) outer (load (pending))]
+; Run the action. The result is the error that stops the agent, or 0.
+(defn run-action! [(act u64)] (-> u64)
+  (let [a (v/a act) s (state a) old-stack (load (reg/stack)) old-ns (load (reg/current)) outer (load (pending)) (mut error) (: 0 u64)]
     (reg/convey! (v/meta act))
     (store! (pending) (v/buffer 2))
     (let [value (refs/transform (v/c act) (v/a a) (v/view (v/d act)))
@@ -57,29 +67,44 @@
         (let [ex (v/take-error!)]
           (store! (pending) 0)
           (handle! a ex)
-          (when (= (.mode s) (v/kw "fail")) (set! (.error s) ex)))))
-    (store! (pending) outer) (store! (reg/current) old-ns) (store! (reg/stack) old-stack)))
+          (when (= (.mode s) (v/kw "fail")) (set! error ex)))))
+    (store! (pending) outer) (store! (reg/current) old-ns) (store! (reg/stack) old-stack)
+    error))
+(defn done-cell [(s (ptr Agent))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.finished s))))
+; Take the first action out of the queue. The result is the next one to
+; schedule, or 0.
+(defn advance! [(a u64) (act u64) (error u64)] (-> u64)
+  (let [s (state a) token (sched/enter-object! (v/d a)) q (.queue s)]
+    ; restart-agent may have dropped the action of a failed agent.
+    (when (and (!= 0 (v/a q)) (= act (v/d (v/a q)))) (w/remove! q (v/a q)) (atomic/add (done-cell s) 1) (do))
+    (when (!= 0 error) (set! (.error s) error))
+    (let [next (if (or (!= 0 (.error s)) (= 0 (v/a q))) 0 (v/d (v/a q)))]
+      (sched/leave-object! token)
+      (sched/signal! a) next)))
 (defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [act (v/c self) a (v/a act) s (state a) q (.queue s)]
-    (w/remove! q (v/a q))
-    (run-action! act)
-    (set! (.active s) false) (sched/signal!)
-    (schedule! a)))
-(defn schedule! [(a u64)] (-> u64)
-  (let [s (state a) q (.queue s)]
-    (block :done
-      (while (and (not (.active s)) (= 0 (.error s)) (!= 0 (v/a q)))
-        (let [node (v/a q) act (v/d node) run (bind/builtin (bind/address (fnptr-of worker)) "agent-action" act)]
-          (set! (.active s) true)
-          (when (!= v/FAIL (pool/dispatch! (v/b act) run)) (return-from :done 0))
+  (let [first (v/c self) a (v/a first) (mut act) first until (+ (sched/now) SLICE) (mut more) true]
+    (while more
+      (set! act (advance! a act (run-action! act)))
+      ; Go on with the next action unless others have waited for a while, or
+      ; the executor is not ours.
+      (set! more (and (!= 0 act) (= (v/b act) (v/b first)) (< (sched/now) until)
+                      (or (= (v/b act) (load (pool/sends))) (= (v/b act) (load (pool/offs)))))))
+    (schedule! a act)))
+(const SLICE 50000)
+(defn schedule! [(a u64) (first u64)] (-> u64)
+  (let [(mut act) first]
+    (while (!= 0 act)
+      (if (!= v/FAIL (pool/dispatch! (v/b act) (bind/parallel (bind/address (fnptr-of worker)) "agent-action" act)))
+          (set! act 0)
           ;; A rejected send is delivered to the action's error handler.
-          (when (= node (v/a q)) (w/remove! q node))
-          (handle! a (v/take-error!))
-          (set! (.active s) false) (sched/signal!)))
-      0)))
+          (do (handle! a (v/take-error!)) (set! act (advance! a act 0)))))
+    0))
 (defn enqueue! [(act u64)] (-> u64)
-  (let [a (v/a act) s (state a) item (w/add! (.queue s) act)]
-    (v/put-a! item 0) (schedule! a)))
+  (let [a (v/a act) s (state a) token (sched/enter-object! (v/d a)) q (.queue s)
+        idle (and (= 0 (v/a q)) (= 0 (.error s)))]
+    (v/put-a! (w/add! q act) 0) (set! (.sent s) (+ 1 (.sent s)))
+    (sched/leave-object! token)
+    (schedule! a (if idle act 0))))
 (defn defer! [(act u64)] (-> u64)
   (if (= 0 (load (pending))) (enqueue! act)
     (do (v/append! (load (pending)) act) 0)))
@@ -90,22 +115,31 @@
         (!= 0 (.error (state a))) (failed! a)
         (= 0 executor) (th/exception! "java.lang.NullPointerException")
         :else
-        (let [bindings (col/assoc (reg/bindings) (reg/find-var "clojure.core" "*agent*") a)
+        (let [bindings (col/assoc (reg/bindings) (load (self)) a)
               buf (v/buffer (len args)) act (v/make v/BOX 0 a executor f buf)]
           (for [arg args] (v/append! buf arg))
           (v/set-meta! act bindings)
           (if (= 0 (load (refs/txn))) (defer! act)
-            (do (refs/after-commit! (bind/builtin (bind/address (fnptr-of committed)) "commit-send" act)) 0))
+            (do (refs/after-commit! (bind/parallel (bind/address (fnptr-of committed)) "commit-send" act)) 0))
           a)))
 (defn restart! [(a u64) (value u64) (clear bool)] (-> u64)
-  (let [s (state a) q (.queue s)]
+  (let [s (state a)]
     (mon/enter! a)
-    (let [result (cond (= 0 (.error s)) (v/error! "java.lang.RuntimeException" "Agent does not need a restart")
+    (let [(mut next) (: 0 u64)
+          result (cond (= 0 (.error s)) (v/error! "java.lang.RuntimeException" "Agent does not need a restart")
                        (= v/FAIL (refs/validate-ref! a value)) v/FAIL
-                       :else (do (when clear (set! (.queue s) (w/queue)))
-                                 (set! (.error s) 0) (v/put-a! a value) (sched/signal!) value))]
+                       :else
+                       (let [token (sched/enter-object! (v/d a))]
+                         (when clear
+                           (atomic/add (done-cell s) (v/length (.queue s))) (set! (.queue s) (w/queue)))
+                         (v/put-a! a value) (set! (.error s) 0)
+                         (when (!= 0 (v/a (.queue s))) (set! next (v/d (v/a (.queue s)))))
+                         (sched/leave-object! token) (sched/signal! a) value))]
       (mon/exit! a)
-      (when (!= v/FAIL result) (schedule! a)) result)))
+      (if (= v/FAIL result) result (do (schedule! a next) result)))))
+; Wait for the actions that have been sent so far.
+(defn settled? [(s (ptr Agent)) (sent i64)] (-> bool)
+  (or (!= 0 (.error s)) (>= (atomic/read (done-cell s)) sent)))
 (defn await! [(args (slice u64)) (timed bool)] (-> u64)
   (block :done
     (when (!= 0 (load (refs/txn)))
@@ -117,12 +151,11 @@
         (for [i (range (if timed 1 0) (len args))]
           (let [a (get args i)]
             (unless (v/is? a v/AGENT) (return-from :done (err/cast-error! a "clojure.lang.Agent")))
-            (let [s (state a)]
-              (while (or (.active s) (> (v/length (.queue s)) 0))
-                (when (!= 0 (.error s)) (return-from :done (failed! a)))
+            (let [s (state a) sent (.sent s)]
+              (while (not (settled? s sent))
                 (when (th/check-interrupt!) (return-from :done (th/interrupted!)))
                 (when (sched/expired? until) (return-from :done v/FALSE))
-                (th/await! until))
+                (th/await-when! a until (and (not (th/flagged?)) (not (settled? s sent)))))
               (when (!= 0 (.error s)) (return-from :done (failed! a))))))))
     (if timed v/TRUE 0)))
 (defn member [(a u64) (nm String) (args (slice u64))] (-> u64)
@@ -156,8 +189,9 @@
           (and (< n 2) (or (= nm "restart-agent") (= nm "set-error-mode!") (= nm "set-error-handler!"))) (v/arity! n nm)
           :else (member a nm (subslice xs 1 n)))))
 (defn install! [] (-> void)
-  (bind/core! "agent agent-error agent-errors clear-agent-errors send send-off send-via error-mode error-handler set-error-mode! set-error-handler! restart-agent release-pending-sends await await-for" (fnptr-of op)))
+  (bind/parallel-core! "agent agent-error agent-errors clear-agent-errors send send-off send-via error-mode error-handler set-error-mode! set-error-handler! restart-agent release-pending-sends await await-for" (fnptr-of op)))
 (defn init! [] (-> void)
   (gc/root! (pending))
   (reg/dynamic! "*agent*" 0)
+  (gc/root! (self)) (store! (self) (reg/find-var "clojure.core" "*agent*"))
   (install!))

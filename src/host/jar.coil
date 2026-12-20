@@ -1,6 +1,7 @@
 ;;; Unsigned JAR streams, manifests and multi-release lookup. Physical
 ;;; ZIP names stay intact for getInputStream, copies and raw iteration.
 (module clj.jar)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
 (import "clj.types" :as ty)
@@ -100,7 +101,7 @@
           (when (< i 0) (return-from :done (v/illegal! (v/string (v/join "invalid runtime version: " s)))))
           (when (= feature -1) (set! feature i))))
       (if (< feature 1) (v/illegal! (v/string (v/join "invalid runtime version: " s)))
-          (obj/make "java.lang.Runtime$Version" (v/make v/BOX feature (v/text s) 0 0 0)
+          (obj/parallel "java.lang.Runtime$Version" (v/make v/BOX feature (v/text s) 0 0 0)
                     "feature toString equals equiv hashCode" (bind/address (fnptr-of version-op)))))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (cond (or (and (= cl "Runtime") (= nm "version")) (and (= cl "JarFile") (= nm "runtimeVersion"))) (version "21")
@@ -123,8 +124,10 @@
               (let [old (v/lookup (.variants s) part) logical (v/text part)]
                 (set! (.logical e) logical)
                 (when (or (= old 0) (> k (v/length old)))
-                  (v/add! (.variants s) logical (v/make v/BOX k entry 0 0 0)))))))))))
+                  (v/fill! (.variants s) logical (v/make v/BOX k entry 0 0 0)))))))))))
 (defn load-manifest! [(file u64)] (-> u64)
+  (sched/holding (p/cast (ptr sched/Guard) (zf/state file)) (find-manifest! file)))
+(defn find-manifest! [(file u64)] (-> u64)
   (block :done
     (let [s (zf/state file)]
       (when (= (.manifest s) v/ABSENT) (return-from :done 0))
@@ -146,7 +149,7 @@
       (set! (.manifest s) v/ABSENT) 0)))
 (defn present [(s (ptr zf/Archive)) (entry u64) (logical u64)] (-> u64)
   (let [x (ze/copy entry true true) e (ze/state x) cl (ty/named "java.util.jar.JarFile$JarFileEntry")]
-    (v/put-b! cl (v/b (v/a x))) (v/put-a! x cl)
+    (ty/methods! cl (v/b (v/a x))) (v/put-a! x cl)
     (set! (.logical e) logical)
     (when (!= (.manifest s) v/ABSENT)
       (set! (.attrs e) (man/section (.manifest s) logical)))
@@ -157,6 +160,8 @@
         (let [e (zf/lookup s key true)]
           (if (= 0 e) 0 (present s e (.name (ze/state e))))))))
 (defn pull :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (sched/owning (v/c self) (advance! self)))
+(defn advance! [(self u64)] (-> u64)
   (block :done
     (let [cursor (v/c self) seen (v/b cursor) s (zf/state (v/a cursor)) items (.entries s)]
       (when (zf/closed? s) (return-from :done (zf/closed!)))
@@ -166,7 +171,7 @@
           (when (= seen 0) (return-from :done (present s e real)))
           (let [key (if (utf/starts? (v/string real) "META-INF/versions/") (.logical z) real)]
             (when (and (!= key 0) (= 0 (v/lookup seen (v/string key))))
-              (v/add! seen key v/TRUE)
+              (v/fill! seen key v/TRUE)
               (let [entry (selected s key)]
                 (when (!= entry 0) (return-from :done entry)))))))
       v/END)))
@@ -183,7 +188,7 @@
                     (not (v/is? a v/STR)) (err/cast-error! a "java.lang.String")
                     :else (selected s a))
           :else (let [seen (if (and (= nm "versionedStream") (.multi s)) (v/table) 0)
-                      source (bind/builtin (bind/address (fnptr-of pull)) "jar-next" (v/two v/BOX x seen))]
+                      source (bind/parallel (bind/address (fnptr-of pull)) "jar-next" (v/two v/BOX x seen))]
                   (if (= nm "entries") (obj/enumeration "java.util.Enumeration" source) (pipeline/source source 0))))))
 (defn file! [(args (slice u64))] (-> u64)
   (block :done
@@ -205,5 +210,5 @@
                   (io/close! (.file s)) (return-from :done (signature-error!)))))
             (set! (.version s) (if (< (v/length (v/d feature)) 8) (version "8") feature))
             (when (= 0 (ty/method x "getManifest"))
-              (obj/methods! (v/a x) "getManifest getEntry getJarEntry isMultiRelease getVersion entries stream versionedStream"
-                            (bind/address (fnptr-of op)))) x))))))
+              (obj/extend! (v/a x) "getManifest getEntry getJarEntry isMultiRelease getVersion entries stream versionedStream"
+                           (bind/address (fnptr-of op)) obj/NOTHING)) x))))))

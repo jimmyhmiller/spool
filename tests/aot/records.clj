@@ -10,6 +10,20 @@
 (assert (= '(f 1) (label (first (:args row)))))
 (assert (= (->Expr '+ '[a 2]) (literal)))
 (assert (= (Expr. 1 2 nil {:extra true}) (Expr/create {:op 1 :args 2 :extra true})))
+(let [r (assoc (->Expr 'f nil) :extra false)
+      pairs [[:op 'f] [:args nil] [:extra false]]
+      m (into (with-meta {} {:target true}) r)]
+  (assert (= pairs (vec m) (reduce conj [] r) (reduce-kv (fn [a k v] (conj a [k v])) [] r)))
+  (assert (= {:target true} (meta m)))
+  (assert (= [:op 'f] (reduce (fn [l _] (reduced l)) r)))
+  (assert (= :op (reduce-kv (fn [_ k _] (reduced k)) nil r)))
+  (assert (= :threw (try (reduce-kv (fn [_ _ _] (throw (Exception.))) nil r)
+                         (catch Exception _ :threw))))
+  (assert (= {} (with-redefs [conj! (fn [t _] t)] (into {} r))))
+  (assert (= {:op :last :args nil} (into {} (Expr. :first nil nil {:op :last})))))
+(let [r (reduce (fn [r i] (assoc r i (* i i))) (->Word nil) (range 100))]
+  (assert (= (vec (seq r)) (reduce-kv (fn [a k v] (conj a [k v])) [] r)))
+  (assert (= (into {} (seq r)) (into {} r))))
 (assert (= (hash (->Expr 1 2))
            (bit-xor (hash 'check_native.Expr) (hash {:op 1 :args 2}))))
 (let [x (->Wide 1 2 3 4 5 6 7 8 9 10) y (assoc x :j 40 :k 0)]
@@ -30,4 +44,115 @@
 (assert (= String (duplicate String)))
 (assert (= :denied (binding [*read-eval* false]
                      (try (read-string "#=(+ 1 2)") (catch RuntimeException _ :denied)))))
+
+(defprotocol Measure (measure [item]) (offset [item]))
+(defrecord Box [x] Measure (measure [_] (* x x)) (offset [_] 1))
+(defrecord Span [x y] Measure (measure [_] (* 0.5 x y)) (offset [_] -1))
+(defrecord Sample [id label ^double x] Measure (measure [_] x) (offset [_] 0))
+(defn sample [i] (->Sample i "value" i))
+(let [x (sample 42)
+      h (hash x)
+      y (assoc x :id 99)
+      z (with-meta (assoc x :extra 1) {:line 100})
+      data (object-array 2)]
+  (assert (double? (:x x)))
+  (assert (= 42.0 (:x x)))
+  (assert (= h (hash x)))
+  (assert (= (hash (->Sample 99 "value" 42)) (hash y)))
+  (assert (= (hash (map->Sample {:id 42 :label "value" :x 42 :extra 1})) (hash z)))
+  (assert (identical? x (aset data 0 x)))
+  (assert (nil? (aset data 1 nil)))
+  (System/gc)
+  (assert (= [x nil] (vec data)))
+  (assert (= [42 99 "value" 1 :missing {:line 100}]
+             [(:id x) (:id y) (:label z nil) (:extra z) (:other z :missing) (meta z)]))
+  (assert (= :bounds (try (aset data -1 x) (catch ArrayIndexOutOfBoundsException _ :bounds))))
+  (assert (= :bounds (try (aset data 2 x) (catch ArrayIndexOutOfBoundsException _ :bounds)))))
+(assert (= [5 "value" 5] (with-redefs [->Sample vector] (sample 5))))
+(defn measure-all [items]
+  (reduce (fn [sum item] (+ (+ sum (measure item)) (offset item))) 0.0 items))
+(defn total-x [items] (reduce (fn [a y] (+ a (:x y))) 0 items))
+(defn squares [xs] (reduce (fn [a b] (+ a (* b b))) 0 xs))
+(let [items (vec (repeat 65 (->Box 2)))
+      mixed [(->Box 3) (->Span 4 6) (->Sample 1 "a" 1.25)]]
+  (assert (= 325.0 (measure-all items)))
+  (assert (= 22.25 (measure-all mixed)))
+  (assert (= 12.25 (measure-all (subvec mixed 1))))
+  (assert (= 0.0 (measure-all [])))
+  (assert (= 130 (total-x items)))
+  (assert (= 8.25 (total-x mixed)))
+  (assert (= 4.0 (measure-all [(->Box 1) (->Box 1.0)])))
+  (assert (= 13.0 (with-redefs [measure (fn [_] 6)] (measure-all [(->Box 2) (->Sample 2 "b" 9)]))))
+  (assert (= 42 (with-redefs [reduce (fn [_ _ _] 42)] (measure-all items))))
+  (assert (= 325.0 (measure-all items))))
+(let [calls (atom 0)
+      custom (reify Measure (measure [_] (swap! calls inc) 4) (offset [_] 0))]
+  (assert (= 9.0 (measure-all [(->Box 2) custom])))
+  (assert (= 1 @calls)))
+(assert (= 13 (squares [2 3])))
+(assert (= 13.0 (squares [2 3.0])))
+(assert (= 13N (squares [2 3N])))
+(assert (= :overflow (try (squares [1 4000000000]) (catch ArithmeticException _ :overflow))))
+(assert (= 0 (with-redefs [+ (fn [_ _] 0)] (squares [1 2 3]))))
+(assert (= 14 (squares [1 2 3])))
+(defrecord Link [value tail])
+(defn links [n]
+  (if (zero? n) nil (->Link n (links (dec n)))))
+(defn sum-links [x]
+  (if (nil? x) 0 (+ (:value x) (sum-links (:tail x)))))
+(defn last-link [x]
+  (let [t (:tail x)]
+    (if (nil? t) (:value x) (last-link t))))
+(let [xs (links 20)
+      copied (with-redefs [->Link (fn [v t] {:value v :tail t})] (links 4))
+      one (assoc (->Box 1) :tail nil :value 2)]
+  (assert (= 210 (sum-links xs)))
+  (assert (= 1 (last-link xs)))
+  (assert (= 10 (sum-links copied)))
+  (assert (not (record? copied)))
+  (assert (= 2 (sum-links one)))
+  (assert (nil? (last-link (->Link nil nil))))
+  (assert (= 1.5 (sum-links (->Link 0.5 (->Link 1 nil)))))
+  (assert (= 4611686018427387904 (sum-links (->Link 4611686018427387903 (->Link 1 nil)))))
+  (assert (= :overflow (try (sum-links (->Link Long/MAX_VALUE (->Link 1 nil)))
+                            (catch ArithmeticException _ :overflow))))
+  (assert (= 20 (with-redefs [+ (fn [x _] x)] (sum-links xs))))
+  (assert (= 210 (sum-links xs))))
+(assert (= 6 ((fn it [it] (it 5)) inc)))
+
+;; Store both objects. Copies must preserve the boxed field values,
+;; distinct object identities and the order of externally visible writes.
+(defrecord Point3 [^double x ^double y ^double z])
+(defrecord Position [x y z])
+(defn fill-points [a b n]
+  (loop [i 0 total 0.0]
+    (if (< i n)
+      (let [p (->Point3 i (inc i) 3.5)
+            q (->Position (:y p) (:x p) (:z p))]
+        (aset a i p)
+        (aset b i q)
+        (recur (inc i) (+ total (:z q))))
+      total)))
+(let [a (object-array 250) b (object-array 250)]
+  (assert (= 875.0 (fill-points a b 250)))
+  (System/gc)
+  (dotimes [i 250]
+    (let [p (aget a i) q (aget b i)]
+      (assert (= p (->Point3 i (inc i) 3.5)))
+      (assert (= q (->Position (double (inc i)) (double i) 3.5)))
+      (assert (identical? (:y p) (:x q)))
+      (assert (identical? (:z p) (:z q)))))
+  (let [prev (aget a 0) calls (atom 0)]
+    (assert (= 9.0 (with-redefs [->Point3 (fn [x y z] (swap! calls inc) {:x x :y y :z (inc z)})]
+                     (fill-points a b 2))))
+    (assert (= 2 @calls))
+    (assert (not (record? (aget a 0))))
+    (assert (= 3.5 (fill-points a b 1)))
+    (assert (not (identical? prev (aget a 0))))
+    (assert (= prev (aget a 0)))))
+(let [a (object-array 4) b (object-array 2)]
+  (assert (= :bounds (try (fill-points a b 4) (catch IndexOutOfBoundsException _ :bounds))))
+  (assert (= (->Point3 2 3 3.5) (aget a 2)))
+  (assert (nil? (aget a 3)))
+  (assert (= (->Position 2.0 1.0 3.5) (aget b 1))))
 (println "Records OK")

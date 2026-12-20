@@ -1,25 +1,62 @@
 (module clj.bind)
 (import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
 (import "clj.value" :as v)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.string" :use [StringBuilder format!])
+(import "coil.string" :use [StringBuilder format format!])
 
 (defn address [(proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> u64)
   (p/cast u64 (p/cast (ptr i8) proc)))
+;;; Builtins run with the runtime lock, unless they are parallel: safe for
+;;; any number of threads, whatever objects they are passed.
 (defn builtin [(entry u64) (name String) (cap u64)] (-> u64)
+  (v/builtin-with (address (fnptr-of inv/guarded)) (v/intern name) cap entry))
+(defn parallel [(entry u64) (name String) (cap u64)] (-> u64)
   (v/make v/BUILTIN 0 entry (v/intern name) cap 0))
-(defn install! [(ns String) (xs String) (entry u64)] (-> void)
+;;; A method that runs with the lock of its object's state. See inv/owned.
+(defn owned [(entry u64) (name String) (cap u64) (find u64)] (-> u64)
+  (v/builtin-wide (address (fnptr-of inv/owned)) (v/intern name) cap entry find))
+(defn finder [(f (fnptr (cc/NativeCc::C) [u64] u64))] (-> u64) (p/cast u64 (p/cast (ptr i8) f)))
+(defn define! [(ns String) (xs String) (entry u64) (free bool)] (-> void)
   (for [name (split xs " ")]
     (when (!= (len name) 0)
-      (let [f (builtin entry name 0)]
+      (let [f (if free (parallel entry name 0) (builtin entry name 0))]
         (v/put-d! f (v/intern ns))
         (reg/root! ns name f)))))
+(defn install! [(ns String) (xs String) (entry u64)] (-> void) (define! ns xs entry false))
+;;; A parallel builtin whose own entry is a copy of `family` for its name.
+;;; The word after the object keeps the general entry, for inv/entry.
+(defn specialize! [(ns String) (name String) (own (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64)) (one (fnptr (cc/NativeCc::C) [u64 u64] u64))
+                   (family (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
+  (let [f (v/builtin-direct (address own) (v/intern name) (address family) (p/cast u64 (p/cast (ptr i8) one)))]
+    (v/put-d! f (v/intern ns))
+    (reg/root! ns name f)))
+;;; Define INSTALLER, which binds each of NAMES in a namespace. Each gets an
+;;; entry of its own with BODY inlined for that name, so that the tests of
+;;; the name are decided by the Coil compiler, and another one for a call with
+;;; one argument, which does not have to be in memory. FAMILY is the entry that
+;;; looks at the name when it is called.
+(defn each-name [(installer Code) (ns Code) (family Code) (body Code) & (names Code)] (-> Code)
+  (let [(mut entries) (p/code-list-new) (mut calls) (p/code-list-new)]
+    (for [name names]
+      (let [text (p/code-str name) own (p/datum->syntax installer (format (malloc-allocator) "{}-{}" (p/code-str family) (if (= text "/") "divide" text)))
+            one (p/datum->syntax installer (format (malloc-allocator) "{}-{}-one" (p/code-str family) (if (= text "/") "divide" text)))]
+        (push! (mut entries)
+          `(defn ~own :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (~body ~name self n argv)))
+        (push! (mut entries)
+          `(defn ~one :cc (cc/NativeCc::C) [(self u64) (x u64)] (-> u64) (let [(mut xs) x] (~body ~name self 1 (p/cast (ptr u64) (mut xs))))))
+        (push! (mut calls) `(specialize! ~ns ~name (fnptr-of ~own) (fnptr-of ~one) (fnptr-of ~family)))))
+    `(do ~@entries (defn ~installer [] (-> void) ~@calls))))
 (defn core! [(names String) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
   (install! "clojure.core" names (address proc)))
 (defn host! [(names String) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
   (install! "jolt.host" names (address proc)))
+(defn parallel-core! [(names String) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
+  (define! "clojure.core" names (address proc) true))
+(defn parallel-host! [(names String) (proc (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
+  (define! "jolt.host" names (address proc) true))
 (defn opname [(self u64)] (-> String) (v/string (v/b self)))
 (defn arg [(xs (slice u64)) (i i64)] (-> u64)
   (if (< i (len xs)) (get xs i) v/NIL))

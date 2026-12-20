@@ -2,6 +2,7 @@
 ;;; allocation. A size passed to the constructor survives cloning until
 ;;; growth makes the requested capacity obsolete.
 (module clj.bitset)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.objects" :as obj)
@@ -125,8 +126,10 @@
     (push! (mut b) 125)
     (v/finish! (mut b))))
 (defn pull :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [cursor (v/c f) i (search (v/a cursor) (v/length cursor) false false)]
-    (if (= -1 i) v/END (do (v/set-length! cursor (+ 1 i)) (v/small i)))))
+  (let [cursor (v/c f)]
+    (sched/owning (v/a cursor)
+      (let [i (search (v/a cursor) (v/length cursor) false false)]
+        (if (= -1 i) v/END (do (v/set-length! cursor (+ 1 i)) (v/small i)))))))
 (defn invalid! [(msg String) (i i64)] (-> u64)
   (let [(mut b) (utf/builder)]
     (format! (mut b) "{}{}" msg i)
@@ -159,7 +162,7 @@
           (= op "hashCode") (hash-code s)
           (= op "clone") (clone s)
           (= op "toString") (text s)
-          (= op "stream") (pipe/stage (bind/builtin (bind/address (fnptr-of pull)) "next" (v/one v/BOX s)) (v/buffer 1) 1)
+          (= op "stream") (pipe/stage (bind/parallel (bind/address (fnptr-of pull)) "next" (v/one v/BOX s)) (v/buffer 1) 1)
           (= op "toLongArray") (array s false)
           (= op "toByteArray") (array s true)
           (or (= op "set") (= op "clear") (= op "flip") (= op "get"))
@@ -175,7 +178,7 @@
           (= x 0) (ub/npe! "BitSet must not be null")
           :else (err/cast-error! x "java.util.BitSet"))))
 (defn make [(cap i64) (sticky bool)] (-> u64)
-  (obj/make "java.util.BitSet" (v/make v/BOX 0 (storage cap) (p/cast u64 cap) (v/boolean sticky) 0)
+  (obj/owned "java.util.BitSet" (v/make v/BOX 0 (storage cap) (p/cast u64 cap) (v/boolean sticky) 0)
     "get set clear flip nextSetBit nextClearBit previousSetBit previousClearBit isEmpty length size cardinality and or xor andNot intersects equals equiv hashCode toString clone toLongArray toByteArray stream"
     (bind/address (fnptr-of op))))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)

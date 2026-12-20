@@ -1,0 +1,152 @@
+;;; Phaser. The phasers of a tree advance together: the phase of the root
+;;; counts, and the others catch up with it when they are used next. The
+;;; lock of the root's state guards the whole tree.
+;;;
+;;; onAdvance can be a Clojure function, for which the lock is let go. No
+;;; party is left to arrive then, so the counts cannot change. Others who
+;;; want to register wait for the next phase.
+(module clj.phaser)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "clj.hash" :as h)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(const LIMIT 65535)
+(const LAST 2147483647)
+; Added to the phase of a phaser that has terminated.
+(const ENDED -2147483648)
+(defstruct Phaser [(phase i64) (parties i64) (missing i64) (parent u64) (root u64)])
+(defn at [(raw u64)] (-> (ptr Phaser)) (p/cast (ptr Phaser) raw))
+(defn state [(x u64)] (-> (ptr Phaser)) (at (v/d x)))
+(defn root [(x u64)] (-> (ptr Phaser)) (at (.root (state x))))
+(defn own :cc (cc/NativeCc::C) [(x u64)] (-> u64) (.root (state x)))
+(defn phase [(x u64)] (-> i64) (.phase (root x)))
+(defn catch-up! [(x u64)] (-> (ptr Phaser))
+  (let [s (state x) now (phase x)]
+    (when (!= now (.phase s))
+      (set! (.phase s) now)
+      (when (>= now 0) (set! (.missing s) (.parties s))))
+    s))
+(defn text [(x u64)] (-> u64)
+  (let [(mut b) (utf/builder) s (catch-up! x)]
+    (format! (mut b) "{}@{:x}[phase = {} parties = {} arrived = {}]" (ty/cls-name (v/a x)) (h/identity x)
+      (phase x) (.parties s) (- (.parties s) (.missing s)))
+    (v/finish! (mut b))))
+(defn bad-state! [(what String) (x u64)] (-> u64)
+  (obj/state! (v/string (v/join what (v/string (text x))))))
+;;; Wait until the phase is another one and return it, or ABSENT after a
+;;; timeout, or FAIL.
+(defn await! [(x u64) (from i64) (until i64) (interruptible bool)] (-> u64)
+  (block :done
+    (while (= from (phase x))
+      (when (and interruptible (th/check-interrupt!)) (return-from :done (th/interrupted!)))
+      (when (sched/expired? until) (return-from :done v/ABSENT))
+      (if interruptible (th/await! (own x) until) (th/await-through! (own x) until)))
+    (v/small (phase x))))
+;;; Everybody has arrived at the root. The result is the next phase.
+(defn advance! [(x u64) (from i64)] (-> u64)
+  (let [s (state x) r (obj/invoke x "onAdvance" [(v/small from) (v/small (.parties s))]) next (& LAST (+ 1 from))]
+    (cond (= r v/FAIL) r
+          (!= from (.phase s)) (v/small (.phase s))
+          :else (do (set! (.missing s) (.parties s))
+                    (set! (.phase s) (if (v/truth? r) (+ next ENDED) next))
+                    (sched/signal! (own x))
+                    (v/small next)))))
+;;; One party arrives, and leaves for good if asked to. If it was the last
+;;; one, the parent gets an arrival. The result is the phase it arrived at,
+;;; or, if it waits, the next one.
+(defn arrive! [(x u64) (leave bool) (wait bool)] (-> u64)
+  (let [s (catch-up! x) now (phase x)]
+    (cond (< now 0) (v/small now)
+          (<= (.missing s) 0) (bad-state! "Attempted arrival of unregistered party for " x)
+          :else
+          (do (set! (.missing s) (- (.missing s) 1))
+              (when leave (set! (.parties s) (- (.parties s) 1)))
+              (cond (> (.missing s) 0) (if wait (await! x now sched/FOREVER false) (v/small now))
+                    (!= 0 (.parent s)) (arrive! (.parent s) (= 0 (.parties s)) wait)
+                    :else (let [next (advance! x now)] (if (or wait (= next v/FAIL)) next (v/small now))))))))
+(defn register! [(x u64) (n i64)] (-> u64)
+  (block :done
+    (while true
+      (let [s (catch-up! x) now (phase x)]
+        (cond (< now 0) (return-from :done (v/small now))
+              (> (+ n (.parties s)) LIMIT)
+              (return-from :done (bad-state! "Attempt to register more than 65535 parties for " x))
+              (= 0 (.parties s))
+              (let [r (if (= 0 (.parent s)) (v/small now) (register! (.parent s) 1))]
+                (when (or (= r v/FAIL) (< (v/number r) 0)) (return-from :done r))
+                ; The parent may have waited for its next phase, and another
+                ; thread may have been the first one here.
+                (catch-up! x)
+                (if (= 0 (.parties s))
+                    (do (set! (.parties s) n) (set! (.missing s) n) (return-from :done r))
+                    ; Our registration with the parent is one too many.
+                    (when (= v/FAIL (arrive! (.parent s) true false)) (return-from :done v/FAIL))))
+              (> (.missing s) 0)
+              (do (set! (.parties s) (+ n (.parties s))) (set! (.missing s) (+ n (.missing s)))
+                  (return-from :done (v/small now)))
+              :else (do (await! x now sched/FOREVER false) (do)))))
+    0))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) nm (opname self)]
+    (cond (= nm "onAdvance") (if (= n 3) (v/boolean (= (arg xs 2) (v/small 0))) (v/arity! (- n 1) nm))
+          (= nm "awaitAdvanceInterruptibly")
+          (if (not (or (= n 2) (= n 4))) (v/arity! (- n 1) nm)
+            (wait! x (arg xs 1) (if (= n 2) sched/FOREVER (th/timeout (arg xs 2) (arg xs 3))) true))
+          (= nm "awaitAdvance") (if (= n 2) (wait! x (arg xs 1) sched/FOREVER false) (v/arity! (- n 1) nm))
+          (= nm "bulkRegister")
+          (let [k (if (= n 2) (ub/integer (arg xs 1) true) (v/arity! (- n 1) nm))]
+            (cond (= k v/FAIL) k (< (v/number k) 0) (th/exception! "java.lang.IllegalArgumentException")
+                  (= k (v/small 0)) (v/small (phase x)) :else (register! x (v/number k))))
+          (!= n 1) (v/arity! (- n 1) nm)
+          (= nm "register") (register! x 1)
+          (= nm "arrive") (arrive! x false false)
+          (= nm "arriveAndDeregister") (arrive! x true false)
+          (= nm "arriveAndAwaitAdvance") (arrive! x false true)
+          (= nm "getPhase") (v/small (phase x))
+          (= nm "isTerminated") (v/boolean (< (phase x) 0))
+          (= nm "forceTermination")
+          (let [r (root x)]
+            (when (>= (.phase r) 0) (set! (.phase r) (+ (.phase r) ENDED)) (sched/signal! (own x)))
+            0)
+          (= nm "getRegisteredParties") (v/small (.parties (state x)))
+          (= nm "getUnarrivedParties") (v/small (.missing (catch-up! x)))
+          (= nm "getArrivedParties") (let [s (catch-up! x)] (v/small (- (.parties s) (.missing s))))
+          (= nm "getParent") (.parent (state x))
+          (= nm "getRoot") (let [(mut top) x] (while (!= 0 (.parent (state top))) (set! top (.parent (state top)))) top)
+          :else (text x))))
+(defn wait! [(x u64) (from u64) (until i64) (interruptible bool)] (-> u64)
+  (let [k (ub/integer from true)]
+    (cond (or (= k v/FAIL) (< until 0)) v/FAIL
+          (< (v/number k) 0) k
+          :else (let [r (await! x (v/number k) until interruptible)] (if (= r v/ABSENT) (task/timeout!) r)))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (if (!= cl "Phaser") v/ABSENT
+    (let [n (len args) a (arg args 0) counted (or (= n 2) (and (= n 1) (v/is? a v/LONG)))
+          parent (if (and (= n 1) counted) 0 a) k (if counted (ub/integer (arg args (- n 1)) true) (v/small 0))]
+      (cond (> n 2) (v/arity! n cl)
+            (= k v/FAIL) k
+            (and (!= 0 parent) (not (ty/isa? (ty/of parent) "java.util.concurrent.Phaser")))
+            (err/cast-error! parent "java.util.concurrent.Phaser")
+            (or (< (v/number k) 0) (> (v/number k) LIMIT)) (v/illegal! "Illegal number of parties")
+            :else
+            (let [raw (gc/allocate (sizeof Phaser) false) s (at raw)
+                  x (obj/create "java.util.concurrent.Phaser" raw
+                      "register bulkRegister arrive arriveAndDeregister arriveAndAwaitAdvance awaitAdvance awaitAdvanceInterruptibly forceTermination getPhase isTerminated getRegisteredParties getUnarrivedParties getArrivedParties getParent getRoot onAdvance toString"
+                      (bind/address (fnptr-of method)) (bind/finder (fnptr-of own)))]
+              (set! (.parent s) parent) (set! (.root s) (if (= 0 parent) raw (own parent)))
+              (if (= 0 parent) (do (set! (.parties s) (v/number k)) (set! (.missing s) (v/number k)) x)
+                (do (set! (.phase s) (phase x))
+                    (if (= k (v/small 0)) x
+                      (let [r (sched/owning (.root s) (register! x (v/number k)))] (if (= r v/FAIL) r x))))))))))

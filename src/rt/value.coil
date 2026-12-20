@@ -3,6 +3,8 @@
 ;;; constants and characters. No platform pointer bits are stolen.
 (module clj.value)
 (import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "coil.atomic" :as atomic)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
 (import "coil.cc" :as cc)
@@ -112,6 +114,9 @@
 (const JENTRY 7)
 (const JVIEW 8)
 (const JSPLIT 9)
+;;; A table which a library uses as an instance of a Java class: its fields
+;;; are in b, the methods of its tag in c. See clj.tables.
+(const JTABLE 10)
 
 (defstruct Obj [(tag i64) (n i64) (meta u64) (a u64) (b u64) (c u64) (d u64)])
 (defn obj :inline (Always) [(x u64)] (-> (ptr Obj)) (p/cast (ptr Obj) x))
@@ -128,26 +133,196 @@
 (defn b :inline (Always) [(x u64)] (-> u64) (.b (obj x)))
 (defn c :inline (Always) [(x u64)] (-> u64) (.c (obj x)))
 (defn d :inline (Always) [(x u64)] (-> u64) (.d (obj x)))
-(defn put-a! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (set! (.a (obj x)) v))
-(defn put-b! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (set! (.b (obj x)) v))
-(defn put-c! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (set! (.c (obj x)) v))
-(defn put-d! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (set! (.d (obj x)) v))
-(defn set-length! [(x u64) (n i64)] (-> void) (set! (.n (obj x)) n))
+;;; These can change an object that other threads read at the same time.
+;;; A reader finds either the old value or the new one, complete.
+(defn put-a! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 24)) v))
+(defn put-b! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 32)) v))
+(defn put-c! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 40)) v))
+(defn put-d! :inline (Always) [(x u64) (v u64)] (-> void) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 48)) v))
+;;; The n word of some objects says which of the others are valid. Reading
+;;; it first, and changing it last, orders them.
+(defn phase-cell [(x u64)] (-> (ptr i64)) (p/cast (ptr i64) (+ x 8)))
+(defn phase :inline (Always) [(x u64)] (-> i64) (p/cast i64 (gc/acquire (p/cast (ptr u64) (+ x 8)))))
+(defn change-phase! [(x u64) (from i64) (to i64)] (-> bool) (= from (atomic/cas (phase-cell x) from to)))
+(defn enter-phase! [(x u64) (to i64)] (-> i64) (atomic/xchg (phase-cell x) to))
+;;; The d word, read before any other word that was written ahead of it.
+(defn settled-d [(x u64)] (-> u64) (gc/acquire (p/cast (ptr u64) (+ x 48))))
+;;; Replace a word if it still holds a certain value.
+(defn swap-a! [(x u64) (old u64) (v u64)] (-> bool)
+  (gc/write! x)
+  (= (p/cast i64 old) (atomic/cas (p/cast (ptr i64) (+ x 24)) (p/cast i64 old) (p/cast i64 v))))
+(defn swap-c! [(x u64) (old u64) (v u64)] (-> bool)
+  (gc/write! x)
+  (= (p/cast i64 old) (atomic/cas (p/cast (ptr i64) (+ x 40)) (p/cast i64 old) (p/cast i64 v))))
+(defn take-d! [(x u64)] (-> u64)
+  (p/cast u64 (atomic/xchg (p/cast (ptr i64) (+ x 48)) 0)))
+(defn exchange-a! [(x u64) (v u64)] (-> u64)
+  (gc/write! x) (p/cast u64 (atomic/xchg (p/cast (ptr i64) (+ x 24)) (p/cast i64 v))))
+;;; The length of a buffer is written after its contents and its storage.
+;;; A reader that gets the length first finds that many valid elements.
+(defn set-length! :inline (Always) [(x u64) (n i64)] (-> void) (gc/publish! (p/cast (ptr u64) (+ x 8)) (p/cast u64 n)))
 (defn on-error [] (-> (ptr u64)) (p/alloc-static u64))
-(defn make [(kind i64) (n i64) (x u64) (y u64) (z u64) (w u64)] (-> u64)
-  (let [v (gc/overwrite! (sizeof Obj))]
+;;; The page for this size is full, or somebody wants to know about errors.
+(defn make-later :inline (Never) [(kind i64) (n i64) (x u64) (y u64) (z u64) (w u64)] (-> u64)
+  (let [v (gc/object! (sizeof Obj))]
     (store! (obj v) (Obj :tag kind :n n :meta NIL :a x :b y :c z :d w))
     (when (and (= kind ERROR) (!= 0 (load (on-error))))
       (let [capture (p/cast (fnptr (cc/NativeCc::C) [u64] void) (p/cast (ptr i8) (load (on-error))))]
         (capture v)))
     v))
+(defn make :inline (Always) [(kind i64) (n i64) (x u64) (y u64) (z u64) (w u64)] (-> u64)
+  (let [v (if (= kind ERROR) 0 (gc/ready! (sizeof Obj)))]
+    (if (= v 0) (make-later kind n x y z w)
+      (do (store! (obj v) (Obj :tag kind :n n :meta NIL :a x :b y :c z :d w)) v))))
 (defn one [(t i64) (x u64)] (-> u64) (make t 0 x 0 0 0))
+;;; An instance of a host class together with its state, in one block.
+(defn stateful [(n i64) (cl u64) (flags i64) (x u64) (y u64) (z u64) (w u64)] (-> u64)
+  (let [o (gc/overwrite! (* 2 (sizeof Obj))) state (+ o (cast u64 (sizeof Obj)))]
+    (store! (obj o) (Obj :tag OBJECT :n n :meta NIL :a cl :b (singleton MAP) :c 0 :d state))
+    (store! (obj state) (Obj :tag BOX :n flags :meta NIL :a x :b y :c z :d w))
+    o))
 (defn two [(t i64) (x u64) (y u64)] (-> u64) (make t 0 x y 0 0))
+;;; Store a short vector, entry or array map directly after the header.
+;;; An interior pointer keeps the owner alive when a trie or seq later
+;;; shares its data. Fill all words before any further allocation.
+(defn flat-size :inline (Always) [(t i64) (n i64)] (-> i64)
+  (if (or (= t MAP) (= t SET)) (* 2 n) n))
+(defn flat-space! :inline (Always) [(t i64) (n i64) (md u64)] (-> u64)
+  (let [bytes (+ (sizeof Obj) (* 8 (flat-size t n)))
+        x (gc/overwrite! bytes)
+        data (if (= n 0) 0 (+ x (cast u64 (sizeof Obj))))]
+    (store! (obj x) (Obj :tag t :n n :meta md :a data :b 0 :c 0 :d 0))
+    x))
+;;; A vector or entry of one to three values.
+(defn fill-flat! :inline (Always) [(x u64) (t i64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [items (+ x (cast u64 (sizeof Obj))) at (p/cast (ptr u64) items)]
+    (store! (obj x) (Obj :tag t :n n :meta NIL :a items :b 0 :c 0 :d 0))
+    (store! at a)
+    (when (> n 1) (store! (index at 1) b))
+    (when (> n 2) (store! (index at 2) c))
+    x))
+(defn flat-later :inline (Never) [(t i64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (fill-flat! (gc/object! (+ (sizeof Obj) (* 8 n))) t n a b c))
+(defn flat-of :inline (Always) [(t i64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [x (gc/ready! (+ (sizeof Obj) (* 8 n)))]
+    (if (= x 0) (flat-later t n a b c) (fill-flat! x t n a b c))))
+;;; A vector that shows a part of another one. The box which says where
+;;; that starts and whose part it is follows the header in the same block.
+(defn window! :inline (Always) [(n i64) (root u64) (shift u64) (start i64) (owner u64)] (-> u64)
+  (let [x (gc/object! (* 2 (sizeof Obj))) at (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag VECTOR :n n :meta NIL :a root :b shift :c at :d 0))
+    (store! (obj at) (Obj :tag BOX :n start :meta NIL :a owner :b 0 :c 0 :d 0))
+    x))
+; An owning vector larger than one leaf has an inline final leaf.
+; Its trie holds the preceding whole leaves. Views have no inline data.
+(defn tail-start :inline (Always) [(n i64)] (-> i64) (& (- n 1) -32))
+(defn vector-tail :inline (Always) [(x u64)] (-> u64) (+ x (cast u64 (sizeof Obj))))
+(defn tail-space! :inline (Always) [(n i64) (root u64) (shift u64) (md u64)] (-> u64)
+  (let [x (gc/object! (+ (sizeof Obj) (* 8 (- n (tail-start n)))))]
+    (store! (obj x) (Obj :tag VECTOR :n n :meta md :a root :b shift :c 0 :d 0))
+    x))
+;;; A record with more than two fields owns its field words immediately
+;;; after the header. c is an interior pointer, valid across collections.
+;;; Copy the complete payload before a conversion can allocate again.
+(defn wide-record :inline (Always) [(n i64) (cl u64) (extra u64) (md u64) (src u64)] (-> u64)
+  (let [bytes (+ (sizeof Obj) (* 8 n))
+        x (gc/overwrite! bytes)
+        fields (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag RECORD :n n :meta md :a cl :b extra :c fields :d 0))
+    ; Avoid a library call for small layouts. At this point the
+    ; allocation is fresh and no collection can have intervened.
+    (if (<= n 4)
+      (for [i (range 0 n)] (store! (index (raw fields) i) (at src i)))
+      (block-copy! fields 0 src 0 n))
+    x))
+;;; A deftype instance keeps its fields after the header, and d points at
+;;; them. b marks a layout with a ^double field, whose assignments convert.
+(defn typed-object :inline (Always) [(n i64) (cl u64) (converts bool) (src u64)] (-> u64)
+  (let [x (gc/overwrite! (+ (sizeof Obj) (* 8 n))) fields (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag OBJECT :n 0 :meta NIL :a cl :b (if converts TRUE NIL) :c 0 :d (if (= n 0) 0 fields)))
+    (for [i (range 0 n)] (store! (index (raw fields) i) (at src i)))
+    x))
+;;; An array of objects. The elements follow the object. Its last word has the
+;;; form of the header of a block, from which gc/words-in takes their number.
+(defn array-space! [(n i64) (kind u64)] (-> u64)
+  (let [x (gc/overwrite! (+ (sizeof Obj) (* 8 n))) items (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag ARRAY :n n :meta NIL :a (if (= n 0) 0 items) :b kind :c 0 :d (<< (p/cast u64 (+ n 1)) 8)))
+    x))
+(defn object-array [(n i64) (kind u64)] (-> u64)
+  (let [x (array-space! n kind) items (raw (+ x (cast u64 (sizeof Obj))))]
+    (if (<= n SHORT-COPY) (for [i (range 0 n)] (copy-nil! (p/cast u64 (index items i))))
+      (do (c/memset (p/cast (ptr i8) items) 0 (p/cast isize (* 8 n))) (do)))
+    x))
+;;; The same for a few elements, without a stack frame unless the page is full.
+(defn array-later :inline (Never) [(n i64) (kind u64)] (-> u64) (object-array n kind))
+(defn short-array :inline (Always) [(n i64) (kind u64)] (-> u64)
+  (let [x (gc/ready! (+ (sizeof Obj) (* 8 n))) items (+ x (cast u64 (sizeof Obj)))]
+    (if (= x 0) (array-later n kind)
+      (do (store! (obj x) (Obj :tag ARRAY :n n :meta NIL :a (if (= n 0) 0 items) :b kind :c 0 :d (<< (p/cast u64 (+ n 1)) 8)))
+          (for [i (range 0 n)] (copy-nil! (p/cast u64 (index (raw items) i))))
+          x))))
+;;; A function with its captured values stored after it.
+(defn closure [(template u64) (n i64) (values u64)] (-> u64)
+  (let [x (gc/overwrite! (+ (sizeof Obj) (* 8 (if (= n 0) 1 n)))) cells (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (load (obj template)))
+    ; Most functions capture one to three values.
+    (store! (raw cells) (if (> n 0) (at values 0) 0))
+    (when (> n 1) (store! (index (raw cells) 1) (at values 1)))
+    (when (> n 2) (store! (index (raw cells) 2) (at values 2)))
+    (for [i (range 3 n)] (store! (index (raw cells) i) (at values i)))
+    (set! (.c (obj x)) cells) x))
+;;; The same for a known number of values, at most three.
+(defn fill-closure! :inline (Always) [(x u64) (template u64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [cells (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (load (obj template)))
+    (store! (raw cells) a)
+    (when (> n 1) (store! (index (raw cells) 1) b))
+    (when (> n 2) (store! (index (raw cells) 2) c))
+    (set! (.c (obj x)) cells) x))
+(defn closure-bytes :inline (Always) [(n i64)] (-> i64) (+ (sizeof Obj) (* 8 (if (= n 0) 1 n))))
+(defn closure-later :inline (Never) [(template u64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (fill-closure! (gc/object! (closure-bytes n)) template n a b c))
+(defn closure-of :inline (Always) [(template u64) (n i64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [x (gc/ready! (closure-bytes n))]
+    (if (= x 0) (closure-later template n a b c) (fill-closure! x template n a b c))))
+;;; A builtin whose entry needs another word, after the object.
+(defn builtin-with [(entry u64) (name u64) (cap u64) (extra u64)] (-> u64)
+  (let [x (gc/object! (+ 8 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag BUILTIN :n 0 :meta NIL :a entry :b name :c cap :d 0))
+    (store! (index (raw x) 7) extra) x))
+(defn builtin-wide [(entry u64) (name u64) (cap u64) (extra u64) (more u64)] (-> u64)
+  (let [x (gc/object! (+ 16 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag BUILTIN :n 0 :meta NIL :a entry :b name :c cap :d 0))
+    (store! (index (raw x) 7) extra) (store! (index (raw x) 8) more) x))
+;;; A builtin that also has an entry for one argument in a register, which is
+;;; its last word. No other kind is as long. See links/native1.
+(const DIRECT-WORDS 10)
+(defn builtin-direct [(entry u64) (name u64) (extra u64) (one u64)] (-> u64)
+  (let [x (gc/object! (* 8 DIRECT-WORDS))]
+    (store! (obj x) (Obj :tag BUILTIN :n 0 :meta NIL :a entry :b name :c 0 :d 0))
+    (store! (index (raw x) 7) extra) (store! (index (raw x) 8) 0) (store! (index (raw x) 9) one) x))
 (defn clone [(v u64)] (-> u64)
-  (let [x (gc/overwrite! (sizeof Obj))] (store! (obj x) (load (obj v))) x))
+  (cond (and (is? v BUILTIN) (> (gc/words-in v) 8))
+    (let [x (builtin-wide (a v) (b v) (c v) (at v 7) (at v 8))] (store! (obj x) (load (obj v))) x)
+    (and (is? v BUILTIN) (> (gc/words-in v) 7))
+    (let [x (builtin-with (a v) (b v) (c v) (at v 7))] (store! (obj x) (load (obj v))) x)
+    (and (is? v RECORD) (> (length v) 2))
+    (wide-record (length v) (a v) (b v) (meta v) (c v))
+    (and (is? v VECTOR) (> (length v) 32) (= (c v) 0))
+    (let [n (length v) x (tail-space! n (a v) (b v) (meta v))]
+      (block-copy! (vector-tail x) 0 (vector-tail v) 0 (- n (tail-start n)))
+      (put-d! x (d v)) x)
+    ; Changing metadata must not retain the old owner's metadata.
+    (and (= (a v) (+ v (cast u64 (sizeof Obj))))
+         (or (is? v VECTOR) (is? v ENTRY) (is? v MAP) (is? v SET)))
+    (let [x (flat-space! (tag v) (length v) (meta v))]
+      (block-copy! (a x) 0 (a v) 0 (flat-size (tag v) (length v)))
+      (put-d! x (d v)) x)
+    :else
+    (let [x (gc/object! (sizeof Obj))] (store! (obj x) (load (obj v))) x)))
 (defn meta [(x u64)] (-> u64)
   (if (and (ptr? x) (!= (tag x) STR) (!= (tag x) ERROR)) (.meta (obj x)) NIL))
-(defn set-meta! [(x u64) (m u64)] (-> u64) (gc/write! x) (set! (.meta (obj x)) m) x)
+(defn set-meta! [(x u64) (m u64)] (-> u64) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 16)) m) x)
 (defn with-meta [(x u64) (m u64)] (-> u64) (set-meta! (clone x) m))
 (defn small :inline (Always) [(n i64)] (-> u64) (| 1 (<< (p/cast u64 n) 1)))
 (defn integer [(n i64)] (-> u64)
@@ -156,26 +331,43 @@
 (defn number :inline (Always) [(x u64)] (-> i64)
   (if (small? x) (>> (p/cast i64 x) 1) (p/cast i64 (a x))))
 (defn bits [(f f64)] (-> u64) (let [(mut x) f] (load (p/cast (ptr u64) (mut x)))))
-(defn floating [(n f64)] (-> u64) (one DOUBLE (bits n)))
+(defn floating [(n f64)] (-> u64) (make DOUBLE 0 (bits n) 0 0 0))
 (defn as-float [(x u64)] (-> f64) (load (p/cast (ptr f64) (field (obj x) a))))
 (defn character [(ch i64)] (-> u64) (| 4 (<< (p/cast u64 ch) 3)))
 (defn code [(v u64)] (-> i64) (p/cast i64 (>> v 3)))
 
 ;;; String bytes are inline and NUL terminated. The aligned word after
-;;; the terminator caches two independent properties of immutable text,
-;;; its Unicode scalar count (+1) and Java hashCode. A zero half means
-;;; that the property still needs to be computed.
+;;; the terminator caches a Unicode scalar count (+1) and the hash of the
+;;; text, see hash/string-hash.
+;;; The high bit of the count marks an interned, slash-free name. These
+;;; can be shared by new symbols without splitting and interning again.
+(const SIMPLE-NAME (: 0x80000000 u32))
+(const COUNT-MASK (: 0x7fffffff u32))
 (defn cache-offset [(n i64)] (-> i64) (& (+ 24 n) -8))
 (defn text-cache [(x u64)] (-> (ptr u32))
   (p/cast (ptr u32) (+ x (p/cast u64 (cache-offset (length x))))))
+(defn simple-name? [(x u64)] (-> bool) (!= 0 (& SIMPLE-NAME (load (text-cache x)))))
+(defn cache-count! [(x u64) (n i64)] (-> void)
+  (when (< n (cast i64 COUNT-MASK))
+    (let [slot (text-cache x)] (store! slot (| (& SIMPLE-NAME (load slot)) (cast u32 (+ 1 n)))))))
 ;;; The count is in bytes.
 (defn text-space [(n i64)] (-> u64)
-  (let [v (gc/allocate (+ 8 (cache-offset n)) true)]
-    (set! (.tag (obj v)) STR) (set! (.n (obj v)) n) v))
+  (let [offset (cache-offset n) v (if (<= offset 1008) (gc/ready-as! (+ 8 offset) gc/ATOMIC) 0)]
+    (if (= v 0) (new-text-space n) (do (start-text! v n offset) v))))
+(defn new-text-space :inline (Never) [(n i64)] (-> u64)
+  (let [offset (cache-offset n) v (gc/uninitialized-bytes! (+ 8 offset))] (start-text! v n offset) v))
+(defn start-text! :inline (Always) [(v u64) (n i64) (offset i64)] (-> void)
+  (do
+    ; All producers fill the data bytes. Clear the word containing the
+    ; terminator and the two cache fields, even on a recycled page.
+    (store! (p/cast (ptr u64) (+ v (cast u64 (- offset 8)))) 0)
+    (store! (p/cast (ptr u64) (+ v (cast u64 offset))) 0)
+    (set! (.tag (obj v)) STR) (set! (.n (obj v)) n)))
+(defn copy-text! [(v u64) (pos i64) (s String)] (-> void)
+  (when (> (len s) 0)
+    (move-bytes! (+ v (cast u64 (+ 16 pos))) (p/cast u64 (data s)) (len s))))
 (defn text [(s String)] (-> u64)
-  (let [n (len s) v (text-space n)]
-    (when (> n 0) (c/memcpy (p/cast (ptr i8) (+ v 16)) (p/cast (ptr i8) (data s)) (p/cast isize n)))
-    v))
+  (let [v (text-space (len s))] (copy-text! v 0 s) v))
 (defn string [(x u64)] (-> String)
   (let [t (tag x)]
     (if (or (= t STR) (= t KEY) (= t SYM))
@@ -187,34 +379,113 @@
     (free! (mut (field buf bytes)))
     v))
 (defn join [(x String) (y String)] (-> u64)
-  (let [(mut s) (StringBuilder::new (malloc-allocator))]
-    (push-str! (mut s) x) (push-str! (mut s) y) (finish! (mut s))))
+  (let [v (text-space (+ (len x) (len y)))]
+    (copy-text! v 0 x) (copy-text! v (len x) y) v))
 (defn qualified [(ns String) (name String)] (-> u64)
   (if (= 0 (len ns)) (text name)
-      (let [(mut s) (StringBuilder::new (malloc-allocator))]
-        (push-str! (mut s) ns) (push! (mut s) 47) (push-str! (mut s) name) (finish! (mut s)))))
+      (let [n (len ns) v (text-space (+ (+ n 1) (len name)))]
+        (copy-text! v 0 ns) (store! (index (p/cast (ptr u8) (+ v 16)) n) 47)
+        (copy-text! v (+ n 1) name) v)))
 (defn raw :inline (Always) [(x u64)] (-> (ptr u64)) (p/cast (ptr u64) x))
 (defn at :inline (Always) [(x u64) (i i64)] (-> u64) (load (index (raw x) i)))
-(defn put! :inline (Always) [(x u64) (i i64) (v u64)] (-> void) (gc/write! x) (store! (index (raw x) i) v))
-(defn slots [(n i64)] (-> u64) (gc/values! (* n 8)))
+(defn put! :inline (Always) [(x u64) (i i64) (v u64)] (-> void) (gc/write! x) (gc/publish! (index (raw x) i) v))
+;;; Replace an element if it still is a certain word.
+(defn swap-at! [(x u64) (i i64) (old u64) (v u64)] (-> bool)
+  (gc/write! x)
+  (= (p/cast i64 old) (atomic/cas (p/cast (ptr i64) (index (raw x) i)) (p/cast i64 old) (p/cast i64 v))))
+(defn exchange-at! [(x u64) (i i64) (v u64)] (-> u64)
+  (gc/write! x) (p/cast u64 (atomic/xchg (p/cast (ptr i64) (index (raw x) i)) (p/cast i64 v))))
+(defn slots [(n i64)] (-> u64)
+  (if (or (= n 0) (> n SHORT-COPY)) (gc/values! (* n 8))
+    (let [x (gc/overwrite! (* n 8))]
+      (for [i (range 0 n)] (copy-nil! (p/cast u64 (index (raw x) i))))
+      x)))
+;;; Copy a few words without a library call, which costs more than the
+;;; copy itself. Volatile accesses keep the compiler from turning the loop
+;;; back into a call, and are plain loads and stores. Unordered atomic ones
+;;; become ldar and stlr. Wide nodes are faster with memcpy.
+(const SHORT-COPY 12)
+(defn copy-word! :inline (Always) [(to u64) (from u64)] (-> void)
+  (p/llvm-ir i64 [(raw to) (raw from)] "%v = load volatile i64, ptr $1, align 8
+store volatile i64 %v, ptr $0, align 8
+ret i64 0") (do))
+;;; Two words at once, as one ldp and one stp. Each word is still read and
+;;; written as a whole, which the collector and other threads rely on.
+(defn copy-two! :inline (Always) [(to u64) (from u64)] (-> void)
+  (p/llvm-ir i64 [(raw to) (raw from)] "%v = load volatile i128, ptr $1, align 8
+store volatile i128 %v, ptr $0, align 8
+ret i64 0") (do))
+(defn copy-nil! :inline (Always) [(to u64)] (-> void)
+  (p/llvm-ir i64 [(raw to)] "store volatile i64 0, ptr $0, align 8
+ret i64 0") (do))
+(defn clear! :inline (Always) [(to u64) (start i64) (n i64)] (-> void)
+  (if (<= n SHORT-COPY) (for [i (range start (+ start n))] (copy-nil! (p/cast u64 (index (raw to) i))))
+    (do (c/memset (p/cast (ptr i8) (index (raw to) start)) 0 (p/cast isize (* 8 n))) (do))))
+(defn copy-words! :inline (Always) [(to u64) (from u64) (n i64)] (-> void)
+  (let [odd (p/cast u64 (* 8 (& n 1))) end (p/cast u64 (* 8 n)) (mut i) odd]
+    (when (!= odd 0) (copy-word! to from))
+    (while (< (p/cast i64 i) (p/cast i64 end)) (copy-two! (+ to i) (+ from i)) (set! i (+ i 16)))))
+;;; A flat map like M with another value in PAIR, which is the address of one
+;;; of its pairs. The copy is fresh, so that its words need no barrier.
+(defn with-value [(m u64) (pair u64) (val u64)] (-> u64)
+  (let [n (length m) from (a m) x (gc/overwrite! (+ (sizeof Obj) (* 16 n))) to (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag MAP :n n :meta (.meta (obj m)) :a to :b 0 :c 0 :d 0))
+    (copy-words! to from (* 2 n))
+    (store! (index (raw (+ to (- pair from))) 1) val)
+    x))
 (defn block-copy! [(to u64) (start i64) (from u64) (off i64) (n i64)] (-> void)
   (when (> n 0)
     (gc/write! to)
-    (c/memcpy (p/cast (ptr i8) (index (raw to) start)) (p/cast (ptr i8) (index (raw from) off)) (p/cast isize (* n 8)))))
+    (if (<= n SHORT-COPY)
+      (copy-words! (p/cast u64 (index (raw to) start)) (p/cast u64 (index (raw from) off)) n)
+      (do (c/memcpy (p/cast (ptr i8) (index (raw to) start)) (p/cast (ptr i8) (index (raw from) off)) (p/cast isize (* n 8))) (do)))))
+; The same for words that can overlap: a short range is copied from the end
+; that it leaves intact.
+(defn move-words! [(to u64) (from u64) (n i64)] (-> void)
+  (cond
+    (<= n 0) (do)
+    (> n SHORT-COPY) (do (c/memmove (p/cast (ptr i8) to) (p/cast (ptr i8) from) (p/cast isize (* n 8))) (do))
+    (< to from) (copy-words! to from n)
+    :else (let [odd (p/cast u64 (* 8 (& n 1))) (mut i) (p/cast u64 (* 8 n))]
+            (while (!= i odd) (set! i (- i 16)) (copy-two! (+ to i) (+ from i)))
+            (when (!= odd 0) (copy-word! to from)))))
 (defn duplicate [(data u64) (n i64) (capacity i64)] (-> u64)
   (let [dest (if (and (= n capacity) (> n 0)) (gc/overwrite! (* n 8)) (slots capacity))]
     (block-copy! dest 0 data 0 n) dest))
 
 ;;; Growable scratch array of language values. Unlike malloc-backed buffers,
 ;;; the buffer and its contents participate in the same lifetime as closures.
-(defn buffer [(n i64)] (-> u64) (make BUFFER 0 (slots n) (p/cast u64 n) 0 0))
+;;; The first storage of a short one is in the same block, after a word that
+;;; tells its size as the header of a block does.
+(defn buffer [(n i64)] (-> u64)
+  (if (or (<= n 0) (> n SHORT-COPY)) (make BUFFER 0 (slots n) (p/cast u64 n) 0 0)
+    (let [x (gc/overwrite! (+ (sizeof Obj) (* 8 (+ 1 n)))) items (+ x (cast u64 (+ 8 (sizeof Obj))))]
+      (store! (obj x) (Obj :tag BUFFER :n 0 :meta NIL :a items :b (p/cast u64 n) :c 0 :d 0))
+      (store! (index (raw items) -1) (<< (cast u64 (+ 1 n)) 8))
+      (for [i (range 0 n)] (copy-nil! (p/cast u64 (index (raw items) i))))
+      x)))
+;;; The storage that is in one block with a buffer does not go away when the
+;;; buffer gets another. A collection that lives on may not keep its items
+;;; alive in there. append! leaves them, since views can still show them.
+(defn vacate! [(x u64) (old u64)] (-> void)
+  (when (= old (+ x (cast u64 (+ 8 (sizeof Obj)))))
+    (for [i (range 0 (gc/words-in old))] (store! (index (raw old) i) 0))))
 (defn append! [(x u64) (v u64)] (-> void)
-  (let [n (length x)]
-    (when (= (p/cast u64 n) (b x))
-      (let [size (+ 4 (* 2 n))]
-        (put-a! x (duplicate (a x) n size))
-        (put-b! x (p/cast u64 size))))
-    (put! (a x) n v) (set-length! x (+ n 1))))
+  ; Threads which share a buffer by mistake can lose elements. The storage
+  ; itself tells how many fit, so that they never write after its end.
+  (let [n (length x) items (a x)]
+    (if (and (< n (p/cast i64 (b x))) (!= 0 items) (< n (gc/words-in items))) (put! items n v)
+      (let [size (+ 4 (* 2 n)) more (duplicate items (if (= 0 items) 0 (min n (gc/words-in items))) size)]
+        (put! more n v) (put-a! x more) (put-b! x (p/cast u64 size))))
+    (set-length! x (+ n 1))))
+;;; The same for N values that lie next to each other.
+(defn append-run! [(x u64) (from (ptr u64)) (n i64)] (-> void)
+  (let [at (length x) end (+ at n) items (a x)]
+    (if (and (<= end (p/cast i64 (b x))) (!= 0 items) (<= end (gc/words-in items)))
+      (block-copy! items at (p/cast u64 from) 0 n)
+      (let [size (+ 4 (+ at end)) more (duplicate items (if (= 0 items) 0 (min at (gc/words-in items))) size)]
+        (block-copy! more at (p/cast u64 from) 0 n) (put-a! x more) (put-b! x (p/cast u64 size))))
+    (set-length! x end)))
 ;;; Unboxed primitive array storage. Object arrays and widened integer
 ;;; arrays use normal value slots. The Java descriptor survives widening.
 (const A-BYTE (: 1 u64))
@@ -225,6 +496,41 @@
 (const A-DOUBLE (: 6 u64))
 (const A-CHAR (: 7 u64))
 (defn packed? :inline (Always) [(x u64)] (-> bool) (and (= ARRAY (.tag (obj x))) (!= (c x) 0)))
+;;; An array of numbers that are all zero. A short one has its elements after
+;;; the header, in the same allocation. One byte follows the last element.
+(const SHORT-ARRAY 64)
+(defn zeros [(size i64) (class u64) (kind u64)] (-> u64)
+  (let [bytes (+ 1 (* size (stride kind)))]
+    (if (> bytes SHORT-ARRAY) (make ARRAY size (gc/zeros! bytes) class kind 0)
+      (let [n (/ (+ bytes 7) 8) x (gc/object! (+ (sizeof Obj) (* 8 n))) data (+ x (cast u64 (sizeof Obj)))]
+        (store! (obj x) (Obj :tag ARRAY :n size :meta NIL :a data :b class :c kind :d 0))
+        (for [i (range 0 n)] (store! (p/cast (ptr u64) (+ data (cast u64 (* 8 i)))) 0))
+        x))))
+;;; The same as short-bytes if the page has room, or else 0.
+(defn ready-short-bytes :inline (Always) [(size i64) (class u64)] (-> u64)
+  (let [last (& size -8) x (gc/ready! (+ (sizeof Obj) (+ 8 last)))]
+    (when (!= x 0)
+      (let [data (+ x (cast u64 (sizeof Obj)))]
+        (store! (obj x) (Obj :tag ARRAY :n size :meta NIL :a data :b class :c A-BYTE :d 0))
+        (store! (p/cast (ptr u64) (+ data (cast u64 last))) 0)))
+    x))
+;;; A byte[] of fewer than 128 zeros, in one allocation, or 0 if the page for
+;;; its size is full.
+(defn ready-bytes :inline (Always) [(size i64) (class u64)] (-> u64)
+  (let [n (>> (+ size 8) 3) x (gc/ready! (+ (sizeof Obj) (* 8 n)))]
+    (when (!= x 0)
+      (let [data (+ x (cast u64 (sizeof Obj)))]
+        (store! (obj x) (Obj :tag ARRAY :n size :meta NIL :a data :b class :c A-BYTE :d 0))
+        (for [i (range 0 n)] (store! (p/cast (ptr u64) (+ data (cast u64 (* 8 i)))) 0))))
+    x))
+;;; A byte[] whose elements the caller writes, before any other allocation.
+;;; It has room for them in the same allocation: less than SHORT-ARRAY.
+(defn short-bytes :inline (Always) [(size i64) (class u64)] (-> u64)
+  (let [last (& size -8) x (gc/object! (+ (sizeof Obj) (+ 8 last))) data (+ x (cast u64 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag ARRAY :n size :meta NIL :a data :b class :c A-BYTE :d 0))
+    ; The word with the last elements and the byte after them.
+    (store! (p/cast (ptr u64) (+ data (cast u64 last))) 0)
+    x))
 (defn stride [(kind u64)] (-> i64)
   (cond (= kind A-BYTE) 1 (or (= kind A-SHORT) (= kind A-CHAR)) 2 (or (= kind A-INT) (= kind A-FLOAT)) 4 :else 8))
 (defn float32 [(payload u32)] (-> u64)
@@ -263,41 +569,206 @@
     (let [buf (slots (length x))]
       (for [i (range 0 (length x))] (put! buf i (item x i)))
       (slice::new (raw buf) (length x)))
-    (slice::new (raw (a x)) (length x))))
+    (let [n (phase x)] (slice::new (raw (a x)) n))))
 
 ;;; A string-keyed table for interned names, namespace bindings and classes.
-;;; It is separate from immutable Clojure maps.
-(defn table [] (-> u64) (make ENV 0 (slots 32) 16 0 0))
-(defn slot [(t u64) (s String)] (-> i64)
-  (let [mask (- (p/cast i64 (b t)) 1) (mut i) (& (hash s) mask)]
-    (while (and (!= 0 (item t (* i 2))) (!= s (string (item t (* i 2)))))
-      (set! i (& (+ 1 i) mask)))
-    (* 2 i)))
+;;; It is separate from immutable Clojure maps. Lookups need no lock. Only
+;;; a thread with the runtime lock changes a table. The capacity goes with
+;;; the entries, which are replaced when they fill up, and an entry's key
+;;; is written after its value. Two words after the header have the version
+;;; of the table and a memo, see below. The words b and c are not used here.
+(defn table [] (-> u64)
+  (let [entries (slots 32) x (gc/object! (+ 16 (sizeof Obj)))]
+    (store! (obj x) (Obj :tag ENV :n 0 :meta NIL :a entries :b 0 :c 0 :d 0))
+    (store! (index (raw x) VERSION) (small 0)) (store! (index (raw x) MEMO) 0) x))
+(const VERSION 7)
+(const MEMO 8)
+(defn capacity [(entries u64)] (-> i64) (>> (gc/words-in entries) 1))
+;;; How many rows to visit. Row i has its key at 2i and its value at 2i+1.
+(defn rows [(t u64)] (-> i64) (capacity (a t)))
+;;; The rows of a table as they are now. Visiting the rows of a table that
+;;; grows meanwhile could miss some.
+(defn rows-of [(t u64)] (-> u64) (make ENV (length t) (a t) 0 0 0))
+;;; Hash a name in words. The last word can overlap the one before it.
+(defn word-at :inline (Always) [(x u64)] (-> u64)
+  (p/llvm-ir u64 [x] "%a = inttoptr i64 $0 to ptr
+%v = load i64, ptr %a, align 1
+ret i64 %v"))
+(defn half-at :inline (Always) [(x u64)] (-> u64)
+  (p/llvm-ir u64 [x] "%a = inttoptr i64 $0 to ptr
+%h = load i32, ptr %a, align 1
+%v = zext i32 %h to i64
+ret i64 %v"))
+(defn byte-at :inline (Always) [(x u64)] (-> u64) (cast u64 (load (p/cast (ptr u8) x))))
+(defn put-word! :inline (Always) [(at u64) (w u64)] (-> void)
+  (p/llvm-ir i64 [at w] "%a = inttoptr i64 $0 to ptr
+store i64 $1, ptr %a, align 1
+ret i64 0") (do))
+(defn put-half! :inline (Always) [(at u64) (w u64)] (-> void)
+  (p/llvm-ir i64 [at w] "%a = inttoptr i64 $0 to ptr
+%h = trunc i64 $1 to i32
+store i32 %h, ptr %a, align 1
+ret i64 0") (do))
+(defn put-byte! :inline (Always) [(at u64) (w u64)] (-> void) (store! (p/cast (ptr u8) at) (p/cast u8 w)))
+;;; Copy memory, quickly for a few bytes. They can overlap.
+(defn move-bytes! :inline (Always) [(to u64) (from u64) (n i64)] (-> void)
+  (let [end (cast u64 n)]
+    (cond (> n 32) (do (c/memmove (p/cast (ptr i8) to) (p/cast (ptr i8) from) (cast isize n)) (do))
+          (>= n 16) (let [a (word-at from) b (word-at (+ from 8)) c (word-at (+ from (- end 16))) d (word-at (+ from (- end 8)))]
+                      (put-word! to a) (put-word! (+ to 8) b) (put-word! (+ to (- end 16)) c) (put-word! (+ to (- end 8)) d))
+          (>= n 8) (let [a (word-at from) b (word-at (+ from (- end 8)))] (put-word! to a) (put-word! (+ to (- end 8)) b))
+          (>= n 4) (let [a (half-at from) b (half-at (+ from (- end 4)))] (put-half! to a) (put-half! (+ to (- end 4)) b))
+          (> n 0) (let [a (byte-at from) b (byte-at (+ from (>> end 1))) c (byte-at (+ from (- end 1)))]
+                    (put-byte! to a) (put-byte! (+ to (>> end 1)) b) (put-byte! (+ to (- end 1)) c))
+          :else (do))))
+;;; Copy the bytes of a text by the word. This reads and writes up to 7 bytes
+;;; after the end. A text has that many there, and the place must have them.
+(defn copy-over! :inline (Always) [(to u64) (from u64) (n i64)] (-> void)
+  (if (> n 64) (do (c/memcpy (p/cast (ptr i8) to) (p/cast (ptr i8) from) (p/cast isize n)) (do))
+    (let [(mut i) (: 0 u64) end (cast u64 n)]
+      (while (< i end) (put-word! (+ to i) (word-at (+ from i))) (set! i (+ i 8))))))
+;;; End an ASCII text of N bytes that was written so.
+(defn end-ascii! :inline (Always) [(x u64) (n i64)] (-> void)
+  (let [at (- (+ x (p/cast u64 (cache-offset n))) 8) word (p/cast (ptr u64) at)]
+    (store! word (& (load word) (- (<< (: 1 u64) (cast u64 (* 8 (& n 7)))) 1)))
+    (store! (p/cast (ptr u64) (+ at 8)) 0)
+    (cache-count! x n)))
+(defn mix-word :inline (Always) [(h u64) (w u64)] (-> u64)
+  (let [x (p/imul (^ h w) (: 0x9ddfea08eb382d69 u64))] (^ x (>> x 32))))
+(defn name-hash :inline (Always) [(s String)] (-> i64)
+  (let [n (cast u64 (len s)) start (p/cast u64 (data s)) end (+ start n)
+        (mut h) (p/imul n (: 0x9e3779b97f4a7c15 u64)) (mut at) start]
+    (cond
+      (>= n 8)
+      (do (while (< (+ at 8) end) (set! h (mix-word h (word-at at))) (set! at (+ at 8)))
+          (set! h (mix-word h (word-at (- end 8)))))
+      (>= n 4) (set! h (mix-word h (| (half-at start) (<< (half-at (- end 4)) 32))))
+      (> n 0)
+      (set! h (mix-word h (| (| (byte-at start) (<< (byte-at (+ start (>> n 1))) 8)) (<< (byte-at (- end 1)) 16))))
+      :else (do))
+    (p/cast i64 (>> (p/imul h (: 0x9ddfea08eb382d69 u64)) 24))))
+(defn same-text? :inline (Always) [(x String) (y String)] (-> bool)
+  (block :done
+    (let [n (cast u64 (len x)) a (p/cast u64 (data x)) b (p/cast u64 (data y)) (mut i) (: 0 u64)]
+      (when (!= (len x) (len y)) (return-from :done false))
+      (when (= a b) (return-from :done true))
+      (when (= n 0) (return-from :done true))
+      ; The first, middle and last byte are all that there are.
+      (when (< n 4)
+        (return-from :done (and (= (byte-at a) (byte-at b)) (= (byte-at (+ a (>> n 1))) (byte-at (+ b (>> n 1))))
+                                (= (byte-at (+ a (- n 1))) (byte-at (+ b (- n 1)))))))
+      (when (< n 8)
+        (return-from :done (and (= (half-at a) (half-at b)) (= (half-at (+ a (- n 4))) (half-at (+ b (- n 4)))))))
+      (while (< (+ i 8) n)
+        (when (!= (word-at (+ a i)) (word-at (+ b i))) (return-from :done false))
+        (set! i (+ i 8)))
+      (= (word-at (+ a (- n 8))) (word-at (+ b (- n 8)))))))
+(defn slot [(entries u64) (s String)] (-> i64)
+  (let [mask (- (capacity entries) 1) (mut i) (& (name-hash s) mask)]
+    (block :done
+      (while true
+        (let [k (at entries (* i 2))]
+          (when (= k 0) (return-from :done (* 2 i)))
+          (let [key (string k)]
+            (when (same-text? key s) (return-from :done (* 2 i)))))
+        (set! i (& (+ 1 i) mask)))
+      (* 2 i))))
 (defn lookup [(t u64) (s String)] (-> u64)
-  (if (= t 0) NIL (item t (+ 1 (slot t s)))))
+  (if (= t 0) NIL
+    (let [entries (a t) i (slot entries s)]
+      ; An entry that is being added has no key yet.
+      (if (= 0 (gc/acquire (index (raw entries) i))) NIL (at entries (+ 1 i))))))
 (defn flavor? [(x u64) (kind i64)] (-> bool) (and (is? x OBJECT) (= kind (length x))))
-(defn implements? [(x u64) (name String)] (-> bool)
+;;; Methods and interfaces that the runtime asks for by a literal name have a
+;;; number, which the macros below find while compiling. Each table keeps a
+;;; memo with what it has for all of them. The memo belongs to the version of
+;;; the table that was read before making it, and each change is followed by
+;;; another version, so that an old memo is never used after a change.
+;;; The d word of a table that belongs to one instance can be the layout that
+;;; all instances of its form share: the places of these names, or 0. Such a
+;;; table has neither of the other two words, and never changes.
+(const METHODS 56)
+(defn method-name [(i i64)] (-> String)
+  (let [names ["invoke" "applyTo" "valAt" "entryAt" "containsKey" "assoc" "cons" "without" "count" "seq" "first" "next" "more" "nth"
+               "peek" "pop" "empty" "rseq" "size" "iterator" "hasNext" "getValue" "entrySet" "contains" "comparator" "compare" "compareTo"
+               "equiv" "equals" "hasheq" "hashCode" "toString" "deref" "isRealized" "meta" "withMeta" "reduce" "kvreduce" "run" "call"
+               "getMessage" "getCause" "snapshot" "length" "charAt" "write" "read" "append" "disjoin" "conj" "persistent"]]
+    (if (< i (len names)) (get names i) "")))
+(defn interface-name [(i i64)] (-> String)
+  (let [names ["clojure.lang.ISeq" "clojure.lang.IPersistentVector" "clojure.lang.IPersistentMap" "clojure.lang.IPersistentSet"
+               "clojure.lang.IPersistentCollection" "clojure.lang.Sequential" "clojure.lang.Indexed" "clojure.lang.Counted" "clojure.lang.Fn"
+               "clojure.lang.IReduce" "clojure.lang.IReduceInit" "java.lang.CharSequence" "java.util.Set"
+               "clojure.lang.Associative" "clojure.lang.IPersistentList" "clojure.lang.Sorted" "clojure.lang.Reversible" "clojure.lang.IDeref"
+               "clojure.lang.IEditableCollection" "clojure.lang.ITransientCollection"]]
+    (if (< i (len names)) (get names i) "")))
+(defn method-number [(name String)] (-> i64)
+  (block :found (for [i (range 0 METHODS)] (when (= name (method-name i)) (return-from :found i))) -1))
+(defn interface-number [(name String)] (-> i64)
+  (block :found (for [i (range 0 METHODS)] (when (= name (interface-name i)) (return-from :found i))) -1))
+(defn remember! :inline (Never) [(t u64) (faces bool)] (-> u64)
+  (let [version (gc/acquire (index (raw t) VERSION)) memo (slots (+ 1 METHODS))]
+    (put! memo 0 version)
+    (for [i (range 0 METHODS)]
+      (let [name (if faces (interface-name i) (method-name i))]
+        (unless (= name "") (put! memo (+ i 1) (lookup t name)))))
+    (put! t MEMO memo) memo))
+(defn known-at :inline (Always) [(t u64) (i i64) (faces bool)] (-> u64)
+  (let [memo (at t MEMO)] (at (if (and (!= memo 0) (= (at memo 0) (gc/acquire (index (raw t) VERSION)))) memo (remember! t faces)) (+ i 1))))
+(defn own-at [(t u64) (i i64)] (-> u64)
+  (let [layout (d t)]
+    (if (= layout 0) (lookup t (method-name i))
+      (let [place (at layout i)] (if (= place 0) 0 (at (a t) (p/cast i64 place)))))))
+(defn method-at :inline (Always) [(x u64) (i i64)] (-> u64)
+  (let [t (tag x)]
+    (cond (= t OBJECT) (let [own (if (= 0 (c x)) 0 (own-at (c x) i))] (if (!= own 0) own (known-at (b (a x)) i false)))
+          (= t RECORD) (known-at (b (a x)) i false)
+          :else 0)))
+(defn interface-at? :inline (Always) [(x u64) (i i64)] (-> bool)
+  (and (or (is? x OBJECT) (is? x RECORD)) (!= 0 (known-at (c (a x)) i true))))
+; The layout of a table that stays as it is.
+(defn layout [(entries u64)] (-> u64)
+  (let [r (slots METHODS)]
+    (for [i (range 0 METHODS)]
+      (let [name (method-name i) k (if (= name "") 0 (slot entries name))]
+        (when (and (!= name "") (!= 0 (at entries k))) (store! (index (raw r) i) (p/cast u64 (+ k 1))))))
+    r))
+(defn implements-named? [(x u64) (name String)] (-> bool)
   (and (or (is? x OBJECT) (is? x RECORD)) (!= 0 (lookup (c (a x)) name))))
+(defn implements? [(x Code) (name Code)] (-> Code)
+  (let [i (if (p/code-string? name) (interface-number (p/code-str name)) -1)]
+    (if (< i 0) `(implements-named? ~x ~name) `(interface-at? ~x ~i))))
+(defn object-method [(x Code) (name Code)] (-> Code)
+  (let [i (if (p/code-string? name) (method-number (p/code-str name)) -1)]
+    (if (< i 0) `(method-named ~x ~name) `(method-at ~x ~i))))
 (defn proxy? [(x u64)] (-> bool) (and (is? x OBJECT) (is? (b x) BOX)))
 (defn base [(x u64)] (-> u64) (if (proxy? x) (a (b x)) 0))
 (defn abstract-list? [(x u64)] (-> bool) (and (flavor? x JLIST) (proxy? x) (= (base x) 0)))
-(defn object-method [(x u64) (nm String)] (-> u64)
+(defn method-named [(x u64) (nm String)] (-> u64)
   (if (or (is? x OBJECT) (is? x RECORD))
     (let [own (if (is? x RECORD) 0 (lookup (c x) nm))]
       (if (!= own 0) own (lookup (b (a x)) nm))) 0))
-(defn insert! [(t u64) (k u64) (v u64)] (-> void)
-  (let [i (slot t (string k))]
-    (when (= 0 (item t i)) (set-length! t (+ 1 (length t))))
-    (put! (a t) i k) (put! (a t) (+ i 1) v)))
-(defn add! [(t u64) (k u64) (v u64)] (-> u64)
-  (when (>= (* 3 (length t)) (* 2 (p/cast i64 (b t))))
-    (let [old (a t) cap (* 2 (p/cast i64 (b t)))]
-      (put-b! t (p/cast u64 cap)) (put-a! t (slots (* 2 cap))) (set-length! t 0)
-      (for [i (range 0 (/ cap 2))]
-        (let [key (at old (* i 2))]
-          (when (!= 0 key) (insert! t key (at old (+ 1 (* i 2)))))))))
-  (insert! t k v)
+(defn insert! [(entries u64) (k u64) (v u64)] (-> bool)
+  (let [i (slot entries (string k)) new (= 0 (at entries i))]
+    (put! entries (+ i 1) v) (put! entries i k) new))
+; Readers of a table need no lock, and writers the runtime lock. No other
+; thread knows the table that fill! changes.
+(defn add! [(t u64) (k u64) (v u64)] (-> u64) (sched/demand!) (fill! t k v))
+(defn fill! [(t u64) (k u64) (v u64)] (-> u64)
+  (when (!= 0 (d t)) (panic "a method table with a shared layout cannot change"))
+  (when (>= (* 3 (length t)) (* 2 (capacity (a t))))
+    (let [old (a t) cap (capacity old) more (slots (* 4 cap)) (mut n) 0]
+      (for [i (range 0 cap)]
+        (let [key (at old (* i 2)) val (at old (+ 1 (* i 2)))]
+          (when (!= 0 key) (insert! more key val) (set! n (+ n 1)))))
+      (set-length! t n) (put-a! t more)))
+  (when (insert! (a t) k v) (set-length! t (+ 1 (length t))))
+  (put! t VERSION (small (+ 1 (number (at t VERSION)))))
   v)
+;;; Remember a result in a shared table. If another thread was faster, its
+;;; result is the one that everybody uses.
+(defn memo! [(t u64) (k u64) (v u64)] (-> u64)
+  (let [took (sched/take!) old (lookup t (string k)) r (if (= 0 old) (add! t k v) old)]
+    (sched/drop! took) r))
 (defn keywords [] (-> (ptr u64)) (p/alloc-static u64))
 (defn names [] (-> (ptr u64)) (p/alloc-static u64))
 ;;; Milliseconds plus a signed sub-millisecond remainder avoid overflowing
@@ -317,30 +788,58 @@
     (put! (load (empties)) k (make k 0 0 (if (= k SET) 1 0) 0 0)))
   (gc/root! (keywords)) (gc/root! (names)) (gc/root! (pending))
   (store! (keywords) (table)) (store! (names) (table)))
+(defn locked [(f (fnptr (cc/NativeCc::C) [(ptr String) (ptr String)] u64)) (x String) (y String)] (-> u64)
+  (let [took (sched/take!) (mut p) x (mut q) y r (f (mut p) (mut q))] (sched/drop! took) r))
 (defn intern [(s String)] (-> u64)
   (let [db (load (names)) v (lookup db s)]
-    (if (!= 0 v) v (let [k (text s)] (add! db k k)))))
+    (if (!= 0 v) v (locked (fnptr-of intern-new) s ""))))
+(defn intern-new :cc (cc/NativeCc::C) [(text-ptr (ptr String)) (unused (ptr String))] (-> u64)
+  (let [s (load text-ptr) db (load (names)) v (lookup db s)]
+    (if (!= 0 v) v
+      (let [k (text s)]
+        (when (or (= 0 (len s)) (= 0 (p/cast u64 (c/memchr (p/cast (ptr i8) (data s)) 47 (cast isize (len s))))))
+          (store! (text-cache k) SIMPLE-NAME))
+        (add! db k k)))))
 (defn name-object [(t i64) (ns String) (name String)] (-> u64)
-  (let [v (if (= "" ns) (intern name) (qualified ns name))
-        space (if (= "" ns) NIL (intern ns)) nm (intern name)]
+  (let [nm (intern name) v (if (= "" ns) nm (qualified ns name))
+        space (if (= "" ns) NIL (intern ns))]
     (make t 0 v space nm 0)))
 (defn symbol [(ns String) (name String)] (-> u64) (name-object SYM ns name))
+(defn symbol-from-string [(x u64)] (-> u64)
+  (if (simple-name? x) (make SYM 0 x 0 x 0) (named SYM (string x))))
 (defn keyword [(ns String) (name String)] (-> u64)
   (let [db (load (keywords))
         id (if (= "" ns) NIL (qualified ns name))
         old (lookup db (if (= id NIL) name (string id)))]
-    (if (!= old 0) old
-        (let [x (name-object KEY ns name)] (add! db (a x) x)))))
+    (if (!= old 0) old (locked (fnptr-of keyword-new) ns name))))
+(defn keyword-new :cc (cc/NativeCc::C) [(ns (ptr String)) (name (ptr String))] (-> u64)
+  (let [x (name-object KEY (load ns) (load name)) db (load (keywords)) old (lookup db (string (a x)))]
+    (if (!= old 0) old (add! db (a x) x))))
 (defn kw [(name String)] (-> u64) (keyword "" name))
+;;; The symbol of a keyword. As on the JVM, every keyword has just one, which
+;;; it makes when somebody first asks for it.
+(defn keyword-symbol :inline (Always) [(k u64)] (-> u64) (let [s (d k)] (if (!= s 0) s (first-symbol k))))
+(defn first-symbol :inline (Never) [(k u64)] (-> u64)
+  (let [s (make SYM 0 (a k) (b k) (c k) 0)] (if (swap-at! k 6 0 s) s (d k))))
 (defn named [(t i64) (s String)] (-> u64)
-  (let [i (match (find s "/") (Some [j] j) (None [] 0))]
-    (if (> i 0)
+  (let [n (len s) i (let [(mut k) 0] (while (and (< k n) (!= (get s k) 47)) (set! k (+ k 1))) k)]
+    (if (and (> i 0) (< i n))
         (if (= t KEY) (keyword (sub s 0 i) (sub s (+ i 1) (len s)))
                       (symbol (sub s 0 i) (sub s (+ i 1) (len s))))
         (if (= t KEY) (kw s) (symbol "" s)))))
 (defn raise! [(e u64)] (-> u64) (store! (pending) e) FAIL)
 (defn take-error! [] (-> u64) (let [e (load (pending))] (store! (pending) NIL) e))
 (defn error! [(name String) (msg String)] (-> u64) (raise! (two ERROR (text name) (text msg))))
+;;; For native functions that call themselves with the parts of a value.
+;;; Whether there is too little stack left for that. Then the error is pending.
+(defn too-deep? :inline (Always) [] (-> bool) (and (sched/near-limit?) (overflow!)))
+(defn overflow! :inline (Never) [] (-> bool)
+  (when (= 0 (load (pending))) (raise! (two ERROR (text "java.lang.StackOverflowError") NIL)) (do))
+  true)
+;;; What another thread, or the end of the stack, has sent this one.
+(defn interrupted! [] (-> u64)
+  (let [e (sched/take-interrupt!)]
+    (raise! (if (= e sched/OVERFLOW) (two ERROR (text "java.lang.StackOverflowError") NIL) e))))
 (defn illegal! [(msg String)] (-> u64) (error! "java.lang.IllegalArgumentException" msg))
 (defn type-error! [(msg String)] (-> u64) (error! "java.lang.ClassCastException" msg))
 (defn arity! [(n i64) (name String)] (-> u64)

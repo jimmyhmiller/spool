@@ -1,0 +1,217 @@
+;;; Plan the reducing function before emitting a loop. Only pure bodies
+;;; with a stable numeric accumulator and immutable inputs are replayable
+;;; after a failed guard. Mutating folds require complete preflight.
+(module clj.reduction)
+(import "clj.cir" :as e :use [Gen])
+(import "clj.fast" :as fast :use [bin fld nm nth guard!])
+(import "clj.kernel" :as k :use [Plan])
+(import "clj.links" :as link)
+(import "clj.types" :as ty)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.value" :as v)
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+
+(defn compatible? [(hint u64) (kind i64)] (-> bool)
+  (or (= hint 0) (= (k/param-kind hint) kind)))
+; The reducing closure is still built for the normal path. Reuse a
+; captured value only when the caller has an unchanged lexical slot.
+; Never reread an outer closure (it may be ^:once) or a letfn box.
+(defn captures! [(p (ptr Plan)) (g (ptr Gen)) (free u64)] (-> bool)
+  (block :done
+    (let [n (col/count free)]
+      (set! (.params p) (v/buffer n))
+      (for [i (range 0 n)]
+        (let [name (nth free i) j (e/local-index g name)]
+          (when (< j 0) (return-from :done false))
+          (let [b (get (.locals g) j)]
+            (when (or (.boxed b) (= (.local b) (.self-slot g))) (return-from :done false))
+            (v/append! (.params p) (k/outer b name)))))
+      true)))
+(defn add-variant! [(plan (ptr Plan)) (cases u64) (ar u64) (kind i64) (element i64) (cl u64) (prefer-int bool)] (-> void)
+  (block :out
+    (let [(mut q) (zeroed Plan) p (p/cast (ptr Plan) (mut q))
+          a (k/make kind (v/kw "local") 0 0) x (k/make element (v/kw "local") 0 0)
+          names (fld ar "params") acc (nth names 0) item (nth names 1) hints (fld ar "nhints")
+          (mut env) (col/assoc (col/assoc (col/map-new) acc a) item x)]
+      (unless (and (compatible? (fast/hint hints acc) kind)
+                   (compatible? (fast/hint hints item) element)
+                   (compatible? (fld ar "ret-nhint") kind)) (return-from :out (do)))
+      (set! (.prefer-int p) prefer-int)
+      (for [local (v/view (.params plan))]
+        ; Once a variant succeeds, all other variants must agree on
+        ; how to unpack the captures before entering the loop.
+        (when (= 0 (v/length cases)) (v/set-length! local k/UNKNOWN))
+        (set! env (col/assoc env (v/b local) local)))
+      (set! (.record p) cl) (set! (.methods p) (v/buffer 2)) (set! (.globals p) (v/buffer 4))
+      (let [body (k/plan! p (fld ar "body") env 0)]
+        ; A nested pure loop has its own target and bindings. recur at
+        ; the reducer boundary is rejected by planning with tail = 0.
+        (when (or (!= (k/kind body) kind) (.writes p) (.reads p) (!= 0 (.builder p)) (!= 0 (.hoists p)))
+          (return-from :out (do)))
+        (for [local (v/view (.params plan))]
+          (when (= k/UNKNOWN (k/kind local)) (return-from :out (do))))
+        (set! (.uses plan) (| (.uses plan) (.uses p)))
+        (set! (.extra plan) (| (.extra plan) (.extra p)))
+        (for [pair (v/view (.globals p))]
+          (block :seen
+            (for [old (v/view (.globals plan))]
+              (when (= (v/a pair) (v/a old)) (return-from :seen (do))))
+            (v/append! (.globals plan) pair)))
+        (let [desc (if (= 0 cl) 0 (vec/from [(v/a cl) (v/with-meta (v/d cl) 0) (vec/from-buffer (.methods p))]))]
+          (when (> (v/length (.methods p)) 0) (set! (.methods plan) v/TRUE))
+          (v/append! cases (v/set-meta! (v/make v/BOX element a x body desc) cl))
+          ;; An unhinted operand of floating arithmetic may hold either
+          ;; an integer or a double. Guard before committing the new sum.
+          (when (and prefer-int (.inferred-fp p) (< (v/length cases) 8))
+            (add-variant! plan cases ar kind element cl false)))))))
+(defn variants [(p (ptr Plan)) (ar u64) (kind i64)] (-> u64)
+  (let [cases (v/buffer 4)]
+    (set! (.globals p) (v/buffer 4))
+    ;; A predicate or a constant reducer can accept every element.
+    ;; Numeric and record consumers still need checked unboxing.
+    (add-variant! p cases ar kind k/TAGGED 0 false)
+    (when (= 0 (v/length cases))
+      (add-variant! p cases ar kind k/INT 0 false)
+      (when (= kind k/FP) (add-variant! p cases ar kind k/FP 0 false)))
+    (when (= 0 (v/length cases)) (add-variant! p cases ar kind k/NAMED 0 false))
+    (when (= 0 (v/length cases)) (add-variant! p cases ar kind k/TEXT 0 false))
+    ; Limit the size of the generated inline cache. A miss always runs
+    ; the same generic reduction, including records loaded later.
+    (when (= 0 (v/length cases))
+      (let [classes (load (ty/classes)) (mut i) 0]
+        (while (and (< i (cast i64 (v/b classes))) (< (v/length cases) 8))
+          (let [key (v/item classes (* 2 i)) cl (v/item classes (+ (* 2 i) 1))]
+            (when (and (!= 0 cl) (= 1 (v/length cl)) (!= 0 (v/d cl)) (= key (v/a cl)))
+              (add-variant! p cases ar kind k/RECORD cl true)))
+          (set! i (+ 1 i)))))
+    cases))
+(defn variant-body! [(g (ptr Gen)) (p (ptr Plan)) (case u64) (acc u32) (item u32)] (-> void)
+  (set! (.record p) (v/meta case))
+  (k/bind! g (v/a case) (e/use! g acc))
+  (k/bind! g (v/b case) item)
+  (e/assign! g acc (k/expr! p g (v/c case))))
+(defn dispatch! [(g (ptr Gen)) (p (ptr Plan)) (cases u64) (acc u32) (item u32)] (-> void)
+  (let [done (e/block! g) slow (.slow p) records (= k/RECORD (v/length (v/item cases 0)))
+        cl (if records
+             (let [tag (fast/object-tag! g item slow)]
+               (guard! g (fast/is-tag g tag v/RECORD) slow) (e/ld g item 24))
+             (cir/none))]
+    (for [case (v/view cases)]
+      (let [match (e/block! g) next (e/block! g)]
+        (if records
+          (e/branch! g (e/cmp g cir/P-EQ cl (cast u32 (v/d case))) match next)
+          (e/branch! g (e/cmp g cir/P-EQ (bin g op/OP-AND item (e/iconst g 1))
+                                (e/iconst g (if (= k/INT (v/length case)) 1 0))) match next))
+        (e/at! g match)
+        (when records (set! (.slow p) next))
+        (variant-body! g p case acc (if records item (k/unpack! p g item (v/length case))))
+        (set! (.slow p) slow)
+        (e/jump! g done) (e/at! g next)))
+    (e/jump! g slow) (e/at! g done)))
+(defn step! [(g (ptr Gen)) (p (ptr Plan)) (cases u64) (acc u32) (item u32)] (-> void)
+  (let [case (v/item cases 0)]
+    (if (and (= 1 (v/length cases)) (!= k/RECORD (v/length case)))
+      (variant-body! g p case acc (k/unpack! p g item (v/length case)))
+      (dispatch! g p cases acc item))))
+; Traverse one radix-32 leaf at a time. Exclude slices here because the
+; first leaf can begin at a nonzero offset and the final one can be short.
+(defn vector-loop! [(g (ptr Gen)) (p (ptr Plan)) (cases u64) (coll u32) (acc u32)] (-> void)
+  (let [i (e/local! g) end (e/ld g coll 8) head (e/block! g) body (e/block! g) done (e/block! g)]
+    (e/assign! g i (e/iconst g 0)) (e/jump! g head)
+    (e/at! g head)
+    (e/stopover! g (cir/none) (.slow p)) (e/count! g)
+    (let [base (e/use! g i) leaf (e/raw-call! g link/VECTOR-LEAF coll base coll)
+          limit (e/add g base 32)]
+      (e/jump! g body) (e/at! g body)
+      (let [idx (e/use! g i) off (bin g op/OP-SHL (bin g op/OP-AND idx (e/iconst g 31)) (e/iconst g 3))
+            item (e/ld g (bin g op/OP-ADD leaf off) 0)]
+        (step! g p cases acc item)
+        (let [next (e/add g idx 1) more (e/block! g)]
+          (e/assign! g i next)
+          (e/branch! g (e/cmp g cir/P-EQ next end) done more)
+          (e/at! g more) (e/branch! g (e/cmp g cir/P-EQ next limit) head body))))
+    (e/at! g done)))
+(defn emit! [(g (ptr Gen)) (p (ptr Plan)) (cases u64) (kind i64) (target u32) (args (slice u32))] (-> u32)
+  (let [slow (e/block! g) exit (e/block! g) out (e/local! g)
+        init (get args 1) coll (get args 2) acc (k/local! g kind)]
+    (set! (.slow p) slow) (set! (.optimize g) true)
+    (guard! g (e/cmp g cir/P-EQ target (e/ld g (.rt g) (* 8 (+ link/ROOTS 70)))) slow)
+    (guard! g (fast/is-tag g (fast/object-tag! g coll slow) v/VECTOR) slow)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g coll 40) (e/iconst g 0)) slow)
+    (guard! g (e/cmp g cir/P-NE (e/ld g coll 8) (e/iconst g 0)) slow)
+    (guard! g (k/guards! p g) slow)
+    (for [local (v/view (.params p))]
+      (k/bind! g local (k/import! p g local)))
+    (when (!= 0 (.methods p)) (guard! g (fast/original? g 71) slow))
+    (for [case (v/view cases)]
+      (when (= k/RECORD (v/length case))
+        (let [desc (e/lit g (v/d case)) cl (e/raw-call! g link/RECORD-CLASS desc desc desc)]
+          (v/put-d! case (cast u64 cl)))))
+    (e/assign! g acc (k/unpack! p g init kind))
+    (vector-loop! g p cases coll acc)
+    (let [val (e/use! g acc)]
+      (e/assign! g out (if (= kind k/INT) (e/raw-call! g link/INTEGER val val val) (k/pack! g val kind))))
+    (e/jump! g exit) (e/at! g slow)
+    (e/assign! g out (e/invoke! g link/CALL target args)) (e/jump! g exit)
+    (e/at! g exit) (e/use! g out)))
+; Both (.append acc item) and (.append captured-builder item) return
+; the builder. Leave empty input, casts and any dynamic conversions to
+; reduce. The actual closure and all arguments have already been evaluated.
+(defn append-fold! [(g (ptr Gen)) (f u64) (ar u64) (target u32) (args (slice u32))] (-> u32)
+  (block :miss
+    (let [body (fld ar "body") params (fld ar "params") xs (fld body "args")
+          sb (fld body "target") casts (fld body "arg-casts")]
+      (unless (and (= (fld body "op") (v/kw "host-call")) (= "append" (v/string (fld body "method")))
+                   (= 1 (col/count xs)) (= (fld (nth xs 0) "op") (v/kw "local"))
+                   (= (v/string (nm (nth xs 0))) (v/string (nth params 1)))
+                   (= (fld sb "op") (v/kw "local")) (= 0 (fld ar "ret-nhint"))
+                   (= 0 (col/count (fld ar "nhints")))
+                   (or (= 0 casts) (= (v/string (nth casts 0)) "java.lang.Object")
+                       (= (v/string (nth casts 0)) "java.lang.String")))
+        (return-from :miss (cir/none)))
+      (let [name (v/string (nm sb)) free (fld f "free-names") (mut b) (get args 1)]
+        (when (= name (v/string (nth params 1))) (return-from :miss (cir/none)))
+        (unless (= name (v/string (nth params 0)))
+          (let [j (e/local-index g (nm sb))]
+            (unless (and (>= j 0) (= (col/count free) 1) (= name (v/string (nth free 0))))
+              (return-from :miss (cir/none)))
+            (let [slot (get (.locals g) j)]
+              (when (or (.boxed slot) (= e/RAW (.form slot)) (= (.local slot) (.self-slot g))) (return-from :miss (cir/none)))
+              (set! b (e/use! g (.local slot))))))
+        (let [out (e/local! g) slow (e/block! g) done (e/block! g) coll (get args 2)]
+          (guard! g (e/cmp g cir/P-EQ target (e/ld g (.rt g) (* 8 (+ link/ROOTS 70)))) slow)
+          (let [r (e/raw-call! g link/APPEND-ALL b coll coll)]
+            (e/assign! g out r)
+            (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) slow done))
+          (e/at! g slow) (e/assign! g out (e/invoke! g link/CALL target args)) (e/jump! g done)
+          (e/at! g done) (e/use! g out))))))
+;;; Whether reduce! has a loop for this reducing function that works on
+;;; unboxed numbers, or appends everything at once.
+(defn typed? [(g (ptr Gen)) (nodes u64)] (-> bool)
+  (let [f (nth nodes 0) init (nth nodes 1) arities (fld f "arities") kind (k/kind (k/constant (fld init "val")))
+        ar (nth arities 0) body (fld ar "body")]
+    (cond (not (and (= (fld f "op") (v/kw "fn")) (= 1 (col/count arities)) (not (v/truth? (fld f "once")))
+                    (= 0 (fld ar "rest")) (= 2 (col/count (fld ar "params"))))) false
+          (and (= (fld body "op") (v/kw "host-call")) (= "append" (v/string (fld body "method")))) true
+          (not (and (= (fld init "op") (v/kw "const")) (k/numeric? kind))) false
+          :else
+          (let [(mut plan) (zeroed Plan) p (p/cast (ptr Plan) (mut plan))]
+            (and (captures! p g (fld f "free-names")) (> (v/length (variants p ar kind)) 0))))))
+(defn reduce! [(g (ptr Gen)) (nodes u64) (target u32) (args (slice u32))] (-> u32)
+  (block :general
+    (let [f (nth nodes 0) init (nth nodes 1) arities (fld f "arities") kind (k/kind (k/constant (fld init "val")))]
+      (when (and (= (fld f "op") (v/kw "fn")) (= 1 (col/count arities))
+                 (not (v/truth? (fld f "once"))))
+        (let [ar (nth arities 0)]
+          (when (and (= 0 (fld ar "rest")) (= 2 (col/count (fld ar "params"))))
+            (let [fold (append-fold! g f ar target args)]
+              (when (!= fold (cir/none)) (return-from :general fold)))
+            (when (and (= (fld init "op") (v/kw "const")) (k/numeric? kind))
+              (let [(mut plan) (zeroed Plan) p (p/cast (ptr Plan) (mut plan))]
+                (when (captures! p g (fld f "free-names"))
+                  (let [cases (variants p ar kind)]
+                    (when (> (v/length cases) 0) (return-from :general (emit! g p cases kind target args)))))))))))
+    (e/invoke! g link/CALL target args)))

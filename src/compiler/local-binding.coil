@@ -1,0 +1,86 @@
+;;; What a macro finds in &env: a map from the symbols of the locals in scope
+;;; to their bindings, which are objects of clojure.lang.Compiler$LocalBinding.
+(module clj.local-binding)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.strings" :as strings)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.forms" :as forms)
+(import "clj.invoke" :as inv)
+(import "clj.heap" :as gc)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(const NAME "clojure.lang.Compiler$LocalBinding")
+;;; The payload is [symbol name tag class ctx env], where the class is ABSENT
+;;; until somebody asks for it.
+(defn types [(x u64)] (-> u64)
+  (let [old (v/item x 3)]
+    (if (!= old v/ABSENT) old
+      (let [node (col/from-pairs [(v/kw "op") (v/kw "local") (v/kw "name") (v/item x 1)] false)
+            t (inv/apply (reg/value (reg/find-var "jolt.analyzer.hints" "jvm-type")) [(v/item x 4) node (v/item x 5)])]
+        (if (= t v/FAIL) t (do (v/put! (v/a x) 3 t) t))))))
+(defn member :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (v/d (load argv)) nm (opname self)]
+    (cond (!= n 1) (v/arity! n nm)
+          (= nm "sym") (v/item x 0) (= nm "tag") (v/item x 2)
+          (= nm "name") (strings/munge (v/string (v/item x 1)))
+          :else (let [t (types x) known (v/is? t v/STR)]
+                  (cond (= t v/FAIL) t (= nm "hasJavaClass") (v/boolean known)
+                        (= nm "getPrimitiveType") (let [c (if known (ty/resolve "clojure.core" (v/string t)) 0)]
+                                                    (if (and (!= c 0) (primitive? (v/string t))) c 0))
+                        (not known) (v/raise! (v/two v/ERROR (v/intern "java.lang.IllegalArgumentException") (v/intern "the local has no Java class")))
+                        (= (v/string t) "null") 0
+                        :else (ty/resolve "clojure.core" (v/string t)))))))
+(defn primitive? [(s String)] (-> bool)
+  (block :found (for [x ["long" "double" "boolean" "int" "float" "char" "byte" "short"]] (when (= s x) (return-from :found true))) false))
+;;; The symbol for a local has the hint it was declared with.
+(defn binding [(name u64) (ctx u64) (env u64)] (-> u64)
+  (let [found (col/get-key (col/field-of env "jlocals") name 0)
+        tag (if (or (not (v/is? found v/STR)) (primitive? (v/string found))) 0 (v/symbol "" (v/string found))) plain (v/symbol "" (v/string name))
+        sym (if (= tag 0) plain (v/with-meta plain (col/from-pairs [(v/kw "tag") tag] false))) x (v/buffer 6)]
+    (for [part [sym name tag v/ABSENT ctx env]] (v/append! x part))
+    (obj/parallel NAME x "sym tag name hasJavaClass getJavaClass getPrimitiveType" (bind/address (fnptr-of member)))))
+;;; Names that only the analyzer uses, and that of a function which defn has
+;;; given it. A program doesn't see these.
+(defn own? [(name u64) (env u64)] (-> bool)
+  (or (utf/starts? (v/string name) "_r$")
+      (and (= name (col/field-of env "defn-name")) (= v/ABSENT (col/get-key (col/field-of env "jlocals") name v/ABSENT)))))
+(defn env-map :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [env (load argv) ctx (v/a (load (reg/current))) (mut out) (col/map-new) names (col/collect (col/field-of env "locals"))]
+    (if (= names v/FAIL) names
+      (do (for [name (v/view names)]
+            (unless (own? name env)
+              (let [b (binding name (v/a ctx) env)] (set! out (col/assoc out (v/item (v/d b) 0) b)))))
+          out))))
+;;; The environment for the body of a function remembers the name from defn,
+;;; unless a parameter has that name too.
+(defn ordinary [] (-> (ptr u64)) (p/alloc-static u64))
+(defn has-param? [(params u64) (name u64)] (-> bool)
+  (block :found
+    (when (v/is? params v/VECTOR)
+      (for [i (range 0 (v/length params))]
+        (let [x (vec/nth params i)] (when (and (v/is? x v/SYM) (= (v/string x) (v/string name))) (return-from :found true)))))
+    false))
+(defn function-env :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [xs (slice::new argv n) out (inv/invoke (load (ordinary)) n argv) items (arg xs 2) name (arg xs 5)]
+      (when (or (= out v/FAIL) (= 0 name)) (return-from :done out))
+      (let [sym (col/nth items 1 0)]
+        (when (= 0 (col/get-key (v/meta sym) (v/keyword "jolt" "defn") 0)) (return-from :done out)))
+      (let [(mut s) (col/seq (arg xs 6))]
+        (while (and (!= s 0) (!= s v/FAIL))
+          (let [x (col/first-of s) params (if (col/seq? x) (col/first x) x)]
+            (when (has-param? params name) (return-from :done out))
+            (set! s (if (col/seq? x) (col/next-of s) 0)))))
+      (col/field! out "defn-name" name))))
+(defn install! [] (-> void)
+  (obj/parents! NAME "java.lang.Object")
+  (gc/root! (ordinary)) (store! (ordinary) (forms/analyzer "fn-objx-env"))
+  (bind/define! "jolt.analyzer" "fn-objx-env" (bind/address (fnptr-of function-env)) true)
+  (bind/define! "jolt.analyzer" "amp-env-map" (bind/address (fnptr-of env-map)) true))

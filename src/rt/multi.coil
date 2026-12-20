@@ -6,7 +6,9 @@
 (import "clj.collections" :as col)
 (import "clj.invoke" :as inv)
 (import "clj.utf" :as utf)
+(import "clj.monitors" :as monitor)
 (import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
 
 ;;; A MultiFn retains its own dispatch, methods and preferences even when
@@ -14,6 +16,7 @@
 (defn hierarchy [(mf u64)] (-> u64)
   (let [ref (v/b (v/d mf))]
     (cond (= ref v/UNBOUND) 0 (v/is? ref v/MAP) ref
+          (v/is? ref v/VAR) (reg/read-var ref) (v/is? ref v/ATOM) (v/a ref)
           :else (inv/one (reg/core "deref") ref))))
 (defn prefers [(prefs u64) (h u64) (x u64) (y u64)] (-> u64)
   ; A preference extends down both sides of the hierarchy.
@@ -60,20 +63,31 @@
                          (v/string (v/c desc)) (display key) (display best) (display k))
                 (return-from :found (v/illegal! (v/string (v/finish! (mut b))))))))))
       (col/lookup table (if (= best v/ABSENT) (v/a desc) best) 0))))
+;;; What a multimethod has resolved so far belongs to one hierarchy, method
+;;; table and preference table. These are persistent, so their identity tells
+;;; whether they are still the same. The first slot of a state has a map
+;;; from all keys to their methods. The others have entries for keys which
+;;; stay equal only to themselves or never change, found by identity.
+(const WAYS 16)
+(defn lasting? [(key u64)] (-> bool)
+  (let [t (v/tag key)] (or (<= t v/CHAR) (= t v/STR) (= t v/KEY) (= t v/CLASS))))
+(defn way [(key u64)] (-> i64) (+ 1 (cast i64 (& (^ (>> key 4) (^ (>> key 9) (>> key 1))) (cast u64 (- WAYS 1))))))
 (defn method [(mf u64) (key u64)] (-> u64)
   (block :found
-    (let [table (v/b mf) hit (col/lookup table key 0)]
-      (when (!= hit 0) (return-from :found hit))
-      (let [desc (v/d mf) prefs (v/c mf) h (hierarchy mf) cache (v/d desc)
-            valid (and (!= cache 0) (= (v/a cache) h) (= (v/b cache) table) (= (v/c cache) prefs))
-            methods (if valid (v/d cache) (col/map-new)) known (col/lookup methods key 0)]
-        (when (= h v/FAIL) (return-from :found h))
-        (when (!= known 0) (return-from :found known))
-        (let [fn (resolve desc key table prefs h)]
-          (when (and (!= fn v/FAIL) (!= fn 0))
-            ; Tables and hierarchy are persistent. Identity stamps also
-            ; invalidate cached resolutions after concurrent redefinition.
-            (v/put-d! desc (v/make v/BOX 0 h table prefs (col/assoc methods key fn))))
+    (let [desc (v/d mf) table (v/b mf) prefs (v/c mf) h (hierarchy mf) old (v/d desc)]
+      (when (= h v/FAIL) (return-from :found h))
+      (let [state (if (and (!= old 0) (= (v/a old) h) (= (v/b old) table) (= (v/c old) prefs)) old
+                      (let [slots (v/slots (+ 1 WAYS)) s (v/make v/BOX 0 h table prefs slots)]
+                        (v/put! slots 0 (col/map-new)) (v/put-d! desc s) s))
+            slots (v/d state) i (way key) e (v/at slots i)]
+        (when (and (!= e 0) (= key (v/a e))) (return-from :found (v/b e)))
+        (let [hit (col/lookup table key 0) known (if (!= hit 0) hit (col/lookup (v/at slots 0) key 0))
+              fn (if (!= known 0) known (resolve desc key table prefs h))]
+          (when (or (= fn v/FAIL) (= fn 0)) (return-from :found fn))
+          ; If two threads add a method to the map at once, one of them can
+          ; get lost and is resolved again.
+          (when (= known 0) (v/put! slots 0 (col/assoc (v/at slots 0) key fn)))
+          (when (lasting? key) (v/put! slots i (v/make v/BOX 0 key fn 0 0)))
           fn)))))
 (defn invoke [(mf u64) (args (slice u64))] (-> u64)
   (let [key (inv/apply (v/a mf) args) f (if (= key v/FAIL) key (method mf key))]
@@ -83,14 +97,26 @@
                   (format! (mut b) "No method in multimethod '{}' for dispatch value: {}"
                            (v/string (v/c (v/d mf))) (if (= key 0) "null" (v/string disp)))
                   (if (= disp v/FAIL) v/FAIL (v/illegal! (v/string (v/finish! (mut b)))))))))
-(defn prefer! [(x u64) (y u64) (z u64)] (-> u64)
+;;; Changes to a multimethod have its monitor. A call doesn't need that: the
+;;; tables are persistent maps.
+(defn changing [(x Code) (expr Code)] (-> Code)
+  `(if (= v/FAIL (monitor/enter! ~x)) v/FAIL
+     (let [r ~expr] (if (= v/FAIL (monitor/exit! ~x)) v/FAIL r))))
+;;; What to do with a multimethod that gets its method for :default.
+(defn on-default [] (-> (ptr u64)) (p/alloc-static u64))
+(defn define-method! [(x u64) (key u64) (f u64)] (-> u64)
+  (changing x (do (v/put-b! x (col/assoc (v/b x) key f)) x)))
+(defn remove! [(x u64) (key u64)] (-> u64)
+  (changing x (do (v/put-b! x (col/dissoc (v/b x) key)) x)))
+(defn prefer! [(x u64) (y u64) (z u64)] (-> u64) (changing x (add-preference! x y z)))
+(defn add-preference! [(x u64) (y u64) (z u64)] (-> u64)
   (let [h (hierarchy x) conflict (if (= h v/FAIL) h (prefers (v/c x) h z y))]
     (cond (= conflict v/FAIL) v/FAIL (v/truth? conflict) (v/illegal! "Preference conflict")
           :else
     (let [prefs (v/c x) group (col/lookup prefs y (col/set-new))]
       (v/put-c! x (col/assoc prefs y (col/assoc group z z))) x))))
 (defn reset! [(x u64)] (-> u64)
-  (v/put-b! x (col/map-new)) (v/put-c! x (col/map-new)) x)
+  (changing x (do (v/put-b! x (col/map-new)) (v/put-c! x (col/map-new)) x)))
 (defn member [(x u64) (name String) (args (slice u64))] (-> u64)
   (let [n (len args) k (arg args 0)]
     (cond
@@ -101,9 +127,9 @@
       (and (= n 0) (= name "getPreferTable")) (v/c x)
       (and (= n 0) (= name "reset")) (reset! x)
       (and (= n 1) (= name "getMethod")) (method x k)
-      (and (= n 1) (= name "removeMethod")) (do (v/put-b! x (col/dissoc (v/b x) k)) x)
+      (and (= n 1) (= name "removeMethod")) (remove! x k)
       (and (= n 2) (= name "preferMethod")) (prefer! x k (get args 1))
-      (and (= n 2) (= name "addMethod")) (do (v/put-b! x (col/assoc (v/b x) k (get args 1))) x)
+      (and (= n 2) (= name "addMethod")) (define-method! x k (get args 1))
       :else v/ABSENT)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) here (arg xs 3)]
@@ -112,21 +138,25 @@
       (let [ns (if (= 0 (v/b x)) (reg/active) (v/string (v/b x))) var (reg/declare! ns (v/string (v/c x)))
             opts (col/from-pairs (subslice xs 2 n) false)]
         (cond (= opts v/FAIL) v/FAIL (v/is? (v/a var) v/MULTI) (v/a var)
-              :else (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
+              :else (changing var (if (v/is? (v/a var) v/MULTI) (v/a var) (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
                           desc (v/make v/BOX 0 def (col/lookup opts (v/kw "hierarchy") (reg/core "global-hierarchy")) (v/c x) 0)
                           mf (v/make v/MULTI 0 y (col/map-new) (col/map-new) desc)]
-                      (v/put-a! var mf) mf)))
+                      (v/put-a! var mf) (reg/touch! var) mf)))))
       (= name "defmethod-setup")
       (let [mf (reg/value (reg/resolve (if (= here 0) (reg/active) (v/string here)) x))]
-        (if (v/is? mf v/MULTI) (do (v/put-b! mf (col/assoc (v/b mf) y z)) mf)
+        (if (v/is? mf v/MULTI)
+            (let [r (define-method! mf y z) then (load (on-default))]
+              (when (and (!= r v/FAIL) (!= then 0) (= y (v/kw "default")))
+                (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (p/cast (ptr i8) then))] (f mf z)))
+              r)
             (v/illegal! (v/string (v/join "No such multimethod " (v/string x))))))
       (not (v/is? x v/MULTI)) (v/type-error! "Expected MultiFn")
       (= name "get-method-setup") (method x y)
       (= name "methods-setup") (v/b x)
       (= name "prefers-setup") (v/c x)
-      (= name "remove-method-setup") (do (v/put-b! x (col/dissoc (v/b x) y)) x)
+      (= name "remove-method-setup") (remove! x y)
       (= name "remove-all-methods-setup") (reset! x)
       (= name "prefer-method-setup") (prefer! x y z)
       :else (panic "unknown multimethod operation {}" name))))
 (defn init! [] (-> void)
-  (bind/core! "defmulti-setup defmethod-setup get-method-setup methods-setup prefers-setup remove-method-setup remove-all-methods-setup prefer-method-setup" (fnptr-of op)))
+  (bind/parallel-core! "defmulti-setup defmethod-setup get-method-setup methods-setup prefers-setup remove-method-setup remove-all-methods-setup prefer-method-setup" (fnptr-of op)))

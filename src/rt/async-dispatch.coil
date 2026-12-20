@@ -39,9 +39,11 @@
           (let [f (reg/find-var lib nm)]
             (when (!= f 0) (set! executor (inv/one (reg/read-var f) kw)))))
         (when (= executor v/FAIL) (return-from :done v/FAIL)))
-      (let [hit (col/lookup (load (memo)) kw v/ABSENT)]
-        (when (!= v/ABSENT hit) (return-from :done hit)))
-      (store! (memo) (col/assoc (load (memo)) kw executor)) executor)))
+      ; The first answer stays, if several threads have asked for one.
+      (let [took (sched/take!) hit (col/lookup (load (memo)) kw v/ABSENT)]
+        (when (= v/ABSENT hit) (store! (memo) (col/assoc (load (memo)) kw executor)))
+        (sched/drop! took)
+        (if (= v/ABSENT hit) executor hit)))))
 (defn executor [(kw u64)] (-> u64)
   (let [custom (factory! kw)]
     (cond (!= custom 0) custom
@@ -62,7 +64,7 @@
     (when (= v/FAIL (inv/one (v/a pair) (v/b pair))) (error! (v/take-error!))) 0))
 (defn callback! [(f u64) (value u64)] (-> u64)
   (if (= f 0) 0
-    (execute! (bind/builtin (bind/address (fnptr-of callback)) "channel-callback" (v/two v/BOX f value)))))
+    (execute! (bind/parallel (bind/address (fnptr-of callback)) "channel-callback" (v/two v/BOX f value)))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [args (slice::new argv n) nm (opname self) x (arg args 0) y (arg args 1)]
     (cond (= nm "__mixed-execute") (execute! x)
@@ -87,5 +89,5 @@
   (store! (io) (pool/static "Executors" "newVirtualThreadPerTaskExecutor" []))
   (store! (timers) (pool/timed "ScheduledThreadPoolExecutor" 1 (factory "async-timer-") v/ABSENT))
   (set! (.remove-cancel (pool/state (load (timers)))) true)
-  (bind/host! "timer-at! timer-cancel!" (fnptr-of op))
-  (bind/install! (ns) "__mixed-execute __exec fiber-execute __factory-executor" (bind/address (fnptr-of op))))
+  (bind/parallel-host! "timer-at! timer-cancel!" (fnptr-of op))
+  (bind/define! (ns) "__mixed-execute __exec fiber-execute __factory-executor" (bind/address (fnptr-of op)) true))

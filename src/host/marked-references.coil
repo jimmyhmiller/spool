@@ -1,0 +1,57 @@
+;;; AtomicStampedReference and AtomicMarkableReference. The reference and
+;;; its stamp are a pair that never changes, and the object's only cell has
+;;; the current pair, so one compare-and-swap replaces both.
+(module clj.marked-references)
+(import "clj.value" :as v)
+(import "clj.atomics" :as atomic)
+(import "clj.cells" :use [INT BOOL])
+(import "clj.threads" :as th)
+(import "clj.throwable" :as err)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+
+(defn kind [(x u64)] (-> i64) (if (utf/ends? (ty/cls-name (v/a x)) "AtomicStampedReference") INT BOOL))
+(defn pair [(ref u64) (mark u64)] (-> u64) (v/two v/BOX ref mark))
+(defn current [(x u64)] (-> u64) (v/at (v/d x) 0))
+(defn replace! [(x u64) (ref u64) (new u64) (mark u64) (next u64)] (-> u64)
+  (let [old (current x)]
+    (v/boolean (and (= ref (v/a old)) (= mark (v/b old))
+                    (or (and (= new ref) (= next mark)) (v/swap-at! (v/d x) 0 old (pair new next)))))))
+(defn set-mark! [(x u64) (ref u64) (mark u64)] (-> u64)
+  (let [old (current x)]
+    (v/boolean (and (= ref (v/a old)) (or (= mark (v/b old)) (v/swap-at! (v/d x) 0 old (pair ref mark)))))))
+(defn read-both [(x u64) (holder u64)] (-> u64)
+  (let [old (current x) type (if (= INT (kind x)) "[I" "[Z")]
+    (cond (= holder 0) (th/exception! "java.lang.NullPointerException")
+          (not (and (v/is? holder v/ARRAY) (= type (v/string (v/b holder))))) (err/cast-error! holder type)
+          (= 0 (v/length holder)) (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Index 0 out of bounds for length 0")
+          :else (do (v/put-item! holder 0 (v/b old)) (v/a old)))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) b (arg xs 2) nm (opname self) k (kind x)
+        arity (cond (or (= nm "getReference") (= nm "getStamp") (= nm "isMarked")) 1 (= nm "get") 2
+                    (or (= nm "set") (= nm "attemptStamp") (= nm "attemptMark")) 3 :else 5)]
+    (cond (!= n arity) (v/arity! (- n 1) nm)
+          (= nm "getReference") (v/a (current x))
+          (= n 1) (v/b (current x))
+          (= n 2) (read-both x a)
+          :else
+          (let [mark (atomic/coerce k (arg xs (if (= n 3) 2 3))) next (if (= n 3) mark (atomic/coerce k (arg xs 4)))]
+            (cond (or (= mark v/FAIL) (= next v/FAIL)) v/FAIL
+                  (= nm "set") (do (v/exchange-at! (v/d x) 0 (pair a mark)) 0)
+                  (= n 3) (set-mark! x a mark)
+                  :else (replace! x a b mark next))))))
+(defn construct [(cl String) (args (slice u64))] (-> u64)
+  (let [stamped (= cl "AtomicStampedReference")]
+    (cond (not (or stamped (= cl "AtomicMarkableReference"))) v/ABSENT
+          (!= 2 (len args)) (v/arity! (len args) cl)
+          :else
+          (let [mark (atomic/coerce (if stamped INT BOOL) (arg args 1)) cells (v/slots 1)]
+            (if (= mark v/FAIL) mark
+              (do (v/put! cells 0 (pair (arg args 0) mark))
+                  (obj/parallel (v/string (v/join "java.util.concurrent.atomic." cl)) cells
+                    (if stamped "getReference getStamp get compareAndSet weakCompareAndSet set attemptStamp"
+                                "getReference isMarked get compareAndSet weakCompareAndSet set attemptMark")
+                    (bind/address (fnptr-of method)))))))))

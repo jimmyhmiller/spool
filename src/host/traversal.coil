@@ -2,6 +2,7 @@
 ;;; open directories and only expands one upon entering it. Directory
 ;;; enumeration copies the names before returning from the system call.
 (module clj.traversal)
+(import "clj.scheduler" :as sched)
 (import "clj.nio-os" :as sys)
 (import "clj.paths" :as path)
 (import "clj.files" :as files)
@@ -31,18 +32,18 @@
           (cond (= line v/FAIL) (unchecked!) (= line 0) v/END :else line)))))
 (defn lines [(reader u64)] (-> u64)
   (let [entry (bind/address (fnptr-of line-op))]
-    (pipe/source (bind/builtin entry "line" reader) (bind/builtin entry "close" reader))))
+    (pipe/source (bind/parallel entry "line" reader) (bind/parallel entry "close" reader))))
 (defn check-dir! [(x u64)] (-> u64)
-  (let [kind (path/file-kind (path/raw x) true)]
-    (cond (= kind 0) (path/nio-error! (path/raw x))
-          (!= kind 16384) (v/error! "java.nio.file.NotDirectoryException" (path/text x))
+  (let [kind (path/kind-of x true)]
+    (cond (= kind 0) (path/missing! x)
+          (!= kind 16384) (path/file-error! "NotDirectoryException" (path/raw x))
           :else x)))
 (defn advance! [(s u64)] (-> u64)
   (block :done
     (when (= v/TRUE (v/d s)) (return-from :done v/END))
     (when (= 0 (v/c s))
       (let [items (path/listing (v/a s) true 0)]
-        (when (= items 0) (return-from :done (path/nio-error! (path/raw (v/a s)))))
+        (when (= items 0) (return-from :done (path/missing! (v/a s))))
         (v/put-c! s items)))
     (let [items (v/c s) filter (v/b s)]
       (while (< (v/length s) (v/length items))
@@ -54,21 +55,21 @@
           (when (v/truth? r) (return-from :done p)))) v/END)))
 (defn dir-pull :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [s (v/c self)]
-    (if (= (opname self) "close") (do (v/put-d! s v/TRUE) (v/put-c! s 0) 0) (advance! s))))
+    (sched/owning s (if (= (opname self) "close") (do (v/put-d! s v/TRUE) (v/put-c! s 0) 0) (advance! s)))))
 (defn dir-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [s (v/d (load argv))]
     (cond (= (opname self) "close") (do (v/put-d! s v/TRUE) (v/put-c! s 0) 0)
           (= v/TRUE (v/d s)) (obj/state! "Directory stream is closed")
           (!= 0 (v/d s)) (obj/state! "Iterator already obtained")
-          :else (let [it (obj/cursor (bind/builtin (bind/address (fnptr-of dir-pull)) "next" s))]
+          :else (let [it (obj/cursor (bind/parallel (bind/address (fnptr-of dir-pull)) "next" s))]
                   (v/put-d! s it) it))))
 (defn directory [(file u64) (filter u64) (stream bool)] (-> u64)
   (let [check (check-dir! file) pred (if (v/is? filter v/STR)
                       (files/filesystem "getPathMatcher" [(v/join "glob:" (v/string filter))]) filter)
         state (v/two v/BOX file pred) entry (bind/address (fnptr-of dir-pull))]
     (cond (or (= check v/FAIL) (= pred v/FAIL)) v/FAIL
-          stream (pipe/source (bind/builtin entry "next" state) (bind/builtin entry "close" state))
-          :else (obj/make "java.nio.file.DirectoryStream" state "iterator close" (bind/address (fnptr-of dir-op))))))
+          stream (pipe/source (bind/parallel entry "next" state) (bind/parallel entry "close" state))
+          :else (obj/owned "java.nio.file.DirectoryStream" state "iterator close" (bind/address (fnptr-of dir-op))))))
 (defn loop? [(parent u64) (key u64)] (-> bool)
   (block :found
     (let [(mut frame) parent]
@@ -76,6 +77,8 @@
         (when (col/equal? (v/d frame) key) (return-from :found true))
         (set! frame (v/b frame))) false)))
 (defn walk-pull :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (sched/owning (v/c self) (step! self)))
+(defn step! [(self u64)] (-> u64)
   (block :done
     (let [st (v/c self) pred (v/b st) follow (= v/TRUE (v/c st)) limit (v/length st)
           visitor (= (opname self) "visit")]
@@ -87,8 +90,8 @@
             (let [ptr (sys/stat file follow) buf (if (and follow (= 0 ptr)) (sys/stat file false) ptr)
                   dir (and (!= 0 buf) (< depth limit) (= v/TRUE (sys/query buf "isDirectory")))
                   key (if (and follow dir) (sys/query buf "fileKey") 0)
-                  bad (cond (= buf 0) (path/nio-error! (path/raw file))
-                            (and (!= key 0) (loop? parent key)) (v/error! "java.nio.file.FileSystemLoopException" (path/text file))
+                  bad (cond (= buf 0) (path/missing! file)
+                            (and (!= key 0) (loop? parent key)) (path/file-error! "FileSystemLoopException" (path/raw file))
                             :else 0)]
               (if (and dir (= 0 bad))
                   (do (v/put-d! top key) (v/put-c! top (v/two v/BOX file 0)))
@@ -129,8 +132,8 @@
         follow (sys/option? opts "FOLLOW_LINKS") state (v/make v/BOX max-depth (v/one v/BOX file) pred (v/boolean follow) 0)
         entry (bind/address (fnptr-of walk-pull))]
     (cond (< max-depth 0) (v/illegal! "Negative maxDepth")
-          visitor (if (= v/FAIL (inv/zero (bind/builtin entry "visit" state))) v/FAIL file)
-          (= 0 (path/file-kind (path/raw file) false)) (path/nio-error! (path/raw file))
-          :else (pipe/source (bind/builtin entry "walk" state) (bind/builtin entry "close" state)))))
+          visitor (if (= v/FAIL (inv/zero (bind/parallel entry "visit" state))) v/FAIL file)
+          (= 0 (path/kind-of file false)) (path/missing! file)
+          :else (pipe/source (bind/parallel entry "walk" state) (bind/parallel entry "close" state)))))
 (defn init! [] (-> void)
   (obj/parents! "java.nio.file.DirectoryStream" "java.lang.Iterable java.io.Closeable java.lang.AutoCloseable"))

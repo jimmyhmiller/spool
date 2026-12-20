@@ -1,5 +1,6 @@
 (module clj.uuid)
 (import "clj.value" :as v)
+(import "clj.entropy" :as entropy)
 (import "clj.utf" :as utf)
 (import "clj.heap" :as gc)
 (import "clj.numeric" :as num)
@@ -7,16 +8,16 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
-(extern arc4random_buf :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
 (extern CC_MD5 :cc (cc/NativeCc::C) [(ptr u8) u32 (ptr u8)] (-> (ptr u8)))
 (defn create [(hi u64) (lo u64)] (-> u64)
-  (let [(mut b) (utf/builder)]
-    (push-str! (mut b) (v/string (dg/unsigned (>> hi 32) 16 8))) (push! (mut b) 45)
-    (push-str! (mut b) (v/string (dg/unsigned (& (>> hi 16) 65535) 16 4))) (push! (mut b) 45)
-    (push-str! (mut b) (v/string (dg/unsigned (& hi 65535) 16 4))) (push! (mut b) 45)
-    (push-str! (mut b) (v/string (dg/unsigned (>> lo 48) 16 4))) (push! (mut b) 45)
-    (push-str! (mut b) (v/string (dg/unsigned (& lo 0xffffffffffff) 16 12)))
-    (v/make v/UUID 0 (v/finish! (mut b)) hi lo 0)))
+  (let [text (v/text-space 36) out (p/cast (ptr u8) (+ text 16)) digits "0123456789abcdef" (mut at) 0]
+    (for [i (range 0 32)]
+      (when (or (= i 8) (= i 12) (= i 16) (= i 20))
+        (store! (index out at) 45) (set! at (+ at 1)))
+      (let [word (if (< i 16) hi lo) shift (p/cast u64 (- 60 (* 4 (& i 15))))]
+        (store! (index out at) (byte-at digits (p/cast i64 (& 15 (>> word shift))))))
+      (set! at (+ at 1)))
+    (v/make v/UUID 0 text hi lo 0)))
 (defn parse [(s String) (strict bool)] (-> u64)
   (block :done
     (when (or (> (len s) 36) (and strict (!= (len s) 36))) (return-from :done 0))
@@ -39,14 +40,17 @@
         (not (v/is? s v/STR)) (v/type-error! "Expected string")
         :else (let [x (parse (v/string s) false)]
                 (if (= x 0) (v/illegal! (v/string (v/join "Invalid UUID string: " (v/string s)))) x))))
+; Put the version and the variant into 128 arbitrary bits.
+(defn stamped [(hi u64) (lo u64) (version u64)] (-> u64)
+  (create (| (& hi 0xffffffffffff0fff) (<< version 12)) (| (& lo 0x3fffffffffffffff) 0x8000000000000000)))
 (defn from-bytes [(bytes (ptr u8)) (version u64)] (-> u64)
   (let [(mut hi) (: 0 u64) (mut lo) (: 0 u64)]
     (for [i (range 0 8)]
       (set! hi (| (<< hi 8) (p/cast u64 (load (index bytes i)))))
       (set! lo (| (<< lo 8) (p/cast u64 (load (index bytes (+ i 8)))))))
-    (create (| (& hi 0xffffffffffff0fff) (<< version 12)) (| (& lo 0x3fffffffffffffff) 0x8000000000000000))))
+    (stamped hi lo version)))
 (defn random [] (-> u64)
-  (let [bytes (p/cast (ptr u8) (gc/bytes! 16))] (arc4random_buf bytes 16) (from-bytes bytes 4)))
+  (let [hi (entropy/word!) lo (entropy/word!)] (stamped hi lo 4)))
 (defn named [(x u64)] (-> u64)
   (cond (= x 0) (v/error! "java.lang.NullPointerException" "name is null")
         (not (and (v/is? x v/ARRAY) (= (v/string (v/b x)) "[B"))) (v/type-error! "Expected byte array")
@@ -81,4 +85,4 @@
           (not (v/is? x v/STR)) (v/type-error! "Expected a string")
           :else (parse (v/string x) true))))
 (defn install! [] (-> void)
-  (bind/core! "uuid? random-uuid parse-uuid" (fnptr-of op)))
+  (bind/parallel-core! "uuid? random-uuid parse-uuid" (fnptr-of op)))

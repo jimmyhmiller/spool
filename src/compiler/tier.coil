@@ -1,0 +1,888 @@
+;;; Compiling hot procedures again, with the optimizer. Code from the direct
+;;; backend counts its entries and the turns of its loops, and calls `hot` when
+;;; the count runs out. A thread of its own then compiles the CIR that was kept
+;;; of the procedure, without the counting. Nothing waits for it: whoever calls
+;;; `hot` after it is done puts the new code in place.
+;;;
+;;; That thread is not one of the runtime's. It must not touch the heap, the
+;;; runtime lock or anything else of the world: it turns CIR, which lives in
+;;; native memory, into bytes, in native memory as well.
+;;;
+;;; The address of the code of a procedure is in its template. Closures copy
+;;; it, and one that was made earlier takes the new one when its old code next
+;;; calls `hot`. Old code stays where it is and stays correct, so frames in it,
+;;; and threads that just read its address, are not disturbed.
+;;;
+;;; The new code has the bodies of functions that it calls in place of the
+;;; calls. Each call notes the template of the entry that it goes to. If that
+;;; procedure runs often as well and is not too large, the call becomes a test
+;;; for the same template, with the body after it and the call as it was for
+;;; every other one. So a call that goes elsewhere later, for whatever reason,
+;;; just does, and so does one where a poll is due. What a call has seen when a
+;;; program starts can be unlike what it sees later. So wrong guesses count too,
+;;; and if there are many, the code is made again with what was seen last.
+;;;
+;;; A closure that lives long gets code of its own. What it has captured is
+;;; constant there, and so is what those functions have captured. Combinators
+;;; need this: they call what they have captured, so a few bodies have calls
+;;; that go anywhere, while each closure made of them always does the same.
+(module clj.tier)
+(import "clj.frames" :as frames)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.code" :as code)
+(import "clj.links" :as link)
+(import "clj.pack" :as pack)
+(import "clj.scheduler" :as sched)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "native.asm" :as asm)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine)
+                     (import "native-backend.machine-x64" :as machine))
+(extern pthread_sigmask :cc (cc/NativeCc::C) [i32 (ptr i8) (ptr i8)] (-> i32))
+(extern sigfillset :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+
+;;; A procedure that may be compiled again. READY is the one word that both
+;;; threads use while the procedure is queued; the rest then belongs to the
+;;; compiling thread, and to the runtime lock at all other times.
+(const IDLE 0)
+(const QUEUED 1)
+(const READY 2)
+(const DONE 3)
+;;; A call through a register entry in code that counts: the CALL, the STORE that
+;;; notes the template of its entry in the SLOT of the pool, and which ENTRY of
+;;; the function it takes. VAR is the place of the Var that has the function.
+;;; An ordinary call begins with the instruction FIRST. A call of a protocol
+;;; function has a CELL, begins with the branch FIRST, and has the blocks from
+;;; FROM up to TO.
+; OF is the place of the Source of the function, and of those of its arguments
+; after it.
+(defstruct Site [(call u32) (store u32) (slot i64) (entry i64) (first u32) (cell i64) (from u32) (to u32) (var i64) (of i64)])
+;;; Where a value in the code comes from, if that is simple: from the captured
+;;; value A or the argument A of the procedure, its function being -1, from item
+;;; A of the pool, or it is a closure of the template there. The Sources of what
+;;; that captures are the N from FIRST.
+(const ANYWHERE 0)
+(const CAPTURE 1)
+(const ARGUMENT 2)
+(const ITEM 3)
+(const MADE 4)
+(defstruct Source [(kind i64) (a i64) (first i64) (n i64)])
+;;; What a value is in one part of some code: the constant X, or a closure of
+;;; the template X, where FIRST and N are for the Knowns of what it captured.
+(const UNKNOWN 0)
+(const CONSTANT 1)
+(const CLOSURE 2)
+(defstruct Known [(kind i64) (x u64) (first i64) (n i64)])
+(defn unknown [] (-> Known) (Known :kind UNKNOWN :x 0 :first 0 :n 0))
+(defstruct Job [(data (slice u8)) (head pack/Head) (out machine/Compiled) (state i64) (rows bool) (next (ptr Job))
+                (sites (ArrayList Site))
+                ; What its new code consists of, itself first, and how many
+                ; jobs that are queued need its CIR.
+                (parts (ArrayList Part)) (users i64)
+                ; Whether the new code has just itself after all.
+                (alone bool)
+                ; How often it was compiled for this, and where its code was.
+                (made i64) (places (ArrayList u64))
+                ; The addresses of the pool and of the links in its CIR.
+                (pool u32) (rt u32)
+                (sources (ArrayList Source)) (knowns (ArrayList Known))
+                ; Whether its captured values stay, so that they can be constants.
+                (steady bool)
+                ; Functions that were seen while it was about to become hot.
+                (seen (ArrayList u64)) (owners (ArrayList u64))
+                ; Closures that the code calls and that had no room in it, each
+                ; with the template of its entry.
+                (wanted (ArrayList u64))
+                ; If it is code for one closure: that, and the Job of them all.
+                (owner u64) (base (ptr Job))
+                ; Whether the code of another closure has this one in it, so that
+                ; nothing is made. Not if code that has no room for it calls it.
+                (needless bool) (asked bool)])
+;;; A procedure in the code of another, in place of the call with this number in
+;;; the code of part OWNER. The call goes there if it is of the function F. Or
+;;; if the function has the same code, if the argument is an instance of the
+;;; class KEY, or one with methods of its own and the layout KEY, which are at N.
+;;; Or else, if it takes the template of this entry.
+(const SAME 0)
+(const ALIKE 1)
+(const CLASS 2)
+(const LAYOUT 3)
+(const NOTED 4)
+; It can't go anywhere else.
+(const CERTAIN 5)
+; SELF is its function, and the Knowns of its N arguments are those from ARGS.
+(defstruct Part [(job (ptr Job)) (template u64) (pool u64) (owner i64) (call i64) (depth i64)
+                 (way i64) (f u64) (key u64) (epoch u64) (n i64) (self Known) (args i64) (given i64)])
+;;; The kept procedures, oldest first, and the bytes that their CIR takes.
+(defstruct Tier
+  [(limit i64) (kept (ArrayList (ptr Job))) (oldest i64) (bytes i64) (count i64) (inside i64)
+   ; Cells of the procedures that are queued, which must stay alive.
+   (active u64) (owners i64) (owned i64) (arena (ptr code/Arena)) (running bool) (buffer (ArrayList u8))
+   (first (ptr Job)) (last (ptr Job)) (mutex (array u64 8)) (arrival (array u64 8))])
+(defn tier [] (-> (ptr Tier)) (p/alloc-static Tier))
+(defn on? [] (-> bool) (> (.limit (tier)) 0))
+(defn mutex [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.mutex (tier)))))
+(defn arrival [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.arrival (tier)))))
+(defn none? [(j (ptr Job))] (-> bool) (= 0 (p/cast u64 j)))
+(defn none [] (-> (ptr Job)) (p/cast (ptr Job) 0))
+
+;;; Entries and turns of loops before a procedure counts as hot, and how often
+;;; code that counts asks again: while it waits, and once there is nothing more
+;;; to come, for closures that still have the old address. The numbers are odd
+;;; so that closures that take turns do not always leave it to the same one.
+(const LIMIT 2000)
+(const WAITING 255)
+(const SETTLED 4095)
+;;; Wrong guesses before code is made again, which then has to have this many
+;;; times more of them, and how often that can be.
+(const MORE 8)
+(const AGAIN 4)
+(const NEVER 1000000000000)
+;;; Closures that are noted before a procedure is compiled again, and the runs
+;;; between them. One that is there twice gets its own code, if not too many do.
+(const SEEN 48)
+(const APART 7)
+(const OWNERS 64)
+(const ALL-OWNERS 400)
+; How much CIR goes into the code of one, and of all.
+(const OWN 60000)
+(const ALL-OWN 6000000)
+;;; CIR that is kept, at most. The oldest goes first: its procedure then stays
+;;; as it is, which is also what keeps a program that evaluates forever small.
+(const ROOM 67108864)
+
+;;; What a procedure counts with is in its pool: the count, a small integer
+;;; that becomes negative, and this cell. N is the place of the count and C the
+;;; pool. B is the template, D the address of the code that counts and A the
+;;; Job, both as small integers; A is 0 when there is nothing more to come. The
+;;; count of wrong guesses comes after it.
+(defn cell! [(pool u64)] (-> u64)
+  (let [at (v/length pool) cell (v/make v/BOX at 0 0 pool 0)]
+    (v/append! pool (v/small (.limit (tier)))) (v/append! pool cell) (v/append! pool (v/small (.limit (tier)))) cell))
+(defn word [(x u64)] (-> u64) (v/small (p/cast i64 x)))
+(defn job-of [(cell u64)] (-> (ptr Job)) (if (= 0 (v/a cell)) (none) (p/cast (ptr Job) (p/cast u64 (v/number (v/a cell))))))
+; SELF is 0 or a closure that runs, which can have a pool of its own.
+(defn count! [(cell u64) (self u64) (n i64)] (-> void)
+  (v/put-item! (v/c cell) (v/length cell) (v/small n))
+  (when (and (!= self 0) (!= (v/b self) (v/c cell))) (v/put-item! (v/b self) (v/length cell) (v/small n))))
+(defn guessing! [(cell u64) (n i64)] (-> void) (v/put-item! (v/c cell) (+ 2 (v/length cell)) (v/small n)))
+
+(defn kept? [(j (ptr Job))] (-> bool) (> (len (.data (body-of j))) 0))
+; The Job that has the CIR.
+(defn body-of [(j (ptr Job))] (-> (ptr Job)) (if (none? (.base j)) j (.base j)))
+(defn job! [(own (slice u8)) (h pack/Head) (rows bool) (pool u32) (rt u32)] (-> (ptr Job))
+  (let [a (malloc-allocator)]
+    (alloc/box! a Job (Job :data own :head h :out (machine/compiled-none) :state IDLE :rows rows :next (none)
+                           :sites (ArrayList::new [Site] a) :parts (ArrayList::new [Part] a) :users 0 :made 0 :places (ArrayList::new [u64] a) :alone false :pool pool :rt rt
+                           :sources (ArrayList::new [Source] a) :knowns (ArrayList::new [Known] a) :steady false
+                           :wanted (ArrayList::new [u64] a) :seen (ArrayList::new [u64] a) :owners (ArrayList::new [u64] a) :owner 0 :base (none) :needless false :asked false))))
+(defn forget! [(j (ptr Job))] (-> void)
+  (when (and (kept? j) (= 0 (.users j)))
+    (set! (.bytes (tier)) (- (.bytes (tier)) (len (.data j))))
+    (alloc/free-bytes (malloc-allocator) (.data j) 8) (clear! (mut (.sites j))) (clear! (mut (.sources j)))
+    (set! (.data j) (slice::new (p/cast (ptr u8) 0) 0))))
+;;; The place in the pool of the Var whose value X is, or -1.
+(defn var-of [(f (ptr cir/Func)) (constants u64) (pool u32) (x u32)] (-> i64)
+  (block :found
+    (let [a (cir/val f x)]
+      (when (= (cast i64 (.op a)) op/OP-PHI)
+        (for [i (range 0 (cast i64 (.nops a)))]
+          (let [k (cir/operand f a (cast u32 i))]
+            (when (!= (cast i64 (.op (cir/val f k))) op/OP-PHI)
+              (let [at (var-of f constants pool k)] (when (>= at 0) (return-from :found at)))))))
+      (when (and (= (cast i64 (.op a)) op/OP-LOAD) (= 24 (.imm a)))
+        (let [b (cir/val f (cir/operand f a 0))]
+          (when (and (= (cast i64 (.op b)) op/OP-LOAD) (= pool (cir/operand f b 0)) (v/is? (v/item constants (/ (.imm b) 8)) v/VAR))
+            (return-from :found (/ (.imm b) 8))))))
+    -1))
+;;; What V is loaded from at OFF, or none.
+(defn loaded [(f (ptr cir/Func)) (v u32) (off i64)] (-> u32)
+  (let [x (cir/val f v)] (if (and (= (cast i64 (.op x)) op/OP-LOAD) (= off (.imm x))) (cir/operand f x 0) (cir/none))))
+; The place of an item of the pool, or -1.
+(defn item-at [(f (ptr cir/Func)) (pool u32) (v u32)] (-> i64)
+  (let [x (cir/val f v)] (if (and (= (cast i64 (.op x)) op/OP-LOAD) (= pool (cir/operand f x 0))) (/ (.imm x) 8) -1)))
+; Which of its captured values a load of a procedure gets, or -1.
+(defn capture-at [(f (ptr cir/Func)) (v u32)] (-> i64)
+  (let [x (cir/val f v)]
+    (if (or (!= (cast i64 (.op x)) op/OP-LOAD) (!= (get (.args f) 0) (loaded f (cir/operand f x 0) 40))) -1 (/ (.imm x) 8))))
+(defn source! [(j (ptr Job)) (f (ptr cir/Func)) (v u32)] (-> Source)
+  (let [x (cir/val f v) kind (cast i64 (.op x)) slot (capture-at f v) item (item-at f (.pool j) v)]
+    (cond
+      (>= slot 0) (Source :kind CAPTURE :a slot :first 0 :n 0)
+      (>= item 0) (Source :kind ITEM :a item :first 0 :n 0)
+      (= kind op/OP-ARG) (Source :kind ARGUMENT :a (- (.imm x) 1) :first 0 :n 0)
+      (= kind op/OP-CALL)
+      (let [entry (if (= 0 (cast i64 (.nops x))) -1 (item-at f (.rt j) (cir/operand f x 0)))
+            ; The values of a larger closure are in memory.
+            n (cond (= entry link/CLOSURE-1) 1 (= entry link/CLOSURE-2) 2 (= entry link/CLOSURE-3) 3
+                    (or (= entry link/CLOSURE) (= entry link/CLOSURE-0)) 0 :else -1)
+            template (if (< n 0) -1 (item-at f (.pool j) (cir/operand f x 1)))]
+        (if (< template 0) (Source :kind ANYWHERE :a 0 :first 0 :n 0)
+          (Source :kind MADE :a template :first (sources! j f v 2 n) :n n)))
+      :else (Source :kind ANYWHERE :a 0 :first 0 :n 0))))
+; Those of N operands from the one at AT, next to each other.
+(defn sources! [(j (ptr Job)) (f (ptr cir/Func)) (v u32) (at i64) (n i64)] (-> i64)
+  (let [(mut all) (ArrayList::new [Source] (malloc-allocator))]
+    (for [i (range 0 n)] (push! (mut all) (source! j f (cir/operand f (cir/val f v) (cast u32 (+ at i))))))
+    (let [first (len (.sources j))]
+      (for [x all] (push! (mut (.sources j)) x))
+      (free! (mut all)) first)))
+;;; Keep the finished CIR of a procedure that counts. COUNTS are the places of
+;;; the counting: the store and the branch when it runs out.
+(defn keep! [(f (ptr cir/Func)) (counts (mut (ArrayList u32))) (sites (mut (ArrayList Site))) (cell u64) (pool u32) (rt u32) (rows bool) (steady bool)] (-> void)
+  (let [t (tier) a (malloc-allocator) n (pack/pack! f (mut counts) (mut (.buffer t)))]
+    (match (alloc/alloc-bytes a n 8)
+      (Some [own]
+        (do
+          (do (c/memcpy (p/cast (ptr i8) (data own)) (p/cast (ptr i8) (.data (mut (.buffer t)))) (p/cast isize n)) (do))
+          (let [j (job! own (pack/head f) rows pool rt)]
+            (set! (.steady j) steady)
+            (for [site sites]
+              (let [(mut s) site]
+                (when (< (.cell s) 0) (set! (.var s) (var-of f (v/c cell) pool (cir/operand f (cir/val f (.call s)) 1))))
+                (set! (.of s) (sources! j f (.call s) 1 (- (cast i64 (.nops (cir/val f (.call s)))) 1)))
+                (push! (mut (.sites j)) s)))
+            (set! (.bytes t) (+ (.bytes t) n))
+            (push! (mut (.kept t)) j)
+            (v/put-a! cell (word (p/cast u64 j))))
+          (while (and (> (.bytes t) ROOM) (< (.oldest t) (len (.kept t))))
+            (let [old (get (.kept t) (.oldest t))]
+              (let [state (atomic/read (mut (.state old)))] (when (or (= IDLE state) (= DONE state)) (forget! old)))
+              (set! (.oldest t) (+ 1 (.oldest t)))))))
+      (None [] (panic "clojure: no memory for the code of a procedure")))))
+;;; The template that the code went to.
+(defn attach! [(cell u64) (template u64)] (-> void) (v/put-b! cell template) (v/put-d! cell (word (v/a template))))
+
+;;; How much CIR goes into one procedure, in packed bytes: of one function that
+;;; it calls and of all of them, and how deep those can call each other.
+(const PART 16000)
+(const WHOLE 120000)
+(const DEPTH 6)
+; And how deep if it is certain where each call goes, and how often the same
+; body can then be inside itself.
+(const DEEPER 40)
+(const NESTED 8)
+; The cell of a procedure, by the template that its closures share, or 0. The
+; entries of the runtime have no pool.
+(defn cell-of [(template u64)] (-> u64)
+  (block :found
+    (when (and (v/is? template v/FN) (!= 0 (v/b template)))
+      (let [pool (v/b template)]
+        (for [x (v/view pool)] (when (and (v/is? x v/BOX) (= pool (v/c x)) (= template (v/b x))) (return-from :found x)))))
+    0))
+;;; Choose what the new code of a procedure consists of: the functions that its
+;;; calls went to last, and then those that these call. The cell keeps alive
+;;; what will have its address in the code.
+(defn plan! [(j (ptr Job)) (cell u64)] (-> void)
+  (let [alive (v/buffer 4) (mut next) 0 owner (.owner j) (mut left) WHOLE]
+    (clear! (mut (.parts j))) (clear! (mut (.knowns j))) (clear! (mut (.wanted j)))
+    (when (!= owner 0) (v/append! alive owner))
+    (push! (mut (.parts j)) (Part :job (body-of j) :template (v/b cell) :pool (v/a (v/b (v/b cell))) :owner -1 :call 0 :depth 0 :way NOTED :f 0 :key 0 :epoch 0 :n 0
+                                  :self (Known :kind (if (= owner 0) UNKNOWN CONSTANT) :x owner :first 0 :n 0) :args 0 :given 0))
+    ; What is certain is followed to its end first, so that few closures are cut
+    ; off from what they are made for if not everything has room.
+    (if (!= owner 0) (do (expand! j 0 alive OWN) (do))
+      (while (< next (len (.parts j))) (set! left (expand! j next alive left)) (set! next (+ next 1))))
+    (v/set-meta! cell alive)))
+;;; Choose the parts for the calls of part K. The answer is how much room is left.
+(defn expand! [(j (ptr Job)) (k i64) (alive u64) (room i64)] (-> i64)
+  (let [p (get (.parts j) k) own (.job p) pool (v/b (.template p)) (mut left) room]
+    (when (< (.depth p) DEEPER)
+      (for [i (range 0 (len (.sites own)))]
+        (let [site (get (.sites own) i) noted (v/item pool (.slot site)) (mut q) p callee (if (< (.cell site) 0) (known! j p (get (.sources own) (.of site))) (unknown))]
+          (set! (.owner q) k) (set! (.call q) i) (set! (.depth q) (+ 1 (.depth p))) (set! (.f q) 0) (set! (.self q) (unknown)) (set! (.given q) 0)
+          (when (and (!= noted 0) (< (.cell site) 0))
+            (set! (.given q) (- (cast i64 (.entry site)) 1)) (set! (.args q) (known-all! j p (+ 1 (.of site)) (.given q))))
+          (cond (= noted 0) (do)
+                (certain? callee)
+                (do (set! (.way q) CERTAIN) (set! (.f q) (.x callee)) (set! (.self q) callee)
+                    (set! left (add! j q (original (entry-of (.x callee) (.entry site))) alive left)))
+                (>= (.depth p) DEPTH) (do)
+                (>= (.cell site) 0)
+                (let [cell (v/item pool (.cell site))]
+                  (for [e [(v/b cell) (v/c cell)]]
+                    (when (and (!= e 0) (= (v/c e) (v/at (load (link/entries)) link/EPOCH)))
+                      (set! (.way q) (if (= 0 (v/b e)) LAYOUT CLASS)) (set! (.f q) (v/b e)) (set! (.key q) (v/a e)) (set! (.epoch q) (v/c e)) (set! (.n q) (v/length e))
+                      (set! left (add! j q (if (= 0 (v/b e)) noted (entry-of (v/b e) (.entry site))) alive left)))))
+                :else
+                (let [f (if (< (.var site) 0) 0 (v/a (v/item pool (.var site))))]
+                  (set! (.way q) (cond (= (.first site) (cir/none)) NOTED (and (v/is? f v/FN) (= (v/b f) (v/b noted))) SAME :else ALIKE))
+                  (when (= SAME (.way q)) (set! (.f q) f) (set! (.self q) (Known :kind CONSTANT :x f :first 0 :n 0)))
+                  (set! left (add! j q (if (= SAME (.way q)) (original noted) noted) alive left)))))))
+    left))
+(defn certain? [(k Known)] (-> bool) (or (= CLOSURE (.kind k)) (and (= CONSTANT (.kind k)) (v/is? (.x k) v/FN))))
+;;; What a Source is in this part.
+(defn known! [(j (ptr Job)) (p Part) (s Source)] (-> Known)
+  (let [self (.self p) kind (.kind s) a (.a s) pool (v/b (.template p))]
+    (cond
+      (= kind CAPTURE) (captured j p a)
+      (= kind ARGUMENT) (cond (< a 0) self (< a (.given p)) (get (.knowns j) (+ a (.args p))) :else (unknown))
+      ; The other items of a pool can change.
+      (= kind ITEM) (let [x (v/item pool a)] (if (v/is? x v/FN) (Known :kind CONSTANT :x x :first 0 :n 0) (unknown)))
+      (= kind MADE) (let [x (v/item pool a)] (if (v/is? x v/FN) (Known :kind CLOSURE :x x :first (known-all! j p (.first s) (.n s)) :n (.n s)) (unknown)))
+      :else (unknown))))
+; The value that a part has captured.
+(defn captured [(j (ptr Job)) (p Part) (i i64)] (-> Known)
+  (let [self (.self p)]
+    (cond (not (.steady (.job p))) (unknown)
+          (= CONSTANT (.kind self)) (Known :kind CONSTANT :x (v/at (v/c (.x self)) i) :first 0 :n 0)
+          (and (= CLOSURE (.kind self)) (< i (.n self))) (get (.knowns j) (+ i (.first self)))
+          :else (unknown))))
+(defn known-all! [(j (ptr Job)) (p Part) (from i64) (n i64)] (-> i64)
+  (let [(mut all) (ArrayList::new [Known] (malloc-allocator))]
+    (for [i (range 0 n)] (push! (mut all) (known! j p (get (.sources (.job p)) (+ i from)))))
+    (let [first (len (.knowns j))]
+      (for [x all] (push! (mut (.knowns j)) x))
+      (free! (mut all)) first)))
+; The template of a function for an entry, or 0.
+(defn entry-of [(f u64) (entry i64)] (-> u64)
+  (if (and (v/is? f v/FN) (!= 0 (v/b f)) (< entry (v/length (v/b f)))) (v/item (v/b f) entry) 0))
+; Take the part with this template if it can be. The answer is what is left.
+(defn add! [(j (ptr Job)) (part Part) (template u64) (alive u64) (left i64)] (-> i64)
+  (let [(mut q) part cell (if (= template 0) 0 (cell-of template)) to (if (= cell 0) (none) (job-of cell))]
+    (if (or (none? to) (!= 0 (.owner to)) (not (kept? to)) (> (len (.data to)) PART) (not (often? to cell)) (inside? j q template) (no-room? j q template left (len (.data to)))) left
+      (do (set! (.users to) (+ 1 (.users to)))
+          (for [x [template (.f q) (.key q) (if (= CONSTANT (.kind (.self q))) (.x (.self q)) 0)]] (when (!= x 0) (v/append! alive x)))
+          (set! (.job q) to) (set! (.template q) template) (set! (.pool q) (v/a (v/b template)))
+          (push! (mut (.parts j)) q)
+          (let [least (- left (len (.data to)))]
+            (if (= 0 (.owner j)) least (expand! j (- (len (.parts j)) 1) alive least)))))))
+(defn suited? [(j (ptr Job)) (q Part)] (-> bool)
+  (block :found
+    (when (= CLOSURE (.kind (.self q))) (return-from :found true))
+    (for [i (range 0 (.given q))] (when (= CLOSURE (.kind (get (.knowns j) (+ i (.args q))))) (return-from :found true)))
+    false))
+(defn no-room? [(j (ptr Job)) (q Part) (template u64) (left i64) (size i64)] (-> bool)
+  ; A function that gets a closure made for it has to be where that is made.
+  (if (<= size (if (suited? j q) (+ left OWN) left)) false
+    (do (when (and (= CERTAIN (.way q)) (= CONSTANT (.kind (.self q)))) (push! (mut (.wanted j)) (.x (.self q))) (push! (mut (.wanted j)) template)) true)))
+; It has run at least as often as a tenth of what makes a procedure hot.
+(defn often? [(j (ptr Job)) (cell u64)] (-> bool)
+  (or (!= IDLE (atomic/read (mut (.state j))))
+      (< (v/number (v/item (v/c cell) (v/length cell))) (- (.limit (tier)) (/ (.limit (tier)) 10)))))
+; A function does not get a copy of itself, except for one where an object asks
+; another of its class with the same method. Functions that just call
+; themselves were not faster with a copy. If it is certain which closure a call
+; goes to, the same body can be there for other closures.
+(defn inside? [(j (ptr Job)) (q Part) (template u64)] (-> bool)
+  (let [(mut k) (.owner q) (mut same) 0 x (.self q) way (.way q)]
+    (block :done
+      (while (>= k 0)
+        (let [p (get (.parts j) k) y (.self p)]
+          (when (= template (original (.template p)))
+            (set! same (+ same 1))
+            (when (and (= way CERTAIN) (= CONSTANT (.kind x)) (= (.kind x) (.kind y)) (= (.x x) (.x y))) (return-from :done true)))
+          (set! k (.owner p))))
+      (cond (= way CERTAIN) (>= same NESTED) (or (= way CLASS) (= way LAYOUT)) (> same 1) :else (> same 0)))))
+; A template for one closure has the one that it was made from in its meta word.
+(defn original [(template u64)] (-> u64) (if (= 0 (v/meta template)) template (v/meta template)))
+
+;;; The symbols of the functions of a module: of part K, and of the test before
+;;; its body.
+(defn body-symbol [(k i64)] (-> u32) (cast u32 (+ 1 (* 2 k))))
+(defn test-symbol [(k i64)] (-> u32) (cast u32 (* 2 k)))
+; The place of an instruction says which part it is from, in the high half.
+(defn place [(part i64) (at u64)] (-> u64) (| (<< (cast u64 part) 32) (if (= at 0) (: 1 u64) at)))
+(defn function! [] (-> (ptr cir/Func)) (alloc/box! (malloc-allocator) cir/Func (cir/Func::new)))
+;;; The pool of a procedure does not move or change any more. Make its address
+;;; a constant. The instruction stays where it is, as a sum that the compiler
+;;; works out.
+(defn constant! [(f (ptr cir/Func)) (v u32) (x u64)] (-> void)
+  (let [a (cir/const! f op/T-I64 x 0) b (cir/iconst! f 0) at (cast u32 (len (.operands f))) node (cir/val f v)]
+    (for [o [a b]] (push! (mut (.operands f)) o) (push! (mut (.argflags f)) (: 0 u32)))
+    (set! (.op node) (cast u8 op/OP-ADD)) (set! (.imm node) 0) (set! (.imm2 node) 0)
+    (set! (.opb node) at) (set! (.nops node) (: 2 u32)) (set! (.ntotal node) (: 2 u32))))
+;;; Where an instruction is: its block and its place in the list of them all.
+(defstruct Spot [(block u32) (at i64)])
+(defn spot [(f (ptr cir/Func)) (v u32)] (-> Spot)
+  (block :found
+    (for [b (range 0 (len (.blocks f)))]
+      (let [x (cir/blk f (cast u32 b))]
+        (for [i (range (cast i64 (.ibegin x)) (cast i64 (.iend x)))]
+          (when (= v (get (.insts f) i)) (return-from :found (Spot :block (cast u32 b) :at i))))))
+    (panic "clj.tier: an instruction is in no block")))
+;;; Make a block of what comes from an instruction on, or after it.
+(defn split! [(f (ptr cir/Func)) (v u32) (after i64)] (-> u32)
+  (let [s (spot f v) b (.block s) at (cast u32 (+ after (.at s))) new (cir/new-block! f) x (cir/blk f b) y (cir/blk f new)]
+    (set! (.ibegin y) at) (set! (.iend y) (.iend x)) (set! (.term y) (.term x)) (set! (.cold y) (.cold x)) (set! (.sealed y) true)
+    (set! (.iend x) at) (set! (.term x) (cir/none))
+    (for [i (range 0 (len (.edges f)))] (let [e (elem (mut (.edges f)) i)] (when (= b (.from e)) (set! (.from e) new))))
+    (for [p (.phis f)]
+      (let [x (cir/val f p)]
+        (for [i (range (cast i64 (+ (.opb x) (.nops x))) (cast i64 (+ (.opb x) (.ntotal x))))]
+          (when (= b (get (.operands f) i)) (set! (mut (.operands f)) i new)))))
+    new))
+; Go on at the end of a block that was split. Its instructions move to the end
+; of the list, where new ones go.
+(defn reopen! [(f (ptr cir/Func)) (b u32)] (-> void)
+  (let [from (cast i64 (.ibegin (cir/blk f b))) to (cast i64 (.iend (cir/blk f b))) at (len (.insts f))]
+    (for [i (range from to)] (let [v (get (.insts f) i)] (push! (mut (.insts f)) v)))
+    (set! (.cur f) b) (set! (.ibegin (cir/blk f b)) (cast u32 at)) (set! (.iend (cir/blk f b)) (cast u32 (len (.insts f))))))
+(defn word! [(f (ptr cir/Func)) (x u64)] (-> u32) (cir/const! f op/T-I64 x 0))
+(defn read! [(f (ptr cir/Func)) (p u32) (off i64)] (-> u32) (cir/load-mem! f op/T-I64 p off 8 false))
+; Go on only if two values are the same, else to MISS.
+(defn need! [(f (ptr cir/Func)) (how i64) (x u32) (y u32) (miss u32)] (-> void)
+  (let [on (cir/new-block! f)]
+    (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 x y how 0) on miss) (cir/set-block! f on)))
+(defn object! [(f (ptr cir/Func)) (x u32) (tag i64) (miss u32)] (-> void)
+  (need! f cir/P-EQ (cir/op2! f op/OP-AND op/T-I64 x (cir/iconst! f 7) 0 0) (cir/iconst! f 0) miss)
+  (need! f cir/P-NE x (cir/iconst! f 0) miss)
+  (need! f cir/P-EQ (read! f x 0) (cir/iconst! f tag) miss))
+(defn alike! [(f (ptr cir/Func)) (x u32) (p Part) (miss u32)] (-> void)
+  (object! f x v/FN miss) (need! f cir/P-EQ (read! f x 32) (word! f (v/b (.template p))) miss))
+; The function to enter if the guess is right, else go to MISS.
+(defn guess! [(f (ptr cir/Func)) (p Part) (rt u32) (target u32) (x u32) (miss u32)] (-> u32)
+  (cond
+    (= (.way p) SAME) (do (need! f cir/P-EQ target (word! f (.f p)) miss) target)
+    (= (.way p) ALIKE) (do (alike! f target p miss) target)
+    :else
+    (do
+      (object! f x (if (= LAYOUT (.way p)) v/OBJECT (.n p)) miss)
+      (if (= CLASS (.way p))
+        (do (need! f cir/P-EQ (read! f x 24) (word! f (.key p)) miss)
+            (when (= v/OBJECT (.n p)) (need! f cir/P-EQ (read! f x 40) (cir/iconst! f 0) miss))
+            (need! f cir/P-EQ (read! f rt (* 8 link/EPOCH)) (word! f (.epoch p)) miss)
+            (word! f (.f p)))
+        (let [own (read! f x 40)]
+          (need! f cir/P-NE own (cir/iconst! f 0) miss)
+          (need! f cir/P-EQ (read! f own 48) (word! f (.key p)) miss)
+          (need! f cir/P-EQ (read! f rt (* 8 link/EPOCH)) (word! f (.epoch p)) miss)
+          (let [method (read! f (read! f own 24) (* 8 (.n p)))] (alike! f method p miss) method))))))
+;;; Count a wrong guess and go on. The code says which one it is, and which
+;;; function has it if that is known.
+(defn wrong! [(f (ptr cir/Func)) (j (ptr Job)) (k i64) (rt u32) (wrong u32) (miss u32) (args (mut (ArrayList u32))) (flags (mut (ArrayList u32))) (types (mut (ArrayList u8)))] (-> void)
+  (let [pool (.pool (get (.parts j) 0)) cell (cell-of (.template (get (.parts j) 0))) count (word! f (+ pool (cast u64 (* 8 (+ 2 (v/length cell)))))) ask (cir/new-block! f)]
+    (cir/set-block! f wrong)
+    (let [left (cir/op2! f op/OP-ADD op/T-I64 (read! f count 0) (cir/iconst! f -2) 0 0)]
+      (cir/store-mem! f count left 0 8)
+      (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 left (cir/iconst! f 0) cir/P-SLT 0) ask miss))
+    (cir/mark-cold! f ask) (cir/set-block! f ask)
+    (clear! (mut args)) (clear! (mut flags))
+    (for [x [(word! f cell) (cir/iconst! f (.made j)) (if (= k 0) (get (.args f) 0) (cir/iconst! f 0))]] (push! (mut args) x) (push! (mut flags) 0))
+    (cir/call! f (cir/none) (read! f rt (* 8 link/HOT)) (mut args) (mut flags) (mut types) false) (cir/br! f miss)))
+;;; Put the guesses for a call before it. It becomes the way for all else.
+(defn guesses! [(f (ptr cir/Func)) (j (ptr Job)) (k i64) (i i64) (rt u32)] (-> void)
+  (let [a (malloc-allocator) site (get (.sites (.job (get (.parts j) k))) i) call (.call site)
+        (mut args) (ArrayList::new [u32] a) (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a) (mut merged) (ArrayList::new [u32] a)
+        before (.block (spot f (.first site))) wrong (cir/new-block! f) miss (split! f (.first site) 0) last (.block (spot f call)) done (split! f call 1)]
+    (cir/set-loc! f (get (.locs f) (cast i64 call)))
+    (push! (mut types) (cast u8 op/T-I64))
+    (for [b (range (cast i64 (.from site)) (cast i64 (.to site)))] (cir/mark-cold! f (cast u32 b)))
+    (cir/mark-cold! f miss) (cir/mark-cold! f wrong)
+    (reopen! f last) (cir/br! f done)
+    (push! (mut merged) call) (push! (mut merged) last)
+    (reopen! f before)
+    (let [(mut left) (ways j k i)]
+      (for [q (range 1 (len (.parts j)))]
+        (let [p (get (.parts j) q)]
+          (when (and (= k (.owner p)) (= i (.call p)))
+            (set! left (- left 1))
+            (let [next (if (= 0 left) wrong (cir/new-block! f)) n (- (cast i64 (.nops (cir/val f call))) 2)]
+              (clear! (mut args)) (clear! (mut flags))
+              (for [o (range 0 (+ n 1))] (push! (mut args) (cir/operand f (cir/val f call) (cast u32 (+ 1 o)))) (push! (mut flags) 0))
+              (let [entered (guess! f p rt (get args 0) (if (> n 0) (get args 1) 0) next)]
+                (set! (mut args) 0 entered)
+                (let [r (cir/call! f (body-symbol q) (cir/none) (mut args) (mut flags) (mut types) false)]
+                  (push! (mut merged) r) (push! (mut merged) (cir/cur-block f)) (cir/br! f done)))
+              (when (!= 0 left) (cir/set-block! f next)))))))
+    (wrong! f j k rt wrong miss (mut args) (mut flags) (mut types))
+    ; The result is that of the call which was made.
+    (let [phi (cir/new-phi! f done op/T-I64) n (/ (len merged) 2) at (cast u32 (len (.operands f))) x (cir/val f phi)]
+      (for [v (range 0 (len (.values f)))]
+        (let [x (cir/val f (cast u32 v))]
+          (for [o (range (cast i64 (.opb x)) (cast i64 (+ (.opb x) (.nops x))))]
+            (when (= call (get (.operands f) o)) (set! (mut (.operands f)) o phi)))))
+      (for [half [0 1]]
+        (for [o (range 0 n)] (push! (mut (.operands f)) (get merged (+ half (* 2 o)))) (push! (mut (.argflags f)) (: 0 u32))))
+      (set! (.opb x) at) (set! (.nops x) (cast u32 n)) (set! (.ntotal x) (cast u32 (* 2 n)))
+      (let [b (cir/blk f done)] (set! (.phi-begin b) (cast u32 (len (.phis f)))) (set! (.phi-count b) (: 1 u32)))
+      (push! (mut (.phis f)) phi))
+    (free! (mut args)) (free! (mut flags)) (free! (mut types)) (free! (mut merged))))
+; How many parts there are for a call.
+(defn ways [(j (ptr Job)) (k i64) (i i64)] (-> i64)
+  (let [(mut n) 0] (for [p (.parts j)] (when (and (= k (.owner p)) (= i (.call p))) (set! n (+ n 1)))) n))
+;;; What is reached from cold blocks only is cold too.
+(defn spread-cold! [(f (ptr cir/Func))] (-> void)
+  (let [(mut more) true]
+    (while more
+      (set! more false)
+      (for [b (range 1 (len (.blocks f)))]
+        (let [x (cir/blk f (cast u32 b))]
+          (unless (or (.cold x) (= (cir/none) (.pred-first x)))
+            (when (block :all
+                    (let [(mut e) (.pred-first x)]
+                      (while (!= e (cir/none))
+                        (let [edge (get (.edges f) (cast i64 e))]
+                          (unless (.cold (cir/blk f (.from edge))) (return-from :all false))
+                          (set! e (.next edge)))))
+                    true)
+              (set! (.cold x) true) (set! more true))))))))
+(defn certain-at? [(j (ptr Job)) (k i64) (i i64)] (-> bool)
+  (block :found
+    (for [p (.parts j)] (when (and (= k (.owner p)) (= i (.call p)) (= CERTAIN (.way p))) (return-from :found true))) false))
+;;; The function for a call is X, or what stands in for X. Its entry is read when
+;;; the call happens, as it can get new code.
+(defn settle! [(f (ptr cir/Func)) (call u32) (x u64) (unused (mut (ArrayList u32)))] (-> void)
+  (when (v/ptr? x)
+    (let [to (if (= v/FN (v/tag x)) x (v/at (load (link/entries)) (+ link/STAND-INS (v/tag x))))
+          (mut at) (cir/operand f (cir/val f call) 0) (mut steps) 3]
+      ; The address comes from the template, that from the storage of the pool,
+      ; that from the pool, and that from the function.
+      (while (and (> steps 0) (= (cast i64 (.op (cir/val f at))) op/OP-LOAD)) (set! at (cir/operand f (cir/val f at) 0)) (set! steps (- steps 1)))
+      (let [y (cir/val f at)]
+        (when (and (= steps 0) (= (cast i64 (.op y)) op/OP-LOAD) (= 32 (.imm y)))
+          (push! (mut unused) (cir/operand f y 0))
+          (set! (mut (.operands f)) (cast i64 (.opb y)) (cir/const! f op/T-I64 to 0)))))))
+;;; Take out what was only there to find the function for a call, if VALUES have
+;;; no other use. It has no effects, though the compiler keeps unused loads.
+(defn drop! [(f (ptr cir/Func)) (values (mut (ArrayList u32)))] (-> void)
+  (when (> (len values) 0)
+    (let [(mut uses) (ArrayList::new [i64] (malloc-allocator))]
+      (extend-zeroed! (mut uses) (len (.values f)))
+      (for [i (range 0 (len (.values f)))]
+        (let [x (cir/val f (cast u32 i))]
+          (for [o (range 0 (cast i64 (.nops x)))]
+            (let [u (cast i64 (cir/operand f x (cast u32 o)))] (set! (mut uses) u (+ 1 (get uses u)))))))
+      (while (> (len values) 0)
+        (match (pop! (mut values))
+          (Some [v]
+            (let [x (cir/val f v) op (cast i64 (.op x))]
+              (when (and (= 0 (get uses (cast i64 v))) (not (cir/dead? f v))
+                         (or (= op op/OP-LOAD) (= op op/OP-SELECT) (= op op/OP-ICMP) (= op op/OP-AND) (= op op/OP-SHL) (= op op/OP-ADD)))
+                (for [o (range 0 (cast i64 (.nops x)))]
+                  (let [u (cir/operand f x (cast u32 o))]
+                    (set! (mut uses) (cast i64 u) (- (get uses (cast i64 u)) 1)) (push! (mut values) u)))
+                (cir/retire! f v))))
+          (None [] (do))))
+      (free! (mut uses)))))
+;;; The CIR of part K, without the counting. What is left of that has no use
+;;; and goes as well. Its calls of other parts go there.
+(defn unpacked! [(j (ptr Job)) (k i64) (inlining bool)] (-> (ptr cir/Func))
+  (let [f (function!) own (.job (get (.parts j) k)) a (malloc-allocator) (mut counts) (ArrayList::new [u32] a) (mut unused) (ArrayList::new [u32] a)]
+    (pack/unpack! (data (.data own)) (.head own) f (mut counts))
+    (for [i (range 0 (/ (len counts) 2))]
+      (let [branch (cir/val f (get counts (+ 1 (* 2 i)))) test (cir/val f (cir/operand f branch 0))]
+        (cir/retire! f (get counts (* 2 i)))
+        (set! (mut (.operands f)) (p/cast i64 (.opb branch)) (cir/operand f test 1))))
+    ; What an ordinary call goes to is still noted after a wrong guess.
+    (for [i (range 0 (len (.sites own)))]
+      (let [site (get (.sites own) i)]
+        (when (or (not inlining) (= (cir/none) (.first site)) (= 0 (ways j k i)) (certain-at? j k i)) (cir/retire! f (.store site)))))
+    (constant! f (.pool own) (.pool (get (.parts j) k)))
+    (constant! f (.rt own) (load (link/entries)))
+    (when (!= UNKNOWN (.kind (.self (get (.parts j) k))))
+      (for [i (range 0 (len (.values f)))]
+        (let [v (cast u32 i) slot (if (cir/dead? f v) -1 (capture-at f v)) x (if (< slot 0) (unknown) (captured j (get (.parts j) k) slot))]
+          (when (= CONSTANT (.kind x)) (constant! f v (.x x))))))
+    (when inlining
+      (for [i (range 0 (len (.locs f)))] (set! (mut (.locs f)) i (place k (get (.locs f) i))))
+      (for [i (range 1 (len (.parts j)))]
+        (let [p (get (.parts j) i)]
+          (when (and (= k (.owner p)) (= NOTED (.way p)))
+            ; The address to call was read from the template, which takes its
+            ; place. The other operands are the same.
+            (let [call (cir/val f (.call (get (.sites own) (.call p)))) read (cir/val f (cir/operand f call 0))]
+              (set! (mut (.operands f)) (p/cast i64 (.opb call)) (cir/operand f read 0))
+              (set! (.imm call) (cast i64 (test-symbol i)))))
+          ; The first operand is the address.
+          (when (and (= k (.owner p)) (= CERTAIN (.way p)))
+            (let [call (cir/val f (.call (get (.sites own) (.call p))))]
+              (push! (mut unused) (cir/operand f call 0))
+              (set! (.opb call) (+ 1 (.opb call))) (set! (.nops call) (- (.nops call) 1)) (set! (.ntotal call) (- (.ntotal call) 1))
+              (set! (.imm call) (cast i64 (body-symbol i)))))))
+      (for [i (range 0 (len (.sites own)))]
+        (when (and (> (ways j k i) 0) (not (certain-at? j k i)) (!= (cir/none) (.first (get (.sites own) i)))) (guesses! f j k i (.rt own)))))
+    (when inlining
+      (for [i (range 0 (len (.sites own)))]
+        (let [site (get (.sites own) i)]
+          (when (and (< (.cell site) 0) (not (certain-at? j k i)))
+            (let [x (known! j (get (.parts j) k) (get (.sources own) (.of site)))]
+              ; A copy with other metadata runs this code as well, and can live
+              ; longer than the owner. What that has captured it has too.
+              (when (and (= CONSTANT (.kind x)) (!= (.x x) (.owner j))) (settle! f (.call site) (.x x) (mut unused))))))))
+    (drop! f (mut unused)) (free! (mut unused))
+    (spread-cold! f)
+    (cir/compact-dead! f)
+    (free! (mut counts)) f))
+;;; A function that enters part K if the template is the one that was seen, with
+;;; N operands besides, and else goes to the address in the template. It is in
+;;; no stack trace.
+(defn test! [(template u64) (k i64) (n i64)] (-> (ptr cir/Func))
+  (let [f (function!) a (malloc-allocator) (mut args) (ArrayList::new [u32] a) (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a)]
+    (cir/set-block! f (cir/new-block! f))
+    (push! (mut types) (cast u8 op/T-I64))
+    (let [seen (cir/arg! f op/T-I64 false) same (cir/new-block! f) other (cir/new-block! f)]
+      (for [i (range 0 n)] (push! (mut args) (cir/arg! f op/T-I64 false)) (push! (mut flags) 0))
+      (cir/mark-cold! f other)
+      (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 seen (cir/const! f op/T-I64 template 0) cir/P-EQ 0) same other)
+      (cir/set-block! f same)
+      (cir/ret1! f (cir/call! f (body-symbol k) (cir/none) (mut args) (mut flags) (mut types) false))
+      (cir/set-block! f other)
+      (cir/ret1! f (cir/call! f (cir/none) (cir/load-mem! f op/T-I64 seen 24 8 false) (mut args) (mut flags) (mut types) false))
+      (cir/finish! f))
+    (free! (mut args)) (free! (mut flags)) (free! (mut types)) f))
+;;; Enter the code for one closure, whose constants live only as long as the
+;;; closure does. So it has a place in the frame, where the collector finds it.
+(defn enter! [(body u32) (n i64)] (-> (ptr cir/Func))
+  (let [f (function!) a (malloc-allocator) (mut args) (ArrayList::new [u32] a) (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a)]
+    (cir/set-block! f (cir/new-block! f)) (cir/set-loc! f (place 0 1))
+    (push! (mut types) (cast u8 op/T-I64))
+    (for [i (range 0 n)] (push! (mut args) (cir/arg! f op/T-I64 false)) (push! (mut flags) 0))
+    (cir/mark-volatile! f (cir/store-mem! f (cir/alloca! f 8 8) (get args 0) 0 8))
+    (cir/ret1! f (cir/call! f body (cir/none) (mut args) (mut flags) (mut types) false))
+    (cir/finish! f)
+    (free! (mut args)) (free! (mut flags)) (free! (mut types)) f))
+(defn release! [(f (ptr cir/Func))] (-> void) (cir/func-free! f) (alloc/destroy [cir/Func] (malloc-allocator) f))
+(defn compile! [(j (ptr Job)) (w (ptr machine/Work)) (ta (ptr asm/Asm))] (-> void)
+  (set! (.alone j) (not (and (> (len (.parts j)) 1) (together! j w ta))))
+  (when (.alone j)
+    (let [(mut settings) (.settings w) f (unpacked! j 0 false)]
+      (set! (.near settings) 0)
+      (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f ta 0 2 -1 (.rows j) (mut (.out j)))
+      (when (!= 0 (len (.reloc-at (.out j)))) (panic "non-PIC output for {}" (.name f)))
+      (release! f))))
+;;; The code with all its parts. The answer is false if a call of one is left.
+(defn together! [(j (ptr Job)) (w (ptr machine/Work)) (ta (ptr asm/Asm))] (-> bool)
+  (let [a (malloc-allocator) n (len (.parts j)) (mut made) (machine/module-create) m (p/cast (ptr machine/Module) (mut made)) (mut settings) (.settings w)
+        body (unpacked! j 0 true) (mut all) (ArrayList::new [(ptr cir/Func)] a) f (if (= 0 (.owner j)) body (enter! (test-symbol n) (len (.args body))))]
+    (when (!= 0 (.owner j)) (push! (mut all) body) (machine/module-add! m body (test-symbol n) false true true))
+    (set! (.near settings) 0) (set! (.near (.settings m)) 0) (set! (.debug-lines m) true)
+    (while (<= (cast i64 (asm/sym-count ta)) (* 2 (+ n 1))) (asm/sym-add-def! ta "part" asm/SEC-TEXT 0 0 (: 1 u8)) (do))
+    (for [k (range 1 n)]
+      (let [p (get (.parts j) k) body (unpacked! j k true)]
+        (push! (mut all) body)
+        (machine/module-add! m body (body-symbol k) false true true)
+        (when (= NOTED (.way p))
+          (let [test (test! (.template p) k (len (.args body)))]
+            (push! (mut all) test)
+            (machine/module-add! m test (test-symbol k) false true true)))))
+    (machine/compile-to! m settings f ta (body-symbol 0) 2 -1 true (mut (.out j)))
+    (machine/module-free! m)
+    (for [x all] (release! x))
+    (free! (mut all)) (release! f)
+    (= 0 (len (.reloc-at (.out j))))))
+(defn work :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [t (tier) w (machine/work-create) (mut ta) (asm/Asm::new)]
+    (set! (.optimize-debug ta) true)
+    (loop
+      (sched/check! (sched/pthread_mutex_lock (mutex)))
+      (while (none? (.first t)) (sched/check! (sched/pthread_cond_wait (arrival) (mutex))))
+      (let [j (.first t)]
+        ; It can be queued again, and then nothing is behind it.
+        (set! (.first t) (.next j)) (set! (.next j) (none))
+        (when (none? (.first t)) (set! (.last t) (none)))
+        (let [needless (.needless j)]
+          (sched/check! (sched/pthread_mutex_unlock (mutex)))
+          (when (!= QUEUED (atomic/read (mut (.state j)))) (panic "a procedure was taken that nobody asked for"))
+          (unless needless (compile! j w (mut ta))))
+        (atomic/store (mut (.state j)) READY)))
+    x))
+; Signals are for the threads of the program.
+(defn start! [] (-> void)
+  (let [(mut attr) (zeroed (array u64 8)) (mut all) (zeroed (array u64 16)) (mut old) (zeroed (array u64 16)) (mut handle) (: 0 u64)
+        a (p/cast (ptr i8) (mut attr)) mask (p/cast (ptr i8) (mut all)) before (p/cast (ptr i8) (mut old)) set (os/os-pick 2 3 3)]
+    (sched/check! (sigfillset mask)) (sched/check! (pthread_sigmask (cast i32 set) mask before))
+    (sched/check! (sched/pthread_attr_init a))
+    (sched/check! (sched/pthread_attr_setstacksize a 8388608))
+    (sched/check! (sched/pthread_attr_setdetachstate a (os/os-pick 1 2 2)))
+    (let [rc (sched/pthread_create (mut handle) a (fnptr-of work) (p/cast (ptr i8) 0))]
+      (sched/check! (pthread_sigmask (cast i32 set) before (p/cast (ptr i8) 0)))
+      (sched/check! (sched/pthread_attr_destroy a))
+      ; Without another thread everything stays as it is.
+      (if (= rc 0) (set! (.running (tier)) true) (set! (.limit (tier)) 0)))))
+(defn queue! [(j (ptr Job)) (cell u64)] (-> void)
+  (let [t (tier)]
+    (v/append! (.active t) cell)
+    (atomic/store (mut (.state j)) QUEUED)
+    (sched/check! (sched/pthread_mutex_lock (mutex)))
+    (if (none? (.last t)) (set! (.first t) j) (set! (.next (.last t)) j))
+    (set! (.last t) j)
+    (sched/check! (sched/pthread_cond_signal (arrival)))
+    (sched/check! (sched/pthread_mutex_unlock (mutex)))))
+
+; Whether to tell where each procedure is, see clj.cir.
+(defn trace [] (-> (ptr bool)) (p/alloc-static bool))
+;;; The functions that are in the code besides its own, for stack traces, with
+;;; the place of the call in each. See clj.frames.
+(defstruct Places [(job (ptr Job)) (copies u64) (known (ArrayList u64))])
+(defn copies-of [(template u64)] (-> u64)
+  (let [m (v/meta (frames/find-frame (v/a template)))] (if (= m 0) 0 (v/b m))))
+; Place AT of part K, whose code is in place of the call at FROM.
+(defn copied! [(s (ptr Places)) (k i64) (at i64) (from i64)] (-> i64)
+  (if (= k 0) at (frames/at-line (copy! s k (frames/number at) from) (frames/line at))))
+(defn copy! [(s (ptr Places)) (k i64) (at i64) (from i64)] (-> i64)
+    (block :done
+      (for [i (range 0 (/ (len (.known s)) 3))]
+        (when (and (= (get (.known s) (* 3 i)) (place k (cast u64 at))) (= (get (.known s) (+ 1 (* 3 i))) (cast u64 from)))
+          (return-from :done (cast i64 (get (.known s) (+ 2 (* 3 i)))))))
+      (let [template (.template (get (.parts (.job s)) k)) where (v/meta (v/b template))
+            old (if (< at 2) 0 (v/item (copies-of template) (- at 2)))
+            entry (if (= old 0) (v/make v/BOX from 0 (v/d template) (if (= 0 where) 0 (v/a where)) (if (= 0 where) 0 (v/b where)))
+                    (v/make v/BOX (copied! s k (v/length old) from) 0 (v/b old) (v/c old) (v/d old)))]
+        (v/append! (.copies s) entry)
+        (let [made (+ 1 (v/length (.copies s)))]
+          (for [x [(place k (cast u64 at)) (cast u64 from) (cast u64 made)]] (push! (mut (.known s)) x))
+          made))))
+; What a row of the compiled code says. The tests have the place 0.
+(defn resolved! [(s (ptr Places)) (x u64)] (-> i64)
+  (let [inlined (.inlined (field (.job s) out))]
+    (if (= 0 (& x machine/INLINED)) (frames/widen (cast i64 (& x 0xFFFFFFFF)))
+      (let [i (cast i64 (& x 0xFFFFFFFF)) at (get inlined (* 2 i)) from (resolved! s (get inlined (+ 1 (* 2 i))))]
+        (if (= at 0) from (copied! s (cast i64 (>> at 32)) (frames/widen (cast i64 (& at 0xFFFFFFFF))) from))))))
+;;; Put one procedure in place. The bytes are there before the address is.
+(defn install! [(j (ptr Job)) (cell u64)] (-> void)
+  (let [t (tier) template (v/b cell) out (field j out) copies (copies-of template)
+        pc (code/place! (.arena t) (.code out) 0)
+        owner (.owner j)
+        made (frames/register! (v/make v/FN (len (.code out)) pc (v/b (original template)) 0 (v/d template)))]
+    ; The address of the pool and what the cell keeps are in the code, which can
+    ; run on when nothing else has the function any more.
+    (let [rows (v/buffer 16) (mut s) (Places :job j :copies (v/buffer 4) :known (ArrayList::new [u64] (malloc-allocator)))]
+        (when (!= 0 copies) (for [x (v/view copies)] (v/append! (.copies s) x)))
+        (for [i (range 0 (/ (len (.rows out)) 2))]
+          (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
+          (v/append! rows (v/small (resolved! (mut s) (get (.rows out) (+ 1 (* 2 i)))))))
+        (frames/copies! made rows (.copies s) (if (= owner 0) (v/b template) 0)) (free! (mut (.known s))))
+    (when (> (.made j) 1) (push! (mut (.places j)) (v/a template)))
+    (when (load (trace)) (eprintln "optimized {} {} bytes at {:x}" (v/string (v/d template)) (len (.code out)) pc))
+    (v/put-a! template pc) (count! cell 0 SETTLED)
+    (when (and (!= owner 0) (= 1 (.made j)))
+      ; If it has a pool of its own already, for another number of arguments,
+      ; the entry goes there.
+      (if (= (v/b owner) (v/b (original template))) (v/put-b! owner (v/b template))
+        (v/put-item! (v/b owner) (entry-at template) template)))
+    (let [(mut limit) (.limit t)] (for [i (range 1 (.made j))] (set! limit (* limit MORE))) (guessing! cell limit))
+    (unused! j)
+    (set! (.count t) (+ 1 (.count t))) (unless (.alone j) (set! (.inside t) (+ (.inside t) (- (len (.parts j)) 1))))
+    (machine/compiled-free! out) (clear! (mut (.parts j))) (clear! (mut (.knowns j)))
+    (atomic/store (mut (.state j)) DONE)))
+; The place of a template in its pool, or 0.
+(defn entry-at [(template u64)] (-> i64)
+  (block :found (for [i (range 1 (+ 1 link/BRIDGES))] (when (= template (v/item (v/b template) i)) (return-from :found i))) 0))
+;;; Have code made for a closure alone, if it is certain there where a call
+;;; goes. It gets a copy of the pool, in which the entry is its own.
+(defn own! [(j (ptr Job)) (cell u64) (self u64) (asked bool)] (-> void)
+  (let [t (tier) template (v/b cell) pool (v/c cell) n (v/length pool) copy (v/buffer n) mine (v/make v/FN (v/length template) (v/a template) copy 0 (v/d template))
+        own (v/make v/BOX (v/length cell) 0 mine copy (v/d cell)) x (job! (.data j) (.head j) (.rows j) (.pool j) (.rt j))]
+    (set! (.data x) (slice::new (p/cast (ptr u8) 0) 0)) (set! (.base x) j) (set! (.owner x) self) (set! (.asked x) asked)
+    (v/set-meta! mine template) (v/set-meta! copy (v/meta pool)) (v/put-a! own (word (p/cast u64 x)))
+    (for [i (range 0 n)]
+      (let [y (v/item pool i)] (v/append! copy (cond (= y template) mine (= y cell) own :else y))))
+    (plan! x own)
+    (if (block :some (for [p (.parts x)] (when (= CERTAIN (.way p)) (return-from :some true))) false)
+      (do (set! (.users j) (+ 1 (.users j))) (set! (.owners t) (+ 1 (.owners t)))
+          (for [p (.parts x)] (set! (.owned t) (+ (.owned t) (len (.data (.job p))))))
+          (spare! x) (set! (.made x) 1) (queue! x own))
+      (do (unused! x) (clear! (mut (.parts x))) (clear! (mut (.knowns x)))))
+    (wanted! x)))
+; Those that had no room get code of their own as well. The plan keeps them alive.
+(defn wanted! [(j (ptr Job))] (-> void)
+  (for [i (range 0 (/ (len (.wanted j)) 2))]
+    (let [self (get (.wanted j) (* 2 i)) template (get (.wanted j) (+ 1 (* 2 i))) cell (cell-of template)]
+      (when (and (!= cell 0) (!= 0 (v/c self)) (= (v/b self) (v/c cell))) (owner! (job-of cell) cell self true)))))
+(defn owner! [(j (ptr Job)) (cell u64) (self u64) (asked bool)] (-> void)
+  (if (block :found (for [x (.owners j)] (when (= x self) (return-from :found true))) false) (when asked (needed! j self))
+    (when (and (.steady j) (< (len (.owners j)) OWNERS) (< (.owners (tier)) ALL-OWNERS) (< (.owned (tier)) ALL-OWN) (running?))
+      (push! (mut (.owners j)) self) (own! j cell self asked))))
+; It is called after all, if its job still waits.
+(defn needed! [(j (ptr Job)) (self u64)] (-> void)
+  (sched/check! (sched/pthread_mutex_lock (mutex)))
+  (let [(mut x) (.first (tier))]
+    (while (not (none? x))
+      (when (and (= self (.owner x)) (= j (.base x))) (set! (.needless x) false) (set! (.asked x) true))
+      (set! x (.next x))))
+  (sched/check! (sched/pthread_mutex_unlock (mutex))))
+;;; Closures that wait for code of their own and are in that of this one don't
+;;; need it. The compiling thread takes jobs from the list under the same lock.
+(defn spare! [(j (ptr Job))] (-> void)
+  (sched/check! (sched/pthread_mutex_lock (mutex)))
+  (let [(mut x) (.first (tier))]
+    (while (not (none? x))
+      (when (and (!= 0 (.owner x)) (= 1 (.made x)) (not (.asked x)))
+        (for [p (.parts j)] (when (and (= CERTAIN (.way p)) (= CONSTANT (.kind (.self p))) (= (.owner x) (.x (.self p))) (= (.base x) (.job p))) (set! (.needless x) true))))
+      (set! x (.next x))))
+  (sched/check! (sched/pthread_mutex_unlock (mutex))))
+; The plan is not needed any more.
+(defn unused! [(j (ptr Job))] (-> void)
+  (for [i (range 1 (len (.parts j)))] (let [x (.job (get (.parts j) i))] (set! (.users x) (- (.users x) 1)))))
+(defn running? [] (-> bool) (unless (.running (tier)) (start!)) (.running (tier)))
+;;; A closure that has run while its procedure is about to become hot. The
+;;; addresses that are kept of others are only compared. The answer is whether
+;;; there are enough.
+(defn seen! [(j (ptr Job)) (cell u64) (self u64)] (-> bool)
+  (if (or (= self 0) (not (.steady j)) (= 0 (v/c self)) (!= (v/b self) (v/c cell)) (= 0 (entry-at (v/b cell)))) true
+    (do
+      (when (block :twice (for [x (.seen j)] (when (= x self) (return-from :twice true))) false) (owner! j cell self false))
+      (push! (mut (.seen j)) self)
+      (>= (len (.seen j)) SEEN))))
+(defn abandon! [(j (ptr Job))] (-> void)
+  (unused! j) (clear! (mut (.parts j))) (clear! (mut (.knowns j)))
+  (set! (.users (.base j)) (- (.users (.base j)) 1)) (set! (.owners (tier)) (- (.owners (tier)) 1))
+  ; It can have its own code later.
+  (let [b (.base j) n (len (.owners b)) (mut to) 0]
+    (for [i (range 0 n)] (let [x (get (.owners b) i)] (when (!= x (.owner j)) (set! (mut (.owners b)) to x) (set! to (+ to 1)))))
+    (while (> (len (.owners b)) to) (pop! (mut (.owners b)))))
+  (atomic/store (mut (.state j)) DONE))
+(defn install-ready! [] (-> void)
+  (let [t (tier) xs (.active t) n (v/length xs) (mut left) 0]
+    (when (and (> n 0) (block :some (do (for [cell (v/view xs)] (when (= READY (atomic/read (mut (.state (job-of cell))))) (return-from :some true))) false)))
+      (code/begin-batch! (.arena t))
+      (for [i (range 0 n)]
+        (let [cell (v/item xs i) j (job-of cell)]
+          (if (= READY (atomic/read (mut (.state j)))) (if (.needless j) (abandon! j) (install! j cell))
+            (do (v/put-item! xs left cell) (set! left (+ left 1))))))
+      (v/set-length! xs left)
+      (code/end-batch! (.arena t)))))
+;;; Have the new code made.
+(defn promote! [(j (ptr Job)) (cell u64)] (-> void)
+  (set! (.made j) (+ 1 (.made j)))
+  (plan! j cell) (queue! j cell))
+; Whether a procedure was at this place before.
+(defn was-at? [(j (ptr Job)) (cell u64) (pc u64)] (-> bool)
+  (block :found
+    (when (= (word pc) (v/d cell)) (return-from :found true))
+    (unless (none? j) (for [x (.places j)] (when (= x pc) (return-from :found true))))
+    false))
+;;; A count of a procedure has run out, in a closure that has its code: that of
+;;; its runs, or with N that of the wrong guesses in the code that was made as
+;;; the Nth.
+(defn hot :cc (cc/NativeCc::C) [(cell u64) (n i64) (args (ptr u64))] (-> u64)
+  (let [self (p/cast u64 args) template (v/b cell) j (job-of cell)]
+    (install-ready!)
+    (when (> n 0) (guessing! cell WAITING))
+    (cond
+      ; Promoted, or its CIR is gone.
+      (or (none? j) (= DONE (atomic/read (mut (.state j)))))
+      (do (count! cell self SETTLED)
+          (when (and (!= self 0) (was-at? j cell (v/a self))) (v/put-a! self (v/a template)))
+          (cond (= n 0) (do)
+                (or (none? j) (not (kept? j)) (>= n AGAIN)) (guessing! cell NEVER)
+                (= n (.made j)) (promote! j cell)
+                :else (do)))
+      (not (kept? j)) (do (v/put-a! cell 0) (count! cell self SETTLED))
+      (and (= IDLE (atomic/read (mut (.state j)))) (not (seen! j cell self))) (count! cell self APART)
+      (= IDLE (atomic/read (mut (.state j))))
+      (do (unless (.running (tier)) (start!))
+          (if (.running (tier)) (do (promote! j cell) (count! cell self WAITING)) (count! cell self SETTLED)))
+      :else (count! cell self WAITING))
+    0))
+(link/guard locked-hot hot)
+;;; LIMIT is a number of entries, or 0 to leave all code as it is.
+(defn init! [(arena (ptr code/Arena)) (limit i64)] (-> void)
+  (let [t (tier)]
+    (set! (.limit t) limit) (set! (.arena t) arena)
+    (pack/check!)
+    (set! (.kept t) (ArrayList::new [(ptr Job)] (malloc-allocator))) (set! (.buffer t) (ArrayList::new [u8] (malloc-allocator)))
+    (sched/check! (sched/pthread_mutex_init (mutex) (p/cast (ptr i8) 0)))
+    (sched/check! (sched/pthread_cond_init (arrival) (p/cast (ptr i8) 0)))
+    (gc/root! (mut (.active t))) (set! (.active t) (v/buffer 8))
+    (link/install! link/HOT (fnptr-of locked-hot))))

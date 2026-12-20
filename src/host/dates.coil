@@ -2,8 +2,11 @@
 (import "clj.calendar" :as cal)
 (import "clj.throwable" :as err)
 (import "clj.value" :as v)
+(import "clj.locale" :as locale)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 
@@ -33,10 +36,11 @@
         (if (or (< ns 0) (> ns 999999999)) (v/illegal! "nanos > 999999999 or < 0")
             (let [d (cal/stamp (+ (cal/get-ms c) (/ ns 1000000)) name)]
               (when ts (v/put-c! d (v/small ns))) d))))))
-(defn apply-pattern! [(f u64) (pattern u64)] (-> u64)
+; The c word has the pattern for ICU together with the locale, or 0.
+(defn apply-pattern! [(f u64) (pattern u64) (loc u64)] (-> u64)
   (if (not (v/is? pattern v/STR)) (v/type-error! "Expected date pattern")
-      (let [fmt (cal/sdf-pattern (v/string pattern))]
-        (if (= v/FAIL fmt) fmt (do (v/put-a! f pattern) (v/put-c! f fmt) 0)))))
+      (let [fmt (cal/sdf-pattern (v/string pattern) (!= loc 0))]
+        (if (= v/FAIL fmt) fmt (do (v/put-a! f pattern) (v/put-c! f (v/two v/BOX fmt loc)) 0)))))
 (defn make [(name String) (args (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg args 0) n (len args)]
     (cond
@@ -51,8 +55,11 @@
       (let [c (v/make v/CALENDAR (cal/now) (if (v/is? x v/ZONE) x (load (cal/default-zone))) 0 (if (< n 3) v/TRUE 0) 0)]
         (if (and (>= n 3) (= v/FAIL (set-fields! c args))) v/FAIL c))
       (= cl "SimpleDateFormat")
-      (let [obj (v/make v/DATEFMT 0 0 (load (cal/default-zone)) 0 v/TRUE)]
-        (if (= v/FAIL (apply-pattern! obj (if (= 0 n) (v/intern "M/d/yy, h:mm a") x))) v/FAIL obj))
+      (let [obj (v/make v/DATEFMT 0 0 (load (cal/default-zone)) 0 v/TRUE) 
+            ; Jolt takes the tag of a locale, too. The names of ROOT are those without a locale.
+            y (arg args 1) found (if (= n 2) (if (v/is? y v/STR) (locale/tagged y) (locale/of y)) 0) loc (if (and (!= found v/FAIL) (locale/root? found)) 0 found)]
+        (cond (> n 2) (v/arity! n "SimpleDateFormat") (= loc v/FAIL) loc
+              (= v/FAIL (apply-pattern! obj (if (= 0 n) (v/intern "M/d/yy, h:mm a") x) loc)) v/FAIL :else obj))
       :else v/ABSENT)))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [y (arg args 0)]
@@ -84,18 +91,18 @@
       (cond (= nm "setTimeZone") (do (v/put-b! x y) 0)
             (= nm "getTimeZone") (v/b x)
             (= nm "toPattern") (v/a x)
-            (= nm "applyPattern") (apply-pattern! x y)
+            (= nm "applyPattern") (apply-pattern! x y (v/b (v/c x)))
             (= nm "setLenient") (do (v/put-d! x (v/boolean (v/truth? y))) 0)
             (= nm "isLenient") (v/d x)
             (= nm "parse")
             (if (not (v/is? y v/STR)) (v/type-error! "Expected a date string")
               (let [(mut pos) (: 0 i32)
-                    result (cal/parse-sdf (v/string (v/a x)) (v/b x) (v/string y) (v/truth? (v/d x)) (mut pos))]
+                    result (cal/parse-sdf (v/string (v/a x)) (v/b x) (v/string y) (v/truth? (v/d x)) (mut pos) (v/b (v/c x)))]
                 (if (= result 0)
                     (let [msg (v/join (v/string (v/join "Unparseable date: \"" (v/string y))) "\"")]
                       (v/raise! (err/parse-exception msg (v/small (p/cast i64 pos))))) result)))
             (= nm "format") (if (or (v/is? y v/LONG) (v/is? y v/INSTANT))
-                               (cal/pattern (cal/get-ms y) (v/b x) (v/string (v/c x))) (v/illegal! "Expected a date"))
+                               (cal/pattern (cal/get-ms y) (v/b x) (v/string (v/a (v/c x))) (v/b (v/c x))) (v/illegal! "Expected a date"))
             :else v/ABSENT)
       (= t v/CALENDAR)
       (cond (= nm "setTimeZone") (do (v/put-a! x y) 0)
@@ -136,10 +143,14 @@
               (and (= nm "compareTo") (v/is? y v/INSTANT)) (v/small (cond (< ms (v/length y)) -1 (= ms (v/length y)) 0 :else 1))
               :else v/ABSENT))
       :else v/ABSENT)))
+;;; The answers for the runtime's own dates. The functions that these replace
+;;; ask the protocol Inst, which a library can extend.
 (defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (opname f) x (arg (slice::new argv n) 0)]
-    (cond (!= n 1) (v/arity! n name)
-          (= name "inst?") (v/boolean (v/is? x v/INSTANT))
-          (v/is? x v/INSTANT) (v/integer (v/length x))
-          :else (v/illegal! "No implementation of method: inst-ms*"))))
-(defn install! [] (-> void) (bind/core! "inst? inst-ms inst-ms*" (fnptr-of op)))
+  (let [x (arg (slice::new argv n) 0)]
+    (cond (or (!= n 1) (not (v/is? x v/INSTANT))) (inv/apply (v/c f) (slice::new argv n))
+          (= (opname f) "inst?") v/TRUE
+          :else (v/integer (v/length x)))))
+(defn install! [] (-> void)
+  (for [name ["inst?" "inst-ms" "inst-ms*"]]
+    (let [old (reg/core name)]
+      (bind/parallel-core! name (fnptr-of op)) (v/put-c! (reg/core name) old) (do))))

@@ -1,0 +1,147 @@
+;;; What openConnection of a URL answers: the connection of an entry of a JAR
+;;; file, also of the archive that is part of an executable, or of a file.
+;;; There is nothing to connect to, but a connection that has been used does
+;;; not take other settings.
+(module clj.url-connection)
+(import "clj.address" :as uri)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.charset" :as cs)
+(import "clj.classpath" :as cp)
+(import "clj.collections" :as col)
+(import "clj.input" :as input)
+(import "clj.jar" :as jar)
+(import "clj.java-io" :as jio)
+(import "clj.java-string" :as js)
+(import "clj.manifest" :as man)
+(import "clj.mime" :as mime)
+(import "clj.objects" :as obj)
+(import "clj.paths" :as path)
+(import "clj.streams" :as io)
+(import "clj.types" :as ty)
+(import "clj.unbox" :as ub)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.zip-file" :as zf)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(const JAR "sun.net.www.protocol.jar.JarURLConnection")
+(const FILE "sun.net.www.protocol.file.FileURLConnection")
+; The state of a connection: its URL, its settings, its JarFile and whether
+; it has been used.
+(defn url [(s u64)] (-> u64) (v/a s))
+(defn text [(s u64)] (-> String) (v/string (v/a (url s))))
+(defn jar? [(s u64)] (-> bool) (utf/starts? (text s) "jar:"))
+(defn open! [(u u64)] (-> u64)
+  (let [s (v/string (v/a u)) scheme (v/string (.scheme (uri/address u)))]
+    (cond (and (= scheme "jar") (not (cp/location? s)))
+          (bind/unimplemented! "No stream provider for " s)
+          (not (or (= scheme "jar") (= scheme "file"))) (bind/unimplemented! "No stream provider for protocol " scheme)
+          :else (obj/owned (if (= scheme "jar") JAR FILE) (v/make v/BOX 0 u (v/table) 0 v/FALSE)
+                  (if (= scheme "jar")
+                      "connect getURL toString getInputStream getOutputStream getContent getContentLength getContentLengthLong getContentType getContentEncoding getLastModified getDate getExpiration getHeaderField getHeaderFields getHeaderFieldKey getHeaderFieldInt getHeaderFieldLong getHeaderFieldDate setConnectTimeout getConnectTimeout setReadTimeout getReadTimeout setDoInput getDoInput setDoOutput getDoOutput setAllowUserInteraction getAllowUserInteraction setUseCaches getUseCaches setDefaultUseCaches getDefaultUseCaches setIfModifiedSince getIfModifiedSince setRequestProperty addRequestProperty getRequestProperty getRequestProperties getJarFileURL getEntryName getJarFile getJarEntry getManifest getMainAttributes getAttributes getCertificates"
+                      "connect getURL toString getInputStream getOutputStream getContent getContentLength getContentLengthLong getContentType getContentEncoding getLastModified getDate getExpiration getHeaderField getHeaderFields getHeaderFieldKey getHeaderFieldInt getHeaderFieldLong getHeaderFieldDate setConnectTimeout getConnectTimeout setReadTimeout getReadTimeout setDoInput getDoInput setDoOutput getDoOutput setAllowUserInteraction getAllowUserInteraction setUseCaches getUseCaches setDefaultUseCaches getDefaultUseCaches setIfModifiedSince getIfModifiedSince setRequestProperty addRequestProperty getRequestProperty getRequestProperties")
+                  (bind/address (fnptr-of op))))))
+; The JAR file, opened for the version that runs, as a class loader does.
+(defn archive! [(s u64)] (-> u64)
+  (if (!= 0 (v/c s)) (v/c s)
+    (let [x (cp/jar-file (cp/part (text s) false))]
+      (when (!= x v/FAIL) (v/put-c! s x))
+      x)))
+(defn entry! [(s u64)] (-> u64)
+  (let [name (cp/part (text s) true) x (archive! s)]
+    (cond (= x v/FAIL) x
+          (= name "") (input/err! "no entry name specified")
+          :else (let [e (obj/invoke x "getJarEntry" [(v/text name)])]
+                  (if (= e 0) (cp/missing! (cp/part (text s) false) name) e)))))
+(defn connect! [(s u64)] (-> u64)
+  (let [r (cond (= (v/d s) v/TRUE) 0
+                (and (jar? s) (= "" (cp/part (text s) true))) (archive! s)
+                (jar? s) (entry! s)
+                :else (let [name (uri/file-name (url s))]
+                        (cond (= name v/FAIL) name (path/exists? name) 0
+                              :else (io/open! name false false))))]
+    (if (= r v/FAIL) r (do (v/put-d! s v/TRUE) 0))))
+(defn stream! [(s u64)] (-> u64)
+  (cond (= v/FAIL (connect! s)) v/FAIL
+        (and (jar? s) (= v/FAIL (entry! s))) v/FAIL
+        :else (jio/url-stream! (url s))))
+(defn file [(s u64)] (-> u64) (if (jar? s) (v/text (cp/part (text s) false)) (uri/file-name (url s))))
+(defn length! [(s u64)] (-> u64)
+  (cond (= v/FAIL (connect! s)) (do (v/take-error!) (v/small -1))
+        (not (jar? s)) (obj/invoke (path/file (v/string (file s))) "length" [])
+        :else (let [e (entry! s)] (if (= e v/FAIL) (do (v/take-error!) (v/small -1)) (obj/invoke e "getSize" [])))))
+(defn content-type [(s u64)] (-> u64)
+  (let [name (if (jar? s) (cp/part (text s) true) (v/string (file s))) x (if (= name "") 0 (mime/lookup name false))]
+    (if (= x 0) (v/intern "content/unknown") x)))
+; The time of the file that is read. What is in the executable has none.
+(defn modified [(s u64)] (-> u64)
+  (let [name (file s)]
+    (if (or (= name v/FAIL) (zf/embedded? (v/string name))) (do (when (= name v/FAIL) (v/take-error!) (do)) (v/small 0))
+      (obj/invoke (path/file (v/string name)) "lastModified" []))))
+(defn content! [(s u64) (classes u64)] (-> u64)
+  (let [in (stream! s) (mut as-text) false]
+    (if (or (= in v/FAIL) (= classes 0)) in
+      (do (for [cl (v/view classes)]
+            (when (= cl (ty/named "java.io.InputStream")) (break))
+            (when (= cl (ty/named "java.lang.String")) (set! as-text true) (break)))
+          (if (not as-text) in
+            (let [b (io/all! in)] (io/close! in) (if (= b v/FAIL) b (cs/decode b (cs/resolve 0) false))))))))
+(defn initial [(name String)] (-> u64)
+  (cond (or (= name "DoInput") (= name "UseCaches") (= name "DefaultUseCaches")) v/TRUE
+        (or (= name "DoOutput") (= name "AllowUserInteraction")) v/FALSE :else (v/small 0)))
+(defn setting? [(name String)] (-> bool)
+  (block :found
+    (for [x (split "ConnectTimeout ReadTimeout DoInput DoOutput AllowUserInteraction UseCaches DefaultUseCaches IfModifiedSince" " ")]
+      (when (= x name) (return-from :found true))) false))
+(defn set-option! [(s u64) (name String) (x u64)] (-> u64)
+  (cond (and (= (v/d s) v/TRUE) (not (utf/ends? name "Timeout")) (!= name "DefaultUseCaches")) (obj/state! "Already connected")
+        (and (utf/ends? name "Timeout") (< (v/number x) 0)) (v/illegal! "timeout can not be negative")
+        :else (do (v/fill! (v/b s) (v/text name) x) 0)))
+; The properties of a request are a map from names to vectors in the settings.
+(defn property! [(s u64) (key u64) (val u64) (more bool)] (-> u64)
+  (cond (= (v/d s) v/TRUE) (obj/state! "Already connected")
+        (= key 0) (ub/npe! "key is null")
+        :else (let [m (v/lookup (v/b s) "") m (if (= m 0) (col/map-new) m) old (if more (col/get-key m key 0) 0)]
+                (v/fill! (v/b s) (v/intern "") (col/assoc m key (if (= old 0) (vec/from [val]) (vec/conj old val)))) 0)))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) s (v/d x) nm (opname self) a (arg xs 1) b (arg xs 2)
+        name (sub nm 3 (len nm))
+        need (cond (or (= nm "setRequestProperty") (= nm "addRequestProperty") (= nm "getHeaderFieldInt")
+                       (= nm "getHeaderFieldLong") (= nm "getHeaderFieldDate")) 3
+                   (or (utf/starts? nm "set") (= nm "getHeaderField") (= nm "getHeaderFieldKey") (= nm "getRequestProperty")) 2 :else 1)]
+    (cond
+      (and (!= n need) (not (and (= nm "getContent") (= n 2)))) (js/bad-call! x nm (- n 1))
+      (= nm "connect") (connect! s)
+      (= nm "getURL") (url s)
+      (= nm "toString") (v/join (v/string (v/join (ty/cls-name (v/a x)) ":")) (text s))
+      (= nm "getInputStream") (stream! s)
+      (= nm "getOutputStream") (v/error! "java.net.UnknownServiceException" "protocol doesn't support output")
+      (= nm "getContent") (content! s a)
+      (or (= nm "getContentLength") (= nm "getContentLengthLong")) (length! s)
+      (= nm "getContentType") (content-type s)
+      (= nm "getLastModified") (modified s)
+      (or (= nm "getDate") (= nm "getExpiration")) (v/small 0)
+      (or (= nm "getContentEncoding") (= nm "getHeaderField") (= nm "getHeaderFieldKey") (= nm "getCertificates")) 0
+      (= nm "getHeaderFields") (col/map-new)
+      (utf/starts? nm "getHeaderField") b
+      (and (utf/starts? nm "set") (setting? name)) (set-option! s name a)
+      (setting? name) (let [old (v/lookup (v/b s) name)] (if (= old 0) (initial name) old))
+      (= nm "setRequestProperty") (property! s a b false)
+      (= nm "addRequestProperty") (property! s a b true)
+      (= nm "getRequestProperties") (let [m (v/lookup (v/b s) "")] (if (= m 0) (col/map-new) m))
+      (= nm "getRequestProperty")
+      (let [m (v/lookup (v/b s) "") all (if (= m 0) 0 (col/get-key m a 0))]
+        (if (= all 0) 0 (vec/nth all (- (v/length all) 1))))
+      (= nm "getJarFileURL")
+      (let [t (text s)] (uri/parse (sub t 4 (match (find t "!/") (Some [i] i) (None [] (len t)))) true false))
+      (= nm "getEntryName") (let [e (cp/part (text s) true)] (if (= e "") 0 (v/text e)))
+      (= nm "getJarFile") (if (= v/FAIL (connect! s)) v/FAIL (archive! s))
+      (= nm "getJarEntry") (if (= "" (cp/part (text s) true)) 0 (entry! s))
+      (= nm "getAttributes") (let [e (entry! s)] (if (= e v/FAIL) e (obj/invoke e "getAttributes" [])))
+      :else (let [j (archive! s) m (if (= j v/FAIL) j (obj/invoke j "getManifest" []))]
+              (if (or (= m v/FAIL) (= m 0) (= nm "getManifest")) m (man/main m))))))
+(defn init! [] (-> void)
+  (obj/parents! JAR "java.net.JarURLConnection java.net.URLConnection")
+  (obj/parents! FILE "java.net.URLConnection"))

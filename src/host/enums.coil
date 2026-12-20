@@ -3,6 +3,9 @@
 (module clj.enums)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
+(import "clj.tables" :as tab)
+(import "clj.collections" :as col)
+(import "clj.scheduler" :as sched)
 (import "clj.heap" :as gc)
 (import "clj.hash" :as h)
 (import "clj.utf" :as utf)
@@ -12,14 +15,43 @@
 
 (defn registry [] (-> (ptr u64)) (p/alloc-static u64))
 (defn define! [(fqn String) (names String)] (-> void)
-  (let [cl (ty/named fqn) buf (v/buffer 8) constants (v/table) info (v/two v/BOX buf constants)]
+  (let [cl (ty/named fqn) buf (v/buffer 8) constants (v/table) info (v/make v/BOX 0 buf constants cl 0)]
     (for [nm (split names " ")]
       (let [name (v/intern nm) e (v/make v/ENUM (v/length buf) name cl 0 0)]
         (v/append! buf e) (v/add! constants name e)))
-    (v/add! (load (registry)) (v/intern fqn) info)
-    (v/add! (load (registry)) (v/intern (ty/bare fqn)) info)
-    (for [nm (split "java.lang.Enum java.lang.Comparable java.io.Serializable java.lang.constant.Constable java.lang.Object" " ")]
-      (v/add! (v/c cl) (v/intern nm) v/TRUE))))
+    (register! cl info)))
+(defn register! [(cl u64) (info u64)] (-> void)
+  (v/add! (load (registry)) (v/a cl) info)
+  ; The first enum with a short name keeps it.
+  (let [short (v/intern (ty/bare (ty/cls-name cl)))]
+    (when (= 0 (v/lookup (load (registry)) (v/string short))) (v/add! (load (registry)) short info) (do)))
+  (for [nm (split "java.lang.Enum java.lang.Comparable java.io.Serializable java.lang.constant.Constable java.lang.Object" " ")]
+    (v/add! (v/c cl) (v/intern nm) v/TRUE)))
+;;; An enum of a library. The constants are objects of its own, in the order
+;;; of their ordinals.
+(defn declare! [(fqn String) (pairs u64)] (-> u64)
+  (block :done
+    (let [cl (ty/named fqn) buf (v/buffer 8) names (v/table) info (v/make v/BOX 1 buf names cl 0)]
+      (for [pair (v/view pairs)]
+        (let [name (col/nth pair 0 0) x (col/nth pair 1 0)]
+          (when (or (= name v/FAIL) (= x v/FAIL)) (return-from :done v/FAIL))
+          (unless (v/is? name v/STR) (return-from :done (wrong! fqn "" "the name of a constant must be a string")))
+          (unless (or (v/is? x v/OBJECT) (v/is? x v/RECORD))
+            (return-from :done (wrong! fqn (v/string name) "an enum constant must be an object of its own")))
+          (when (!= 0 (v/lookup names (v/string name))) (return-from :done (wrong! fqn (v/string name) "duplicate constant name")))
+          (let [old (tab/enum-entry x)]
+            (when (and (!= old 0) (!= cl (v/c (v/b old))))
+              (return-from :done (wrong! fqn (v/string name) "value is already a constant of another enum"))))
+          (v/fill! names (v/intern (v/string name)) x) (v/append! buf x)))
+      (let [took (sched/take!)]
+        (for [i (range 0 (v/length buf))]
+          (tab/add-constant! (v/item buf i) i (col/nth (v/item pairs i) 0 0) info))
+        (register! cl info) (ty/changed!)
+        (sched/drop! took))
+      0)))
+(defn wrong! [(fqn String) (name String) (why String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}{}{}: {}" fqn (if (= name "") "" ".") name why) (v/illegal! (v/string (v/finish! (mut b))))))
 (defn init! [] (-> void)
   (gc/root! (registry)) (store! (registry) (v/table))
   (ty/install-classes! "java.lang" "Enum Thread$State" true)
@@ -44,11 +76,18 @@
 (defn info [(name String)] (-> u64) (v/lookup (load (registry)) name))
 (defn constant [(name String) (key String)] (-> u64)
   (let [row (info name)] (if (= 0 row) 0 (v/lookup (v/b row) key))))
-(defn name [(x u64)] (-> String) (if (v/is? x v/ENUM) (v/string (v/a x)) ""))
+(defn row-of [(x u64)] (-> u64)
+  (if (v/is? x v/ENUM) (info (ty/cls-name (v/b x)))
+    (let [e (tab/enum-entry x)] (if (= e 0) 0 (v/b e)))))
+(defn ordinal [(x u64)] (-> i64)
+  (if (v/is? x v/ENUM) (v/length x) (let [e (tab/enum-entry x)] (if (= e 0) -1 (v/length e)))))
+(defn name [(x u64)] (-> String)
+  (if (v/is? x v/ENUM) (v/string (v/a x))
+    (let [e (tab/enum-entry x)] (if (= e 0) "" (v/string (v/a e))))))
 (defn at [(cl String) (ordinal i64)] (-> u64)
   (let [row (info cl)]
     (if (or (= row 0) (< ordinal 0) (>= ordinal (v/length (v/a row)))) 0 (v/item (v/a row) ordinal))))
-(defn class-of [(row u64)] (-> u64) (v/b (v/item (v/a row) 0)))
+(defn class-of [(row u64)] (-> u64) (v/c row))
 (defn values [(row u64)] (-> u64)
   (if (= row 0) 0
       (let [buf (v/a row) n (v/length buf) a (v/slots n) (mut b) (utf/builder)]
@@ -122,8 +161,23 @@
           (= (ty/cls-name (v/b x)) "java.util.concurrent.TimeUnit") (time-unit x nm args)
           :else v/ABSENT)))
 
+;;; What java.lang.Enum defines, for a constant of a library whose class has
+;;; no such method. ABSENT if the value is no constant or Enum has no such method.
+(defn inherited [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [e (tab/enum-entry x) y (if (> (len args) 0) (get args 0) 0) n (len args)]
+    (cond (= e 0) v/ABSENT
+          (and (= n 0) (or (= nm "name") (= nm "toString"))) (v/a e)
+          (and (= n 0) (= nm "ordinal")) (v/small (v/length e))
+          (and (= n 0) (= nm "hashCode")) (v/small (p/cast i64 (h/identity x)))
+          (and (= n 0) (= nm "getDeclaringClass")) (v/c (v/b e))
+          (and (= n 1) (= nm "equals")) (v/boolean (= x y))
+          (and (= n 1) (= nm "compareTo"))
+          (cond (= 0 y) (v/error! "java.lang.NullPointerException" "Cannot invoke \"Object.getClass()\" because \"other\" is null")
+                (= (row-of y) (v/b e)) (v/small (- (v/length e) (ordinal y)))
+                :else (v/raise! (v/two v/ERROR (v/intern "java.lang.ClassCastException") 0)))
+          :else v/ABSENT)))
 (defn type-of [(key u64) (set bool)] (-> u64)
-  (cond (v/is? key v/ENUM) (info (ty/cls-name (v/b key)))
+  (cond (!= 0 (row-of key)) (row-of key)
         (= 0 key)
         (v/error! "java.lang.NullPointerException"
           (if set "Cannot invoke \"Object.getClass()\" because \"e\" is null"
@@ -132,8 +186,8 @@
                 (format! (mut b) "class {} cannot be cast to class java.lang.Enum" (ty/cls-name (ty/of key)))
                 (v/type-error! (v/string (v/finish! (mut b)))))))
 (defn check-key! [(row u64) (key u64) (set bool)] (-> u64)
-  (cond (not (v/is? key v/ENUM)) (type-of key set)
-        (= (class-of row) (v/b key)) key
+  (cond (= 0 (row-of key)) (type-of key set)
+        (= row (row-of key)) key
         :else (let [(mut b) (utf/builder)]
-                (format! (mut b) "class {} != class {}" (ty/cls-name (v/b key)) (ty/cls-name (class-of row)))
+                (format! (mut b) "class {} != class {}" (ty/cls-name (class-of (row-of key))) (ty/cls-name (class-of row)))
                 (v/type-error! (v/string (v/finish! (mut b)))))))

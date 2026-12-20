@@ -5,6 +5,7 @@
 (import "clj.numeric" :as num)
 (import "clj.print" :as pr)
 (import "clj.utf" :as utf)
+(import "clj.locale" :as locale)
 (import "clj.heap" :as gc)
 (import "clj.objects" :as obj)
 (import "clj.bind" :as bind :use [opname arg])
@@ -14,6 +15,7 @@
 (extern unum_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 (extern unum_clone :cc (cc/NativeCc::C) [(ptr i8) (ptr i32)] (-> (ptr i8)))
 (extern unum_setAttribute :cc (cc/NativeCc::C) [(ptr i8) i32 i32] (-> void))
+(extern unum_setSymbol :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr u16) i32 (ptr i32)] (-> void))
 (extern unum_getAttribute :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
 (extern unum_formatDecimal :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
 (extern unum_formatDouble :cc (cc/NativeCc::C) [(ptr i8) f64 (ptr u16) i32 (ptr i8) (ptr i32)] (-> i32))
@@ -22,7 +24,7 @@
 (extern unum_toPattern :cc (cc/NativeCc::C) [(ptr i8) i8 (ptr u16) i32 (ptr i32)] (-> i32))
 (defn close :cc (cc/NativeCc::C) [(x u64)] (-> void) (unum_close (p/cast (ptr i8) (v/d x))))
 (defn wrap [(h (ptr i8))] (-> u64)
-  (let [x (obj/make "java.text.DecimalFormat" (p/cast u64 h)
+  (let [x (obj/owned "java.text.DecimalFormat" (p/cast u64 h)
       "format parse clone toPattern isGroupingUsed setGroupingUsed setMaximumFractionDigits getMaximumFractionDigits setMinimumFractionDigits getMinimumFractionDigits setMaximumIntegerDigits getMaximumIntegerDigits setMinimumIntegerDigits getMinimumIntegerDigits setParseIntegerOnly isParseIntegerOnly"
       (bind/address (fnptr-of op)))]
     (gc/on-free! x (fnptr-of close)) x))
@@ -32,7 +34,9 @@
         h (unum_open style (utf/encode pattern) (p/cast i32 (utf/units pattern)) loc
                      (p/cast (ptr i8) 0) (mut status))]
     (if (> status 0) (v/illegal! "Invalid number format")
-        (do (when integer (unum_setAttribute h 6 0) (unum_setAttribute h 0 1))
+        ; Java has one size for all groups.
+        (do (unum_setAttribute h 15 0)
+            (when integer (unum_setAttribute h 6 0) (unum_setAttribute h 0 1))
             (wrap h)))))
 (defn format [(h (ptr i8)) (x u64) (pattern bool)] (-> u64)
   (block :done
@@ -76,13 +80,20 @@
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (cond (!= cl "DecimalFormat") v/ABSENT
         (= 0 (len xs)) (open 1 0 0 false)
+        (> (len xs) 1) (bind/unimplemented! "DecimalFormat with symbols is not implemented: " (v/string (pr/string (arg xs 1))))
         (v/is? (arg xs 0) v/STR) (open 0 (arg xs 0) 0 false)
         :else (v/illegal! "Expected a number pattern")))
+(defn symbol! [(f u64) (index i32) (s u64)] (-> void)
+  (let [(mut status) (: 0 i32)]
+    (unum_setSymbol (p/cast (ptr i8) (v/d f)) index (utf/encode (v/string s)) (p/cast i32 (utf/units (v/string s))) (mut status))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
-  (let [locale (arg xs 0)]
+  (let [given (arg xs 0) loc (if (or (= 0 (len xs)) (v/is? given v/STR) (and (!= cl "NumberFormat") (!= cl "DecimalFormat"))) given (locale/of given))
+        known (and (!= loc v/FAIL) (v/is? loc v/BOX)) locale (if known (locale/icu-name loc) loc)
+        number (or (= nm "getInstance") (= nm "getNumberInstance") (= nm "getIntegerInstance"))]
     (cond (and (!= cl "NumberFormat") (!= cl "DecimalFormat")) v/ABSENT
-          (or (= nm "getInstance") (= nm "getNumberInstance") (= nm "getIntegerInstance"))
-          (open 1 0 locale (= nm "getIntegerInstance"))
+          (= loc v/FAIL) loc
+          number (let [f (open 1 0 locale (= nm "getIntegerInstance"))]
+                   (when (and known (!= f v/FAIL)) (symbol! f 0 (v/c loc)) (symbol! f 1 (v/b loc))) f)
           (= nm "getCurrencyInstance") (open 2 0 locale false)
           (= nm "getPercentInstance") (open 3 0 locale false)
           :else v/ABSENT)))

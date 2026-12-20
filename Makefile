@@ -1,5 +1,5 @@
 .PHONY: all seed clean
-OPT ?= -O1
+OPT ?= -O3 --single-module
 all: build/clj
 sources := $(shell find src -name '*.coil') Coil.toml
 build/libclj.a: $(sources)
@@ -30,3 +30,7 @@ corpus: build/corpus
 .PHONY: test-aot
 test-aot: build/clj
 	tests/aot/run
+
+.PHONY: bench
+bench: build/clj
+	JOLT_ROOT="$(JOLT_ROOT)" tools/bench $(ARGS)

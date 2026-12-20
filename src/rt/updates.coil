@@ -1,0 +1,305 @@
+;;; Functions on maps that the prelude defines in Clojure. The native ones
+;;; take over for the collections of the runtime, and leave any other
+;;; argument to the original definition, which they keep as their capture.
+(module clj.updates)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.bind" :as bind)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.core" :as core)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn original [(self u64) (n i64) (argv (ptr u64))] (-> u64) (inv/apply (v/c self) (slice::new argv n)))
+(defn entry-of [(m u64) (k u64)] (-> u64)
+  (let [at (col/find-pair m k)] (if (or (= at 0) (= at v/FAIL)) at (vec/entry (v/at at 0) (v/at at 1)))))
+(defn key-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (v/is? (load argv) v/ENTRY)) (v/at (v/a (load argv)) 0) (original self n argv)))
+(defn val-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (v/is? (load argv) v/ENTRY)) (v/at (v/a (load argv)) 1) (original self n argv)))
+; Maps answer with the key that they hold, the others with the one given.
+(defn find-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (original self n argv)
+    (let [x (load argv) k (load (index argv 1))]
+      (cond (= x 0) 0
+            (v/is? x v/MAP) (entry-of x k)
+            (or (v/is? x v/RECORD) (v/is? x v/VECTOR) (and (v/is? x v/TRANSIENT) (not (v/is? (v/a x) v/SET))))
+            (let [val (col/get-key x k v/ABSENT)]
+              (cond (= val v/FAIL) val (= val v/ABSENT) 0 :else (vec/entry k val)))
+            :else (original self n argv)))))
+; The first answer of a predicate that is not false or nil. The characters of
+; a string and the values of a vector, list or small map need no sequence.
+(defn ask [(f u64) (x u64)] (-> u64) (if (col/dict? f) (col/lookup f x 0) (inv/one f x)))
+(defn some-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (original self n argv)
+    (let [f (load argv) x (load (index argv 1))]
+      (block :done
+        (cond (= x 0) 0
+              (v/is? x v/STR)
+              (let [(mut i) 0 size (v/length x)]
+                (while (< i size)
+                  (let [c (col/character-at x i) r (ask f c)]
+                    (when (v/truth? r) (return-from :done r))
+                    (set! i (col/after-character x i))))
+                0)
+              (v/is? x v/LIST)
+              (let [(mut cell) x]
+                (while (and (v/is? cell v/LIST) (> (v/length cell) 0))
+                  (let [r (ask f (v/a cell))] (when (v/truth? r) (return-from :done r)))
+                  (set! cell (v/b cell)))
+                0)
+              ; The entries of a small map lie in an array.
+              (and (v/is? x v/MAP) (= 0 (| (v/b x) (v/c x))))
+              (do (for [i (range 0 (v/length x))]
+                    (let [r (ask f (vec/entry (v/at (v/a x) (* 2 i)) (v/at (v/a x) (+ 1 (* 2 i)))))]
+                      (when (v/truth? r) (return-from :done r))))
+                  0)
+              (v/is? x v/VECTOR)
+              (do (for [i (range 0 (v/length x))]
+                    (let [r (ask f (vec/nth x i))] (when (v/truth? r) (return-from :done r))))
+                  0)
+              :else (original self n argv))))))
+;;; The plain maps of XS joined from the left, with nil after the first one
+;;; as an empty map.
+(defn join-maps [(f u64) (xs (slice u64))] (-> u64)
+  (let [(mut ret) (get xs 0)]
+    (for [i (range 1 (len xs))]
+      (when (and (!= ret v/FAIL) (!= 0 (get xs i))) (set! ret (core/extend-map ret (get xs i) f))))
+    ret))
+(defn plain-maps? [(xs (slice u64))] (-> bool)
+  (block :done (for [x xs] (unless (or (= x 0) (core/plain-map? x)) (return-from :done false))) true))
+(defn merge-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n)]
+    (if (and (> n 0) (plain-maps? xs) (!= 0 (load argv))) (join-maps v/ABSENT xs) (original self n argv))))
+(defn merge-with-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new (index argv 1) (- n 1))]
+    (if (and (> n 1) (plain-maps? xs) (!= 0 (get xs 0))) (join-maps (load argv) xs) (original self n argv))))
+(defn select-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (!= n 2) (not (v/is? (load argv) v/MAP))) (original self n argv)
+    (block :done
+      (let [m (load argv) out (col/transient! (col/map-new)) (mut s) (col/seq (load (index argv 1)))]
+        (while (!= s 0)
+          (when (= s v/FAIL) (return-from :done v/FAIL))
+          (let [k (col/first-of s)]
+            (when (= k v/FAIL) (return-from :done v/FAIL))
+            (let [at (col/find-pair m k)]
+              (cond (= at v/FAIL) (return-from :done v/FAIL)
+                    (!= at 0) (col/edit-map! out (v/at at 0) (v/at at 1))
+                    :else (do))))
+          (set! s (col/next-of s)))
+        (v/set-meta! (col/persistent! out) (v/meta m))))))
+(defn zipmap-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (original self n argv)
+    (block :done
+      (let [out (col/transient! (col/map-new)) (mut ks) (col/seq (load argv))]
+        (when (= ks v/FAIL) (return-from :done v/FAIL))
+        (let [(mut vs) (col/seq (load (index argv 1)))]
+          (when (= vs v/FAIL) (return-from :done v/FAIL))
+          (while (and (!= ks 0) (!= vs 0))
+            (let [k (col/first-of ks) x (if (= k v/FAIL) k (col/first-of vs))]
+              (when (= x v/FAIL) (return-from :done v/FAIL))
+              (col/edit-map! out k x))
+            (set! ks (col/next-of ks))
+            (when (= ks v/FAIL) (return-from :done v/FAIL))
+            (set! vs (col/next-of vs))
+            (when (= vs v/FAIL) (return-from :done v/FAIL))))
+        (col/persistent! out)))))
+;;; The trie of another map with the same keys. Values are computed in the
+;;; order of the sequence of the map.
+(defn map-trie [(node u64) (shift i64) (f u64)] (-> u64)
+  (block :done
+    (let [bits (v/at node 0) leaf (>= shift 32) len (if leaf (+ 1 (* 2 (cast i64 bits))) (col/width bits))
+          (mut mask) (if leaf (: 0 u64) bits) (mut i) 1 out (col/node-space len 0 false)]
+      (v/block-copy! out 0 node 0 len)
+      (while (< i len)
+        (let [b (col/leading mask) child (and (not leaf) (not (col/paired? mask b))) at (if child i (+ i 1))
+              x (if child (map-trie (v/at node i) (+ shift 5) f) (inv/one f (v/at node at)))]
+          (when (= x v/FAIL) (return-from :done v/FAIL))
+          (v/put! out at x)
+          (set! mask (col/without-branch mask b)) (set! i (+ at 1))))
+      out)))
+(defn update-vals-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [m (load argv)]
+      (when (or (!= n 2) (not (v/is? m v/MAP)) (!= 0 (v/c m)) (= 0 (v/length m)))
+        (return-from :done (original self n argv)))
+      (let [f (load (index argv 1)) size (v/length m)]
+        (if (= 0 (v/b m))
+          (let [out (v/flat-space! v/MAP size (v/meta m)) data (v/a out)]
+            (v/block-copy! data 0 (v/a m) 0 (* 2 size))
+            (for [i (range 0 size)]
+              (let [x (inv/one f (v/at data (+ 1 (* 2 i))))]
+                (when (= x v/FAIL) (return-from :done v/FAIL))
+                (v/put! data (+ 1 (* 2 i)) x)))
+            out)
+          (let [root (map-trie (v/a m) 0 f)]
+            (if (= root v/FAIL) root (col/changed m size root 1))))))))
+;;; Paths into nested maps. The keys are in a vector.
+(defn path? [(x u64)] (-> bool) (and (v/is? x v/VECTOR) (> (v/length x) 0) (<= (v/length x) 32)))
+(defn get-in-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (and (!= n 2) (!= n 3)) (not (path? (load (index argv 1))))) (original self n argv)
+    (block :done
+      (let [ks (load (index argv 1)) (mut x) (load argv) missing (if (= n 2) (: 0 u64) v/ABSENT)]
+        (for [i (range 0 (v/length ks))]
+          (set! x (col/get-key x (vec/nth ks i) missing))
+          (when (= x v/FAIL) (return-from :done x))
+          (when (= x v/ABSENT) (return-from :done (load (index argv 2)))))
+        x))))
+; A value of FAIL stands for the function and arguments after the path.
+(defn update-path [(m u64) (ks u64) (i i64) (val u64) (f u64) (args (slice u64))] (-> u64)
+  (let [k (vec/nth ks i) last (= (+ i 1) (v/length ks)) old (if (and last (!= val v/FAIL)) 0 (col/get-key m k 0))
+        x (cond (= old v/FAIL) old
+                (not last) (update-path old ks (+ i 1) val f args)
+                (!= val v/FAIL) val
+                (= 0 (len args)) (inv/one f old)
+                (= 1 (len args)) (inv/two f old (get args 0))
+                (= 2 (len args)) (inv/three f old (get args 0) (get args 1))
+                :else (let [buf (v/buffer (+ 1 (len args)))]
+                        (v/append! buf old) (for [a args] (v/append! buf a)) (inv/apply f (v/view buf))))]
+    (if (= x v/FAIL) x (core/assoc-one m k x))))
+(defn assoc-in-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (!= n 3) (not (path? (load (index argv 1))))) (original self n argv)
+    (update-path (load argv) (load (index argv 1)) 0 (load (index argv 2)) 0 (slice::new argv 0))))
+(defn update-in-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (< n 3) (not (path? (load (index argv 1))))) (original self n argv)
+    (update-path (load argv) (load (index argv 1)) 0 v/FAIL (load (index argv 2)) (slice::new (index argv 3) (- n 3)))))
+;;; clojure.set/difference asks for this when both sets are large. Without
+;;; an answer it removes the members one by one, with the function given.
+(defn difference-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (when (!= n 3) (return-from :done (v/arity! n "try-set-difference")))
+    (let [x (load argv) y (load (index argv 1)) f (load (index argv 2))]
+      (unless (and (v/is? x v/SET) (v/is? y v/SET) (= 0 (v/c x)) (= 0 (v/c y)) (v/is? f v/BUILTIN)
+                   (= (v/b f) (v/intern "disj")) (= (inv/entry f) (bind/address (fnptr-of core/modify))))
+        (return-from :done 0))
+      (when (= (v/a x) (v/a y))
+        (return-from :done (if (= 0 (v/length x)) x (v/set-meta! (v/clone (col/set-new)) (v/meta x)))))
+      (let [t (col/transient! x) ps (col/pairs y) size (v/length (v/a t))]
+        (for [i (range 0 (v/length y))] (col/edit-map! t (v/at ps (* 2 i)) v/ABSENT))
+        (if (= size (v/length (v/a t))) x (v/set-meta! (col/persistent! t) (v/meta x)))))))
+
+;;; A range within a vector of the runtime is a view of it.
+(defn subvec-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (< n 2) (> n 3) (not (v/is? (load argv) v/VECTOR))) (original self n argv)
+    (let [x (load argv) start (load (index argv 1)) end (if (= n 3) (load (index argv 2)) (v/small (v/length x)))]
+      (if (and (v/small? start) (v/small? end) (<= 0 (v/number start)) (<= (v/number start) (v/number end)) (<= (v/number end) (v/length x)))
+        (vec/view x (v/number start) (- (v/number end) (v/number start)))
+        (original self n argv)))))
+(defn second-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) v/FAIL)]
+    (cond (v/is? x v/ENTRY) (v/at (v/a x) 1)
+          (v/is? x v/VECTOR) (if (> (v/length x) 1) (vec/nth x 1) 0)
+          :else (original self n argv))))
+;;; The opposite truth value of the captured function. Like the arities of
+;;; Clojure's own, it takes two arguments and passes on a rest undrained.
+(defn negated :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [f (v/c self)
+        r (cond (= n 1) (inv/one f (load argv))
+                (and (= n 4) (= v/END (load (index argv 2))))
+                (core/spread f [(load argv) (load (index argv 1)) (load (index argv 3))])
+                :else (inv/apply f (slice::new argv n)))]
+    (if (= r v/FAIL) r (v/boolean (not (v/truth? r))))))
+(defn negation? :inline (Always) [(f u64)] (-> bool)
+  (and (v/is? f v/BUILTIN) (= (v/a f) (bind/address (fnptr-of negated)))))
+(defn complement-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "complement")
+    (let [f (bind/parallel (bind/address (fnptr-of negated)) "complement" (load argv))]
+      ; The number of arguments before the rest, as a value. See spread.
+      (v/set-length! f (cast i64 (v/small 2))) f)))
+
+;;; A function with its first arguments. Like the arities of Clojure's own,
+;;; it takes three more, and passes on a rest undrained.
+(defn partial-call :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [held (v/c self) f (v/b held) k (v/length held) given (v/raw (v/a held))]
+    (cond
+      (and (= n 5) (= v/END (load (index argv 3))))
+      (if (> k 20) (core/spread f [(partial-rest given k (slice::new argv 3) (load (index argv 4)))])
+        (let [room (p/cast (ptr u64) (p/alloc-stack (array u64 24)))]
+          (for [i (range 0 k)] (store! (index room i) (load (index given i))))
+          (for [i (range 0 3)] (store! (index room (+ k i)) (load (index argv i))))
+          (store! (index room (+ k 3)) (load (index argv 4)))
+          (core/spread f (slice::new room (+ k 4)))))
+      (<= (+ k n) 24)
+      (let [room (p/cast (ptr u64) (p/alloc-stack (array u64 24)))]
+        (for [i (range 0 k)] (store! (index room i) (load (index given i))))
+        (for [i (range 0 n)] (store! (index room (+ k i)) (load (index argv i))))
+        (inv/apply f (slice::new room (+ k n))))
+      :else (core/spread f [(partial-rest given k (slice::new argv n) 0)]))))
+(defn partial-rest [(given (ptr u64)) (k i64) (xs (slice u64)) (rest u64)] (-> u64)
+  (let [(mut s) rest]
+    (for [i (range 0 (len xs))] (set! s (col/cons (get xs (- (- (len xs) i) 1)) s)))
+    (for [i (range 0 k)] (set! s (col/cons (load (index given (- (- k i) 1))) s)))
+    s))
+(defn partial-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 0) (v/arity! n "partial") (= n 1) (load argv)
+        :else
+        (let [k (- n 1) given (v/slots k)]
+          (for [i (range 0 k)] (v/put! given i (load (index argv (+ i 1)))))
+          (let [f (bind/parallel (bind/address (fnptr-of partial-call)) "partial" (v/make v/BOX k given (load argv) 0 0))]
+            (v/set-length! f (cast i64 (v/small 3))) f))))
+
+;;; The map of keyword arguments, in the order of the arguments. The last one
+;;; of an odd number has further entries, like an operand of conj.
+(defn keyword-arguments [(s u64)] (-> u64)
+  (if (and (v/is? s v/LIST) (= 0 (& 1 (v/length s))))
+    (let [n (v/length s) m (v/flat-space! v/MAP (/ n 2) 0) (mut rest) s]
+      (for [i (range 0 n)] (v/put! (v/a m) i (v/a rest)) (set! rest (v/b rest)))
+      (col/settle! m false))
+    (block :done
+      (let [xs (col/collect s) n (if (= xs v/FAIL) 0 (v/length xs))]
+        (when (= xs v/FAIL) (return-from :done xs))
+        (when (!= 0 (& 1 n))
+          (let [more (core/conj-one (col/map-new) (v/item xs (- n 1))) (mut left) (if (= more v/FAIL) more (col/seq more))]
+            (v/put-item! xs (- n 1) 0) (v/set-length! xs (- n 1))
+            (while (and (!= left 0) (!= left v/FAIL))
+              (let [entry (col/first-of left)]
+                (when (= entry v/FAIL) (return-from :done entry))
+                (v/append! xs (col/nth entry 0 0)) (v/append! xs (col/nth entry 1 0))
+                (set! left (col/next-of left))))
+            (when (= left v/FAIL) (return-from :done left))))
+        (col/array-map (v/view xs))))))
+(defn seq-to-map-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (original self n argv)
+    (let [s (col/seq (load argv)) next (if (or (= s 0) (= s v/FAIL)) 0 (col/next-of s))]
+      (cond (= s v/FAIL) s (= s 0) (col/map-new) (= next v/FAIL) next
+            (= next 0) (col/first-of s) :else (keyword-arguments s)))))
+;;; The prelude's destructure writes out for a sequence of keys and values the
+;;; way to a hash map. As in Clojure, the map has the order of the sequence.
+(defn called? [(form u64) (name String) (x u64)] (-> bool)
+  (and (v/is? form v/LIST) (= 2 (v/length form)) (v/is? (v/a form) v/SYM) (= (v/string (v/a form)) name)
+       (col/equal? x (v/a (v/b form)))))
+(defn to-map? [(form u64)] (-> bool)
+  (and (v/is? form v/LIST) (= 4 (v/length form)) (v/is? (v/a form) v/SYM) (= (v/string (v/a form)) "if")
+       (let [then (col/nth form 2 0) x (col/nth form 3 0)]
+         (and (v/is? x v/SYM) (called? (col/nth form 1 0) "clojure.core/seq?" x)
+              (v/is? then v/LIST) (= 4 (v/length then)) (called? (col/nth then 1 0) "clojure.core/next" x)))))
+(defn destructure-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [r (original self n argv)]
+    (if (not (v/is? r v/VECTOR)) r
+      (let [out (v/buffer (v/length r))]
+        (for [i (range 0 (v/length r))]
+          (let [form (col/nth r i 0)]
+            (v/append! out
+              (if (or (= 0 (& i 1)) (not (to-map? form))) form
+                (let [x (col/nth form 3 0)]
+                  (col/list-of [(v/a form) (col/nth form 1 0)
+                                (col/list-of [(v/symbol "clojure.core" "seq-to-map-for-destructuring") x]) x]))))))
+        (vec/from-buffer out)))))
+
+(defn replace! [(name String) (f (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
+  (reg/root! "clojure.core" name (bind/parallel (bind/address f) name (reg/core name))) (do))
+(defn init! [] (-> void) (bind/parallel-host! "try-set-difference" (fnptr-of difference-op)))
+(defn install! [] (-> void)
+  (bind/parallel-core! "complement" (fnptr-of complement-op))
+  (bind/parallel-core! "partial" (fnptr-of partial-op))
+  (replace! "subvec" (fnptr-of subvec-op)) (replace! "some" (fnptr-of some-op))
+  (replace! "second" (fnptr-of second-op))
+  (replace! "destructure" (fnptr-of destructure-op)) (replace! "seq-to-map-for-destructuring" (fnptr-of seq-to-map-op))
+  (replace! "key" (fnptr-of key-op)) (replace! "val" (fnptr-of val-op)) (replace! "find" (fnptr-of find-op))
+  (replace! "merge" (fnptr-of merge-op)) (replace! "merge-with" (fnptr-of merge-with-op))
+  (replace! "select-keys" (fnptr-of select-op)) (replace! "zipmap" (fnptr-of zipmap-op))
+  (replace! "update-vals" (fnptr-of update-vals-op)) (replace! "get-in" (fnptr-of get-in-op))
+  (replace! "assoc-in" (fnptr-of assoc-in-op)) (replace! "update-in" (fnptr-of update-in-op)))

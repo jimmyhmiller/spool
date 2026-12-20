@@ -28,7 +28,8 @@
 ;   that way, so the extra hop has nothing to correct.
 
 (ns clojure.reflect
-  (:require [clojure.set :as set]
+  (:require [clojure.datafy]
+            [clojure.set :as set]
             [clojure.string :as str]))
 
 (defprotocol Reflector
@@ -48,7 +49,7 @@
   (typename [s] (str/replace (str s) "<>" "[]"))
 
   java.lang.Class
-  (typename [c] (.getName c))
+  (typename [c] (if (.isArray c) (.getTypeName c) (.getName c)))
 
   java.lang.String
   (typename [s] (str/replace s "<>" "[]")))

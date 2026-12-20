@@ -2,6 +2,7 @@
 ;;; Number.intValue/longValue and Class.cast after selecting an overload.
 (module clj.unbox)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
 (import "clj.signatures" :as sig)
 (import "clj.vector" :as vec)
 (import "clj.types" :as ty)
@@ -38,7 +39,8 @@
             (v/error! "java.lang.ArithmeticException" "integer overflow")
             :else k))))
 (defn param [(target String) (x u64)] (-> u64)
-  (cond (= target "char") (char x)
+  (cond (and (v/is? x v/STR) (or (= target "java.lang.String") (= target "java.lang.CharSequence"))) x
+        (= target "char") (char x)
         (or (= target "int") (= target "long")) (integer x (= target "int"))
         (or (= target "float") (= target "d2f"))
         (cond (= x 0) (npe! "Cannot invoke \"java.lang.Number.floatValue()\" because \"x\" is null")
@@ -113,15 +115,36 @@
   (let [(mut msg) (utf/builder)]
     (format! (mut msg) "No matching method {} found taking {} args for class {}" name arity cls)
     (v/illegal! (v/string (v/finish! (mut msg))))))
+; The methods of a class with a given name and arity, in a small cache.
+(const SITES 256)
+(defn sites [] (-> (ptr u64)) (p/alloc-static u64))
+(defn overloads [(x u64) (method u64) (cl String) (n i64)] (-> u64)
+  (let [known (ty/class-key x) key (if (= known 0) (ty/of x) known)]
+      (let [i (cast i64 (& (^ (^ (>> key 3) (>> method 4)) (^ (>> method 11) (cast u64 n))) (cast u64 (- SITES 1))))
+            now (ty/epoch) table (load (sites)) e (v/at table i)]
+        (if (and (!= e 0) (= key (v/a e)) (= method (v/b e)) (= n (v/length e)) (= now (v/d e))) (v/c e)
+          (let [cs (sig/candidates cl (v/string method) false n)]
+            (v/put! table i (v/make v/BOX n key method cs now))
+            cs)))))
+(defn init! [] (-> void) (gc/root! (sites)) (store! (sites) (v/slots SITES)))
 ; argv is the outgoing call area owned by this call site. The conversion
 ; runs after all expressions are evaluated, before entering the method.
-(defn reflect-args! [(x u64) (name String) (argv (ptr u64)) (n i64)] (-> u64)
+(defn reflect-args! [(x u64) (method u64) (argv (ptr u64)) (n i64)] (-> u64)
   (block :done
+    (let [name (v/string method)]
+    ; A single String argument already matches the String overload. The
+    ; full selection path still handles nulls, numbers and other receivers.
+    (when (and (= n 1) (v/is? (load argv) v/STR)
+               (or (and (v/is? x v/STRING-BUILDER) (= name "append"))
+                   (and (v/is? x v/STR)
+                        (or (= name "startsWith") (= name "endsWith") (= name "equals") (= name "equalsIgnoreCase")
+                            (= name "indexOf") (= name "lastIndexOf") (= name "compareTo") (= name "contains")))))
+      (return-from :done 0))
     (when (or (= n 0) (= x 0) (= 0 (v/lookup (load (sig/methods)) name))) (return-from :done 0))
-    (let [cl (ty/cls-name (ty/of x)) cs (sig/candidates cl name false n)]
+    (let [cl (ty/cls-name (ty/of x)) cs (overloads x method cl n)]
       (when (= 0 (v/length cs)) (return-from :done 0))
       (let [method (if (= 1 (v/length cs)) (v/item cs 0) (select cs (slice::new argv n)))]
         (when (= 0 method) (return-from :done (missing! name n cl)))
         (for [i (range 0 n)]
           (let [where (index argv i) y (reflect (v/string (vec/nth (v/c method) i)) (load where))]
-            (when (= v/FAIL y) (return-from :done v/FAIL)) (store! where y))) 0))))
+            (when (= v/FAIL y) (return-from :done v/FAIL)) (store! where y))) 0)))))

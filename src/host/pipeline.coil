@@ -1,6 +1,9 @@
 ;;; Single-use Java streams. A pull returns one element or END, so a
 ;;; terminal operation can stop before asking for a subsequent element.
 ;;; All derived stages share ownership of the source and close actions.
+;;; A stage has the lock of its state for each operation, except while it
+;;; calls a function of the user. As on the JVM, only one thread at a time
+;;; can pull elements.
 (module clj.pipeline)
 (import "clj.arrayops" :as ao)
 (import "clj.spliterators" :as sp)
@@ -20,13 +23,14 @@
 (import "clj.print" :as pr)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
 (import "clj.registry" :as reg)
 (import "clj.input" :as input)
 (import "coil.cc" :as cc)
 (import "coil.slice" :use [subslice])
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
-(defn fn0 [(entry u64) (name String) (capture u64)] (-> u64) (bind/builtin entry name capture))
+(defn fn0 [(entry u64) (name String) (capture u64)] (-> u64) (bind/parallel entry name capture))
 (defn optional-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) a (arg xs 1) val (v/d x)
         empty (= val 0)]
@@ -58,7 +62,7 @@
       :else (v/error! "java.util.NoSuchElementException" "No value present"))))
 (defn optional [(kind i64) (val u64)] (-> u64)
   (if (= val v/FAIL) val
-      (obj/make (cond (= kind 1) "java.util.OptionalInt" (= kind 2) "java.util.OptionalLong"
+      (obj/parallel (cond (= kind 1) "java.util.OptionalInt" (= kind 2) "java.util.OptionalLong"
                        (= kind 3) "java.util.OptionalDouble" :else "java.util.Optional") val
         "get getAsLong getAsInt getAsDouble hashCode toString isEmpty isPresent equals equiv orElse orElseGet orElseThrow or ifPresent ifPresentOrElse filter map flatMap stream"
         (bind/address (fnptr-of optional-op)))))
@@ -70,7 +74,7 @@
 (defn stage [(pull u64) (closers u64) (kind i64)] (-> u64)
   (let [cl (cond (= kind 1) "java.util.stream.IntStream" (= kind 2) "java.util.stream.LongStream"
                  (= kind 3) "java.util.stream.DoubleStream" :else "java.util.stream.Stream")]
-    (obj/make cl (v/two v/BOX pull closers)
+    (obj/owned cl (v/two v/BOX pull closers)
       "close onClose iterator spliterator isParallel parallel sequential unordered filter map mapToObj mapToInt mapToLong mapToDouble mapMulti flatMap flatMapToDouble flatMapToLong flatMapToInt peek distinct sorted limit skip takeWhile dropWhile boxed asLongStream asDoubleStream count sum min max average reduce anyMatch allMatch noneMatch toList toArray forEach forEachOrdered collect findFirst findAny summaryStatistics"
       (bind/address (fnptr-of stream-op)))))
 (defn from-split [(split u64) (kind i64) (parallel bool)] (-> u64)
@@ -88,12 +92,14 @@
 (defn source [(pull u64) (close u64)] (-> u64)
   (let [b (v/buffer 2)] (when (!= close 0) (v/append! b close)) (stage pull b 0)))
 (defn from-seq [(seq u64) (kind i64)] (-> u64) (stage (obj/source seq) (v/buffer 1) kind))
+(defn copy [(items u64)] (-> u64)
+  (let [b (v/buffer (+ 1 (v/length items)))] (for [x (v/view items)] (v/append! b x)) b))
 (defn close! [(handlers u64)] (-> u64)
   (block :done
-    (when (!= 0 (v/c handlers)) (return-from :done 0))
-    (v/put-c! handlers v/TRUE)
-    (let [(mut error) (: 0 u64)]
-      (for [f (v/view handlers)]
+    (let [(mut error) (: 0 u64)
+          actions (sched/owning handlers (if (!= 0 (v/c handlers)) (v/buffer 1)
+                                           (do (v/put-c! handlers v/TRUE) (copy handlers))))]
+      (for [f (v/view actions)]
         (when (= v/FAIL (obj/invoke f "run" []))
           (let [e (v/take-error!)] (when (= 0 error) (set! error e)))))
       (if (= 0 error) 0 (v/raise! error)))))
@@ -159,7 +165,7 @@
               (when (= r v/FAIL) (return-from :done r))
               (unless (v/truth? r) (v/set-length! s 1) (return-from :done x)))
             multi
-            (let [buf (v/buffer 4) receiver (obj/make "java.util.function.Consumer" buf "accept" (bind/address (fnptr-of into-buf)))]
+            (let [buf (v/buffer 4) receiver (obj/owned "java.util.function.Consumer" buf "accept" (bind/address (fnptr-of into-buf)))]
               (when (= v/FAIL (obj/invoke fn "accept" [x receiver])) (return-from :done v/FAIL))
               (v/put-c! s (obj/source buf)))
             flat
@@ -224,7 +230,7 @@
       (when (or (!= 0 (v/length s)) (!= 0 (v/c closers))) (return-from :done (consumed!)))
       (when (= nm "onClose")
         (when (= a 0) (return-from :done (jl/npe!)))
-        (v/append! closers a) (return-from :done x))
+        (sched/owning closers (do (v/append! closers a) 0)) (return-from :done x))
       (v/set-length! s 1)
       (cond
         (= nm "iterator") (obj/cursor pull)
@@ -247,7 +253,9 @@
             (unless (v/is? a v/LONG) (return-from :done (v/type-error! "Expected long")))
             (when (< (v/number a) 0) (return-from :done (v/illegal! (v/string (pr/string a))))))
           (derive x (fn0 (bind/address (fnptr-of transformed)) nm (v/two v/BOX pull a)) nm a kind))
-        (= nm "collect") (collect! pull a)
+        (= nm "collect")
+        (cond (= n 4) (if (or (= a 0) (= 0 (arg xs 2)) (= 0 (arg xs 3))) (jl/npe!) (accumulate! pull a (arg xs 2))) (and (= n 2) (ty/isa? (ty/of a) "java.util.stream.Collector")) (collect! pull a)
+              (= n 2) (v/type-error! "Expected Collector") :else (v/arity! (- n 1) "collect"))
         (= nm "summaryStatistics") (statistics! pull k)
         :else (terminal nm pull k (subslice xs 1 n))))))
 (defn summary-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -259,7 +267,7 @@
                  (v/text (if (= cl "DoubleSummaryStatistics")
                            "%s{count=%d, sum=%f, min=%f, average=%f, max=%f}"
                            "%s{count=%d, sum=%d, min=%d, average=%f, max=%d}"))
-                 [(v/text cl) (v/integer count) sum (v/b s) avg (v/c s)] "," "."))))
+                 [(v/text cl) (v/integer count) sum (v/b s) avg (v/c s)] 0))))
 (defn statistics! [(pull u64) (kind i64)] (-> u64)
   (block :done
     (let [double (= kind 3) int (= kind 1)
@@ -277,14 +285,27 @@
             (v/set-length! s (+ 1 (v/length s))) (v/put-a! s sum)
             (when (< (num/cmp r (v/b s)) 0) (v/put-b! s r))
             (when (> (num/cmp r (v/c s)) 0) (v/put-c! s r)))))
-      (obj/make cls s "getCount getSum getMin getMax getAverage toString" (bind/address (fnptr-of summary-op))))))
+      (obj/parallel cls s "getCount getSum getMin getMax getAverage toString" (bind/address (fnptr-of summary-op))))))
 (defn collector [(nm String) (args (slice u64))] (-> u64)
   (v/make v/OBJECT 0 (ty/named "java.util.stream.Collector") (col/map-new) 0
           (v/make v/BOX 0 (v/intern nm) (arg args 0) (arg args 1) (arg args 2))))
+;;; The elements go into one container, so that nothing is left to combine.
+(defn accumulate! [(pull u64) (supplier u64) (accumulator u64)] (-> u64)
+  (block :done
+    (let [out (obj/invoke supplier "get" [])]
+      (when (= out v/FAIL) (return-from :done out))
+      (while true
+        (let [r (inv/zero pull)]
+          (when (= r v/END) (break))
+          (when (or (= r v/FAIL) (= v/FAIL (obj/invoke accumulator "accept" [out r]))) (return-from :done v/FAIL))))
+      out)))
 (defn collect! [(pull u64) (f u64)] (-> u64)
   (block :done
     (when (or (not (v/is? f v/OBJECT)) (!= "java.util.stream.Collector" (ty/cls-name (v/a f))))
-      (return-from :done (v/type-error! "Expected Collector")))
+      ; A collector of the program.
+      (let [supplier (obj/invoke f "supplier" []) add (if (= supplier v/FAIL) v/FAIL (obj/invoke f "accumulator" []))
+            end (if (= add v/FAIL) v/FAIL (obj/invoke f "finisher" [])) all (if (= end v/FAIL) v/FAIL (accumulate! pull supplier add))]
+        (return-from :done (if (= all v/FAIL) all (obj/invoke end "apply" [all])))))
     (let [s (v/d f) nm (v/string (v/a s)) a (v/b s) b (v/c s) c (v/d s)]
       (cond
         (= nm "counting") (terminal "count" pull 0 [])
@@ -388,7 +409,7 @@
         (if (not (and (v/is? a v/OBJECT) (v/is? b v/OBJECT) (ty/isa? (v/a a) "java.util.stream.BaseStream")
                       (ty/isa? (v/a b) "java.util.stream.BaseStream"))) (v/type-error! "Expected streams")
             (let [l (take! (v/d a)) r (take! (v/d b)) closers (v/buffer 4)]
-              (for [s [a b]] (for [f (v/view (v/b (v/d s)))] (v/append! closers f)))
+              (for [s [a b]] (for [f (v/view (sched/owning (v/b (v/d s)) (copy (v/b (v/d s)))))] (v/append! closers f)))
               (if (or (= v/FAIL l) (= v/FAIL r)) v/FAIL
                   (stage (fn0 (bind/address (fnptr-of generate)) nm (v/two v/BOX l r)) closers kind))))
         :else v/ABSENT)

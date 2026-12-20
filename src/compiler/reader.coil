@@ -205,7 +205,7 @@
       (v/error! "java.lang.IllegalStateException" "arg literal must be %, %& or %integer")
       (let [args (.params r) val (v/lookup args name)]
         (when (> (v/number idx) (.maxarg r)) (set! (.maxarg r) (v/number idx)))
-        (if (!= val 0) val (v/add! args (v/intern name)
+        (if (!= val 0) val (v/fill! args (v/intern name)
           (form/generated (if rest "rest__" (v/string (v/join (v/string (v/join "p" (sub name 1 (len name)))) "__"))) "#")))))))
 (defn resolve-auto [(s String)] (-> u64)
   (let [resolver (reg/core "*reader-resolver*")]
@@ -444,6 +444,7 @@
 (defn read-one! [(r (ptr Reader))] (-> u64)
   (let [line (.line r) column (.col r) i (.i r) c (take! r)]
     (cond (= c -1) v/END
+          (v/too-deep?) v/FAIL
           (= c 40) (let [lst (collection! r v/LIST "")]
                      (if (or (= lst v/FAIL) (= (v/length lst) 0)) lst (located r lst line column)))
           (= c 91) (collection! r v/VECTOR "")
@@ -480,7 +481,11 @@
 (defn reader-error! [(x u64) (edn bool)] (-> u64)
   (if (!= (v/length x) input/NUMBERED) v/FAIL
       (let [s (input/state x)] (wrap-error! edn (.line s) (.col s)))))
+; One form at a time. The guard of the reader stays with us even while a
+; tag's function runs.
 (defn stream! [(x u64) (edn bool) (opts u64) (with-text bool) (eof-error bool) (eof u64)] (-> u64)
+  (let [g (input/take! x) r (read-form! x edn opts with-text eof-error eof)] (input/give! g) r))
+(defn read-form! [(x u64) (edn bool) (opts u64) (with-text bool) (eof-error bool) (eof u64)] (-> u64)
   (block :done
     (let [s (input/state x) numbered (= (v/length x) input/NUMBERED)
           (mut r) (begin "" 0 numbered) (mut chunk) (utf/builder)]
@@ -529,13 +534,31 @@
       (= op "-read-char") (input/member x "read" [])
       (= op "-unread-char") (input/undo! x (input/num y -1))
       :else (input/member x "atLineStart" []))))
+;;; clojure.lang.LispReader$StringReader: the reader of string literals, which
+;;; programs make and call for the escapes of Clojure. It starts after the
+;;; opening quote, and leaves what follows the closing one in the stream.
+(defn literal-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (or (< n 1) (> n 4)) (v/arity! n "clojure.lang.LispReader$StringReader")
+        (not (input/reader? (load argv))) (v/type-error! "Expected Reader")
+        :else (let [g (input/take! (load argv)) r (literal! (load argv))] (input/give! g) r)))
+(defn literal! [(x u64)] (-> u64)
+  (let [(mut r) (begin "" 0 false) (mut chunk) (utf/builder)]
+    (set! (.source r) x) (set! (.chunk r) (p/cast (ptr StringBuilder) (mut chunk)))
+    (let [s (string! (mut r) false)]
+      (if (= 0 (.io-error r)) s (v/raise! (.io-error r))))))
+(defn install-literal! [] (-> void)
+  (let [cl (ty/named "clojure.lang.LispReader$StringReader") f (bind/parallel (bind/address (fnptr-of literal-op)) "StringReader" 0)]
+    (ty/bases! cl (vec/from [(v/intern "clojure.lang.AFn")]))
+    ; The function is an instance of the class and its constructor, too.
+    (v/put-d! f cl)
+    (v/set-meta! cl (col/field! (col/map-new) "constructor" f)) (do)))
 (defn install-streams! [] (-> void)
   (let [ext (v/a (ty/protocol "clojure.core/IReader")) methods (v/table)]
     (for [nm ["-read-char" "-unread-char" "-read-line" "-read-form" "-read+string" "-read-eof" "-at-line-start?"]]
-      (v/add! methods (v/intern nm) (bind/builtin (bind/address (fnptr-of stream-op)) nm 0)))
+      (v/fill! methods (v/intern nm) (bind/parallel (bind/address (fnptr-of stream-op)) nm 0)))
     (v/add! ext (v/intern "java.io.Reader") methods))
-  (bind/install! "clojure.edn" "read" (bind/address (fnptr-of stream-op)))
-  (bind/core! "read+string __read-edn-stream" (fnptr-of stream-op)))
+  (bind/define! "clojure.edn" "read" (bind/address (fnptr-of stream-op)) true)
+  (bind/parallel-core! "read+string __read-edn-stream" (fnptr-of stream-op)))
 (defn string-line [(s String) (pos i64)] (-> u64)
   (let [start (utf/byte-pos s pos)]
     (if (or (< start 0) (>= start (len s))) 0
@@ -607,22 +630,22 @@
 (defn init! [] (-> void)
   (gc/root! (feature-names))
   (store! (feature-names) (vec/from [(v/intern "jolt") (v/intern "clj") (v/intern "default")]))
-  (bind/core! "__reader-features __reader-features-set!" (fnptr-of read-op))
+  (bind/parallel-core! "__reader-features __reader-features-set!" (fnptr-of read-op))
   (bind/host! "add-reader-features!" (fnptr-of read-op))
   (gc/root! (current-opts))
-  (sq/init!)
+  (sq/init!) (install-literal!)
   (reg/dynamic! "*data-readers*" (col/map-new))
   (reg/dynamic! "*suppress-read*" 0)
   (reg/dynamic! "*reader-resolver*" 0)
   (let [(mut defs) (col/map-new)]
     (for [s ["inst" "uuid" "bigdec"]]
       (let [sym (v/symbol "" s)]
-        (set! defs (col/assoc defs sym (bind/builtin (bind/address (fnptr-of read-op)) s sym)))))
+        (set! defs (col/assoc defs sym (bind/parallel (bind/address (fnptr-of read-op)) s sym)))))
     (reg/root! "clojure.core" "default-data-readers" defs))
   (reg/dynamic! "*default-data-reader-fn*" 0)
   (reg/dynamic! "*read-eval*" v/TRUE)
-  (bind/core! "reader-conditional tagged-literal read-string __read-tagged __read-form-edn __string-line-from __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
-  (bind/host! "call-with-read-opts" (fnptr-of read-op)))
+  (bind/parallel-core! "reader-conditional tagged-literal read-string __read-tagged __read-form-edn __string-line-from __parse-next __parse-next-from __parse-next-numbered __numbering-advance! __read-eof" (fnptr-of read-op))
+  (bind/parallel-host! "call-with-read-opts" (fnptr-of read-op)))
 
 (defn feature-names [] (-> (ptr u64)) (p/alloc-static u64))
 (defn included? [(names u64) (name u64)] (-> bool)

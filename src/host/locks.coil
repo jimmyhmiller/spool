@@ -16,6 +16,7 @@
 (import "clj.utf" :as utf)
 (import "clj.hash" :as h)
 (import "clj.bind" :as bind :use [arg opname])
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
@@ -46,30 +47,30 @@
     (let [q (.queue l) (mut node) (: 0 u64)]
       (while true
         (when (and interruptible (th/check-interrupt!))
-          (when (!= node 0) (w/remove! q node) (sched/signal!))
+          (when (!= node 0) (w/remove! q node) (w/wake-head! q))
           (return-from :done (th/interrupted!)))
         (when (available? l read node (= 0 until))
-          (when (!= node 0) (w/remove! q node) (when read (sched/signal!)))
+          (when (!= node 0) (w/remove! q node) (when read (w/wake-head! q)))
           (when (>= (if read (.readers l) (.depth l)) (if (= 0 (.read l)) 2147483647 65535))
             (return-from :done (v/error! "java.lang.Error" "Maximum lock count exceeded")))
           (if read (change! l 1)
               (do (set! (.owner l) (th/current)) (set! (.depth l) (+ 1 (.depth l)))))
           (return-from :done v/TRUE))
         (when (or (= 0 until) (sched/expired? until))
-          (when (!= node 0) (w/remove! q node) (sched/signal!))
+          (when (!= node 0) (w/remove! q node) (w/wake-head! q))
           (return-from :done v/FALSE))
         (when (= 0 node) (set! node (w/add! q (v/boolean read))))
-        (th/await! until)))
+        (if interruptible (th/await! node until) (th/await-through! node until))))
     0))
 (defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalMonitorStateException"))
 (defn unlock! [(l (ptr Lock)) (read bool)] (-> u64)
   (cond read
         (if (= 0 (reads l))
           (v/error! "java.lang.IllegalMonitorStateException" "attempt to unlock read lock, not locked by current thread")
-          (do (change! l -1) (when (= 0 (.readers l)) (sched/signal!)) 0))
+          (do (change! l -1) (when (= 0 (.readers l)) (w/wake-head! (.queue l))) 0))
         (not (own? l)) (illegal!)
         :else (do (set! (.depth l) (- (.depth l) 1))
-                  (when (= 0 (.depth l)) (set! (.owner l) 0) (sched/signal!)) 0)))
+                  (when (= 0 (.depth l)) (set! (.owner l) 0) (w/wake-head! (.queue l))) 0)))
 (defn text [(x u64) (l (ptr Lock))] (-> u64)
   (let [(mut b) (utf/builder)]
     (format! (mut b) "{}@{:x}" (ty/cls-name (v/a x)) (h/identity x))
@@ -93,7 +94,7 @@
                             :else (th/timeout a (arg xs 2)))]
             (if (< until 0) v/FAIL
               (do (when (> held 0) (change! l (- 0 held)))
-                  (set! (.depth l) 0) (set! (.owner l) 0) (sched/signal!)
+                  (set! (.depth l) 0) (set! (.owner l) 0) (w/wake-head! (.queue l))
                   (let [r (w/wait! q until interruptible)]
                     (acquire! l false sched/FOREVER false)
                     (set! (.depth l) depth)
@@ -101,9 +102,11 @@
                     (cond (< r 0) (th/interrupted!) (= n 1) 0
                           (= nm "awaitNanos") (v/integer (- until (sched/now)))
                           :else (v/boolean (> r 0))))))))))
+; A condition has the lock of the Lock it belongs to.
+(defn own :cc (cc/NativeCc::C) [(x u64)] (-> u64) (v/d (v/a (v/d x))))
 (defn condition [(x u64)] (-> u64)
-  (obj/make "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject" (v/two v/BOX x (w/queue))
-    "await awaitNanos awaitUninterruptibly awaitUntil signal signalAll" (bind/address (fnptr-of condition-op))))
+  (obj/create "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject" (v/two v/BOX x (w/queue))
+    "await awaitNanos awaitUninterruptibly awaitUntil signal signalAll" (bind/address (fnptr-of condition-op)) (bind/finder (fnptr-of own))))
 (defn queued? [(q u64) (t u64)] (-> bool)
   (block :done
     (let [(mut n) (v/a q)]
@@ -136,21 +139,26 @@
   (if (not (or (= name "ReentrantLock") (= name "ReentrantReadWriteLock"))) v/ABSENT
     (let [raw (gc/allocate (sizeof Lock) false) l (p/cast (ptr Lock) raw) f (bind/address (fnptr-of method))
           rw (= name "ReentrantReadWriteLock")
-          x (obj/make (v/string (v/join "java.util.concurrent.locks." name)) raw
+          x (obj/owned (v/string (v/join "java.util.concurrent.locks." name)) raw
               (if rw "readLock writeLock isFair getReadLockCount getReadHoldCount getWriteHoldCount isWriteLocked isWriteLockedByCurrentThread getQueueLength hasQueuedThreads hasQueuedThread hasWaiters getWaitQueueLength toString"
                      "lock unlock lockInterruptibly tryLock isFair getHoldCount isLocked isHeldByCurrentThread hasQueuedThreads hasQueuedThread getQueueLength newCondition hasWaiters getWaitQueueLength toString") f)]
       (set! (.queue l) (w/queue)) (set! (.fair l) (= v/TRUE (arg args 0))) (set! (.holds l) (col/map-new))
       (if rw
-        (do (set! (.read l) (obj/make "java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock" raw
+        (do (set! (.read l) (obj/owned "java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock" raw
                               "lock unlock lockInterruptibly tryLock newCondition toString" f))
-            (set! (.write l) (obj/make "java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock" raw
+            (set! (.write l) (obj/owned "java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock" raw
                                 "lock unlock lockInterruptibly tryLock newCondition isHeldByCurrentThread getHoldCount toString" f)))
         (set! (.write l) x)) x)))
+;;; No lock covers the permit. It is stored before the signal, and looked
+;;; at again when no signal can be missed any more.
+(defn permit [(t (ptr th/Thread))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.permit t))))
 (defn park! [(blocker u64) (until i64)] (-> u64)
-  (let [t (th/self)]
+  (let [t (th/self) (mut got) false]
     (set! (.blocker t) blocker)
-    (while (and (not (.permit t)) (not (.interrupt t)) (not (sched/expired? until))) (th/await! until))
-    (set! (.blocker t) 0) (set! (.permit t) false) 0))
+    (while (not got)
+      (set! got (or (!= 0 (atomic/xchg (permit t) 0)) (th/flagged?) (sched/expired? until)))
+      (unless got (th/await-when! (th/current) until (and (= 0 (atomic/read (permit t))) (not (th/flagged?))))))
+    (set! (.blocker t) 0) 0))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (if (!= cl "LockSupport") v/ABSENT
     (let [a (arg args 0) n (len args)]
@@ -158,7 +166,7 @@
             (cond (= 0 a) (if (= nm "unpark") 0 (th/exception! "java.lang.NullPointerException"))
                   (not (ty/isa? (ty/of a) "java.lang.Thread")) (err/cast-error! a "java.lang.Thread")
                   (= nm "getBlocker") (.blocker (th/state a))
-                  :else (do (set! (.permit (th/state a)) true) (sched/signal!) 0))
+                  :else (do (atomic/store (permit (th/state a)) 1) (sched/signal! a) 0))
             (= nm "park") (park! a sched/FOREVER)
             (= nm "setCurrentBlocker") (do (set! (.blocker (th/self)) a) 0)
             (or (= nm "parkUntil") (= nm "parkNanos"))

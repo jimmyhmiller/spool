@@ -10,10 +10,7 @@
   clojure.datafy
   (:require [clojure.core.protocols :as p]))
 
-;; Ported from Clojure's own clojure/datafy.clj. Clojure also datafies a
-;; java.lang.Class into its reflected members; that arm is absent here because it
-;; is clojure.reflect, which reads JVM bytecode. Every other arm — Throwable,
-;; IRef, Namespace — and datafy/nav themselves behave exactly as on the JVM.
+(set! *warn-on-reflection* true)
 
 (defn datafy
   "Attempts to return x as data.
@@ -45,16 +42,21 @@
 (extend-protocol p/Datafiable
   Throwable
   (datafy [x]
-    (Throwable->map x))
-
+          (Throwable->map x))
+  
   clojure.lang.IRef
   (datafy [r]
-    (with-meta [(deref r)] (meta r)))
+          (with-meta [(deref r)] (meta r)))
 
   clojure.lang.Namespace
   (datafy [n]
-    (with-meta {:name (.getName n)
-                :publics (-> n ns-publics sortmap)
-                :imports (-> n ns-imports sortmap)
-                :interns (-> n ns-interns sortmap)}
-      (meta n))))
+          (with-meta {:name (.getName n)
+                      :publics (-> n ns-publics sortmap)
+                      :imports (-> n ns-imports sortmap)
+                      :interns (-> n ns-interns sortmap)}
+            (meta n)))
+
+  java.lang.Class
+  (datafy [c]
+          (let [{:keys [members] :as ret} ((requiring-resolve 'clojure.reflect/reflect) c)]
+            (assoc ret :name (-> c .getName symbol) :members (->> members (group-by :name) sortmap)))))

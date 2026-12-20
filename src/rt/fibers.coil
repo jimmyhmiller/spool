@@ -1,6 +1,24 @@
-;;; A pool owns a fixed set of native carriers. Runnable fibers stay on
-;;; their original carrier. Ordinary waits suspend their native stack.
-;;; The go pass can instead park a continuation with no retained stack.
+;;; A pool owns a fixed set of native carriers. Ordinary waits suspend the
+;;; native stack of a fiber, which stays on its carrier from then on. The go
+;;; pass can instead park a continuation with no retained stack. Such a fiber
+;;; is loose: any carrier of its pool can go on with it.
+;;;
+;;; A loose fiber that another fiber wakes moves to the carrier of that one
+;;; and runs there as soon as it pauses. Fibers which take turns with a
+;;; channel thus do so without waking any native thread. If the carrier does
+;;; not get to them within a moment, it calls an idle one to help, which
+;;; takes over half of what waits. It may be unable to call, during a long
+;;; operation of the runtime. So while loose fibers wait anywhere, one idle
+;;; carrier keeps watch: it sleeps for a short time only and looks again.
+;;;
+;;; A carrier runs its fibers without the runtime lock. Its queue, its list
+;;; of waiting fibers and their status belong to it alone. Others hand it a
+;;; fiber through its inbox, at any time: it only looks there after the
+;;; fiber it runs has paused. The list of its loose fibers has a latch. A
+;;; loose fiber belongs to whoever took it from there, or has claimed it in
+;;; order to wake it once its carrier has settled it. The runtime lock guards the pools until all of
+;;; their carriers exist. The registry of live fibers has a latch, and a
+;;; fiber an object lock for its end and those who want to know of it.
 (module clj.fibers)
 (import "clj.context" :as ctx)
 (import "clj.scheduler" :as sched)
@@ -18,30 +36,44 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
 
 (const READY 0)
 (const RUNNING 1)
 (const PARKED 2)
 (const DONE 3)
 (const DEAD 4)
-(defstruct Pool [(name u64) (size i64) (workers u64) (next i64) (closed bool)])
+(defstruct Pool [(name u64) (size i64) (workers u64) (next i64) (complete i64) (closed i64) (newest i64) (idlers i64) (watch i64)])
 (defstruct Carrier
-  [(pool u64) (queue u64) (waiting u64) (count i64) (nearest i64) (epoch u64)
-   (parent (ptr ctx/Context)) (spare u64)])
+  [(pool u64) (queue u64) (waiting u64) (count i64) (nearest i64) (inbox i64) (spare u64) (running u64)
+   (peer u64) (first u64) (last u64) (backlog i64) (gate i64) (idle i64) (turn bool) (rounds i64)
+   (watching bool) (duty bool) (quiet i64)])
 (defstruct Live [(prev u64) (next u64) (owner u64)])
 (defstruct Fiber
   [(slice sched/Slice) (thread u64) (worker (ptr Carrier)) (status i64)
    (body u64) (bindings u64) (ns u64) (result u64) (err u64) (monitors u64) (node u64)
    (stack u64) (deadline i64) (waiter u64) (blocker u64) (restart bool)
-   (registration u64) (interruptible bool) (cancel (fnptr (cc/NativeCc::C) [u64] void))])
+   (settled i64) (since i64) (end i64)
+   (registration i64) (cancel (fnptr (cc/NativeCc::C) [u64 bool] void)) (called i64)])
+;;; Fibers woken by a signal come back to their carrier through its inbox.
+;;; The address of the inbox is also the key that an idle carrier waits for.
+(defn inbox [(c (ptr Carrier))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.inbox c))))
+(defn nudge! [(c (ptr Carrier))] (-> void) (sched/signal! (p/cast u64 (inbox c))))
+(defn nudge-all! [(p (ptr Pool))] (-> void)
+  (for [raw (v/view (.workers p))] (nudge! (p/cast (ptr Carrier) raw))))
+(defn waiter [(f (ptr Fiber))] (-> (ptr sched/Waiter)) (p/cast (ptr sched/Waiter) (mut (.wait (.slice f)))))
 (defn registry [] (-> (ptr u64)) (p/alloc-static u64))
 (defn default-pool [] (-> (ptr u64)) (p/alloc-static u64))
+(defn thread-pool [] (-> (ptr u64)) (p/alloc-static u64))
 (defn pool? [(x u64)] (-> bool) (and (v/is? x v/OBJECT) (= "jolt.fibers.Pool" (ty/cls-name (v/a x)))))
 (defn fiber? [(x u64)] (-> bool) (and (v/is? x v/OBJECT) (= "jolt.fibers.Fiber" (ty/cls-name (v/a x)))))
 (defn pool [(x u64)] (-> (ptr Pool)) (p/cast (ptr Pool) (v/d x)))
 (defn state [(x u64)] (-> (ptr Fiber)) (p/cast (ptr Fiber) (v/d x)))
 (defn stack [(f (ptr Fiber))] (-> (ptr ctx/Stack)) (p/cast (ptr ctx/Stack) (.stack f)))
 (defn current [] (-> u64) (if (= 0 (sched/fiber)) 0 (.process (sched/active))))
+(defn public-fiber [] (-> u64)
+  (let [x (current)]
+    (if (or (= x 0) (= (.pool (.worker (state x))) (load (thread-pool)))) 0 x)))
 (defn setting [(nm String)] (-> u64) (v/a (reg/find-var "clojure.core.async" nm)))
 (defn carrier-count [] (-> i64)
   (let [c (setting "*fiber-carrier-count*")
@@ -55,89 +87,280 @@
   (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo") (v/text s)
                    (col/field! (col/map-new) k x) 0)))
 ;;; Opaque links form a weak list. A live handle keeps its own link alive,
-;;; never its neighbors. The cleanup runs before reclaiming any slots.
+;;; never its neighbors. The cleanup runs before reclaiming any slots, when
+;;; no thread is stopped with the latch.
+(defn latch [] (-> (ptr i64)) (p/alloc-static i64))
+(defn living [] (-> (ptr i64)) (p/alloc-static i64))
+(defn held-by [(c (ptr Carrier))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.count c))))
 (defn link [(raw u64)] (-> (ptr Live)) (p/cast (ptr Live) raw))
 (defn unlink :cc (cc/NativeCc::C) [(raw u64)] (-> void)
-  (let [node (link raw)]
+  (let [node (link raw) (mut idle) (: 0 u64)]
+    (sched/latch! (latch))
     (when (!= 0 (.owner node))
       (if (= 0 (.prev node)) (store! (registry) (.next node)) (set! (.next (link (.prev node))) (.next node)))
       (when (!= 0 (.next node)) (set! (.prev (link (.next node))) (.prev node)))
-      (let [f (state (.owner node)) c (.worker f)]
-        (set! (.count c) (- (.count c) 1))
-        (when (and (= (.count c) 0) (.closed (pool (.pool c)))) (sched/wake!)))
-      (set! (.owner node) 0))))
+      (let [c (.worker (state (.owner node)))]
+        (when (and (= 1 (atomic/sub (held-by c) 1)) (closed? (pool (.pool c)))) (set! idle (p/cast u64 c))))
+      (store! (living) (- (load (living)) 1))
+      (set! (.owner node) 0))
+    (sched/unlatch! (latch))
+    (when (!= 0 idle) (nudge! (p/cast (ptr Carrier) idle)))))
 (defn register! [(x u64)] (-> void)
   (let [raw (gc/allocate (sizeof Live) true) node (link raw)]
+    (gc/on-free! raw (fnptr-of unlink))
+    (set! (.node (state x)) raw)
+    (sched/latch! (latch))
     (set! (.owner node) x) (set! (.next node) (load (registry)))
     (when (!= 0 (.next node)) (set! (.prev (link (.next node))) raw))
-    (set! (.node (state x)) raw)
-    (store! (registry) raw) (gc/on-free! raw (fnptr-of unlink))))
+    (store! (registry) raw) (store! (living) (+ 1 (load (living))))
+    (sched/unlatch! (latch))))
 (defn live [] (-> u64)
-  (let [xs (v/buffer 16) (mut raw) (load (registry))]
-    (while (!= 0 raw)
-      (v/append! xs (.owner (link raw))) (set! raw (.next (link raw))))
+  (let [(mut xs) (: 0 u64)]
+    (while (= 0 xs)
+      ; The latch does not allow the buffer to grow.
+      (let [room (+ 16 (atomic/read (living))) b (v/buffer room)]
+        (sched/latch! (latch))
+        (when (<= (load (living)) room)
+          (let [(mut raw) (load (registry))]
+            (while (!= 0 raw)
+              (let [x (.owner (link raw))]
+                (when (!= (.pool (.worker (state x))) (load (thread-pool))) (v/append! b x)))
+              (set! raw (.next (link raw)))))
+          (set! xs b))
+        (sched/unlatch! (latch))))
     (col/list-of (v/view xs))))
 (defn report! [(e u64)] (-> void)
   (when (= v/FAIL (th/report! (th/current) e (load (th/default-handler)))) (v/take-error!)))
 (defn monitor! [(x u64) (cb u64)] (-> u64)
-  (let [f (state x)]
-    (if (>= (.status f) DONE)
-        (if (= v/FAIL (inv/one cb (.err f))) v/FAIL 0)
-        (do (when (= 0 (.monitors f)) (set! (.monitors f) (v/buffer 2)))
-            (v/append! (.monitors f) cb) 0))))
+  (let [f (state x) token (sched/enter-object! x) over (>= (.status f) DONE)]
+    (unless over
+      (when (= 0 (.monitors f)) (set! (.monitors f) (v/buffer 2)))
+      (v/append! (.monitors f) cb) (do))
+    (sched/leave-object! token)
+    (if (and over (= v/FAIL (inv/one cb (.err f)))) v/FAIL 0)))
 (defn finish! [(f (ptr Fiber)) (value u64)] (-> void)
-  (if (= value v/FAIL)
-      (do (set! (.err f) (v/take-error!)) (set! (.status f) DEAD))
-      (do (set! (.result f) value) (set! (.status f) DONE)))
-  (unlink (.node f))
-  (set! (.body f) 0) (set! (.bindings f) 0) (set! (.ns f) 0)
-  (let [t (th/state (.thread f)) c (.worker f) monitors (.monitors f)]
-    (set! (.status t) th/TERMINATED) (set! (.fiber t) 0) (set! (.locals t) 0)
+  (let [t (th/state (.thread f)) token (sched/enter-object! (.who (waiter f))) monitors (.monitors f)]
+    (if (= value v/FAIL)
+        (do (set! (.err f) (v/take-error!)) (set! (.status f) DEAD))
+        (do (set! (.result f) value) (set! (.status f) DONE)))
     (set! (.monitors f) 0)
+    (sched/leave-object! token)
+    (unlink (.node f))
+    (set! (.body f) 0) (set! (.bindings f) 0) (set! (.ns f) 0)
+    (set! (.fiber t) 0) (set! (.locals t) 0)
+    (atomic/store (p/cast (ptr i64) (mut (.status t))) th/TERMINATED)
     (when (!= 0 monitors)
       (for [cb (v/view monitors)]
         (when (= v/FAIL (inv/one cb (.err f))) (report! (v/take-error!)))))
-    (sched/signal!)))
+    (sched/signal! (.thread f))))
+; Only for the carrier itself.
 (defn enqueue! [(x u64)] (-> void)
   (let [f (state x) c (.worker f)]
-    (set! (.status f) READY)
-    (v/put-a! (w/add! (.queue c) x) 0)))
+    (when (!= 0 (.waiter f))
+      (w/remove! (.waiting c) (.waiter f)) (set! (.waiter f) 0))
+    (if (loose? f) (keep! c f)
+      (do (set! (.status f) READY) (v/put-a! (w/add! (.queue c) x) 0)))))
+;;; Loose fibers. They are linked through their waiters, oldest first. How
+;;; many there are can be read without the latch.
+(defn carrier [(raw u64)] (-> (ptr Carrier)) (p/cast (ptr Carrier) raw))
+(defn backlog [(c (ptr Carrier))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.backlog c))))
+(defn gate [(c (ptr Carrier))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.gate c))))
+(defn idle [(c (ptr Carrier))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.idle c))))
+(defn idlers [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.idlers p))))
+(defn newest [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.newest p))))
+;;; How far a fiber is with parking loose. It says so before it can be
+;;; woken that it is leaving its stack. Its carrier settles it after that,
+;;; or goes on with it if it has been woken meanwhile.
+(const BOUND 0)
+(const LEAVING 1)
+(const CALLED 2)
+(const SETTLED 3)
+(defn settled [(f (ptr Fiber))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.settled f))))
+(defn loose? [(f (ptr Fiber))] (-> bool)
+  (and (= 0 (.stack f)) (!= (.pool (.worker f)) (load (thread-pool)))))
+; How long a loose fiber waits for its carrier before others may have it.
+(const MOMENT 30000)
+(defn add-loose! [(c (ptr Carrier)) (first u64) (last u64) (n i64)] (-> void)
+  (sched/latch! (gate c))
+  (if (= 0 (.last c)) (set! (.first c) first) (set! (.next (sched/waiter-at (.last c))) first))
+  (set! (.last c) last)
+  (atomic/add (backlog c) n)
+  (sched/unlatch! (gate c)))
+(defn offer! [(c (ptr Carrier)) (f (ptr Fiber)) (at i64)] (-> void)
+  (let [w (waiter f)]
+    (set! (.status f) READY) (set! (.since f) at) (set! (.next w) 0)
+    (add-loose! c (p/cast u64 w) (p/cast u64 w) 1)))
+;;; Only for the carrier itself, or the fiber that it runs.
+(defn keep! [(c (ptr Carrier)) (f (ptr Fiber))] (-> void)
+  (offer! c f (sched/now)) (attend! (pool (.pool c))))
+; Take the first ones. Only with the latch.
+(defn unload! [(c (ptr Carrier)) (n i64)] (-> u64)
+  (let [first (.first c) (mut last) first]
+    (for [i (range 1 n)] (set! last (.next (sched/waiter-at last))))
+    (set! (.first c) (.next (sched/waiter-at last)))
+    (when (= 0 (.first c)) (set! (.last c) 0))
+    (set! (.next (sched/waiter-at last)) 0)
+    (atomic/sub (backlog c) n)
+    first))
+(defn take-loose! [(c (ptr Carrier))] (-> u64)
+  (if (= 0 (atomic/read (backlog c))) 0
+    (do (sched/latch! (gate c))
+        (let [w (if (= 0 (.first c)) 0 (unload! c 1))]
+          (sched/unlatch! (gate c))
+          (if (= w 0) 0 (.who (sched/waiter-at w)))))))
+(defn overdue? [(c (ptr Carrier)) (at i64)] (-> bool)
+  (let [w (.first c)] (and (!= w 0) (> (- at (.since (state (.who (sched/waiter-at w))))) MOMENT))))
+; A carrier without any fibers can be waiting for that to end.
+(defn part-with! [(c (ptr Carrier))] (-> void)
+  (when (and (= 1 (atomic/sub (held-by c) 1)) (closed? (pool (.pool c)))) (nudge! c)))
+(defn move! [(f (ptr Fiber)) (c (ptr Carrier))] (-> void)
+  (let [old (.worker f)]
+    (when (!= old c)
+      (atomic/add (held-by c) 1)
+      (set! (.worker f) c) (set! (.home (waiter f)) (p/cast u64 (inbox c)))
+      (part-with! old))))
+;;; Idle carriers say so once they cannot miss a signal any more, and look
+;;; for work again after that. Who needs one claims it. It then has the duty
+;;; to look after the fibers that wait anywhere, or to find somebody else
+;;; before it turns to work of its own.
+(defn claim! [(c (ptr Carrier))] (-> bool)
+  (if (and (= 1 (atomic/read (idle c))) (= 1 (atomic/xchg (idle c) 0)))
+    (do (atomic/sub (idlers (pool (.pool c))) 1) true) false))
+(defn claim-idle! [(p (ptr Pool))] (-> u64)
+  (block :done
+    (let [(mut raw) (if (> (atomic/read (idlers p)) 0) (p/cast u64 (atomic/read (newest p))) (: 0 u64))]
+      (while (!= raw 0)
+        (when (claim! (carrier raw)) (return-from :done raw))
+        (set! raw (.peer (carrier raw))))
+      0)))
+(defn help! [(p (ptr Pool))] (-> bool)
+  (let [raw (claim-idle! p)] (and (!= raw 0) (do (nudge! (carrier raw)) true))))
+;;; Keeping watch. Who offers a fiber looks afterwards whether anybody does.
+;;; Who stops looks afterwards whether a fiber waits.
+(defn watch [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.watch p))))
+(defn attend! [(p (ptr Pool))] (-> void) (when (= 0 (atomic/read (watch p))) (help! p) (do)))
+(defn unattended? [(p (ptr Pool))] (-> bool)
+  (let [(mut raw) (p/cast u64 (atomic/read (newest p)))]
+    (while (and (!= raw 0) (= 0 (atomic/read (backlog (carrier raw))))) (set! raw (.peer (carrier raw))))
+    (!= raw 0)))
+(defn hand-over! [(p (ptr Pool)) (c (ptr Carrier))] (-> void)
+  (when (.watching c) (set! (.watching c) false) (atomic/store (watch p) 0) (do))
+  (set! (.duty c) false)
+  (when (unattended? p) (attend! p)))
+(defn take-watch! [(p (ptr Pool)) (c (ptr Carrier))] (-> bool)
+  (when (= 0 (atomic/cas (watch p) 0 1)) (set! (.watching c) true) (set! (.quiet c) 0))
+  (.watching c))
+; The watch sleeps longer each time, and ends if nobody has needed it.
+(const SHORTEST 50000)
+(const LONGEST 2000000)
+(const ROUNDS 12)
+; When a carrier without work has to look again.
+(defn vigil! [(p (ptr Pool)) (c (ptr Carrier))] (-> i64)
+  (cond (= (.pool c) (load (thread-pool))) sched/FOREVER
+        (not (if (.watching c) (do (set! (.quiet c) (+ 1 (.quiet c))) true) (take-watch! p c))) sched/FOREVER
+        (< (.quiet c) ROUNDS) (sched/deadline (min LONGEST (<< SHORTEST (.quiet c))))
+        :else
+        (do (set! (.watching c) false) (atomic/store (watch p) 0)
+            (if (and (unattended? p) (take-watch! p c)) (sched/deadline SHORTEST) sched/FOREVER))))
+;;; Take over half of the loose fibers that have waited too long for another
+;;; carrier, or all of them if that is in a native call.
+(defn relieve! [(c (ptr Carrier)) (other (ptr Carrier)) (at i64)] (-> bool)
+  (if (= 0 (atomic/read (backlog other))) false
+    (let [(mut w) (: 0 u64) blocked (blocked? (p/cast u64 other))]
+      (sched/latch! (gate other))
+      (when (and (!= 0 (.first other)) (or blocked (overdue? other at)))
+        (let [n (.backlog other)] (set! w (unload! other (if blocked n (/ (+ n 1) 2))))))
+      (sched/unlatch! (gate other))
+      (let [first w (mut last) w (mut n) 0]
+        (while (!= 0 w)
+          (move! (state (.who (sched/waiter-at w))) c)
+          (set! last w) (set! n (+ n 1)) (set! w (.next (sched/waiter-at w))))
+        (when (> n 0) (add-loose! c first last n) (attend! (pool (.pool c))))
+        (> n 0)))))
+(defn steal! [(c (ptr Carrier))] (-> bool)
+  (let [p (pool (.pool c)) at (sched/now) me (p/cast u64 c) (mut raw) (.peer c) (mut found) false (mut left) true]
+    (while (and left (not found))
+      (when (= raw 0) (set! raw (p/cast u64 (atomic/read (newest p)))))
+      (if (= raw me) (set! left false)
+        (do (set! found (relieve! c (carrier raw) at)) (set! raw (.peer (carrier raw))))))
+    found))
+;;; Called for the running fiber when it has been running for a moment, or
+;;; is leaving for a native call. The result is whether it can stay.
+(defn assist :cc (cc/NativeCc::C) [(leaving bool)] (-> bool)
+  (let [f (state (current)) c (.worker f) p (pool (.pool c))]
+    (if leaving
+      ; Whoever offers a fiber looks afterwards whether we have left.
+      (do (when (> (atomic/add (backlog c) 0) 0) (help! p) (do)) true)
+      (let [at (sched/now)]
+        (when (overdue? c at) (help! p) (do))
+        (set! (.until (.slice f)) (allowed c (.end f) at))
+        (< at (.end f))))))
+; When a fiber has to look what else there is to do.
+(defn allowed [(c (ptr Carrier)) (end i64) (at i64)] (-> i64)
+  (if (= 0 (atomic/read (backlog c))) end (min end (+ at MOMENT))))
+;;; Hand a loose fiber to its carrier, or to an idle one if that is busy.
+;;; A carrier claimed after the offer has the duty to look after it. One
+;;; claimed before can have seen that nothing waits, and be busy by now.
+(defn post! [(f (ptr Fiber))] (-> void)
+  (let [home (.worker f) p (pool (.pool home)) at (sched/now)
+        raw (if (= 1 (atomic/read (idle home))) (: 0 u64) (claim-idle! p)) c (carrier raw)]
+    (if (= 0 raw) (offer! home f at)
+      (do ; As in board!, the carrier may have ended if the pool is closed.
+          (atomic/add (held-by c) 1)
+          (if (closed? p) (offer! home f at) (do (move! f c) (offer! c f at)))
+          (part-with! c) (nudge! c)))
+    (if (claim! home) (nudge! home) (attend! p))))
+;;; Somebody has claimed a loose fiber that its carrier is done with.
+(defn place! [(f (ptr Fiber))] (-> void)
+  (let [x (current)]
+    (if (and (!= x 0) (= (.pool (.worker (state x))) (.pool (.worker f))))
+      (let [me (state x) c (.worker me)]
+        (move! f c) (keep! c f)
+        (set! (.until (.slice me)) (min (.until (.slice me)) (sched/deadline MOMENT))))
+      (post! f))))
 (defn wake! [(x u64)] (-> void)
+  (let [f (state x) w (waiter f)]
+    (when (sched/claim-fiber! w)
+      (let [how (atomic/cas (settled f) LEAVING CALLED)]
+        (cond (= how LEAVING) (do)
+              (= how SETTLED) (do (atomic/store (sched/phase w) sched/IDLE) (place! f))
+              :else (sched/rouse! (p/cast u64 w)))))))
+;;; For a process that is going to return to its carrier in order to wait,
+;;; instead of sched/arm! and sched/disarm!.
+(defn arm! [] (-> void) (atomic/store (settled (state (current))) LEAVING) (sched/arm!))
+(defn disarm! [] (-> bool)
+  (if (sched/disarm!) (do (atomic/store (settled (state (current))) BOUND) true) false))
+;;; A fiber registers what it waits for before it looks for an interrupt.
+;;; Whoever interrupts it withdraws that before returning, so that no
+;;; subsequent put loses its value. The callback decides for itself whether
+;;; it is too late, or does not apply to Thread.interrupt.
+(defn registration [(f (ptr Fiber))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.registration f))))
+(defn register-wait! [(x u64) (reg u64) (cancel (fnptr (cc/NativeCc::C) [u64 bool] void))] (-> void)
   (let [f (state x)]
-    (when (= (.status f) PARKED)
-      (when (!= 0 (.waiter f))
-        (w/remove! (.waiting (.worker f)) (.waiter f))
-        (set! (.waiter f) 0))
-      (enqueue! x) (sched/wake!))))
-;;; Channel waits have an exact wake source. An interrupt withdraws the
-;;; registration before returning, so a subsequent put cannot lose a value.
-(defn arm! [(x u64) (reg u64) (intr bool) (cancel (fnptr (cc/NativeCc::C) [u64] void))] (-> void)
-  (let [f (state x)]
-    (set! (.registration f) reg) (set! (.interruptible f) intr) (set! (.cancel f) cancel)))
-(defn disarm! [(x u64)] (-> void) (set! (.registration (state x)) 0))
-(defn withdraw! [(x u64)] (-> void)
-  (let [f (state x) r (.registration f)]
-    (when (!= r 0)
-      (let [cancel (.cancel f)] (disarm! x) (cancel r)))))
-(defn java-interrupt :cc (cc/NativeCc::C) [(x u64)] (-> void)
-  (let [f (state x)]
-    (when (and (!= 0 (.registration f)) (.interruptible f)) (withdraw! x) (wake! x))))
+    (set! (.cancel f) cancel) (atomic/store (registration f) (p/cast i64 reg)) (do)))
+(defn end-wait! [(x u64)] (-> void) (atomic/store (registration (state x)) 0) (do))
+(defn withdraw! [(x u64) (java bool)] (-> void)
+  (let [f (state x) r (atomic/read (registration f)) cancel (.cancel f)]
+    (when (!= r 0) (cancel (p/cast u64 r) java))
+    (wake! x) (sched/disturb! (waiter f))))
+(defn java-interrupt :cc (cc/NativeCc::C) [(x u64)] (-> void) (withdraw! x true))
 (defn interrupt! [(x u64) (err u64) (kill bool)] (-> u64)
   (let [f (state x) slice (p/cast (ptr sched/Slice) (mut (.slice f)))]
     (cond (>= (.status f) DONE) v/FALSE
           (= 0 err) (v/illegal! "A fiber interrupt needs a throwable")
           :else
           (do (when (or kill (not (.kill slice)))
-                (set! (.pending slice) err) (set! (.kill slice) kill))
-              (unless (.masked slice) (withdraw! x) (wake! x)) v/TRUE))))
+                (set! (.kill slice) kill) (atomic/store (sched/notice slice) (p/cast i64 err)) (do))
+              (unless (.masked slice) (withdraw! x false)) v/TRUE))))
+(defn stop-logical :cc (cc/NativeCc::C) [(x u64) (err u64)] (-> u64) (interrupt! x err false))
 (defn masked! [(body u64) (flag bool)] (-> u64)
   (if (= 0 (sched/fiber)) (inv/zero body)
     (let [s (sched/active) old (.masked s) unwind (.unwind s)]
       (set! (.masked s) flag)
-      (let [r (if (sched/interrupted?) (v/raise! (sched/take-interrupt!)) (inv/zero body))]
+      (let [r (if (sched/interrupted?) (v/interrupted!) (inv/zero body))]
         (set! (.masked s) old)
         (when (and old (not flag)) (set! (.unwind s) unwind))
-        (if (and (!= r v/FAIL) (sched/interrupted?)) (v/raise! (sched/take-interrupt!)) r)))))
+        (if (and (!= r v/FAIL) (sched/interrupted?)) (v/interrupted!) r)))))
 (defn pause :cc (cc/NativeCc::C) [(until i64)] (-> void)
   (let [x (current) f (state x) c (.worker f)]
     (if (= until sched/YIELD) (enqueue! x)
@@ -147,61 +370,121 @@
             (set! (.waiter f) (w/add! (.waiting c) x))
             (set! (.nearest c) (min until (.nearest c))))))
     (ctx/suspend! (stack f))))
-;;; Returned continuations park without a native stack. The channel or
-;;; interrupt that wakes one places the same process on its carrier.
+;;; How Clojure code makes a fiber wait for something of its own, as the
+;;; poller of the sockets does: the fiber commits itself to wait while it has
+;;; the lock that whoever resumes it takes, too, and goes to its scheduler
+;;; after it has let go of that. Between the two it can run for any time, and
+;;; it can be resumed more than once, so that it only counts what happened
+;;; since it has committed itself.
+(defn called [(f (ptr Fiber))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.called f))))
+(defn await-call! [] (-> u64)
+  (let [cell (called (state (current))) key (p/cast u64 cell)]
+    (while (and (= 0 (atomic/read cell)) (not (sched/interrupted?)))
+      (sched/prepare! key)
+      (if (or (!= 0 (atomic/read cell)) (sched/interrupted?)) (sched/cancel!) (sched/commit! sched/FOREVER)))
+    (if (sched/interrupted?) (v/interrupted!) 0)))
+(defn resume! [(x u64)] (-> u64)
+  (let [cell (called (state x))] (atomic/store cell 1) (sched/signal! (p/cast u64 cell)) 0))
+;;; Returned continuations park without a native stack. They have called
+;;; arm! for the channel or interrupt that wakes them.
 (defn enter :cc (cc/NativeCc::C) [] (-> void)
   (let [f (state (current))]
-    (store! (reg/current) (.ns f)) (store! (reg/stack) (.bindings f))
-    (let [r (inv/zero (.body f))]
-      (if (= r v/ABSENT) (set! (.status f) PARKED) (finish! f r)))
+    (if (= (.pool (.worker f)) (load (thread-pool)))
+      (do (th/run-current!) (finish! f 0))
+      (do
+        (store! (reg/current) (.ns f)) (store! (reg/stack) (.bindings f))
+        (let [r (inv/zero (.body f))]
+          (if (= r v/ABSENT) (set! (.status f) PARKED) (finish! f r)))))
     (set! (.restart f) true)
     (ctx/suspend! (stack f))
     (panic "returned to a completed fiber")))
 (defn run! [(x u64)] (-> void)
   (let [f (state x) c (.worker f)]
     (when (= 0 (.stack f))
-      (let [s (if (= 0 (.spare c)) (ctx/stack (.parent c)) (p/cast (ptr ctx/Stack) (.spare c)))]
+      (let [s (if (= 0 (.spare c)) (ctx/stack) (p/cast (ptr ctx/Stack) (.spare c)))]
         (set! (.spare c) 0)
         (set! (.stack f) (p/cast u64 s))
         (ctx/reset! s (fnptr-of enter))))
-    (set! (.status f) RUNNING)
-    (set! (.until (.slice f)) (sched/deadline (/ (ticks) 2)))
+    (set! (.status f) RUNNING) (atomic/store (settled f) BOUND)
+    (let [at (sched/now)]
+      (set! (.end f) (+ at (/ (ticks) 2))) (set! (.until (.slice f)) (allowed c (.end f) at)))
+    (set! (.running c) x)
     (ctx/resume! (stack f) (p/cast (ptr sched/Slice) (mut (.slice f))) (.thread f))
+    (set! (.running c) 0)
     (when (.restart f)
       (let [s (stack f)]
         (set! (.restart f) false)
         (set! (.low (.span s)) 0) (set! (.high (.span s)) 0)
         (if (= 0 (.spare c)) (set! (.spare c) (.stack f)) (ctx/release (.stack f)))
-        (set! (.stack f) 0)))))
+        (set! (.stack f) 0)
+        ; From now on, it belongs to whoever wakes it.
+        (when (= CALLED (atomic/xchg (settled f) SETTLED))
+          (atomic/store (sched/phase (waiter f)) sched/IDLE) (keep! c f))))))
+;;; Empty the inbox, oldest first.
+(defn receive! [(c (ptr Carrier))] (-> void)
+  (when (!= 0 (atomic/read (inbox c)))
+    (let [(mut from) (p/cast u64 (atomic/xchg (inbox c) 0)) (mut to) (: 0 u64)]
+      (while (!= 0 from)
+        (let [w (sched/waiter-at from) next (.next w)]
+          (set! (.next w) to) (set! to from) (set! from next)))
+      (while (!= 0 to)
+        (let [w (sched/waiter-at to)]
+          (set! to (.next w)) (set! (.next w) 0)
+          (atomic/store (sched/phase w) sched/IDLE)
+          (enqueue! (.who w)))))))
 (defn refresh! [(c (ptr Carrier))] (-> void)
-  (let [epoch (.epoch (sched/runtime)) all (!= epoch (.epoch c))]
-    (when (or all (sched/expired? (.nearest c)))
-      (set! (.epoch c) epoch) (set! (.nearest c) sched/FOREVER)
+  (receive! c)
+  (when (sched/expired? (.nearest c))
+      (set! (.nearest c) sched/FOREVER)
       (let [(mut node) (v/a (.waiting c))]
         (while (!= 0 node)
           (let [after (v/c node) x (v/d node) f (state x)]
-            (if (or all (sched/expired? (.deadline f)))
-              (do (w/remove! (.waiting c) node) (set! (.waiter f) 0) (enqueue! x))
+            (if (sched/expired? (.deadline f))
+              (when (sched/withdraw! (waiter f)) (enqueue! x))
               (set! (.nearest c) (min (.nearest c) (.deadline f))))
-            (set! node after)))))))
+            (set! node after))))))
+(defn finished? [(p (ptr Pool)) (c (ptr Carrier))] (-> bool)
+  (and (closed? p) (= 0 (atomic/read (held-by c)))))
+; The next fiber to run, or 0. Both kinds take turns.
+(defn next! [(p (ptr Pool)) (c (ptr Carrier))] (-> u64)
+  (let [node (v/a (.queue c))]
+    (when (and (!= node 0) (overdue? c (sched/now)) (help! p)) (set! (.turn c) false))
+    (let [x (if (or (= node 0) (.turn c)) (take-loose! c) 0)]
+      (set! (.turn c) (= x 0))
+      (when (and (= node 0) (overdue? c (sched/now))) (help! p) (do))
+      (cond (!= x 0) x (= node 0) 0
+            :else (let [other (v/d node)] (w/remove! (.queue c) node) other)))))
+(defn rest! [(p (ptr Pool)) (c (ptr Carrier))] (-> void)
+  (sched/prepare! (p/cast u64 (inbox c)))
+  (atomic/store (idle c) 1) (atomic/add (idlers p) 1)
+  (if (or (finished? p c) (!= 0 (atomic/read (inbox c))) (!= 0 (atomic/read (backlog c))) (steal! c))
+    (sched/cancel!) (sched/commit! (min (.nearest c) (vigil! p c))))
+  (unless (claim! c) (set! (.duty c) true)))
 (defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [c (p/cast (ptr Carrier) (v/c self)) p (pool (.pool c))]
-    (while (or (not (.closed p)) (> (.count c) 0))
+    (while (not (finished? p c))
       (refresh! c)
-      (let [node (v/a (.queue c))]
-        (if (= node 0) (sched/native-await! (.nearest c))
-          (let [x (v/d node)]
-            (w/remove! (.queue c) node) (run! x) (sched/poll!)))))
+      (set! (.rounds c) (+ 1 (.rounds c)))
+      ; Nobody else may have the time to help a carrier in a native call.
+      (when (= 0 (& (.rounds c) 63)) (steal! c) (do))
+      (let [x (next! p c)]
+        (cond (!= x 0) (do (when (or (.duty c) (.watching c)) (hand-over! p c)) (run! x) (sched/poll!))
+              (steal! c) (do)
+              :else (rest! p c))))
+    (hand-over! p c)
     (when (!= 0 (.spare c)) (ctx/release (.spare c)) (set! (.spare c) 0))
     0))
 (defn add-carrier! [(group u64)] (-> u64)
   (let [p (pool group) raw (gc/allocate (sizeof Carrier) false) c (p/cast (ptr Carrier) raw)
-        f (bind/builtin (bind/address (fnptr-of worker)) "fiber-carrier" raw)
+        f (bind/parallel (bind/address (fnptr-of worker)) "fiber-carrier" raw)
         t (th/create f (th/label "fiber-carrier-" (v/length (.workers p))) 0 false false)]
-    (set! (.pool c) group) (set! (.parent c) (ctx/context))
+    (set! (.pool c) group)
     (set! (.queue c) (w/queue)) (set! (.waiting c) (w/queue)) (set! (.nearest c) sched/FOREVER)
     (set! (.daemon (th/state t)) true)
-    (if (= v/FAIL (th/start! t)) v/FAIL (do (v/append! (.workers p) raw) raw))))
+    (if (= v/FAIL (th/start! t)) v/FAIL 
+      (do (v/append! (.workers p) raw)
+          (set! (.peer c) (p/cast u64 (atomic/read (newest p))))
+          (atomic/store (newest p) (p/cast i64 raw)) raw))))
 (defn make-pool [(name u64) (size i64) (start bool)] (-> u64)
   (block :done
     (let [raw (gc/allocate (sizeof Pool) false) p (p/cast (ptr Pool) raw)
@@ -210,25 +493,85 @@
       (when start
         (for [i (range 0 size)]
           (when (= v/FAIL (add-carrier! group))
-            (set! (.closed p) true) (sched/wake!) (return-from :done v/FAIL))))
+            (close! p) (return-from :done v/FAIL))))
       group)))
-(defn spawn! [(group u64) (body u64)] (-> u64)
-  (block :done
-    (when (and (= group 0) (= 0 (load (default-pool))))
-      (store! (default-pool) (make-pool 0 (carrier-count) false)))
-    (let [g (if (= 0 group) (load (default-pool)) group) p (pool g)]
-      (when (.closed p) (return-from :done 0))
-      (let [i (.next p) raw (if (< i (v/length (.workers p))) (v/item (.workers p) i) (add-carrier! g))]
-        (when (= raw v/FAIL) (return-from :done v/FAIL))
-        (set! (.next p) (% (+ i 1) (.size p)))
-        (let [c (p/cast (ptr Carrier) raw) mem (gc/allocate (sizeof Fiber) false) f (p/cast (ptr Fiber) mem)
-              x (v/make v/OBJECT 0 (ty/named "jolt.fibers.Fiber") (col/map-new) 0 mem) thread (th/create 0 0 0 true false)]
-          (set! (.worker f) c) (set! (.count c) (+ 1 (.count c)))
-          (set! (.process (.slice f)) x) (set! (.pause (.slice f)) (fnptr-of pause))
-          (set! (.thread f) thread) (set! (.status (th/state thread)) th/RUNNING) (set! (.fiber (th/state thread)) x)
+;;; A fiber in a native call keeps its carrier from running others.
+(defn blocked? [(raw u64)] (-> bool)
+  (let [x (.running (p/cast (ptr Carrier) raw))] (and (!= x 0) (.outside (.slice (state x))))))
+; The next carrier in turn that is not blocked, or that does not exist yet.
+(defn turn [(p (ptr Pool))] (-> i64)
+  (let [n (v/length (.workers p)) (mut i) (.next p) (mut left) (.size p)]
+    (while (and (> left 0) (< i n) (blocked? (v/item (.workers p) i)))
+      (set! i (% (+ i 1) (.size p))) (set! left (- left 1)))
+    i))
+(defn counter [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.next p))))
+(defn complete [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.complete p))))
+; The carrier for another fiber, which is started if necessary.
+(defn carrier! [(g u64) (owner u64)] (-> u64)
+  (let [p (pool g)]
+    (if (!= 0 (atomic/read (complete p)))
+      (let [size (.size p) n (atomic/add (counter p) 1) (mut i) (% n size) (mut left) size]
+        (while (and (> left 0) (blocked? (v/item (.workers p) i)))
+          (set! i (% (+ i 1) size)) (set! left (- left 1)))
+        (v/item (.workers p) i))
+      (let [took (sched/take!) raw (next-carrier! g owner)] (sched/drop! took) raw))))
+(defn next-carrier! [(g u64) (owner u64)] (-> u64)
+  (let [p (pool g)]
+    (set! (.next p) (turn p))
+    (let [n (v/length (.workers p)) full (sched/full?)
+          i (if (and (!= owner 0) full (> n 0) (>= (.next p) n)) 0 (.next p))
+          raw (if (< i n) (v/item (.workers p) i) (add-carrier! g))]
+      (when (!= raw v/FAIL) (set! (.next p) (% (+ i 1) (.size p))))
+      (when (>= (v/length (.workers p)) (.size p)) (atomic/store (complete p) 1) (do))
+      raw)))
+(defn closing [(p (ptr Pool))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.closed p))))
+(defn closed? [(p (ptr Pool))] (-> bool) (!= 0 (atomic/read (closing p))))
+(defn close! [(p (ptr Pool))] (-> void) (atomic/store (closing p) 1) (nudge-all! p))
+;;; Count the fiber before looking whether the pool is closed. A carrier
+;;; does the opposite before it ends.
+(defn board! [(g u64) (owner u64)] (-> u64)
+  (if (closed? (pool g)) 0
+    (let [raw (carrier! g owner)]
+      (if (= raw v/FAIL) raw
+        (let [c (p/cast (ptr Carrier) raw)]
+          (atomic/add (held-by c) 1)
+          (if (not (closed? (pool g))) raw
+            (do (atomic/sub (held-by c) 1) (nudge! c) 0)))))))
+(defn schedule! [(g u64) (body u64) (owner u64)] (-> u64)
+  (let [raw (board! g owner)]
+    (if (or (= raw 0) (= raw v/FAIL)) raw
+      (let [c (p/cast (ptr Carrier) raw) mem (gc/allocate (sizeof Fiber) false) f (p/cast (ptr Fiber) mem)
+            x (v/make v/OBJECT 0 (ty/named "jolt.fibers.Fiber") (col/map-new) 0 mem)
+            thread (if (= owner 0) (th/create 0 0 0 true false) owner)]
+        (set! (.worker f) c)
+        (set! (.who (waiter f)) x) (set! (.home (waiter f)) (p/cast u64 (inbox c)))
+        (set! (.process (.slice f)) x) (set! (.pause (.slice f)) (fnptr-of pause))
+        (set! (.assist (.slice f)) (fnptr-of assist))
+        (set! (.thread f) thread) (set! (.status (th/state thread)) th/RUNNING) (set! (.fiber (th/state thread)) x)
+        (when (= owner 0)
           (set! (.body f) body) (set! (.ns f) (load (reg/current)))
-          (set! (.bindings f) (v/make v/BOX 1 (reg/bindings) 0 0 0))
-          (register! x) (enqueue! x) (sched/wake!) x)))))
+          (set! (.bindings f) (v/make v/BOX 1 (reg/bindings) 0 0 0)))
+        (register! x)
+        (if (loose? f) (post! f)
+          (do (atomic/store (sched/phase (waiter f)) sched/TAKEN)
+              (sched/rouse! (p/cast u64 (waiter f))))) x))))
+; The pool in a cell, which is made when it is needed.
+(defn shared-pool! [(cell (ptr u64)) (size i64)] (-> u64)
+  (when (= 0 (atomic/read (p/cast (ptr i64) cell)))
+    (let [took (sched/take!)]
+      (when (= 0 (load cell)) (atomic/store (p/cast (ptr i64) cell) (p/cast i64 (make-pool 0 size false))) (do))
+      (sched/drop! took)))
+  (load cell))
+(defn spawn! [(group u64) (body u64)] (-> u64)
+  (schedule! (cond (!= 0 group) group
+                   (!= 0 (load (default-pool))) (load (default-pool))
+                   :else (shared-pool! (default-pool) (carrier-count))) body 0))
+;;; Keep the caller's Thread object and its inherited ThreadLocals, but
+;;; start with root Vars just as a new platform thread does. This pool is
+;;; independent of the user-configurable core.async carriers.
+(defn start-logical :cc (cc/NativeCc::C) [(thread u64)] (-> u64)
+  (let [g (if (!= 0 (load (thread-pool))) (load (thread-pool)) (shared-pool! (thread-pool) (max 1 (th/processors))))]
+    (if (= v/FAIL (schedule! g 0 thread)) v/FAIL thread)))
 (defn state-key [(k i64)] (-> u64)
   (v/kw (cond (= k READY) "ready" (= k RUNNING) "running" (= k PARKED) "parked"
               (= k DONE) "done" :else "dead")))
@@ -253,15 +596,20 @@
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond (= nm "fiber-spawn") (spawn! 0 x)
-          (= nm "current-fiber") (current)
-          (= nm "fiber?") (v/boolean (!= 0 (current)))
+          (= nm "current-fiber") (public-fiber)
+          (= nm "fiber?") (v/boolean (!= 0 (public-fiber)))
           (= nm "fiber-instance?") (v/boolean (fiber? x))
           (= nm "fiber-pool?") (v/boolean (pool? x))
           (and (= nm "fiber-yield") (sched/pinned?)) (th/pinned!)
           (= nm "fiber-yield")
-          (do (sched/yield!) (if (sched/interrupted?) (v/raise! (sched/take-interrupt!)) 0))
+          (do (sched/yield!) (if (sched/interrupted?) (v/interrupted!) 0))
           (or (= nm "fiber-masked") (= nm "fiber-unmasked")) (masked! x (= nm "fiber-masked"))
           (= nm "fiber-live") (live)
+          (or (= nm "fiber-park-commit!") (= nm "fiber-to-scheduler!"))
+          (cond (= 0 (public-fiber)) (v/illegal! "Only a fiber can wait for its scheduler")
+                (= nm "fiber-park-commit!") (do (atomic/store (called (state (current))) 0) 0)
+                (sched/pinned?) (th/pinned!)
+                :else (await-call!))
           (= nm "fiber-carrier-count") (v/small (carrier-count))
           (= nm "fiber-preempt-ticks") (v/small (ticks))
           (or (= nm "fiber-carrier-count-set!") (= nm "fiber-preempt-ticks-set!")) (configure! nm x)
@@ -271,11 +619,12 @@
           (pool? x)
           (let [p (pool x)]
             (cond (= nm "fiber-pool-spawn") (spawn! x y)
-                  (= nm "fiber-pool-shutdown!") (do (set! (.closed p) true) (sched/wake!) 0)
+                  (= nm "fiber-pool-shutdown!") (do (close! p) 0)
                   (= nm "fiber-pool-name") (.name p)
                   (= nm "fiber-pool-size") (v/small (.size p))
                   :else (v/illegal! "Expected a fiber")))
           (not (fiber? x)) (v/illegal! "Expected a fiber")
+          (= nm "fiber-resume") (resume! x)
           (= nm "fiber-state") (state-key (.status (state x)))
           (= nm "fiber-result") (.result (state x))
           (= nm "fiber-pool-of")
@@ -286,7 +635,10 @@
           :else (v/illegal! "Expected a fiber pool"))))
 (defn init! [] (-> void)
   (gc/root! (default-pool))
+  (gc/root! (thread-pool))
+  (store! (th/on-schedule) (p/cast u64 (p/cast (ptr i8) (fnptr-of start-logical))))
+  (store! (th/on-stop) (p/cast u64 (p/cast (ptr i8) (fnptr-of stop-logical))))
   (store! (th/on-interrupt) (p/cast u64 (p/cast (ptr i8) (fnptr-of java-interrupt))))
   (reg/root! "clojure.core.async" "*fiber-carrier-count*" 0)
   (reg/root! "clojure.core.async" "*fiber-preempt-ticks*" 0)
-  (bind/host! "fiber-spawn current-fiber fiber? fiber-instance? fiber-pool? fiber-yield fiber-masked fiber-unmasked fiber-live fiber-carrier-count fiber-preempt-ticks fiber-carrier-count-set! fiber-preempt-ticks-set! fiber-pool-make fiber-pool-spawn fiber-pool-shutdown! fiber-pool-name fiber-pool-size fiber-state fiber-result fiber-pool-of fiber-join-wait fiber-monitor! fiber-kill! fiber-interrupt!" (fnptr-of op)))
+  (bind/host! "fiber-spawn current-fiber fiber? fiber-instance? fiber-pool? fiber-yield fiber-masked fiber-unmasked fiber-live fiber-carrier-count fiber-preempt-ticks fiber-carrier-count-set! fiber-preempt-ticks-set! fiber-pool-make fiber-pool-spawn fiber-pool-shutdown! fiber-pool-name fiber-pool-size fiber-state fiber-result fiber-pool-of fiber-join-wait fiber-monitor! fiber-kill! fiber-interrupt! fiber-park-commit! fiber-to-scheduler! fiber-resume" (fnptr-of op)))

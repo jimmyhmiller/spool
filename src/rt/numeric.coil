@@ -3,6 +3,7 @@
 (module clj.numeric)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
+(import "clj.cells" :as cells)
 (import "clj.big" :as b :use [Big])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
@@ -24,7 +25,15 @@
         (store! (p/cast (ptr Big) ptr) a)
         (v/one v/BIGINT ptr))))
 (defn big [(x u64)] (-> Big)
-  (if (v/is? x v/BIGINT) (load (p/cast (ptr Big) (v/a x))) (b/from-i64 (v/number (if (v/flavor? x v/JNUMBER) (v/item (v/d x) 0) x)))))
+  (if (v/is? x v/BIGINT) (load (p/cast (ptr Big) (v/a x))) (b/from-i64 (v/number (if (v/flavor? x v/JNUMBER) (number-in x) x)))))
+;;; What Number.longValue returns for an atomic number or an adder.
+(defn number-in [(x u64)] (-> u64)
+  (let [val (cells/number x)] (if (v/is? val v/DOUBLE) (integral (v/as-float val)) val)))
+(defn integral [(x f64)] (-> u64)
+  (cond (not (= x x)) (v/small 0)
+        (>= x 9223372036854775807.0) (v/integer 9223372036854775807)
+        (<= x -9223372036854775808.0) (v/integer -9223372036854775808)
+        :else (v/integer (cast i64 x))))
 (defn digits [(s String) (base i64) (negative bool) (force bool)] (-> u64)
   (integer (b/from-digits (slice::new (data s) (len s)) base negative) force))
 (defn digit [(c u8)] (-> i64)
@@ -44,7 +53,28 @@
               (set! n (+ (* n base) d)))))
       (if (or overflow force) (digits (sub s i (len s)) base neg force)
           (v/integer (if neg (- 0 n) n))))))
+;;; The number that a decimal text stands for, or 0 if it is not one. Digits
+;;; that fit in 53 bits and a power of ten up to the 22nd are both exact as
+;;; doubles, so that one division gives the nearest double. All other texts
+;;; go to the library, which takes a lock for the locale.
 (defn parse-real [(s String)] (-> u64)
+  (block :done
+    (let [size (len s) signed (and (> size 0) (or (= (get s 0) #\-) (= (get s 0) #\+)))
+          (mut i) (if signed 1 0) (mut n) (: 0 i64) (mut digits) 0 (mut scale) 0 (mut dot) false]
+      (while (< i size)
+        (let [c (get s i)]
+          (cond (and (>= c #\0) (<= c #\9))
+                (do (when (> n 900719925474098) (return-from :done (library-real s)))
+                    (set! n (+ (* n 10) (p/cast i64 (- c #\0)))) (set! digits (+ digits 1))
+                    (when dot (set! scale (+ scale 1))))
+                (and (= c #\.) (not dot)) (set! dot true)
+                :else (return-from :done (library-real s))))
+        (set! i (+ i 1)))
+      (if (or (= digits 0) (> scale 22)) (library-real s)
+        (let [(mut power) 1.0]
+          (for [k (range 0 scale)] (set! power (* power 10.0)))
+          (let [x (/ (cast f64 n) power)] (v/floating (if (= (get s 0) #\-) (* x -1.0) x))))))))
+(defn library-real [(s String)] (-> u64)
   (let [txt (v/text s) start (p/cast (ptr i8) (data (v/string txt)))
         (mut end) start x (strtod start (mut end))]
     (if (or (= 0 (len s)) (!= (p/cast u64 end) (+ (p/cast u64 start) (p/cast u64 (len s))))) 0 (v/floating x))))

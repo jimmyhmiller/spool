@@ -2,6 +2,10 @@
 ;;; an exception just once, then drains dependent actions in LIFO order.
 ;;; An explicit work stack keeps long synchronous pipelines off the native
 ;;; call stack. Actions waiting on several stages are claimed exactly once.
+;;;
+;;; A stage has an object lock for its completion, its dependents and its
+;;; timers. Nobody has two of them. An action that waits for several stages
+;;; is registered with one after the other, while these may complete.
 (module clj.stages)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
@@ -19,6 +23,7 @@
 (import "clj.print" :as pr)
 (import "clj.invoke" :as inv)
 (import "clj.bind" :as bind :use [arg opname])
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
@@ -44,61 +49,71 @@
   (let [s (task/state x)]
     (block :done
       (when (< until 0) (return-from :done v/FAIL))
-      (while (= task/PENDING (.status s))
+      (while (not (task/done? x))
         (when (!= fallback v/ABSENT) (return-from :done fallback))
         (when (and (not join) (th/check-interrupt!)) (return-from :done (th/interrupted!)))
         (when (sched/expired? until) (return-from :done (task/timeout!)))
-        (th/await! until))
-      (cond (= task/SUCCESS (.status s)) (.value s)
-            (= task/CANCEL (.status s)) (v/raise! (.error s))
-            join (v/raise! (wrapped (.error s)))
-            :else (v/raise! (task/execution-error "java.util.concurrent.ExecutionException" (unwrap (.error s))))))))
+        (when (sched/pinned?) (return-from :done (th/pinned!)))
+        (th/await-when! x until (not (or (task/done? x) (and (not join) (th/flagged?))))))
+      (let [k (task/status x)]
+        (cond (= task/SUCCESS k) (.value s)
+              (= task/CANCEL k) (v/raise! (.error s))
+              join (v/raise! (wrapped (.error s)))
+              :else (v/raise! (task/execution-error "java.util.concurrent.ExecutionException" (unwrap (.error s)))))))))
+(defn lock! [(x u64)] (-> u64) (sched/enter-object! (v/d x)))
 (defn push! [(work u64) (act u64)] (-> void)
   (v/put-a! work (v/two v/BOX act (v/a work))))
 ;;; A stage's pending callbacks are single-linked, newest first. Append
 ;;; the old work stack directly to this list when the source completes.
 (defn publish! [(work u64) (x u64) (value u64) (error u64) (force bool)] (-> bool)
-  (let [s (task/state x)]
-    (if (and (not force) (task/done? x)) false
-      (let [kind (cond (= error 0) task/SUCCESS
-                       (ty/isa? (ty/of error) "java.util.concurrent.CancellationException") task/CANCEL
-                       :else task/ERROR)
-            chain (.dependents s)]
-        (task/ready! x kind value error)
-        (when (!= 0 (.executor s))
-          (let [timers (.executor s)] (set! (.executor s) 0) (for [job (v/view timers)] (task/cancel! job false))))
-        (when (!= 0 chain)
-          (set! (.dependents s) 0)
-          (let [(mut tail) chain]
-            (while (!= 0 (v/b tail)) (set! tail (v/b tail)))
-            (v/put-b! tail (v/a work))
-            (v/put-a! work chain)))
-        true))))
+  (let [s (task/state x)
+        kind (cond (= error 0) task/SUCCESS
+                   (ty/isa? (ty/of error) "java.util.concurrent.CancellationException") task/CANCEL
+                   :else task/ERROR)
+        token (lock! x) won (or force (not (task/done? x)))
+        chain (if won (.dependents s) 0) timers (if won (.executor s) 0)]
+    (when won
+      (set! (.dependents s) 0) (set! (.executor s) 0)
+      (task/ready! x kind value error))
+    (sched/leave-object! token)
+    (when (!= 0 timers) (for [job (v/view timers)] (task/cancel! job false)))
+    (when (!= 0 chain)
+      (let [(mut tail) chain]
+        (while (!= 0 (v/b tail)) (set! tail (v/b tail)))
+        (v/put-b! tail (v/a work))
+        (v/put-a! work chain)))
+    won))
 (defstruct Action
-  [(target u64) (sources u64) (name u64) (f u64) (executor u64) (remaining i64) (either bool) (claimed bool)])
+  [(target u64) (sources u64) (name u64) (f u64) (executor u64) (remaining i64) (either bool)])
 (defn action [(node u64)] (-> (ptr Action)) (p/cast (ptr Action) node))
+(defn missing [(a (ptr Action))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.remaining a))))
+; Add an action to the dependents of a stage, unless that is complete.
+(defn enlist! [(src u64) (node u64)] (-> bool)
+  (let [s (task/state src) token (lock! src) pending (not (task/done? src))]
+    (when pending (set! (.dependents s) (v/two v/BOX node (.dependents s))))
+    (sched/leave-object! token) pending))
+;;; An action runs when as many of its sources as it needs are complete.
+;;; With all of them, count one more until it is registered everywhere.
 (defn wait-for! [(work u64) (target u64) (name String) (sources u64) (f u64) (executor u64) (either bool)] (-> void)
-  (let [node (gc/allocate (sizeof Action) false) a (action node) (mut missing) 0]
+  (let [node (gc/allocate (sizeof Action) false) a (action node) (mut ready) (not either)]
     (set! (.target a) target) (set! (.sources a) sources) (set! (.name a) (v/intern name)) (set! (.f a) f)
     (set! (.executor a) executor) (set! (.either a) either)
+    (set! (.remaining a) (if either 1 (+ 1 (v/length sources))))
     (for [src (v/view sources)]
-      (unless (task/done? src) (set! missing (+ 1 missing))))
-    (if (if either (< missing (v/length sources)) (= missing 0))
-      (do (set! (.remaining a) 1) (push! work node))
-      (do (set! (.remaining a) (if either 1 missing))
-          (for [src (v/view sources)]
-            (unless (task/done? src)
-              (let [s (task/state src)] (set! (.dependents s) (v/two v/BOX node (.dependents s))))))))))
+      (unless (and either ready)
+        (unless (enlist! src node) (if either (set! ready true) (do (atomic/sub (missing a) 1) (do))))))
+    (when ready (push! work node))))
+; Whether the completion of one more source lets the action run now.
+(defn claim! [(a (ptr Action))] (-> bool) (= 1 (atomic/sub (missing a) 1)))
 (defn detach! [(node u64)] (-> void)
-  (let [a (action node)]
-    (for [src (v/view (.sources a))]
-      (unless (task/done? src)
-        (let [s (task/state src) (mut prev) (: 0 u64) (mut link) (.dependents s)]
-          (while (!= 0 link)
-            (if (= (v/a link) node)
-                (if (= prev 0) (set! (.dependents s) (v/b link)) (v/put-b! prev (v/b link)))
-                (set! prev link))
-            (set! link (v/b link))))))))
+  (for [src (v/view (.sources (action node)))]
+    (let [s (task/state src) token (lock! src) (mut prev) (: 0 u64) (mut link) (.dependents s)]
+      (while (!= 0 link)
+        (if (= (v/a link) node)
+            (if (= prev 0) (set! (.dependents s) (v/b link)) (v/put-b! prev (v/b link)))
+            (set! prev link))
+        (set! link (v/b link)))
+      (sched/leave-object! token))))
 (defn single [(src u64)] (-> u64) (let [b (v/buffer 1)] (v/append! b src) b))
 (defn invoke! [(nm String) (f u64) (v u64) (right u64) (ex u64)] (-> u64)
   (cond (or (= nm "thenRun") (= nm "runAfterBoth") (= nm "runAfterEither") (= nm "run"))
@@ -136,7 +151,8 @@
           (let [r (invoke! nm (.f a) value right ex) err (if (= r v/FAIL) (v/take-error!) 0)]
             (cond
               (and (= nm "whenComplete") (!= 0 ex))
-              (do (when (and (!= 0 err) (!= err ex)) (err/add! ex err))
+              (do (when (and (!= 0 err) (!= err ex))
+                    (let [token (sched/enter-object! ex)] (err/add! ex err) (sched/leave-object! token)))
                   (publish! work target 0 (wrapped ex) false))
               (!= 0 err) (publish! work target 0 (wrapped err) false)
               (or (= nm "thenCompose") (= nm "exceptionallyCompose"))
@@ -152,16 +168,13 @@
   (while (!= (v/a work) 0)
     (let [link (v/a work) node (v/a link) a (action node)]
       (v/put-a! work (v/b link))
-      (unless (.claimed a)
-        (set! (.remaining a) (- (.remaining a) 1))
-        (when (= 0 (.remaining a))
-          (set! (.claimed a) true)
-          (when (.either a) (detach! node))
-          (unless (task/done? (.target a))
-            (if (= (.executor a) 0) (run! work node)
-                (let [run (bind/builtin (bind/address (fnptr-of async-run)) "completion" node)]
-                  (when (= v/FAIL (pool/dispatch! (.executor a) run))
-                    (publish! work (.target a) 0 (wrapped (v/take-error!)) false))))))))))
+      (when (claim! a)
+        (when (.either a) (detach! node))
+        (unless (task/done? (.target a))
+          (if (= (.executor a) 0) (run! work node)
+              (let [run (bind/parallel (bind/address (fnptr-of async-run)) "completion" node)]
+                (when (= v/FAIL (pool/dispatch! (.executor a) run))
+                  (publish! work (.target a) 0 (wrapped (v/take-error!)) false) (do)))))))))
 (defn complete! [(x u64) (value u64) (ex u64) (force bool)] (-> u64)
   (let [work (v/one v/BOX 0) won (publish! work x value ex force)]
     (drain! work) (if force 0 (v/boolean won))))
@@ -173,12 +186,13 @@
     (wait-for! work target nm sources f executor either)
     (drain! work) target))
 (defn dependents [(x u64)] (-> i64)
-  (let [(mut link) (.dependents (task/state x)) (mut count) 0]
-    (while (!= 0 link) (set! count (+ 1 count)) (set! link (v/b link))) count))
+  (let [token (lock! x) (mut link) (.dependents (task/state x)) (mut count) 0]
+    (while (!= 0 link) (set! count (+ 1 count)) (set! link (v/b link)))
+    (sched/leave-object! token) count))
 (defn describe [(x u64)] (-> u64)
   (let [s (task/state x) n (dependents x) (mut out) (utf/builder)]
     (format! (mut out) "java.util.concurrent.CompletableFuture@{:x}[" (h/identity x))
-    (cond (= task/SUCCESS (.status s)) (push-str! (mut out) "Completed normally")
+    (cond (= task/SUCCESS (task/status x)) (push-str! (mut out) "Completed normally")
           (!= 0 (.error s)) (format! (mut out) "Completed exceptionally: {}" (v/string (pr/string (.error s))))
           (= n 0) (push-str! (mut out) "Not completed")
           :else (format! (mut out) "Not completed, {} dependents" n))
@@ -190,15 +204,20 @@
           (= (v/length box) 1) (complete! x 0 (v/two v/ERROR (v/intern "java.util.concurrent.TimeoutException") 0) false)
           :else (complete! x value 0 false))))
 (defn schedule! [(target u64) (value u64) (kind i64) (due i64)] (-> u64)
-  (let [box (v/make v/BOX kind target value 0 0) thunk (bind/builtin (bind/address (fnptr-of timer-action)) "delayed" box)]
+  (let [box (v/make v/BOX kind target value 0 0) thunk (bind/parallel (bind/address (fnptr-of timer-action)) "delayed" box)]
     (pool/submit! (load (timer)) thunk true 0 due 0 false)))
 (defn timeout! [(x u64) (value u64) (fail bool) (due i64)] (-> u64)
   (let [s (task/state x)]
     (cond (< due 0) v/FAIL (task/done? x) x
           :else (let [job (schedule! x value (if fail 1 0) due)]
                   (if (= job v/FAIL) job
-                    (do (when (= 0 (.executor s)) (set! (.executor s) (v/buffer 1)))
-                        (v/append! (.executor s) job) x))))))
+                    (let [token (lock! x) late (task/done? x)]
+                      (unless late
+                        (when (= 0 (.executor s)) (set! (.executor s) (v/buffer 1)))
+                        (v/append! (.executor s) job) (do))
+                      (sched/leave-object! token)
+                      (when late (task/cancel! job false) (do))
+                      x))))))
 (defn delayed-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [args (slice::new argv n) d (v/d (arg args 0)) r (arg args 1)]
     (cond (= 0 r) (npe!)
@@ -208,7 +227,7 @@
   (let [v (ub/integer k false)]
     (cond (= v/FAIL v) v/FAIL (or (= unit 0) (= pool 0)) (npe!)
           (not (v/is? unit v/ENUM)) (err/cast-error! unit "java.util.concurrent.TimeUnit")
-          :else (obj/make "java.util.concurrent.CompletableFuture$DelayedExecutor"
+          :else (obj/parallel "java.util.concurrent.CompletableFuture$DelayedExecutor"
                   (v/make v/BOX (en/convert (max 0 (v/number v)) (v/length unit) 0) pool 0 0 0)
                   "execute" (bind/address (fnptr-of delayed-op))))))
 (defn supply! [(x u64) (nm String) (f u64) (executor u64)] (-> u64)
@@ -225,7 +244,7 @@
                   (do (v/append! sources other) (depend! (create) nm sources f executor either))))
           :else (depend! (create) nm sources f executor false))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
-  (let [s (task/state x) n (len args) a (arg args 0) b (arg args 1) c (arg args 2) status (.status s)]
+  (let [s (task/state x) n (len args) a (arg args 0) b (arg args 1) c (arg args 2) status (task/status x)]
     (cond (= nm "complete") (complete! x a 0 false)
           (= nm "completeExceptionally") (fail! x a false)
           (= nm "obtrudeValue") (complete! x a 0 true)
@@ -254,7 +273,7 @@
 (defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (member (load argv) (opname self) (slice::new (index argv 1) (- n 1))))
 (defn create [] (-> u64)
-  (obj/make "java.util.concurrent.CompletableFuture" (gc/allocate (sizeof task/Task) false)
+  (obj/parallel "java.util.concurrent.CompletableFuture" (gc/allocate (sizeof task/Task) false)
     "complete completeExceptionally cancel isCancelled isDone isCompletedExceptionally get getNow join resultNow exceptionNow state toString obtrudeException obtrudeValue copy toCompletableFuture newIncompleteFuture getNumberOfDependents defaultExecutor orTimeout completeOnTimeout completeAsync thenApply thenApplyAsync thenRun thenRunAsync thenAccept thenAcceptAsync thenCombine thenCombineAsync thenCompose thenComposeAsync runAfterBoth runAfterBothAsync runAfterEither runAfterEitherAsync thenAcceptBoth thenAcceptBothAsync acceptEither acceptEitherAsync applyToEither applyToEitherAsync exceptionally exceptionallyAsync exceptionallyCompose exceptionallyComposeAsync handle handleAsync whenComplete whenCompleteAsync"
     (bind/address (fnptr-of method))))
 (defn construct [(cl String) (args (slice u64))] (-> u64)

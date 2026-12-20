@@ -2,6 +2,7 @@
 (import "clj.objects" :as obj)
 (import "clj.unbox" :as ub)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
 (import "clj.arrays" :as ar)
 (import "clj.bind" :as bind :use [arg])
 (import "clj.input" :use [num])
@@ -80,6 +81,14 @@
     (format! (mut b) "arraycopy: {} index {} out of bounds for {}[{}]" role i (kind x) (v/length x))
     (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
 (defn arraycopy [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
+  (if (and (v/is? x v/ARRAY) (v/is? y v/ARRAY) (= (v/b x) (v/b y)) (>= i 0) (>= j 0) (>= n 0)
+           (<= n (v/length x)) (<= i (- (v/length x) n)) (<= n (v/length y)) (<= j (- (v/length y) n)))
+    (if (v/packed? x)
+      (let [w (v/stride (v/c x))]
+        (c/memmove (index (p/cast (ptr i8) (v/a y)) (* j w)) (index (p/cast (ptr i8) (v/a x)) (* i w)) (cast isize (* n w))) 0)
+      (do (gc/write! (v/a y)) (v/move-words! (p/cast u64 (index (v/raw (v/a y)) j)) (p/cast u64 (index (v/raw (v/a x)) i)) n) 0))
+    (checked-copy x i y j n)))
+(defn checked-copy [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
   (block :done
     (let [(mut b) (utf/builder)]
       (cond
@@ -197,7 +206,7 @@
         (cond (= v/FAIL (range! x start end false)) v/FAIL
               (v/packed? x) (sort-packed! x start (- end start))
               :else (let [n (- end start) buf (v/buffer n)
-                          cmp (bind/builtin (bind/address (fnptr-of comparator)) "compare" (v/two v/BOX (v/b x) item))]
+                          cmp (bind/parallel (bind/address (fnptr-of comparator)) "compare" (v/two v/BOX (v/b x) item))]
                       (v/block-copy! (v/a buf) 0 (v/a x) start n) (v/set-length! buf n)
                       (if (= v/FAIL (ord/sort! buf cmp 0)) v/FAIL
                           (do (v/block-copy! (v/a x) start (v/a buf) 0 n) 0)))))

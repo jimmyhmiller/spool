@@ -1,0 +1,72 @@
+;;; The data_readers.clj and data_readers.cljc files of the source roots. They
+;;; are read before the program starts, as Clojure does, and say which Var
+;;; reads the form after a tag. The namespace of the Var isn't loaded.
+(module clj.data-readers)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.classpath" :as cp)
+(import "clj.namespace" :as ns)
+(import "clj.reader" :as rdr)
+(import "clj.eval" :as ev)
+(import "clj.image" :as im)
+(import "clj.bind" :as bind :use [opname arg])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(const NAMES ["data_readers.cljc" "data_readers.clj"])
+(defn bad! [(message String) (file u64) (more (slice u64))] (-> u64)
+  (let [data (v/buffer 6)]
+    (v/append! data (v/kw "url")) (v/append! data file)
+    (for [x more] (v/append! data x))
+    (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo") (v/intern message) (col/from-pairs (v/view data) false) 0))))
+;;; The Var for the symbol in a file. It is there before its definition.
+(defn reader-var [(sym u64)] (-> u64) (reg/declare! (v/string (v/b sym)) (v/string (v/c sym))))
+;;; A map from tags to symbols becomes part of *data-readers*. FILE is where it is from.
+(defn add! [(given u64) (file u64)] (-> u64)
+  (block :done
+    (let [var (reg/find-var "clojure.core" "*data-readers*") (mut all) (reg/value var) ps (col/pairs given)]
+      (for [i (range 0 (col/count given))]
+        (let [tag (v/at ps (* 2 i)) sym (v/at ps (+ 1 (* 2 i)))]
+          (unless (v/is? tag v/SYM) (return-from :done (bad! "Invalid form in data-reader file" file [(v/kw "form") tag])))
+          (unless (and (v/is? sym v/SYM) (!= 0 (v/b sym))) (return-from :done (bad! "Invalid form in data-reader file" file [(v/kw "form") sym])))
+          (let [old (col/get-key all tag 0) new (reader-var sym)]
+            (when (and (!= old 0) (!= old new))
+              (return-from :done (bad! "Conflicting data-reader mapping" file [(v/kw "conflict") tag (v/kw "mappings") all])))
+            (set! all (col/assoc all tag new)))))
+      (reg/set-root! var all) 0)))
+(defn file! [(path u64) (conditional bool)] (-> u64)
+  (let [text (ev/slurp (v/string path))]
+    (if (= text v/FAIL) text
+      (let [opts (if conditional (col/from-pairs [(v/kw "eof") 0 (v/kw "read-cond") (v/kw "allow")] false) (col/from-pairs [(v/kw "eof") 0] false))
+            given (rdr/read-string text opts false)]
+        (cond (= given v/FAIL) given
+              (not (v/is? given v/MAP)) (bad! "Not a valid data-reader map" path [])
+              :else (add! given path))))))
+;;; Read the files of all roots but the runtime's own.
+(defn load! [] (-> u64)
+  (block :done
+    (for [name NAMES]
+      (for [root (v/view (load (ns/roots)))]
+        (unless (ns/reference? (v/string root))
+          (let [path (cp/find-in (v/string root) name)]
+            (when (= path v/FAIL) (return-from :done path))
+            (when (!= path 0)
+              (when (= v/FAIL (file! path (utf/ends? name ".cljc"))) (return-from :done v/FAIL)))))))
+    0))
+;;; The same for an executable: what the build has read is a part of it.
+(const UNIT "jolt.host/data-readers")
+(defn compile! [] (-> u64)
+  (let [all (reg/value (reg/find-var "clojure.core" "*data-readers*"))]
+    (if (= 0 (col/count all)) 0
+      (let [old (load (im/active)) ps (col/pairs all) (mut names) (col/map-new)]
+        (for [i (range 0 (col/count all))]
+          (let [vr (v/at ps (+ 1 (* 2 i)))]
+            (when (v/is? vr v/VAR) (set! names (col/assoc names (v/at ps (* 2 i)) (reg/var-symbol vr))))))
+        (store! (im/active) (im/new-unit! (v/intern UNIT) (v/intern UNIT)))
+        (let [r (ev/evaluate! (col/list-of [(v/symbol "jolt.host" "add-data-readers!") (col/list-of [(v/symbol "" "quote") names])]))]
+          (store! (im/active) old) r)))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "add-data-readers!") (add! (load argv) (v/intern UNIT))))
+(defn init! [] (-> void) (bind/host! "add-data-readers!" (fnptr-of op)))

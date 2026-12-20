@@ -1,5 +1,6 @@
 ;;; Darwin-side NIO options, descriptor lifetime and file metadata.
 (module clj.nio-os)
+(import "clj.scheduler" :as sched)
 (import "clj.digits" :as digits)
 (import "clj.paths" :as path)
 (import "clj.files" :as files)
@@ -102,7 +103,7 @@
     (if (= 0 (if symbolic (symlink t p) (link t p))) file (path/nio-error! (path/raw file)))))
 (defn link-target [(x u64)] (-> u64)
   (let [buf (p/cast (ptr i8) (gc/allocate 4097 true)) n (readlink (path/ptr-of (path/raw x)) buf 4096)]
-    (cond (< n 0) (if (= 22 (os/errno)) (v/error! "java.nio.file.NotLinkException" (path/text x))
+    (cond (< n 0) (if (= 22 (os/errno)) (path/file-error! "NotLinkException" (path/raw x))
                       (path/nio-error! (path/raw x)))
           :else (do (store! (index buf (p/cast i64 n)) 0) (path/path (from-cstr buf))))))
 (defn unit-time [(amount i64) (unit i64)] (-> u64)
@@ -110,7 +111,7 @@
         rem (cond (= unit 0) (% amount 1000000) (= unit 1) (* 1000 (% amount 1000)) :else 0)
         floor (if (< rem 0) (- ms 1) ms)
         ns (+ (* (cal/offset floor) 1000000) (if (< rem 0) (+ rem 1000000) rem))
-        stamp (cal/pattern floor (cal/zone "UTC") "yyyy-MM-dd'T'HH:mm:ss")
+        stamp (cal/pattern floor (cal/zone "UTC") "yyyy-MM-dd'T'HH:mm:ss" 0)
         (mut b) (utf/builder)]
     (push-str! (mut b) (v/string stamp))
     (when (!= ns 0)
@@ -165,7 +166,7 @@
               (for [i (range 0 9)] (push! (mut b) (if (has? bits (>> 256 i)) (get chars i) 45)))
               (v/finish! (mut b)))
             (= nm "asFileAttribute")
-            (obj/make "java.nio.file.attribute.FileAttribute" x "name value" (bind/address (fnptr-of file-attr-op)))
+            (obj/parallel "java.nio.file.attribute.FileAttribute" x "name value" (bind/address (fnptr-of file-attr-op)))
             :else v/ABSENT))))
 (defn principal-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (load argv) info (v/d x) y (arg (slice::new argv n) 1) nm (opname f)]
@@ -173,12 +174,14 @@
           (or (= nm "equals") (= nm "equiv")) (v/boolean (and (v/is? y v/OBJECT) (= (v/a x) (v/a y))
                        (= (v/length info) (v/length (v/d y)))))
           :else (v/a info))))
+; The system returns these records in memory that the next call uses again.
 (defn principal [(id u32) (group bool)] (-> u64)
-  (let [record (if group (getgrgid id) (getpwuid id))
+  (let [took (sched/take!) record (if group (getgrgid id) (getpwuid id))
         name (if (= 0 (p/cast u64 record))
                  (let [(mut b) (utf/builder)] (format! (mut b) "{}" id) (v/finish! (mut b)))
                  (v/text (from-cstr (load record))))]
-    (obj/make (if group "java.nio.file.attribute.GroupPrincipal" "java.nio.file.attribute.UserPrincipal")
+    (sched/drop! took)
+    (obj/parallel (if group "java.nio.file.attribute.GroupPrincipal" "java.nio.file.attribute.UserPrincipal")
               (v/make v/BOX (p/cast i64 id) name 0 0 0) "getName toString hashCode equiv equals"
               (bind/address (fnptr-of principal-op)))))
 (defn set-owner! [(file u64) (owner u64) (group bool)] (-> u64)
@@ -187,7 +190,7 @@
         (if (= 0 (chown (path/ptr-of name) (if group 4294967295 id) (if group id 4294967295))) file (path/nio-error! name)))))
 (defn stat [(file u64) (follow bool)] (-> u64)
   (let [buf (gc/allocate (sizeof path/Stat) true)]
-    (if (path/attribute (path/raw file) follow (p/cast (ptr path/Stat) buf)) buf 0)))
+    (if (path/state-of file follow (p/cast (ptr path/Stat) buf)) buf 0)))
 (defn query [(buf u64) (nm String)] (-> u64)
   (let [s (p/cast (ptr path/Stat) buf) mode (p/cast i64 (.mode s)) kind (& mode 61440)]
     (cond (= nm "size") (v/integer (.size s))
@@ -207,6 +210,7 @@
           (= nm "uid") (v/small (p/cast i64 (.uid s)))
           (= nm "gid") (v/small (p/cast i64 (.gid s)))
           (= nm "dev") (v/small (p/cast i64 (.dev s)))
+          (and (= nm "fileKey") (= 0 (.inode s))) 0
           (= nm "fileKey") (let [(mut text) (utf/builder)]
                              (format! (mut text) "(dev={:x},ino={})" (p/cast u32 (.dev s)) (.inode s))
                              (v/finish! (mut text)))
@@ -214,7 +218,7 @@
 (defn attr-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (query (v/d (load argv)) (opname f)))
 (defn attrs [(buf u64) (posix bool)] (-> u64)
-  (obj/make (if posix "java.nio.file.attribute.PosixFileAttributes" "java.nio.file.attribute.BasicFileAttributes") buf
+  (obj/parallel (if posix "java.nio.file.attribute.PosixFileAttributes" "java.nio.file.attribute.BasicFileAttributes") buf
     (if posix "lastModifiedTime lastAccessTime creationTime size fileKey isDirectory isSymbolicLink isRegularFile isOther owner group permissions"
               "lastModifiedTime lastAccessTime creationTime size fileKey isDirectory isSymbolicLink isRegularFile isOther")
     (bind/address (fnptr-of attr-op))))
@@ -224,7 +228,7 @@
   (block :done
     (let [buf (stat file (not (option? opts "NOFOLLOW_LINKS"))) name (v/string selector)
           want (field-name name) posix (or (utf/starts? name "posix:") (utf/starts? name "unix:"))]
-      (when (= buf 0) (return-from :done (path/nio-error! (path/raw file))))
+      (when (= buf 0) (return-from :done (path/missing! file)))
       (when (v/is? selector v/CLASS)
         (return-from :done (attrs buf (= "PosixFileAttributes" (ty/bare (ty/cls-name selector))))))
       (let [keys (if (!= want "*") want
@@ -255,9 +259,10 @@
     (cond (= nm "name") (v/b st)
           (or (= nm "getOwner") (= nm "readAttributes"))
           (let [ptr (stat file (= (v/c st) v/TRUE))]
-            (cond (= 0 ptr) (path/nio-error! (path/raw file))
+            (cond (= 0 ptr) (path/missing! file)
                   (= nm "getOwner") (query ptr "owner")
                   :else (attrs ptr (= (v/string (v/b st)) "posix"))))
+          (!= 0 (path/system file)) (v/raise! (v/two v/ERROR (v/intern "java.nio.file.ReadOnlyFileSystemException") 0))
           :else (let [r (cond (= nm "setTimes") (set-times! file a (arg xs 2))
                                (= nm "setPermissions") (set-mode! file a)
                                :else (set-owner! file a (= nm "setGroup")))]
@@ -266,7 +271,7 @@
   (let [nm (ty/bare (ty/cls-name cls)) name (cond (= nm "BasicFileAttributeView") "basic"
                          (= nm "PosixFileAttributeView") "posix" (= nm "FileOwnerAttributeView") "owner" :else "")]
     (if (= name "") 0
-        (obj/make (ty/cls-name cls) (v/make v/BOX 0 file (v/intern name) (v/boolean (not (option? opts "NOFOLLOW_LINKS"))) 0)
+        (obj/parallel (ty/cls-name cls) (v/make v/BOX 0 file (v/intern name) (v/boolean (not (option? opts "NOFOLLOW_LINKS"))) 0)
             (cond (= name "basic") "name readAttributes setTimes" (= name "owner") "name getOwner setOwner"
                   :else "name readAttributes setTimes getOwner setOwner setPermissions setGroup")
             (bind/address (fnptr-of view-op))))))
@@ -283,5 +288,5 @@
                                          (= nm "getUsableSpace") (.avail st) :else (.free st))))))))
 (defn file-store [(file u64)] (-> u64)
   (if (not (path/exists? (path/raw file))) (path/nio-error! (path/raw file))
-      (obj/make "java.nio.file.FileStore" file "name type isReadOnly getBlockSize getTotalSpace getUsableSpace getUnallocatedSpace"
+      (obj/parallel "java.nio.file.FileStore" file "name type isReadOnly getBlockSize getTotalSpace getUsableSpace getUnallocatedSpace"
         (bind/address (fnptr-of file-store-op)))))

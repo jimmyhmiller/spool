@@ -1,0 +1,203 @@
+;;; Local functions of letfn that are never values. If each reference to them
+;;; is a call in tail position, of the body or of another one of them, their
+;;; bodies are pieces of the same code. A call then assigns the parameters
+;;; and goes there. No function is made, and nothing is captured.
+(module clj.joins)
+(import "clj.cir" :as e :use [Gen])
+(import "clj.collections" :as col)
+(import "clj.literals" :as lit)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defn fld [(node u64) (key String)] (-> u64)
+  (col/field-of node key))
+
+(defn nth [(xs u64) (i i64)] (-> u64)
+  (col/nth xs i 0))
+
+;;; A binding with this in place of the number of a capture. Its source is
+;;; the address of the Join.
+(const JOIN -2)
+
+(defstruct Join
+  [(arity u64) (block u32) (params (ArrayList u32)) (used bool) (begun bool)])
+
+(defn join-of [(b (ref e/Binding))] (-> (ptr Join))
+  (cast (ptr Join) (.source b)))
+
+;;; What is known about the letfn forms of a top level form, by their nodes.
+(defstruct Known [(node u64) (joined bool)])
+
+(defstruct Memo [(forms (ArrayList Known))])
+
+(defn memo [] (-> (ptr Memo))
+  (p/alloc-static Memo))
+
+(defn start! [] (-> void)
+  (set! (.forms (memo)) (ArrayList::new [Known] (malloc-allocator))))
+
+(defn forget! [] (-> void)
+  (clear! (mut (.forms (memo)))))
+
+;;; The only arity of a function without hints and rest parameter, or null.
+(defn plain-arity [(f u64) (name u64)] (-> u64)
+  (let [ars (fld f "arities")
+        ar (if (= 1 (col/count ars)) (nth ars 0) 0)
+        own (fld f "name")]
+    (if (and (= (fld f "op") (v/kw "fn"))
+             (!= ar 0)
+             (= 0 (fld ar "rest"))
+             (= 0 (fld ar "ret-nhint"))
+             (or (= 0 (fld ar "nhints")) (= 0 (col/count (fld ar "nhints"))))
+             (or (= own 0) (= (v/string own) (v/string name))))
+        ar
+        0)))
+
+(defn binding-named [(bindings u64) (name u64)] (-> u64)
+  (block :found
+    (for [i (range 0 (col/count bindings))]
+      (when (= (v/string name) (v/string (nth (nth bindings i) 0)))
+        (return-from :found (nth bindings i))))
+    0))
+
+(defn joined? [(node u64)] (-> bool)
+  (block :done
+    (for [k (.forms (memo))]
+      (when (= node (.node k)) (return-from :done (.joined k))))
+    (let [bindings (fld node "bindings")
+          r (bodies? node bindings)]
+      (push! (mut (.forms (memo))) (Known :node node :joined r))
+      r)))
+
+(defn bodies? [(node u64) (bindings u64)] (-> bool)
+  (block :done
+    (for [i (range 0 (col/count bindings))]
+      (let [b (nth bindings i)]
+        (when (= 0 (plain-arity (nth b 1) (nth b 0))) (return-from :done false))))
+    (functions? node bindings true)))
+
+; The functions of a letfn form and its body.
+(defn functions? [(node u64) (bindings u64) (tail bool)] (-> bool)
+  (block
+    :done
+      (let [bs (fld node "bindings")]
+        (for [i (range 0 (col/count bs))]
+          (unless (tail-calls? (fld (nth (fld (nth (nth bs i) 1) "arities") 0)
+                                    "body")
+                               bindings
+                               tail)
+            (return-from :done false)))
+        (tail-calls? (fld node "body") bindings tail))))
+
+(defn all? [(nodes u64) (bindings u64)] (-> bool)
+  (block :done
+    (for [i (range 0 (col/count nodes))]
+      (unless (tail-calls? (nth nodes i) bindings false)
+        (return-from :done false)))
+    true))
+
+(defn each? [(nodes u64) (bindings u64)] (-> bool)
+  (block :done
+    (let [(mut s) nodes]
+      (while (!= s 0)
+        (unless (tail-calls? (col/first-of s) bindings false)
+          (return-from :done false))
+        (set! s (col/next-of s))))
+    true))
+
+; Whether a tree only refers to the functions by calls in tail position. A
+; local of the same name counts as a reference too.
+(defn tail-calls? [(node u64) (bindings u64) (tail bool)] (-> bool)
+  (cond
+    (vec/vector? node) (all? node bindings)
+    (col/sequential? node) (each? (col/seq node) bindings)
+    (not (v/is? node v/MAP)) true
+    :else
+    (let [op (fld node "op")
+          f (fld node "fn")]
+      (cond
+        (or (= op (v/kw "const")) (= op (v/kw "quote"))) true
+        (= op (v/kw "local")) (= 0 (binding-named bindings (fld node "name")))
+        (and (= op (v/kw "invoke")) (= (fld f "op") (v/kw "local")))
+        (let [b (binding-named bindings (fld f "name"))
+              xs (fld node "args")]
+          (and (or (= b 0)
+                   (and tail
+                        (= (col/count xs)
+                           (col/count (fld (plain-arity (nth b 1) (nth b 0))
+                                           "params")))))
+               (all? xs bindings)))
+        (= op (v/kw "if"))
+        (and (tail-calls? (fld node "test") bindings false)
+             (tail-calls? (fld node "then") bindings tail)
+             (tail-calls? (fld node "else") bindings tail))
+        (= op (v/kw "do"))
+        (and (all? (fld node "statements") bindings)
+             (tail-calls? (fld node "ret") bindings tail))
+        (and (= op (v/kw "let")) (v/truth? (fld node "letrec")) (joined? node))
+        (functions? node bindings tail)
+        (= op (v/kw "let"))
+        (and (all? (fld node "bindings") bindings)
+             (tail-calls? (fld node "body") bindings tail))
+        :else (parts? node bindings)))))
+
+(defn parts? [(node u64) (bindings u64)] (-> bool)
+  (block :done
+    (let [entries (col/pairs node)]
+      (for [i (range 0 (v/length node))]
+        (unless (tail-calls? (v/at entries (+ 1 (* 2 i))) bindings false)
+          (return-from :done false))))
+    true))
+
+;;; A function that a let binds, and that its scope only calls, is copied to
+;;; these calls. The binding then has the arity as its source.
+(const INLINE -3)
+(const GROWTH 120)
+(defstruct Uses [(name u64) (arity i64) (calls i64) (size i64) (escapes bool) (single bool)])
+; Whether an expression makes something once for the place where it is, like
+; the class of a function or a constant collection. Two copies of it would
+; give two that differ.
+(defn own-value? [(node u64) (op u64)] (-> bool)
+  (or (= op (v/kw "fn")) (= op (v/kw "load-time-value")) (= op (v/kw "regex")) (= op (v/kw "bigdec"))
+      (= op (v/kw "uuid")) (= op (v/kw "inst")) (= op (v/kw "ffi-fn")) (= op (v/kw "ffi-callable")) (= op (v/kw "ffi-layout"))
+      (and (= op (v/kw "vector")) (!= v/ABSENT (lit/freeze node v/VECTOR)))
+      (and (= op (v/kw "map")) (!= v/ABSENT (lit/freeze node v/MAP)))
+      (and (= op (v/kw "set")) (!= v/ABSENT (lit/freeze node v/SET)))))
+(defn use! [(u (ptr Uses)) (node u64)] (-> void)
+  (cond
+    (.escapes u) (do)
+    (vec/vector? node) (for [i (range 0 (v/length node))] (use! u (vec/nth node i)))
+    (col/sequential? node)
+    (let [(mut s) (col/seq node)] (while (!= s 0) (use! u (col/first-of s)) (set! s (col/next-of s))))
+    (not (v/is? node v/MAP)) (do)
+    :else
+    (let [op (fld node "op") f (fld node "fn") calls (.calls u)]
+      (set! (.size u) (+ 1 (.size u)))
+      (when (own-value? node op) (set! (.single u) true))
+      (cond
+        (or (= op (v/kw "const")) (= op (v/kw "quote"))) (do)
+        (= op (v/kw "local")) (when (= (v/string (.name u)) (v/string (fld node "name"))) (set! (.escapes u) true))
+        (and (= op (v/kw "invoke")) (= (fld f "op") (v/kw "local")) (= (v/string (.name u)) (v/string (fld f "name"))))
+        (do
+          (set! (.calls u) (+ 1 calls))
+          (when (!= (.arity u) (col/count (fld node "args"))) (set! (.escapes u) true))
+          (use! u (fld node "args")))
+        :else
+        (let [entries (col/pairs node)]
+          (for [i (range 0 (v/length node))] (use! u (v/at entries (+ 1 (* 2 i)))))
+          ; Another function would have to capture it.
+          (when (and (= op (v/kw "fn")) (!= calls (.calls u))) (set! (.escapes u) true)))))))
+; The arity of binding K of a let form, or null if it has to be a value.
+(defn inlined [(node u64) (k i64)] (-> u64)
+  (let [bs (fld node "bindings") b (nth bs k) f (nth b 1) ars (fld f "arities")
+        ar (if (and (= (fld f "op") (v/kw "fn")) (= 1 (col/count ars)) (= 0 (fld (nth ars 0) "rest"))) (nth ars 0) 0)]
+    (if (= ar 0) 0
+      (let [n (col/count (fld ar "params")) (mut body) (Uses :name (fld f "name") :arity -1 :calls 0 :size 0 :escapes false :single false)
+            (mut scope) (Uses :name (nth b 0) :arity n :calls 0 :size 0 :escapes false :single false)]
+        (use! (mut body) (fld ar "body"))
+        (for [i (range (+ k 1) (col/count bs))] (use! (mut scope) (nth (nth bs i) 1)))
+        (use! (mut scope) (fld node "body"))
+        (if (or (.escapes body) (.escapes scope) (= 0 (.calls scope)) (and (> (.calls scope) 1) (or (.single body) (> (* (- (.calls scope) 1) (.size body)) GROWTH)))) 0 ar)))))

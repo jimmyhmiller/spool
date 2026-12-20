@@ -3,6 +3,8 @@
 (import "clj.numeric" :as num)
 (import "clj.numbers" :as nums)
 (import "clj.links" :as link)
+(import "clj.print" :as pr)
+(import "clj.regex" :as re)
 (import "clj.unbox" :as ub)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
@@ -10,8 +12,11 @@
 (import "clj.types" :as ty)
 (import "clj.collections" :as col)
 (import "clj.vector" :as vec)
+(import "clj.tree" :as tree)
 (import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
+(import "clj.utf" :as utf)
 (import "coil.math" :use [min])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
@@ -22,58 +27,64 @@
 (import "coil.string" :as str)
 
 (defn associative? [(x u64)] (-> bool)
-  (or (v/is? x v/MAP) (vec/vector? x) (v/is? x v/RECORD)))
-(defn numeric? [(x u64)] (-> bool)
+  (or (v/is? x v/MAP) (vec/vector? x) (v/is? x v/RECORD) (v/implements? x "clojure.lang.Associative")))
+(defn numeric? :inline (Always) [(x u64)] (-> bool)
   (let [t (v/tag x)]
     (or (= t v/LONG) (= t v/DOUBLE) (v/flavor? x v/JNUMBER) (and (>= t v/BIGINT) (<= t v/FLOAT)))))
 (defn ifn? [(x u64)] (-> bool)
   (let [t (v/tag x)]
     (or (= t v/FN) (= t v/BUILTIN) (= t v/KEY) (= t v/SYM) (= t v/VAR)
-        (col/dict? x) (vec/vector? x) (= t v/MULTI)
+        (col/dict? x) (vec/vector? x) (= t v/MULTI) (= t v/TRANSIENT) (= t v/REF)
         (and (ty/instance? x) (ty/isa? (ty/of x) "clojure.lang.IFn")))))
+(defn pred-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= 1 n) (v/arity! n op)
+    (let [x (load argv) t (v/tag x)]
+      (v/boolean
+        (cond
+          (= op "nil?") (= x 0) (= op "some?") (!= x 0)
+          (= op "not") (not (v/truth? x)) (= op "boolean") (v/truth? x)
+          (= op "false?") (= x v/FALSE) (= op "true?") (= x v/TRUE)
+          (= op "map?") (or (= t v/MAP) (= t v/RECORD) (v/implements? x "clojure.lang.IPersistentMap"))
+          (= op "vector?") (or (vec/vector? x) (v/implements? x "clojure.lang.IPersistentVector"))
+          (= op "list?") (or (= t v/LIST) (= t v/QUEUE) (v/implements? x "clojure.lang.IPersistentList")) (= op "seq?") (col/seq? x)
+          (= op "keyword?") (= t v/KEY) (= op "symbol?") (= t v/SYM)
+          (= op "string?") (= t v/STR) (= op "char?") (= t v/CHAR)
+          (= op "set?") (or (= t v/SET) (v/implements? x "clojure.lang.IPersistentSet")) (= op "boolean?") (= t v/BOOL)
+          (= op "number?") (numeric? x)
+          (= op "integer?") (or (= t v/LONG) (= t v/BIGINT))
+          (= op "int?") (= t v/LONG)
+          (= op "double?") (= t v/DOUBLE)
+          (= op "float?") (or (= t v/FLOAT) (= t v/DOUBLE))
+          (= op "decimal?") (= t v/DECIMAL)
+          (= op "ratio?") (= t v/RATIO)
+          (= op "rational?") (or (= t v/RATIO) (= t v/LONG) (= t v/BIGINT) (= t v/DECIMAL))
+          (= op "fn?") (or (= t v/FN) (= t v/BUILTIN) (v/implements? x "clojure.lang.Fn"))
+          (= op "ifn?") (ifn? x)
+          (= op "var?") (= t v/VAR)
+          (= op "class?") (= t v/CLASS)
+          (= op "record?") (= t v/RECORD)
+          (= op "coll?") (or (col/dict? x) (col/sequential? x) (col/seq? x) (= t v/RECORD)
+                            (v/implements? x "clojure.lang.IPersistentCollection"))
+          (= op "map-entry?") (col/map-entry? x)
+          (= op "reduced?") (= t v/REDUCED)
+          (= op "sequential?") (col/sequential? x)
+          (= op "associative?") (associative? x)
+          (= op "seqable?") (col/seqable? x)
+          (= op "counted?") (or (v/implements? x "clojure.lang.Counted") (= t v/QUEUE) (= t v/RECORD) (= t v/LIST) (and (= t v/NODE-SEQ) (= 3 (ty/variant x t))) (vec/vector? x) (col/dict? x) (= t v/RANGE) (= t v/SEQ) (= t v/TRANSIENT))
+          (= op "indexed?") (or (vec/vector? x) (v/implements? x "clojure.lang.Indexed"))
+          (= op "sorted?") (or (and (col/dict? x) (!= 0 (v/c x))) (v/implements? x "clojure.lang.Sorted"))
+          (= op "reversible?") (or (vec/vector? x) (and (col/dict? x) (!= 0 (v/c x))) (v/implements? x "clojure.lang.Reversible"))
+          (= op "delay?") (= t v/DELAY)
+          (= op "volatile?") (= t v/VOLATILE)
+          (= op "chunked-seq?") (or (and (= t v/SEQ) (vec/vector? (v/a x))) (= t v/CHUNK))
+          (= op "tagged-literal?") (= t v/TAGGED)
+          (= op "reader-conditional?") (= t v/CONDITIONAL)
+          (= op "uuid?") (= t v/UUID)
+          :else (panic "unregistered predicate {}" op))))))
+(defn host-pred :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (pred-as (opname self) self n argv))
 (defn pred :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self)]
-    (if (!= 1 n) (v/arity! n op)
-      (let [x (load argv) t (v/tag x)]
-        (v/boolean
-          (cond
-            (= op "nil?") (= x 0) (= op "some?") (!= x 0)
-            (= op "not") (not (v/truth? x)) (= op "boolean") (v/truth? x)
-            (= op "false?") (= x v/FALSE) (= op "true?") (= x v/TRUE)
-            (= op "map?") (or (= t v/MAP) (= t v/RECORD))
-            (= op "vector?") (or (vec/vector? x) (v/implements? x "clojure.lang.IPersistentVector"))
-            (= op "list?") (= t v/LIST) (= op "seq?") (col/seq? x)
-            (= op "keyword?") (= t v/KEY) (= op "symbol?") (= t v/SYM)
-            (= op "string?") (= t v/STR) (= op "char?") (= t v/CHAR)
-            (= op "set?") (= t v/SET) (= op "boolean?") (= t v/BOOL)
-            (= op "number?") (numeric? x)
-            (= op "integer?") (or (= t v/LONG) (= t v/BIGINT))
-            (= op "int?") (= t v/LONG)
-            (= op "double?") (= t v/DOUBLE)
-            (= op "float?") (or (= t v/FLOAT) (= t v/DOUBLE))
-            (= op "decimal?") (= t v/DECIMAL)
-            (= op "ratio?") (= t v/RATIO)
-            (= op "rational?") (or (= t v/RATIO) (= t v/LONG) (= t v/BIGINT) (= t v/DECIMAL))
-            (= op "fn?") (or (= t v/FN) (= t v/BUILTIN) (v/implements? x "clojure.lang.Fn"))
-            (= op "ifn?") (ifn? x)
-            (= op "var?") (= t v/VAR)
-            (= op "class?") (= t v/CLASS)
-            (= op "record?") (= t v/RECORD)
-            (= op "coll?") (or (col/dict? x) (col/sequential? x) (col/seq? x) (= t v/RECORD)
-                              (v/implements? x "clojure.lang.IPersistentCollection"))
-            (= op "map-entry?") (col/map-entry? x)
-            (= op "reduced?") (= t v/REDUCED)
-            (= op "sequential?") (col/sequential? x)
-            (= op "associative?") (associative? x)
-            (= op "seqable?") (col/seqable? x)
-            (= op "counted?") (or (v/implements? x "clojure.lang.Counted") (= t v/QUEUE) (= t v/LIST) (= t v/NODE-SEQ) (vec/vector? x) (col/dict? x) (= t v/RANGE)
-                                 (and (= t v/SEQ) (not (v/is? (v/a x) v/STR))))
-            (= op "indexed?") (or (vec/vector? x) (v/implements? x "clojure.lang.Indexed"))
-            (= op "sorted?") (and (col/dict? x) (!= 0 (v/c x)))
-            (= op "delay?") (= t v/DELAY)
-            (= op "volatile?") (= t v/VOLATILE)
-            (= op "chunked-seq?") (or (and (= t v/SEQ) (vec/vector? (v/a x))) (= t v/CHUNK))
-            :else (panic "unregistered predicate {}" op)))))))
+  (pred-as (opname self) self n argv))
 (defn equality :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self)]
     (block :done
@@ -91,8 +102,36 @@
         (if (num/int? k) (vec/assoc m (num/int-value k) val) (v/illegal! "Key must be integer"))
         (v/is? m v/RECORD)
         (col/record-assoc m k val)
-        (!= 0 (ty/method m "assoc")) (inv/three (ty/method m "assoc") m k val)
-        :else (bind/wrong-type! "assoc requires an associative value" m)))
+        :else (let [f (ty/method m "assoc")]
+                (if (= f 0) (bind/wrong-type! "assoc requires an associative value" m) (inv/three f m k val)))))
+;;; A map with the pairs of another one, in their order. Neither is sorted.
+;;; F combines the values of a key that both have, or is ABSENT, and then the
+;;; second one counts. An array map is copied only once.
+(defn extend-map [(m u64) (x u64) (f u64)] (-> u64)
+  (block :done
+    (let [n (v/length m) k (v/length x) more (col/pairs x)]
+      (if (and (= 0 (| (v/b m) (v/b x))) (<= (+ n k) 8))
+        (let [out (v/flat-space! v/MAP (+ n k) (v/meta m)) to (v/a out) (mut count) n (mut same) true]
+          (when (= k 0) (return-from :done m))
+          (v/block-copy! to 0 (v/a m) 0 (* 2 n)) (v/clear! to (* 2 n) (* 2 k)) (v/set-length! out n)
+          (for [i (range 0 k)]
+            (let [key (v/at more (* 2 i)) val (v/at more (+ 1 (* 2 i))) at (col/pair-index to 0 count key)]
+              (if (< at 0)
+                (do (v/put! to (* 2 count) key) (v/put! to (+ 1 (* 2 count)) val) (set! count (+ 1 count)) (set! same false))
+                (let [old (v/at to (+ 1 at)) new (if (= f v/ABSENT) val (inv/two f old val))]
+                  (when (= new v/FAIL) (return-from :done new))
+                  (when (!= new old) (v/put! to (+ 1 at) new) (set! same false))))))
+          (if same m (do (v/set-length! out count) out)))
+        (let [(mut ret) m]
+          (for [i (range 0 k)]
+            (let [key (v/at more (* 2 i)) val (v/at more (+ 1 (* 2 i)))
+                  old (if (= f v/ABSENT) v/ABSENT (col/lookup ret key v/ABSENT))
+                  new (if (= old v/ABSENT) val (inv/two f old val))]
+              (when (or (= old v/FAIL) (= new v/FAIL)) (return-from :done v/FAIL))
+              (set! ret (col/assoc ret key new))
+              (when (= ret v/FAIL) (return-from :done ret))))
+          ret)))))
+(defn plain-map? [(x u64)] (-> bool) (and (v/is? x v/MAP) (= 0 (v/c x))))
 (defn conj-one [(m u64) (x u64)] (-> u64)
   (cond
     (= m 0) (col/cons x 0)
@@ -105,48 +144,101 @@
       (vec/vector? x)
       (if (or (= (v/length x) 2) (and (v/is? m v/RECORD) (> (v/length x) 2))) (assoc-one m (vec/nth x 0) (vec/nth x 1))
           (v/illegal! "Vector arg to map conj must be a pair"))
+      (and (plain-map? m) (plain-map? x)) (extend-map m x v/ABSENT)
       :else
       (let [(mut s) (col/seq x) (mut ret) m]
         (while (and (!= 0 s) (!= v/FAIL s) (!= ret v/FAIL))
           (let [e (col/first-of s)]
-            (set! ret (if (or (vec/vector? e) (col/map-entry? e)) (conj-one ret e) (v/type-error! "Expected map entry"))))
+            (set! ret (cond (= e v/FAIL) e (col/map-entry? e) (conj-one ret e) :else (err/cast-error! e "java.util.Map$Entry"))))
           (set! s (col/next-of s)))
         (if (= s v/FAIL) v/FAIL ret)))
     (!= 0 (ty/method m "cons")) (inv/two (ty/method m "cons") m x)
     (v/is? m v/LIST) (v/set-meta! (col/cons x m) (v/meta m))
     (col/seq? m) (v/two v/CONS x m)
     :else (bind/wrong-type! "conj requires a collection" m)))
-(defn lookup-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)]
+(defn get-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (or (= n 2) (= n 3))
+      (if (= n 3) (col/get-or (load argv) (load (index argv 1)) (load (index argv 2))) (col/get-key (load argv) (load (index argv 1)) 0))
+      (v/arity! n "get")))
+(defn nth-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 2) (v/is? (load argv) v/LIST) (v/small? (load (index argv 1)))
+           (>= (v/number (load (index argv 1))) 0) (< (v/number (load (index argv 1))) (v/length (load argv))))
+    ; The cells of a list, and all that follow them, know their length.
+    (let [(mut cell) (load argv)]
+      (for [i (range 0 (v/number (load (index argv 1))))] (set! cell (v/b cell)))
+      (v/a cell))
+    (nth-of self n argv)))
+;;; nth and count of an instance of a class with such a method, for compiled
+;;; calls, and count of a transient. They decline other values, and an index
+;;; that is not an int. The default is ABSENT if there is none.
+(defn object-nth :cc (cc/NativeCc::C) [(x u64) (index i64) (default (ptr u64))] (-> u64)
+  (let [k (p/cast u64 index) d (p/cast u64 default) i (v/number k)
+        f (if (or (v/proxy? x) (!= i (p/cast i64 (p/cast i32 i)))) 0 (v/object-method x "nth"))]
+    (cond (= f 0) v/ABSENT (= d v/ABSENT) (inv/two f x k) :else (inv/three f x k d))))
+(defn object-count :cc (cc/NativeCc::C) [(x u64) (unused i64) (other (ptr u64))] (-> u64)
+  (if (v/is? x v/TRANSIENT) (if (= 0 (v/b x)) (v/small (col/transient-size x)) v/ABSENT)
+    (let [f (v/object-method x "count")] (if (= f 0) v/ABSENT (inv/one f x)))))
+(defn nth-of [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)]
+    (let [k (if (< n 2) k (nums/index-cast k))]
+     (cond
+      (or (< n 2) (> n 3)) (v/arity! n "nth")
+      (= k v/FAIL) k
+      (= x 0) d
+      (v/abstract-list? x) (no-nth! x)
+      (and (not (vec/vector? x)) (!= 0 (ty/method x "nth")))
+      (let [f (ty/method x "nth")] (if (= n 2) (inv/two f x k) (inv/three f x k d)))
+      ; The groups of a match. A place after them has the default.
+      (v/is? x v/MATCHER)
+      (if (and (= n 3) (or (< (v/number k) 0) (> (v/number k) (v/length (v/a x))))) d (re/group x (v/number k) "group"))
+      (and (or (= n 2) (>= (v/number k) 0)) (or (col/dict? x) (not (col/countable? x)))) (no-nth! x)
+      :else (let [r (col/nth x (v/number k) (if (= n 3) d v/ABSENT))]
+              (cond (!= r v/ABSENT) r
+                    (v/is? x v/STR) (text-bounds! (v/number k) (utf/size x))
+                    (v/is? x v/STRING-BUILDER) (text-bounds! (v/number k) (col/char-length x))
+                    :else (v/error! (if (v/is? x v/ARRAY) "java.lang.ArrayIndexOutOfBoundsException" "java.lang.IndexOutOfBoundsException")
+                                    "Index out of bounds")))))))
+(defn no-nth! [(x u64)] (-> u64)
+  (col/unsupported! "java.lang.UnsupportedOperationException" "nth not supported on this type: " (col/simple-name x)))
+(defn text-bounds! [(i i64) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Index {} out of bounds for length {}" i n)
+    (v/error! "java.lang.StringIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+(defn hash-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (arg (slice::new argv n) 0)]
+    (if (col/endless? x)
+      (v/error! "java.lang.UnsupportedOperationException" "Cannot hash an infinite sequence")
+      (let [h (col/hasheq x)] (if (!= 0 (load (v/pending))) v/FAIL (v/small (p/cast i64 (p/cast i32 h))))))))
+;;; An instance of a class of the program that has the lookup of ILookup, but
+;;; cannot say whether it contains a key.
+(defn asked-only? [(x u64)] (-> bool)
+  (and (v/is? x v/OBJECT) (not (v/proxy? x)) (ty/instance? x) (or (!= 0 (v/object-method x "valAt")) (v/implements? x "clojure.lang.ILookup"))
+       (not (v/implements? x "clojure.lang.Associative")) (not (v/implements-named? x "java.util.Map"))))
+(defn lookup-fn-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)]
     (cond
-      (= op "entry-at") (if (v/is? x v/MAP) (let [p (col/find-pair x k)] (if (or (= p 0) (= p v/FAIL)) p (vec/entry (v/at p 0) (v/at p 1)))) d)
+      (= op "entry-at") (if (v/is? x v/MAP) (let [p (col/find-pair x k)] (if (or (= p 0) (= p v/FAIL)) p (vec/entry (v/at p 0) (v/at p 1))))
+                         (let [own (if (v/implements? x "clojure.lang.Associative") (v/object-method x "entryAt") 0)] (if (= own 0) d (inv/two own x k))))
       (= op "map-entry") (vec/entry x k)
-      (= op "get") (if (or (= n 2) (= n 3)) (col/get-key x k d) (v/arity! n op))
-      (= op "nth")
-      (let [k (if (< n 2) k (nums/index-cast k))]
-       (cond
-        (or (< n 2) (> n 3)) (v/arity! n op)
-        (= k v/FAIL) k
-        (= x 0) d
-        (v/abstract-list? x) (v/error! "java.lang.UnsupportedOperationException" "nth not supported on this type")
-        (!= 0 (ty/method x "nth")) (if (= n 2) (inv/two (ty/method x "nth") x k) (inv/three (ty/method x "nth") x k d))
-        (and (>= (v/number k) 0) (col/dict? x)) (v/error! "java.lang.UnsupportedOperationException" "nth not supported on maps or sets")
-        :else (let [r (col/nth x (v/number k) (if (= n 3) d v/ABSENT))]
-                (if (= r v/ABSENT) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds") r))))
-      (and (= op "contains?") (v/flavor? x v/JSET)) (inv/two (ty/method x "contains") x k)
+      (and (= op "contains?") (or (v/flavor? x v/JSET) (and (or (v/implements? x "clojure.lang.IPersistentSet") (v/implements? x "clojure.lang.ITransientSet")) (!= 0 (v/object-method x "contains"))))) (inv/two (ty/method x "contains") x k)
       (and (= op "contains?") (or (v/is? x v/ARRAY) (v/is? x v/STR)) (not (num/number? k)))
       (v/illegal! "contains? requires a numeric index")
+      (and (= op "contains?") (v/implements? x "clojure.lang.Associative") (!= 0 (v/object-method x "containsKey")))
+      (let [r (inv/two (v/object-method x "containsKey") x k)] (if (= r v/FAIL) r (v/boolean (v/truth? r))))
+      (and (or (= op "contains?") (= op "find")) (asked-only? x))
+      (v/illegal! (v/string (v/join (v/string (v/join op " not supported on type: ")) (ty/cls-name (ty/of x)))))
       (= op "contains?") (let [r (col/get-key x k v/ABSENT)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT))))
+      (and (= op "find") (v/implements? x "clojure.lang.Associative") (!= 0 (v/object-method x "entryAt")))
+      (inv/two (v/object-method x "entryAt") x k)
       (= op "find")
       (if (v/is? x v/MAP)
           (let [p (col/find-pair x k)] (if (or (= 0 p) (= v/FAIL p)) p (vec/entry (v/at p 0) (v/at p 1))))
           (let [r (col/get-key x k v/ABSENT)] (cond (= r v/FAIL) r (= v/ABSENT r) 0 :else (vec/entry k r))))
-      (and (= op "hash") (col/endless? x))
-      (v/error! "java.lang.UnsupportedOperationException" "Cannot hash an infinite sequence")
-      (= op "hash") (v/small (p/cast i64 (p/cast i32 (col/hasheq x))))
       (= op "key") (if (col/map-entry? x) (col/nth x 0 0) (v/type-error! "Expected map entry"))
       (= op "val") (if (col/map-entry? x) (col/nth x 1 0) (v/type-error! "Expected map entry"))
       :else (panic "unknown lookup {}" op))))
+(defn lookup-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (lookup-fn-as (opname self) self n argv))
 (defn without [(x u64) (k u64)] (-> u64)
   (cond (col/dict? x) (col/dissoc x k)
         (v/is? x v/RECORD)
@@ -157,91 +249,206 @@
             (v/put-b! r (if (or (= 0 ext) (= (v/length ext) 0)) 0 ext)) r))
         (!= 0 (ty/method x "without")) (inv/two (ty/method x "without") x k)
         :else (v/type-error! "Expected map or set")))
-(defn modify :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
+;;; The cons of defrecord: conj of one entry, pair or sequence of entries.
+(defn imap-cons :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (conj-one (load argv) (load (index argv 1))) (v/arity! n "clojure.core/imap-cons")))
+; Common fixed arities can use the three argument registers directly.
+; Keep the same type dispatch and exception handling as variadic calls.
+(defn assoc-direct :cc (cc/NativeCc::C) [(m u64) (key i64) (val (ptr u64))] (-> u64)
+  (let [f (if (v/is? m v/OBJECT) (v/object-method m "assoc") 0)]
+    (if (= f 0) (assoc-one m (p/cast u64 key) (p/cast u64 val)) (inv/three f m (p/cast u64 key) (p/cast u64 val)))))
+(defn conj-direct :cc (cc/NativeCc::C) [(m u64) (item i64) (unused (ptr u64))] (-> u64)
+  (conj-one m (p/cast u64 item)))
+(defn peek-direct :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64)
+  (cond (= x 0) 0
+        (vec/vector? x) (vec/get-or x (- (v/length x) 1) 0)
+        (or (v/is? x v/QUEUE) (v/is? x v/LIST)) (col/first (if (v/is? x v/QUEUE) (v/a x) x))
+        (!= 0 (v/object-method x "peek")) (inv/one (v/object-method x "peek") x)
+        :else (v/type-error! "Expected a stack")))
+(defn pop-direct :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64)
+  (cond (= x 0) 0
+        (vec/vector? x) (vec/pop x)
+        (v/is? x v/QUEUE) (col/dequeue x)
+        (v/is? x v/LIST)
+        (cond (= 0 (v/length x)) (v/error! "java.lang.IllegalStateException" "Can't pop empty list")
+              (and (= 1 (v/length x)) (!= 0 (v/meta x))) (v/with-meta (col/empty-list) (v/meta x))
+              :else (col/rest x))
+        (!= 0 (v/object-method x "pop")) (inv/one (v/object-method x "pop") x)
+        :else (v/type-error! "Expected a stack")))
+;;; Whether several pairs can go into X at once, and what that makes.
+(defn several? :inline (Always) [(x u64) (n i64)] (-> bool)
+  (and (> n 3) (or (v/is? x v/RECORD) (and (col/array-map? x) (<= (+ (v/length x) (/ n 2)) col/ROOM)))))
+(defn several :inline (Always) [(x u64) (pairs (slice u64))] (-> u64)
+  (if (v/is? x v/RECORD) (col/record-assoc-pairs x pairs) (col/assoc-pairs x pairs)))
+(defn assoc-pairs :cc (cc/NativeCc::C) [(x u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (several? x n) (several x (slice::new (index argv 1) (- n 1))) v/ABSENT))
+(defn modify-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0)]
     (cond
       (= op "assoc")
       (cond (< n 3) (v/arity! n op)
-            (= 0 (& n 1)) (v/illegal! "assoc expects even number of arguments after map")
-            :else (let [(mut r) x (mut i) 1]
+            (= 0 (& n 1)) (v/illegal! "assoc expects even number of arguments after map/vector, found odd number")
+            (several? x n) (several x (slice::new (index argv 1) (- n 1)))
+            :else (let [(mut r) (if (and (> n 3) (vec/vector? x)) (vec/assoc-pairs x (slice::new (index argv 1) (- n 1))) 0) (mut i) (if (= r 0) 1 n)]
+                    (when (= r 0) (set! r x))
                     (while (and (< i n) (!= r v/FAIL))
                       (set! r (assoc-one r (get xs i) (get xs (+ i 1)))) (set! i (+ 2 i))) r))
       (= op "conj")
       (let [(mut r) (if (= n 0) (vec/empty) x)]
         (for [i (range 1 n)] (unless (= r v/FAIL) (set! r (conj-one r (get xs i))))) r)
+      (and (= op "disj") (> n 1) (v/implements? x "clojure.lang.IPersistentSet") (!= 0 (v/object-method x "disjoin")))
+      (let [(mut r) x]
+        (for [i (range 1 n)]
+          (unless (= r v/FAIL)
+            (let [m (v/object-method r "disjoin")] (set! r (if (= m 0) (v/type-error! "Expected IPersistentSet") (inv/two m r (get xs i)))))))
+        r)
       (or (= op "dissoc") (= op "disj"))
       (cond (= n 0) (v/arity! n op) (or (= x 0) (= n 1)) x
             :else (let [(mut r) x] (for [i (range 1 n)] (unless (= r v/FAIL) (set! r (without r (get xs i))))) r))
-      (and (v/is? x v/OBJECT) (!= 0 (ty/method x op))) (inv/one (ty/method x op) x)
-      (= op "peek")
-      (cond (= x 0) 0 (vec/vector? x) (vec/get-or x (- (v/length x) 1) 0)
-            (or (v/is? x v/QUEUE) (v/is? x v/LIST)) (col/first x) :else (v/type-error! "Expected a stack"))
-      (= op "pop") (cond (= x 0) 0 (v/is? x v/QUEUE) (col/dequeue x) (vec/vector? x) (vec/pop x)
-                         (and (v/is? x v/LIST) (!= 0 (v/length x)))
-                         (if (and (= 1 (v/length x)) (!= 0 (v/meta x)))
-                             (v/with-meta (col/empty-list) (v/meta x)) (col/rest x))
-                         (not (v/is? x v/LIST)) (v/type-error! "Expected a stack")
-                         :else (v/error! "java.lang.IllegalStateException" "Can't pop empty list"))
+      (= op "peek") (peek-direct x n argv)
+      (= op "pop") (pop-direct x n argv)
       :else (panic "unknown collection update {}" op))))
+(defn modify :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (modify-as (opname self) self n argv))
+;;; Variadic numeric functions have two required arguments and a rest.
+;;; Check the actual implementation so a redefined Var, or another
+;;; function with the same name, keeps its own arities and behavior.
+(defn numeric-rest? [(f u64)] (-> bool)
+  (and (v/is? f v/BUILTIN)
+    (cond (= (inv/entry f) (bind/address (fnptr-of nums/comparison))) (!= (opname f) "compare")
+          (= (inv/entry f) (bind/address (fnptr-of nums/arith)))
+          (let [op (opname f)]
+            (or (= op "+") (= op "-") (= op "*") (= op "/") (= op "+'") (= op "-'") (= op "*'")))
+          :else false)))
+(defn numeric-rest [(f u64) (prefix (slice u64)) (tail u64)] (-> u64)
+  (block :done
+    (let [op (opname f) chain (and (= (inv/entry f) (bind/address (fnptr-of nums/comparison)))
+                                   (!= op "min") (!= op "max"))
+          (mut acc) (inv/apply f prefix) (mut s) tail]
+      (when (or (= acc v/FAIL) (= acc v/FALSE)) (return-from :done acc))
+      (when chain (set! acc (get prefix 1)))
+      (while (!= s 0)
+        (when (= s v/FAIL) (return-from :done v/FAIL))
+        (when (v/is? s v/RANGE)
+          (unless chain (return-from :done (reduce-values f acc s)))
+          ;; A nonempty LongRange has a constant, nonzero step. Check
+          ;; the boundary and one interior pair to decide the whole tail.
+          (let [first (v/a s) r (inv/two f acc first)]
+            (return-from :done
+              (if (or (!= r v/TRUE) (= (v/length s) 1)) r
+                (inv/two f first (v/integer (p/iadd (v/number first) (v/number (v/b s)))))))))
+        ;; Clojure's comparison chains ask for (next more) before
+        ;; comparing the next pair. Arithmetic folds consume first.
+        (let [more (if chain (col/next-of s) 0)]
+          (when (= more v/FAIL) (return-from :done v/FAIL))
+          (let [x (col/first-of s)]
+            (when (= x v/FAIL) (return-from :done v/FAIL))
+            (set! acc (inv/two f acc x))
+            (when (or (= acc v/FAIL) (= acc v/FALSE)) (return-from :done acc))
+            (when chain (set! acc x)))
+          (set! s (if chain more (col/next-of s)))))
+      (if chain v/TRUE acc))))
+;;; The arguments are in the frame of the call, as those of other calls.
+(const ROOM 24)
 (defn spread [(f u64) (args (slice u64))] (-> u64)
   (block :done
     (let [end (- (len args) 1) tail (get args end)
           target (if (v/is? f v/VAR) (reg/read-var f) f)
-          ar (if (v/is? target v/FN) (v/c (v/b target)) 0)]
+          numeric (numeric-rest? target)
+          own (if (ty/instance? target) (ty/method target "applyTo") 0)
+          ar (cond numeric (v/small 2)
+                   (v/is? target v/FN) (v/c (v/b target))
+                   (v/is? target v/BUILTIN) (p/cast u64 (v/length target))
+                   :else 0)]
       (cond
+        ; A type with an applyTo of its own takes one sequence of all the
+        ; arguments, or nil. Its tail is not drained either.
+        (!= 0 own)
+        (let [(mut s) tail]
+          (for [i (range 0 end)] (set! s (col/cons (get args (- (- end 1) i)) s)))
+          (set! s (col/seq s))
+          (if (= s v/FAIL) s (inv/two own target s)))
         (and (= 0 ar) (v/is? target v/FN))
         ; AFn.applyToHelper only dispatches up through invoke's 20
         ; positional arguments. Never drain an unbounded excess tail.
-        (let [buf (v/buffer 20) (mut s) (col/seq tail)]
-          (for [i (range 0 (min end 20))] (v/append! buf (get args i)))
-          (while (and (!= 0 s) (< (v/length buf) 20))
+        (let [room (p/cast (ptr u64) (p/alloc-stack (array u64 ROOM))) (mut n) (min end 20) (mut s) (col/seq tail)]
+          (for [i (range 0 n)] (store! (index room i) (get args i)))
+          (while (and (!= 0 s) (< n 20))
             (when (= s v/FAIL) (return-from :done v/FAIL))
-            (v/append! buf (col/first-of s)) (set! s (col/next-of s)))
+            (store! (index room n) (col/first-of s)) (set! n (+ n 1)) (set! s (col/next-of s)))
           (cond (= s v/FAIL) v/FAIL
                 (or (> end 20) (!= 0 s))
                 (v/error! "clojure.lang.ArityException"
                     (v/string (v/join "Wrong number of args (> 20) passed to: " (v/string (v/d target)))))
-                :else (inv/apply target (v/view buf))))
+                :else (inv/apply target (slice::new room n))))
         (= 0 ar)
         (let [buf (v/buffer (+ end 4))]
           (for [i (range 0 end)] (v/append! buf (get args i)))
           (if (= v/FAIL (col/append-all! buf tail)) v/FAIL (inv/apply f (v/view buf))))
-        :else (let [fixed (v/number ar) buf (v/buffer (+ fixed 2)) (mut s) tail]
-          (for [i (range 0 (min fixed end))] (v/append! buf (get args i)))
+        :else (let [fixed (v/number ar) (mut n) (min fixed end) (mut s) tail
+                    room (p/cast (ptr u64) (p/alloc-stack (array u64 ROOM)))
+                    to (if (> (+ fixed 2) ROOM) (p/cast (ptr u64) (v/slots (+ fixed 2))) room)]
+          (for [i (range 0 n)] (store! (index to i) (get args i)))
           (when (> end fixed)
             (for [i (range 0 (- end fixed))]
               (set! s (col/cons (get args (- (- end 1) i)) s))))
           (set! s (col/seq s))
-          (while (and (!= s 0) (< (v/length buf) fixed))
+          (while (and (!= s 0) (< n fixed))
             (when (= s v/FAIL) (return-from :done v/FAIL))
-            (v/append! buf (col/first-of s)) (set! s (col/next-of s)))
+            (let [x (col/first-of s)]
+              (when (= v/FAIL x) (return-from :done v/FAIL))
+              (store! (index to n) x) (set! n (+ n 1)))
+            (set! s (col/next-of s)))
           (when (= s v/FAIL) (return-from :done v/FAIL))
           ; RestFn.applyTo takes a bounded count through fixed + 1. Its
           ; final next observes one more element of an uncounted tail.
           (when (!= s 0)
             (when (= v/FAIL (col/next-of s)) (return-from :done v/FAIL))
-            (v/append! buf v/END) (v/append! buf s))
-          (inv/apply target (v/view buf)))))))
-(defn coll-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+            (when numeric (return-from :done (numeric-rest target (slice::new to n) s)))
+            (store! (index to n) v/END) (store! (index to (+ n 1)) s) (set! n (+ n 2)))
+          (inv/apply target (slice::new to n)))))))
+(defn seq-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (col/seq (arg (slice::new argv n) 0)))
+(defn first-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (col/first (arg (slice::new argv n) 0)))
+(defn next-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (col/next (arg (slice::new argv n) 0)))
+; The cell for an item before a sequence, or before nil, which makes a list.
+; An empty collection has no sequence either, but the cell stays a Cons.
+(defn cell :inline (Always) [(x u64) (tail u64)] (-> u64)
+  (let [end (= tail 0)] (v/make (if end v/LIST v/CONS) (if end 1 0) x tail 0 0)))
+(defn cons-odd :inline (Never) [(x u64) (xs u64)] (-> u64)
+  (let [tail (if (col/seq? xs) xs (col/seq xs))]
+    (if (= tail v/FAIL) tail (v/two v/CONS x tail))))
+(defn cons-onto :inline (Always) [(x u64) (xs u64)] (-> u64)
+  (let [t (v/tag xs)]
+    (if (or (= xs 0) (and (>= t v/LIST) (<= t v/RANGE)) (= t v/CHUNK)) (cell x xs) (cons-odd x xs))))
+;;; The same operations for compiled code, with their arguments in registers.
+(defn quick-cons :cc (cc/NativeCc::C) [(x u64) (xs i64) (unused (ptr u64))] (-> u64) (cons-onto x (p/cast u64 xs)))
+(defn quick-lazy :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (v/one v/LAZY x))
+(defn cells [(x u64)] (-> u64) (if (col/seqable? x) x (col/seq x)))
+(defn quick-cells :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (cells x))
+(defn coll-fn-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
-      (= op "seq") (col/seq x)
-      (= op "first") (col/first x)
-      (= op "next") (col/next x)
       (= op "rest") (col/rest x)
       (= op "cons")
-      (cond (!= n 2) (v/arity! n op) (= y 0) (col/cons x 0)
-            :else (let [tail (if (col/seq? y) y (col/seq y))]
-                    (if (= tail v/FAIL) tail (v/two v/CONS x tail))))
+      (if (= n 2) (cons-onto x y) (v/arity! n op))
       (= op "list") (col/list-of xs)
-      (and (= op "count") (!= 0 (ty/method x "count"))) (inv/one (ty/method x "count") x)
       (= op "count")
-      (let [cnt (col/count x)] (cond (= cnt -2) v/FAIL (< cnt 0) (v/illegal! "count not supported") :else (v/small cnt)))
+      (let [f (ty/method x "count")]
+        (if (!= f 0) (inv/one f x)
+          (let [cnt (col/count x)] (cond (= cnt -2) v/FAIL
+              (or (< cnt 0) (not (col/countable? x))) (col/unsupported! "java.lang.UnsupportedOperationException" "count not supported on this type: " (col/simple-name x))
+              :else (v/small cnt)))))
       (= op "vector") (vec/from xs)
       (and (= op "vec") (!= 0 (reducible-method x true))) (reduce-values (reg/core "conj") (vec/empty) x)
+      (and (= op "vec") (!= x 0) (not (col/seqable? x)) (not (v/is? x v/BUFFER)) (= 0 (ty/method x "seq")))
+      (v/error! "java.lang.RuntimeException" (v/string (v/join (v/string (v/join "Unable to convert: class " (ty/cls-name (ty/of x)))) " to Object[]")))
       (= op "vec") (if (v/is? x v/VECTOR) (if (= 0 (v/meta x)) x (v/with-meta x 0))
                        (let [buf (col/collect x)] (cond (= buf v/FAIL) buf (= 0 (v/length buf)) (v/clone (vec/empty)) :else (vec/from-buffer buf))))
-      (= op "hash-map") (let [m (col/from-pairs xs false)] (if (or (= m v/FAIL) (!= 0 (v/b m))) m (col/as-trie m)))
+      (and (= 1 (& n 1)) (or (= op "hash-map") (= op "array-map"))) (pr/no-value! (get xs (- n 1)))
+      (= op "hash-map") (if (= n 0) (col/map-new) (col/hashed xs false))
       (= op "array-map") (col/array-map xs)
       (= op "hash-set") (col/from-set xs false)
       (= op "set") (let [buf (col/collect x)] (if (= buf v/FAIL) buf (col/from-set (v/view buf) false)))
@@ -253,6 +460,27 @@
       (= op "make-delay") (v/one v/DELAY x)
       (= op "apply") (if (< n 2) (v/arity! n op) (spread x (subslice xs 1 n)))
       :else (panic "unknown collection operation {}" op))))
+(defn coll-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (coll-fn-as (opname self) self n argv))
+;;; Single operations that run often enough to skip the dispatch by name.
+(defn one? :inline (Always) [(n i64)] (-> bool) (= n 1))
+(defn sequential-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (one? n) (v/boolean (col/sequential? (load argv))) (pred self n argv)))
+(defn entry-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (one? n) (v/boolean (col/map-entry? (load argv))) (pred self n argv)))
+(defn cells-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (one? n) (cells (load argv)) (coll-fn self n argv)))
+(defn assoc-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 3) (assoc-one (load argv) (load (index argv 1)) (load (index argv 2))) (modify self n argv)))
+(defn conj-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (conj-one (load argv) (load (index argv 1))) (modify self n argv)))
+(defn rest-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (col/rest (if (> n 0) (load argv) 0)))
+(defn vector-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (vec/from (slice::new argv n)))
+(defn lazy-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (v/one v/LAZY (if (> n 0) (load argv) 0)))
+(defn apply-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (< n 2) (v/arity! n "apply") (spread (load argv) (slice::new (index argv 1) (- n 1)))))
+(defn dissoc-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 2) (!= 0 (load argv))) (without (load argv) (load (index argv 1))) (modify self n argv)))
 (defn reducible-method [(coll u64) (init bool)] (-> u64)
   (let [f (ty/method coll "reduce")]
     (if (and (!= 0 f) (or (v/implements? coll "clojure.lang.IReduce")
@@ -266,20 +494,115 @@
         (and (= t v/SEQ) (= 0 (v/c x))
              (or (v/is? (v/a x) v/ARRAY) (and init (v/is? (v/a x) v/STR))
                  (and (v/is? (v/a x) v/VECTOR) (= (v/c (v/a x)) 0)))))))
+;;; A LongRange is monotonic. For signed 32-bit endpoints and count the
+;;; absolute sum of any prefix fits in 62 bits, so adding a tagged initial
+;;; value cannot overflow a long. Keep the ordinary checked fold otherwise.
+(defn range-sum [(init u64) (first i64) (step i64) (n i64)] (-> u64)
+  (if (or (<= n 0) (> n 2147483647) (< first -2147483648) (> first 2147483647))
+    v/ABSENT
+    (let [last (p/iadd first (p/imul step (- n 1)))]
+      (if (or (< last -2147483648) (> last 2147483647))
+        v/ABSENT
+        (v/integer (+ (v/number init) (/ (* (+ first last) n) 2)))))))
+; Records enumerate their declared fields before the extension map. Read
+; them in place and delay even looking at the extension until needed.
+; For reduce-kv the keys and values never need a MapEntry wrapper.
+(defn reduce-entries [(f u64) (init u64) (coll u64) (kv bool)] (-> u64)
+  (block :done
+    (let [record (v/is? coll v/RECORD) set (v/is? coll v/SET)
+          keys (if record (v/d (v/a coll)) 0) n (if record (v/length coll) 0)
+          m (if record (v/b coll) coll) total (if (= m 0) n (+ n (v/length m)))
+          (mut pairs) (: 0 u64) (mut acc) init]
+      (for [i (range 0 total)]
+        (when (= i n) (set! pairs (col/pairs m)))
+        (let [j (* 2 (- i n)) k (if (< i n) (vec/nth keys i) (v/at pairs j))
+              val (if (< i n) (col/record-at coll i) (v/at pairs (+ 1 j)))
+              entry (if kv 0 (if set k (vec/entry k val)))]
+          (if (= acc v/ABSENT) (set! acc entry)
+            (do (set! acc (if kv (inv/three f acc k val) (inv/two f acc entry)))
+                (when (= acc v/FAIL) (return-from :done v/FAIL))
+                (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))))))
+      (if (= acc v/ABSENT) (inv/zero f) acc))))
+;;; One step of a reduction. PLUS tells that the function is the original +.
+(defn fold-step :inline (Always) [(f u64) (plus bool) (acc u64) (x u64)] (-> u64)
+  (if (and plus (v/small? acc) (v/small? x)) (v/integer (+ (v/number acc) (v/number x))) (inv/two f acc x)))
+;;; Reduce over the rest of a sequence of a map or a set, from the nodes that
+;;; its frames refer to rather than from a cell for each element. The answer
+;;; can be marked as reduced.
+(defn node-item :inline (Always) [(mode u64) (at u64)] (-> u64)
+  (cond (= mode 1) (v/at at 0) (= mode 2) (v/at at 1) :else (vec/entry (v/at at 0) (v/at at 1))))
+(defn walk-pairs [(at u64) (n i64) (mode u64) (f u64) (plus bool) (init u64)] (-> u64)
+  (let [(mut acc) init (mut i) 0]
+    (while (< i n)
+      (set! acc (fold-step f plus acc (node-item mode (+ at (p/cast u64 (* 16 i))))))
+      (set! i (if (or (= acc v/FAIL) (v/is? acc v/REDUCED)) n (+ i 1)))) acc))
+; The branches of a node from a certain one on, the first of which is at AT.
+(defn walk-branches [(at u64) (bits u64) (depth i64) (mode u64) (f u64) (plus bool) (init u64)] (-> u64)
+  (if (col/pairs-only? bits) (walk-pairs at (col/branches bits) mode f plus init)
+    (let [(mut acc) init (mut rest) bits (mut p) at]
+      (while (!= 0 rest)
+        (let [b (col/leading rest)]
+          (if (col/paired? rest b)
+            (do (set! acc (fold-step f plus acc (node-item mode p))) (set! p (+ p 16)))
+            (let [child (v/at p 0) below (+ depth 5) word (v/at child 0)]
+              (set! acc (if (>= below 32) (walk-pairs (+ child 8) (p/cast i64 word) mode f plus acc)
+                          (walk-branches (+ child 8) word below mode f plus acc)))
+              (set! p (+ p 8))))
+          (set! rest (if (or (= acc v/FAIL) (v/is? acc v/REDUCED)) 0 (col/without-branch rest b)))))
+      acc)))
+(defn walk-nodes [(s u64) (f u64) (plus bool) (init u64)] (-> u64)
+  (let [(mut acc) (fold-step f plus init (v/a s)) mode (v/c s) (mut stack) (if (= 0 (v/d s)) 0 (v/b s))]
+    (cond (or (= acc v/FAIL) (v/is? acc v/REDUCED)) acc
+          ; The pairs of a small map lie next to each other.
+          (= 0 (v/d s)) (walk-pairs (v/b s) (- (v/length s) 1) mode f plus acc)
+          :else
+          (do
+            (while (!= 0 stack)
+              (set! acc (if (= 0 (v/d stack)) (walk-pairs (v/a stack) (v/length stack) mode f plus acc)
+                          (walk-branches (v/a stack) (v/d stack) (p/cast i64 (v/b stack)) mode f plus acc)))
+              (set! stack (if (or (= acc v/FAIL) (v/is? acc v/REDUCED)) 0 (v/c stack))))
+            acc))))
 (defn reduce-values [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
     (let [method (reducible-method coll (!= init v/ABSENT)) t (v/tag coll)]
       (when (!= 0 method)
         (return-from :done (if (= init v/ABSENT) (inv/two method coll f) (inv/three method coll f init))))
+      (when (or (= t v/TREE-SEQ) (and (col/dict? coll) (!= 0 (v/c coll))))
+        (return-from :done (tree/reduce coll f init false
+                              (and (!= f 0) (= f (v/at (load (link/entries)) link/ROOTS))))))
+      (when (or (= t v/RECORD) (and (col/dict? coll) (= 0 (v/b coll))))
+        (return-from :done (reduce-entries f init coll false)))
       ; Keep the index in a register. Pure indexed sources do not need to
       ; allocate a fresh sequence node for each element.
       (when (or (= t v/RANGE) (= t v/VECTOR) (= t v/ENTRY) (= t v/ARRAY) (= t v/BUFFER))
         (let [(mut acc) init n (v/length coll) (mut a) (if (= t v/RANGE) (v/number (v/a coll)) 0)
               step (if (= t v/RANGE) (v/number (v/b coll)) 0)]
           (let [(mut start) 0]
-            (when (and (= t v/VECTOR) (= f (v/at (load (link/entries)) link/ROOTS))
+            ;; Both min and max select one of the endpoints. Keep the
+            ;; ordinary numeric fold for mixed types, NaNs and wrappers.
+            (when (and (= t v/RANGE) (> n 0) (or (= init v/ABSENT) (v/small? init))
+                       (v/is? f v/BUILTIN) (= (inv/entry f) (bind/address (fnptr-of nums/comparison)))
+                       (or (= (opname f) "min") (= (opname f) "max")))
+              (let [best (if (= (= (opname f) "max") (> step 0))
+                           (v/integer (p/iadd a (p/imul step (- n 1)))) (v/a coll))]
+                (return-from :done (if (= init v/ABSENT) best (inv/two f init best)))))
+            (when (and (!= f 0) (= f (v/at (load (link/entries)) link/ROOTS))
                        (or (v/small? init) (= init v/ABSENT)))
-              (set! acc (vec/small-sum coll (if (= init v/ABSENT) (v/small 0) init) (mut start))))
+              (let [seed (if (= init v/ABSENT) (v/small 0) init)]
+                (when (= t v/RANGE)
+                  (let [sum (range-sum seed a step n)]
+                    (when (!= sum v/ABSENT) (return-from :done sum))))
+                (when (= t v/VECTOR) (set! acc (vec/small-sum coll seed (mut start))))))
+          ; The elements of a vector lie next to each other in its leaves.
+          (when (and (= t v/VECTOR) (!= acc v/ABSENT))
+            (while (< start n)
+              (let [leaf (vec/span coll start)]
+                (for [val leaf]
+                  (set! acc (inv/two f acc val))
+                  (when (= acc v/FAIL) (return-from :done v/FAIL))
+                  (when (v/is? acc v/REDUCED) (return-from :done (v/a acc))))
+                (set! start (+ start (len leaf)))))
+            (return-from :done acc))
           (for [i (range start n)]
             (let [val (cond (= t v/RANGE) (v/integer a)
                             (or (= t v/ARRAY) (= t v/BUFFER)) (v/item coll i)
@@ -290,31 +613,73 @@
                     (when (= acc v/FAIL) (return-from :done v/FAIL))
                     (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))))))
           (return-from :done (if (= acc v/ABSENT) (inv/zero f) acc))))))
-    (let [(mut acc) init (mut s) (col/seq coll)]
+    (let [(mut acc) init (mut s) (col/seq coll) plus (and (!= f 0) (= f (v/at (load (link/entries)) link/ROOTS)))]
       (when (= s v/FAIL) (return-from :done v/FAIL))
       (when (= init v/ABSENT)
         (when (= s 0) (return-from :done (inv/zero f)))
         (set! acc (col/first-of s)) (set! s (col/next-of s)))
       (while (!= s 0)
         (when (= s v/FAIL) (return-from :done v/FAIL))
-        (set! acc (inv/two f acc (col/first-of s)))
-        (when (= acc v/FAIL) (return-from :done v/FAIL))
-        (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
-        (set! s (col/next-of s)))
+        ; The cells of a list, up to a tail of another kind.
+        (while (and (v/is? s v/LIST) (> (v/length s) 0))
+          (let [tail (v/b s)]
+            (set! acc (fold-step f plus acc (v/a s)))
+            (when (= acc v/FAIL) (return-from :done v/FAIL))
+            (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
+            (set! s tail)))
+        (set! s (if (v/is? s v/LIST) 0 (col/seq s)))
+        (cond
+          (= s 0) (return-from :done acc)
+          (= s v/FAIL) (return-from :done v/FAIL)
+          (v/is? s v/LIST) (do)
+          (v/is? s v/CHUNK)
+          (let [chunk (v/c s) start (cast i64 (v/d s))]
+            (for [i (range start (+ start (v/length s)))]
+              (set! acc (fold-step f plus acc (v/item chunk i)))
+              (when (= acc v/FAIL) (return-from :done v/FAIL))
+              (when (v/is? acc v/REDUCED) (return-from :done (v/a acc))))
+            (set! s (col/seq (v/b s))))
+          ; What is left is in an indexed collection, and needs no cells.
+          (v/is? s v/RANGE) (return-from :done (reduce-values f acc s))
+          (and (v/is? s v/SEQ) (= 0 (v/c s)) (or (vec/vector? (v/a s)) (v/is? (v/a s) v/ARRAY) (v/is? (v/a s) v/BUFFER)))
+          (let [source (v/a s) from (cast i64 (v/b s)) vector (vec/vector? source)]
+            (for [i (range from (+ from (v/length s)))]
+              (set! acc (fold-step f plus acc (if vector (vec/nth source i) (v/item source i))))
+              (when (= acc v/FAIL) (return-from :done v/FAIL))
+              (when (v/is? acc v/REDUCED) (return-from :done (v/a acc))))
+            (return-from :done acc))
+          (v/is? s v/NODE-SEQ)
+          (let [r (walk-nodes s f plus acc)] (return-from :done (if (v/is? r v/REDUCED) (v/a r) r)))
+          :else
+          (do (set! acc (inv/two f acc (col/first-of s)))
+              (when (= acc v/FAIL) (return-from :done v/FAIL))
+              (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
+              (set! s (col/next-of s)))))
       acc)))
+(defn reduce-pairs [(f u64) (init u64) (pairs u64) (n i64)] (-> u64)
+  (let [(mut acc) init (mut i) 0]
+    (while (< i n)
+      (set! acc (inv/three f acc (v/at pairs (* 2 i)) (v/at pairs (+ 1 (* 2 i)))))
+      (set! i (cond (= acc v/FAIL) n (v/is? acc v/REDUCED) (do (set! acc (v/a acc)) n) :else (+ i 1))))
+    acc))
 (defn reduce-kv [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
-    (let [m (if (v/is? coll v/RECORD) (col/record-map coll) coll) method (ty/method coll "kvreduce")
+    (when (and (col/array-map? coll) (not (v/is? init v/REDUCED))) (return-from :done (reduce-pairs f init (v/a coll) (v/length coll))))
+    (let [m coll method (ty/method coll "kvreduce")
           (mut acc) init]
       (when (!= method 0) (return-from :done (inv/three method coll f init)))
+      (when (v/implements? coll "clojure.lang.IKVReduce") (return-from :done (col/abstract! coll "kvreduce" 2)))
       (cond
-        (or (vec/vector? m) (v/is? m v/MAP))
-        (let [map (v/is? m v/MAP) ps (if map (col/pairs m) 0)]
-          (when (and map (!= 0 (v/b m)) (v/is? acc v/REDUCED))
-            (return-from :done (v/a acc)))
+        (and (v/is? m v/MAP) (!= 0 (v/c m)))
+        (if (v/is? init v/REDUCED) (v/a init) (tree/reduce m f init true false))
+        (and (v/is? m v/MAP) (!= 0 (v/b m)) (= 0 (v/c m)))
+        (let [r (if (v/is? init v/REDUCED) init (col/reduce-trie (v/a m) 0 f init))]
+          (if (v/is? r v/REDUCED) (v/a r) r))
+        (or (v/is? m v/RECORD) (v/is? m v/MAP)) (reduce-entries f init m true)
+        (vec/vector? m)
+        (do
           (for [i (range 0 (v/length m))]
-            (set! acc (if map (inv/three f acc (v/at ps (* i 2)) (v/at ps (+ 1 (* i 2))))
-                              (inv/three f acc (v/small i) (vec/nth m i))))
+            (set! acc (inv/three f acc (v/small i) (vec/nth m i)))
             (when (= acc v/FAIL) (return-from :done v/FAIL))
             (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))) acc)
         :else
@@ -327,14 +692,27 @@
               (when (= acc v/FAIL) (return-from :done v/FAIL))
               (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
               (set! s (col/next-of s)))) acc)))))
-(defn reduction :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) f (arg xs 0) init (arg xs 1) coll (arg xs 2)]
-    (cond (= op "reduce")
-          (cond (= n 2) (reduce-values f v/ABSENT init) (= n 3) (reduce-values f init coll) :else (v/arity! n op))
-          (= op "reduce-kv") (if (= n 3) (reduce-kv f init coll) (v/arity! n op))
-          :else (panic "unknown reduction {}" op))))
-(defn references :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)]
+(defn reduce-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 3) (reduce-values (load argv) (load (index argv 1)) (load (index argv 2)))
+        (= n 2) (reduce-values (load argv) v/ABSENT (load (index argv 1)))
+        :else (v/arity! n "reduce")))
+(defn reduce-kv-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 3) (reduce-kv (load argv) (load (index argv 1)) (load (index argv 2))) (v/arity! n "reduce-kv")))
+(defn named-value-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)
+        kind (if (= op "symbol") v/SYM v/KEY)]
+    (cond (= 1 n) (cond (= t kind) x
+                        (and (= kind v/SYM) (= t v/STR)) (v/symbol-from-string x)
+                        (and (= kind v/SYM) (= t v/KEY)) (v/keyword-symbol x)
+                        (= t v/STR) (v/named kind (v/string x))
+                        (or (= t v/SYM) (= t v/KEY)) (v/named kind (v/string x))
+                        (= kind v/KEY) 0 (= t v/VAR) (reg/var-symbol x) :else (v/illegal! "no conversion to symbol"))
+          (= 2 n) (if (= kind v/KEY) (v/keyword (v/string x) (v/string y)) (v/symbol (v/string x) (v/string y)))
+          :else (v/arity! n op))))
+(defn named-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (named-value-as (opname self) self n argv))
+(defn references-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)]
     (cond
       (= op "__numbering") (v/make v/BOX 0 (v/small 1) (v/small 1) v/FALSE v/FALSE)
       (= op "volatile!") (v/one v/VOLATILE x)
@@ -342,7 +720,9 @@
       (let [m (ty/method x "meta")] (if (= m 0) (v/meta x) (inv/one m x)))
       (= op "with-meta")
       (let [m (ty/method x "withMeta")]
-        (cond (!= 0 m) (inv/two m x y)
+        (cond (not (or (= y 0) (v/is? y v/MAP) (v/is? y v/RECORD) (ty/isa? (ty/of y) "clojure.lang.IPersistentMap")))
+              (err/cast-error! y "clojure.lang.IPersistentMap")
+              (!= 0 m) (inv/two m x y)
               (or (not (v/ptr? x)) (= t v/STR) (= t v/KEY) (numeric? x) (= t v/VAR) (= t v/ENTRY))
               (v/type-error! "Value cannot carry metadata")
               (= y (v/meta x)) x
@@ -357,6 +737,10 @@
       (= op "ref-get")
       (cond (v/is? x v/BOX) (col/get-key (v/a x) y 0)
             (and (col/dict? x) (!= 0 (v/c x)) (= y (v/kw "ops"))) (v/c (v/c x))
+            ; A field that a library asks for can't be compared with the keys
+            ; of any sorted map. Such a map does not have it.
+            (and (col/dict? x) (!= 0 (v/c x)))
+            (let [r (col/get-key x y 0)] (if (= r v/FAIL) (do (v/take-error!) 0) r))
             :else (col/get-key x y 0))
       (= op "ref-put!")
       (let [val (arg xs 2)]
@@ -377,24 +761,51 @@
       (= op "name") (cond (= t v/STR) x (or (= t v/SYM) (= t v/KEY)) (v/c x)
                           :else (v/type-error! "Expected Named or string"))
       (= op "namespace") (if (or (= t v/SYM) (= t v/KEY)) (v/b x) (v/type-error! "Expected Named"))
-      (or (= op "symbol") (= op "keyword"))
-      (let [kind (if (= op "symbol") v/SYM v/KEY)]
-        (cond (= 1 n) (cond (= t kind) x (= t v/STR) (v/named kind (v/string x))
-                            (or (= t v/SYM) (= t v/KEY)) (v/named kind (v/string x))
-                            (= kind v/KEY) 0 :else (v/illegal! "no conversion to symbol"))
-              (= 2 n) (if (= kind v/KEY) (v/keyword (v/string x) (v/string y)) (v/symbol (v/string x) (v/string y)))
-              :else (v/arity! n op)))
       (= op "getenv")
       (let [p (c/getenv (p/cast (ptr i8) (data (v/string x))))]
         (if (= (p/cast u64 p) 0) 0 (v/text (str/from-cstr p))))
       :else (panic "unknown reference operation {}" op))))
+(defn references :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (references-as (opname self) self n argv))
 (defn fallback :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  ; Most calls that get here are for a keyword, a map or an object, with one
+  ; or two arguments.
+  (if (not (or (= n 1) (= n 2))) (call-other f n argv)
+    (let [t (v/tag f)]
+      (cond (= t v/KEY) (if (= n 1) (col/get-key (load argv) f v/NIL) (col/get-or (load argv) f (load (index argv 1))))
+            (= t v/MAP) (col/lookup f (load argv) (if (= n 1) v/NIL (load (index argv 1))))
+            (or (= t v/OBJECT) (= t v/RECORD)) (call-object f n argv)
+            (and (= t v/SET) (= n 1)) (col/lookup f (load argv) v/NIL)
+            :else (call-other f n argv)))))
+;;; The entry of compiled code for an object that is not a function. It is a
+;;; call as any other, so it lets waiting threads run. See invoke/invoke.
+(defn call-odd :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [t (.tag (v/obj f))]
+    (cond (sched/crowded?) (inv/invoke f n argv)
+          (and (= t v/KEY) (= n 1))
+          (let [x (load argv)]
+            (if (and (v/is? x v/MAP) (= 0 (| (v/b x) (v/c x))))
+              (let [at (col/keyword-pair x f)] (if (= at 0) v/NIL (v/at at 1)))
+              (col/get-key x f v/NIL)))
+          (and (= t v/OBJECT) (<= n 2) (> n 0)) (call-object f n argv)
+          :else (fallback f n argv))))
+(defn uncallable! [(f u64) (n i64)] (-> u64)
+  (if (v/implements? f "clojure.lang.IFn") (col/abstract! f "invoke" n) (err/cast-error! f "clojure.lang.IFn")))
+(defn call-object :inline (Never) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [m (v/object-method f "invoke")]
+    (cond (= m 0) (uncallable! f n)
+          (= n 1) (inv/apply m [f (load argv)])
+          :else (inv/apply m [f (load argv) (load (index argv 1))]))))
+(defn call-other :inline (Never) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag f)]
     (cond
+      (and (= t v/VECTOR) (= n 1) (v/small? x) (< (p/cast u64 (v/number x)) (p/cast u64 (v/length f)))) (vec/nth f (v/number x))
+      (or (= t v/OBJECT) (= t v/RECORD))
+      (let [m (v/object-method f "invoke")] (if (= m 0) (uncallable! f n) (ty/call f m xs)))
       (or (= t v/KEY) (= t v/SYM))
-      (if (or (= n 1) (= n 2)) (col/get-key x f y)
+      (if (or (= n 1) (= n 2)) (if (= n 1) (col/get-key x f 0) (col/get-or x f y))
           (v/arity! n (if (= t v/KEY) (v/string (v/join ":" (v/string f))) (v/string f))))
-      (or (col/dict? f) (= t v/RECORD))
+      (col/dict? f)
       (if (or (= n 1) (and (= n 2) (!= t v/SET))) (col/get-key f x y)
           (v/arity! n (ty/cls-name (ty/of f))))
       (vec/vector? f)
@@ -414,21 +825,49 @@
       (= t v/VAR) (inv/apply (reg/read-var f) xs)
       (and (= t v/CLASS) (!= 0 (v/d f))) (ty/create f xs)
       (= t v/MULTI) (multi/invoke f xs)
-      (= t v/OBJECT) (let [m (ty/method f "invoke")] (if (= m 0) (v/type-error! "Object is not callable") (ty/call f m xs)))
+      (= t v/REF) (let [held (inv/one (reg/core "deref") f)] (if (= held v/FAIL) held (inv/apply held xs)))
       (= t v/UNBOUND-VAR) (bind/missing! (v/string (v/d (v/a f))))
       (= f v/NIL) (v/error! "java.lang.NullPointerException" "Cannot invoke nil")
-      :else (bind/wrong-type! "Value is not callable" f))))
+      :else (err/cast-error! f "clojure.lang.IFn"))))
+(bind/each-name install-tests! "clojure.core" pred pred-as "nil?" "some?" "not" "boolean" "false?" "true?" "map?" "vector?" "list?" "seq?" "keyword?" "symbol?" "string?" "set?" "boolean?" "number?" "integer?" "decimal?" "ratio?" "rational?" "var?" "class?" "reduced?" "delay?" "chunked-seq?")
+; The prelude defines provisional versions of these.
+(bind/each-name install-late-tests! "clojure.core" pred pred-as "char?" "int?" "double?" "float?" "counted?" "indexed?" "record?" "fn?" "ifn?" "coll?" "volatile?" "sorted?" "reversible?" "associative?" "seqable?" "tagged-literal?" "reader-conditional?" "uuid?")
+(bind/each-name install-host-tests! "jolt.host" host-pred pred-as "list?" "counted?" "seq?" "map?" "set?" "vector?" "sequential?" "associative?" "record?" "fn?" "ifn?" "float?" "integer?" "number?" "char?" "symbol?" "string?" "var?")
+(bind/each-name install-named! "clojure.core" named-value named-value-as "symbol" "keyword")
+(bind/each-name install-lookups! "clojure.core" lookup-fn lookup-fn-as "contains?" "find" "key" "val")
+(bind/each-name install-changes! "clojure.core" modify modify-as "disj" "pop" "peek")
+(bind/each-name install-builders! "clojure.core" coll-fn coll-fn-as "cons" "list" "count" "vec" "hash-map" "array-map" "hash-set" "set" "reduced" "make-delay")
+(bind/each-name install-references! "clojure.core" references references-as "ex-info" "__numbering" "volatile!" "meta" "with-meta" "var-get" "var-set" "push-thread-bindings" "pop-thread-bindings" "name" "namespace")
 (defn init! [] (-> void)
   (multi/init!)
-  (store! (inv/fallback) (bind/address (fnptr-of fallback)))
-  (bind/host! "list? counted? seq? map? set? vector? sequential? associative? record? fn? ifn? float? integer? number? char? symbol? string? var?" (fnptr-of pred))
-  (bind/core! "nil? some? not boolean false? true? map? vector? list? seq? keyword? symbol? string? char? set? boolean? number? integer? int? float? double? decimal? ratio? rational? fn? ifn? var? class? record? coll? map-entry? reduced? sequential? associative? seqable? counted? indexed? sorted? delay? volatile? chunked-seq?" (fnptr-of pred))
-  (bind/core! "= not= identical?" (fnptr-of equality))
-  (bind/host! "entry-at map-entry" (fnptr-of lookup-fn))
-  (bind/core! "get nth contains? find hash key val" (fnptr-of lookup-fn))
-  (bind/host! "pop" (fnptr-of modify))
-  (bind/core! "assoc conj dissoc disj pop" (fnptr-of modify))
-  (bind/core! "seq first next rest cons list count vector vec hash-map array-map hash-set set reduced coll->cells make-lazy-seq make-delay apply" (fnptr-of coll-fn))
-  (bind/core! "reduce-kv reduce" (fnptr-of reduction))
-  (bind/core! "ex-info __numbering volatile! meta with-meta var-get var-set push-thread-bindings pop-thread-bindings resolve find-var create-ns find-ns name namespace symbol keyword" (fnptr-of references))
-  (bind/host! "condition-message throwable getenv find-var push-binding1! ref-get ref-put!" (fnptr-of references)))
+  (link/install! link/CONJ (fnptr-of conj-direct))
+  (link/install! link/ASSOC (fnptr-of assoc-direct))
+  (link/quick! "object.nth/2" (fnptr-of object-nth)) (link/quick! "object.count/1" (fnptr-of object-count))
+  (store! (inv/fallback) (bind/address (fnptr-of fallback))) (link/install! link/CALL-OTHER (fnptr-of call-odd))
+  (link/install! link/PEEK (fnptr-of peek-direct)) (link/install! link/POP (fnptr-of pop-direct))
+  (install-host-tests!)
+  (install-tests!) (install-late-tests!)
+  (bind/parallel-core! "= not= identical?" (fnptr-of equality))
+  (bind/parallel-host! "entry-at map-entry" (fnptr-of lookup-fn))
+  (bind/parallel-core! "get" (fnptr-of get-value))
+  (bind/parallel-core! "nth" (fnptr-of nth-value))
+  (bind/parallel-core! "hash" (fnptr-of hash-value))
+  (install-named!)
+  (bind/parallel-core! "seq" (fnptr-of seq-value))
+  (bind/parallel-core! "first" (fnptr-of first-value))
+  (bind/parallel-core! "next" (fnptr-of next-value))
+  (install-lookups!)
+  (bind/parallel-host! "pop" (fnptr-of modify))
+  (install-changes!)
+  (bind/parallel-core! "assoc" (fnptr-of assoc-op)) (bind/parallel-core! "conj" (fnptr-of conj-op)) (reg/private! "imap-cons" (bind/parallel (bind/address (fnptr-of imap-cons)) "imap-cons" 0))
+  (bind/parallel-core! "sequential?" (fnptr-of sequential-op)) (bind/parallel-core! "map-entry?" (fnptr-of entry-op))
+  (bind/parallel-core! "coll->cells" (fnptr-of cells-op))
+  (install-builders!)
+  (bind/parallel-core! "rest" (fnptr-of rest-op)) (bind/parallel-core! "vector" (fnptr-of vector-op))
+  (bind/parallel-core! "make-lazy-seq" (fnptr-of lazy-op)) (bind/parallel-core! "apply" (fnptr-of apply-op))
+  (bind/parallel-core! "dissoc" (fnptr-of dissoc-op))
+  (bind/parallel-core! "reduce-kv" (fnptr-of reduce-kv-op)) (bind/parallel-core! "reduce" (fnptr-of reduce-op))
+  (install-references!)
+  (bind/parallel-core! "resolve find-var create-ns find-ns" (fnptr-of references))
+  (bind/parallel-host! "condition-message throwable push-binding1!" (fnptr-of references))
+  (bind/parallel-host! "getenv find-var" (fnptr-of references)))

@@ -1,0 +1,495 @@
+;;; Host methods and statics that compiled code calls directly. The
+;;; compiler finds the function by the name and the number of arguments, so
+;;; that a call has no name to compare. Every function checks its receiver
+;;; and its operands. It takes only those that need no conversion and raise
+;;; no error; otherwise it answers ABSENT before it changed anything, and
+;;; the general path does the call, with its overloads and its errors.
+(module clj.quick)
+(import "clj.links" :as link)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.unicode" :as uc)
+(import "clj.text-buffer" :as tb)
+(import "clj.java-string" :as js)
+(import "clj.hashcode" :as hc)
+(import "clj.input" :as input)
+(import "clj.textio" :as textio)
+(import "clj.streams" :as io)
+(import "clj.order" :as ord)
+(import "clj.arrays" :as ar)
+(import "clj.bytes" :as bs)
+(import "clj.charset" :as cs)
+(import "clj.invoke" :as inv)
+(import "clj.data-io" :as dio)
+(import "clj.print" :as pr)
+(import "clj.regex" :as rx)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.core" :as core)
+(import "clj.seq" :as sq)
+(import "clj.numbers" :as nums)
+(import "clj.objects" :as obj)
+(import "clj.lists" :as jl)
+(import "clj.types" :as ty)
+(import "coil.math" :as math)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(defn quick [(name Code) (x Code) (y Code) (z Code) (body Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(~x u64) (second i64) (third (ptr u64))] (-> u64)
+     (let [~y (p/cast u64 second) ~z (p/cast u64 third)] ~body)))
+;;; With more than three values a function gets the number of all values and
+;;; the place of the first, as ordinary functions do.
+(defn wide [(name Code) (x Code) (xs Code) (body Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(~x u64) (n i64) (argv (ptr u64))] (-> u64)
+     (let [~xs (slice::new argv n)] ~body)))
+; An int of 0 or more, or -1.
+(defn place :inline (Always) [(x u64)] (-> i64)
+  (if (and (v/small? x) (<= (p/cast u64 (v/number x)) 2147483647)) (v/number x) -1))
+(defn text? :inline (Always) [(x u64)] (-> bool) (v/is? x v/STR))
+(defn plain? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/STR) (utf/ascii? x)))
+(defn builder? :inline (Always) [(x u64)] (-> bool) (v/is? x v/STRING-BUILDER))
+(defn ascii-char? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/CHAR) (< (v/code x) 128)))
+
+;;; String
+(defn swap-byte [(x u64) (from u8) (to u8)] (-> u64)
+  (let [s (v/string x) n (len s) first (utf/find-byte s from 0 n)]
+    (if (or (< first 0) (= from to)) x
+      (let [r (v/text s) out (p/cast (ptr u8) (+ r 16))]
+        (for [i (range first n)] (when (= from (load (index out i))) (store! (index out i) to)))
+        r))))
+(defn replace-text [(x u64) (a u64) (b u64)] (-> u64)
+  (let [at (if (= 1 (v/length a)) (utf/find-in x (cast u8 (v/byte-at (+ a 16)))) (utf/find-bytes (v/string x) (v/string a) 0 (v/length x)))]
+    (if (< at 0) x (rx/literal-replace x (v/string a) (v/string b) true at))))
+(quick replace x a b
+  (cond (not (text? x)) v/ABSENT
+        (and (text? a) (text? b) (> (v/length a) 0)) (replace-text x a b)
+        (and (ascii-char? a) (ascii-char? b)) (swap-byte x (cast u8 (v/code a)) (cast u8 (v/code b)))
+        :else v/ABSENT))
+;;; Each text of a vector that occurs in x replaced by the one after it, one
+;;; after the other. SLOT calls the methods of anything but a string.
+(quick replaced x table slot
+  (let [n (v/length table) (mut ret) x (mut any) (not (text? x))]
+    (unless any
+      (for [i (range 0 (/ n 2))]
+        (when (>= (utf/find-in x (cast u8 (v/byte-at (+ (vec/nth table (* 2 i)) 16)))) 0) (set! any true))))
+    (when any
+      (for [i (range 0 (/ n 2))]
+        (let [a (vec/nth table (* 2 i)) b (vec/nth table (+ 1 (* 2 i)))]
+          (cond (= ret v/FAIL) (do)
+                (text? ret) (set! ret (replace-text ret a b))
+                :else (set! ret (inv/execute (v/at (load (link/entries)) (cast i64 slot)) (v/intern "replace") [ret a b]))))))
+    ret))
+(quick others x a b (col/indexed x 1))
+(quick tail x a b
+  (if (and (text? x) (>= (place a) 0) (<= (place a) (utf/size x))) (utf/part x (place a) (utf/size x)) v/ABSENT))
+(quick empty-text x a b (if (text? x) (v/boolean (= 0 (v/length x))) v/ABSENT))
+(quick index-of x a b
+  (cond (not (text? x)) v/ABSENT
+        (and (text? a) (= 1 (v/length a)) (utf/ascii? x))
+        (v/small (utf/find-in x (cast u8 (v/byte-at (+ a 16)))))
+        (text? a) (v/small (utf/search (v/string x) (v/string a) 0 false))
+        (and (>= (place a) 0) (< (v/number a) 128) (utf/ascii? x))
+        (v/small (utf/find-in x (cast u8 (v/number a))))
+        :else v/ABSENT))
+; The place of a literal ASCII character in a string.
+(quick place-of x a b (if (utf/ascii? x) (v/small (utf/find-in x (cast u8 a))) v/ABSENT))
+(quick index-from x a b
+  (let [i (place b)]
+    (cond (or (not (plain? x)) (< i 0)) v/ABSENT
+          (and (text? a) (> (v/length a) 0)) (v/small (utf/find-bytes (v/string x) (v/string a) i (v/length x)))
+          (and (>= (place a) 0) (< (place a) 128)) (v/small (utf/find-byte (v/string x) (cast u8 (place a)) i (v/length x)))
+          :else v/ABSENT)))
+(quick starts-at x a b
+  (if (and (plain? x) (text? a) (>= (place b) 0)) (v/boolean (utf/bytes-at? (v/string x) (place b) (v/string a))) v/ABSENT))
+(quick code-point x a b
+  (let [i (place a)]
+    (if (and (plain? x) (>= i 0) (< i (v/length x))) (v/small (cast i64 (get (v/string x) i))) v/ABSENT)))
+(quick concat x a b
+  (cond (not (and (text? x) (text? a))) v/ABSENT (= 0 (v/length a)) x :else (v/join (v/string x) (v/string a))))
+(quick hash-text x a b (if (text? x) (hc/value x) v/ABSENT))
+
+;;; StringBuilder
+(quick set-length x a b
+  (if (and (builder? x) (>= (place a) 0)) (do (js/change! x js/SET-LENGTH (place a) 0 0) 0) v/ABSENT))
+(quick delete-char x a b
+  (if (and (builder? x) (>= (place a) 0) (< (js/change! x js/DELETE-AT (place a) 0 (v/intern "")) 0)) x v/ABSENT))
+(quick set-char x a b
+  (if (and (builder? x) (>= (place a) 0) (v/is? b v/CHAR) (< (js/change! x js/SET-AT (place a) (v/code b) 0) 0)) 0 v/ABSENT))
+(quick insert x a b
+  (if (and (builder? x) (>= (place a) 0) (or (text? b) (ascii-char? b))
+           (< (js/change! x js/REPLACE (place a) (place a) (if (text? b) b (utf/single (v/code b)))) 0)) x v/ABSENT))
+(quick reverse x a b (if (builder? x) (do (js/change! x js/REVERSE 0 0 0) x) v/ABSENT))
+
+;;; Readers and writers
+;;; The byte streams up to PUSHBACK have no methods of their own for these.
+(defn bytes-in? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/BYTE-IN) (<= (v/length x) io/PUSHBACK)))
+(defn bytes-out? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/BYTE-OUT) (<= (v/length x) io/PUSHBACK)))
+(quick read x a b
+  (cond (v/is? x v/READER) (let [c (input/read! x)] (if (= c -2) v/FAIL (v/small c)))
+        (bytes-in? x)
+        (let [b (io/quick-byte! x) n (if (!= b -3) b (io/read-one! x))] (if (= n io/ERR) v/FAIL (v/small n)))
+        :else v/ABSENT))
+(wide read-part x xs
+  (let [a (get xs 1) off (get xs 2) n (get xs 3)]
+    (cond (not (and (v/is? a v/ARRAY) (>= (place off) 0) (>= (place n) 0))) v/ABSENT
+          ; The stream checks the range.
+          (and (bytes-in? x) (bs/array? a)) (io/array-read! x a (place off) (place n) false)
+          (not (bs/valid? (v/length a) (place off) (place n))) v/ABSENT
+          (and (v/is? x v/READER) (input/is-chars? a)) (input/transfer! x a (place off) (place n) false)
+          :else v/ABSENT)))
+;;; As read with three arguments. RANGE has the offset, which is a positive
+;;; int, in its high half and the length in the low one.
+(defn read-range :cc (cc/NativeCc::C) [(x u64) (a i64) (range (ptr u64))] (-> u64)
+  (let [arr (p/cast u64 a) bits (p/cast i64 range) off (>> bits 32) size (& bits 4294967295)]
+    (if (and (bytes-in? x) (v/is? arr v/ARRAY) (= v/A-BYTE (v/c arr)) (> size 0) (<= off (- (v/length arr) size)) (io/take-bytes! x arr off size))
+      (v/small size)
+      (read-some x arr off size))))
+(defn read-some :inline (Never) [(x u64) (arr u64) (off i64) (size i64)] (-> u64)
+  (if (and (bytes-in? x) (bs/array? arr)) (io/array-read! x arr off size false) v/ABSENT))
+;;; Functions of clojure.core with their values in registers. See
+;;; native-form in clj.fast.
+(quick zero-bytes x a b (if (ar/few? x) (ar/few-bytes x) v/ABSENT))
+(quick conj-to x a b (sq/conj-to! x a))
+(quick assoc-to x a b (sq/assoc-to! x a b))
+(quick seal-up x a b (sq/seal-up! x))
+(quick open-up x a b (sq/open-up x))
+(quick unread x a b
+  (cond (not (v/small? a)) v/ABSENT
+        (v/is? x v/READER) (input/undo! x (v/number a))
+        (and (bytes-in? x) (= io/PUSHBACK (v/length x))) (io/unread-one! x (cast u8 (& 255 (v/number a))))
+        :else v/ABSENT))
+(quick read-line x a b (if (v/is? x v/READER) (input/drain! x true) v/ABSENT))
+; What memory has room for is copied here, without a call.
+(quick write x a b
+  (cond (and (v/small? a) (io/room? x 1)) (do (io/add-word! x 1 (p/cast u64 (v/number a))) 0)
+        (and (v/is? a v/ARRAY) (= v/A-BYTE (v/c a)) (io/room? x (v/length a))) (do (io/add-array! x a 0 (v/length a)) 0)
+        :else (write-slowly x a)))
+(defn write-slowly :inline (Never) [(x u64) (a u64)] (-> u64)
+  (if (bytes-out? x)
+    (cond (v/small? a) (io/put-one! x (& 255 (v/number a)))
+          (bs/array? a) (io/write-array! x a 0 (v/length a))
+          :else v/ABSENT)
+    (cond (v/is? x v/BYTE-OUT) (dio/quick-write x a)
+          ; An int is a byte for a PrintStream.
+          (and (v/small? a) (io/print-stream? x)) v/ABSENT
+          :else (write-text x a))))
+(wide write-part x xs
+  (let [a (get xs 1) off (get xs 2) n (get xs 3)]
+    (if (and (bytes-out? x) (bs/array? a) (>= (place off) 0) (>= (place n) 0) (bs/valid? (v/length a) (place off) (place n)))
+      (io/write-array! x a (place off) (place n)) v/ABSENT)))
+(defn write-text [(x u64) (a u64)] (-> u64)
+  (let [s (if (v/small? a) (v/character (& 65535 (v/number a))) a)
+        r (if (and (v/is? x v/WRITER) (or (text? s) (v/small? a))) (textio/append-value x (p/cast i64 s) (p/cast (ptr u64) 0)) v/ABSENT)]
+    (cond (= r x) 0
+          ; A writer on top of others, or one that with-out-str looks at.
+          (and (= r v/ABSENT) (v/is? x v/WRITER) (or (text? a) (v/small? a)))
+          (let [g (textio/take! x) r (pr/append! x (if (text? a) a (utf/single (& 65535 (v/number a)))))]
+            (textio/give! g) (if (= r v/FAIL) r 0))
+          :else r)))
+(quick to-bytes x a b (if (and (v/is? x v/BYTE-OUT) (= io/MEMORY (v/length x))) (io/member x "toByteArray" []) v/ABSENT))
+
+;;; Text and bytes
+(defn utf8? [(a u64)] (-> bool)
+  (or (and (v/is? a v/CHARSET) (= cs/UTF8 (v/length a))) (and (text? a) (= "UTF-8" (v/string a)))))
+(quick get-bytes x a b (if (and (text? x) (utf8? a)) (bs/text-array x) v/ABSENT))
+(quick get-own-bytes x a b (if (text? x) (bs/text-array x) v/ABSENT))
+(defn from-bytes [(x u64)] (-> u64)
+  (let [text (if (bs/array? x) (utf/ascii-text (v/a x) (v/length x)) 0)] (if (= text 0) v/ABSENT text)))
+(quick decode x a b (if (utf8? a) (from-bytes x) v/ABSENT))
+(quick decode-own x a b (from-bytes x))
+
+;;; A static field that always has the same value: read it and remember the
+;;; value in the cell of the site.
+(quick remember-now desc cell b
+  (let [now (ty/epoch) r (inv/execute (v/at (load (link/entries)) link/HOST) desc [])]
+    (when (!= r v/FAIL) (v/put-b! cell (v/make v/BOX 0 r now 0 0)))
+    r))
+(quick remember desc cell b
+  (let [r (inv/execute (v/at (load (link/entries)) link/HOST) desc [])]
+    (when (!= r v/FAIL) (v/put-a! cell r))
+    r))
+
+;;; Collections
+;;; A transient that can still change. Each kind has its own methods.
+(defn live? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/TRANSIENT) (= 0 (v/b x))))
+(defn live-map? :inline (Always) [(x u64)] (-> bool) (and (live? x) (v/is? (v/a x) v/MAP)))
+(defn live-vector? :inline (Always) [(x u64)] (-> bool) (and (live? x) (vec/vector? (v/a x))))
+(defn live-set? :inline (Always) [(x u64)] (-> bool) (and (live? x) (v/is? (v/a x) v/SET)))
+(defn changed :inline (Always) [(x u64) (r u64)] (-> u64) (if (= r v/FAIL) r x))
+;;; Metadata for a vector or map that the same expression has made, which
+;;; nothing else refers to.
+(quick attach x m b
+  (if (and (or (v/is? x v/VECTOR) (v/is? x v/MAP)) (or (= m 0) (v/is? m v/MAP))) (v/set-meta! x m) v/ABSENT))
+(defn counted? :inline (Always) [(x u64)] (-> bool)
+  (or (v/is? x v/VECTOR) (v/is? x v/MAP) (v/is? x v/SET) (v/is? x v/ENTRY)))
+(defn walked? [(x u64)] (-> bool) (or (counted? x) (and (not (v/is? x v/OBJECT)) (col/sequential? x))))
+(quick iterator x a b (if (walked? x) (obj/iterator x) v/ABSENT))
+(quick size x a b
+  (cond (counted? x) (v/small (v/length x)) (live? x) (v/small (col/transient-size x)) (and (v/is? x v/BYTE-OUT) (= io/MEMORY (v/length x))) (io/member x "size" []) :else v/ABSENT))
+; An array of objects. The short ones are sorted where they are.
+(quick sort-array x f b
+  (if (and (v/is? x v/ARRAY) (not (v/packed? x)) (!= f 0) (<= (v/length x) ord/BLOCK))
+    (if (= v/FAIL (ord/sort! x f 0)) v/FAIL 0) v/ABSENT))
+(quick copy-array x n b
+  (if (and (v/is? x v/ARRAY) (>= (place n) 0)) (ar/copied x 0 (place n)) v/ABSENT))
+(quick copy-part x from to
+  (if (and (v/is? x v/ARRAY) (>= (place from) 0) (<= (place from) (place to)) (<= (place from) (v/length x)))
+    (ar/copied x (place from) (- (place to) (place from))) v/ABSENT))
+(quick item x a b
+  (cond (v/is? x v/MAP) (col/lookup x a 0)
+        (and (vec/vector? x) (>= (place a) 0) (< (place a) (v/length x))) (vec/nth x (place a))
+        :else v/ABSENT))
+(quick element x a b
+  (if (and (vec/vector? x) (>= (place a) 0) (< (place a) (v/length x)))
+    (if (= 0 (| (v/b x) (v/c x))) (v/at (v/a x) (place a)) (vec/nth x (place a))) v/ABSENT))
+(quick element-or x a b
+  (if (and (vec/vector? x) (>= (place a) 0)) (vec/get-or x (place a) b) v/ABSENT))
+(defn keyed? :inline (Always) [(x u64)] (-> bool) (or (v/is? x v/VECTOR) (live-map? x) (live-vector? x)))
+(defn reserved? [(nm String)] (-> bool)
+  (block :done
+    (for [s (split "wait notify notifyAll invoke applyTo equals valAt get containsKey assoc without reduce kvreduce addWatch getWatches setValidator getValidator notifyWatches removeWatch deref swap resetVals getQueueCount count size seq comparator rseq disjoin entryAt contains toArray forEach indexOf lastIndexOf equiv cons nth first next entrySet keySet values getKey getValue spliterator stream parallelStream iterator run call toString getClass empty peek pop hasheq withMeta meta hashCode compareTo compare reversed negate and or compose andThen" " ")]
+      (when (= s nm) (return-from :done true)))
+    (and (>= (len nm) 2) (= "__" (sub nm 0 2)))))
+;;; The keyword that a name without arguments reads from a map, or 0 for the
+;;; names that mean something else there.
+(defn part-key [(nm String)] (-> u64)
+  (let [dash (utf/starts? nm "-") name (if dash (sub nm 1 (len nm)) nm)]
+    (if (or (= 0 (len name)) (and (not dash) (reserved? nm)) (utf/starts? name "__")) 0 (v/kw name))))
+; The symbol of a keyword.
+(quick symbol-of x a b (if (v/is? x v/KEY) (v/keyword-symbol x) v/ABSENT))
+(quick value-at x a b (cond (v/is? x v/MAP) (col/lookup x a 0) (keyed? x) (col/get-key x a 0) :else v/ABSENT))
+(quick value-or x a b (cond (and (v/is? x v/MAP) (v/is? a v/KEY) (= 0 (| (v/b x) (v/c x)))) (let [p (col/keyword-pair x a)] (if (= p 0) b (v/at p 1)))
+                            (v/is? x v/MAP) (col/lookup x a b) (keyed? x) (col/get-key x a b) :else v/ABSENT))
+(quick has-key x a b
+  (let [r (cond (v/is? x v/MAP) (col/lookup x a v/ABSENT) (keyed? x) (col/get-key x a v/ABSENT) :else v/FAIL)]
+    (if (= r v/FAIL) (if (or (v/is? x v/MAP) (keyed? x)) r v/ABSENT) (v/boolean (!= v/ABSENT r)))))
+(quick seq x a b (if (walked? x) (col/seq x) v/ABSENT))
+(quick assoc x a b
+  (cond (v/is? x v/MAP) (col/assoc x a b) (v/is? x v/VECTOR) (core/assoc-one x a b)
+        (or (live-map? x) (live-vector? x)) (changed x (sq/put! x a b))
+        :else v/ABSENT))
+(quick assoc-index x a b
+  (cond (not (v/small? a)) v/ABSENT (v/is? x v/VECTOR) (core/assoc-one x a b)
+        (live-vector? x) (changed x (sq/put! x a b)) :else v/ABSENT))
+(quick conj-item x a b (if (or (v/is? x v/MAP) (v/is? x v/VECTOR) (v/is? x v/SET)) (core/conj-one x a) v/ABSENT))
+(quick without-key x a b
+  (cond (v/is? x v/MAP) (core/without x a) (live-map? x) (do (col/edit-map! x a v/ABSENT) x) :else v/ABSENT))
+(quick disjoin x a b
+  (cond (v/is? x v/SET) (core/without x a) (live-set? x) (do (col/edit-map! x a v/ABSENT) x) :else v/ABSENT))
+(quick conj-transient x a b
+  (cond (not (live? x)) v/ABSENT
+        (and (v/is? (v/a x) v/MAP) (v/is? a v/ENTRY)) (do (col/edit-map! x (v/at (v/a a) 0) (v/at (v/a a) 1)) x)
+        :else (changed x (sq/push! x a))))
+(quick persistent x a b (if (live? x) (col/persistent! x) v/ABSENT))
+(quick as-transient x a b (if (sq/editable? x) (col/transient! x) v/ABSENT))
+(quick meta x a b (if (counted? x) (v/meta x) v/ABSENT))
+(quick equiv x a b (if (counted? x) (v/boolean (col/equal? x a)) v/ABSENT))
+(quick entry-key x a b (if (v/is? x v/ENTRY) (vec/nth x 0) v/ABSENT))
+(quick entry-value x a b (if (v/is? x v/ENTRY) (vec/nth x 1) v/ABSENT))
+
+(quick more x a b (obj/more? x))
+(quick next-item x a b (obj/take! x))
+;;; Every value has a class, which nothing can override.
+(quick class-of x a b (if (= x 0) v/ABSENT (ty/of x)))
+
+;;; The form encoding of texts, in a charset or the name of one.
+(defn charset? [(x u64)] (-> bool) (or (v/is? x v/STR) (v/is? x v/CHARSET)))
+(quick encode-form x a b (if (and (v/is? x v/STR) (charset? a)) (cs/encode-form x a) v/ABSENT))
+(quick decode-form x a b (if (and (v/is? x v/STR) (charset? a)) (cs/decode-form x a) v/ABSENT))
+
+;;; Numbers
+;;; A BigInteger has the representation of other integers. Text of at most 18
+;;; decimal digits needs no arithmetic with several words.
+(defn short-integer [(x u64)] (-> u64)
+  (if (not (text? x)) v/ABSENT
+    (let [s (v/string x) n (len s) minus (and (> n 0) (= 45 (get s 0))) from (if minus 1 0) (mut i) from (mut sum) 0]
+      (if (or (= n from) (> (- n from) 18)) v/ABSENT
+        (do
+          (while (and (< i n) (>= (get s i) 48) (<= (get s i) 57))
+            (set! sum (+ (* 10 sum) (- (p/cast i64 (get s i)) 48))) (set! i (+ i 1)))
+          (if (< i n) v/ABSENT (v/integer (if minus (- 0 sum) sum))))))))
+(quick new-integer x a b (short-integer x))
+(quick new-radix-integer x a b (if (= a (v/small 10)) (short-integer x) v/ABSENT))
+(quick bit-length x a b
+  (if (not (v/small? x)) v/ABSENT
+    (let [n (v/number x)] (v/small (- 64 (p/cast i64 (p/clz (p/cast u64 (if (< n 0) (- -1 n) n)))))))))
+(quick negate x a b (if (v/small? x) (v/integer (- 0 (v/number x))) v/ABSENT))
+(quick long-value x a b (if (v/small? x) x v/ABSENT))
+(quick int-value x a b (if (v/small? x) (v/small (p/cast i64 (p/cast i32 (v/number x)))) v/ABSENT))
+(quick double-value x a b (cond (v/is? x v/DOUBLE) x (v/small? x) (v/floating (cast f64 (v/number x))) :else v/ABSENT))
+
+;;; Matcher and Pattern
+(quick matcher x a b (if (and (v/is? x v/REGEX) (text? a)) (rx/matcher x a) v/ABSENT))
+(quick matches x a b (if (v/is? x v/MATCHER) (rx/run! x 1) v/ABSENT))
+(quick attempt-all x a b (rx/attempt x a b 1))
+(quick attempt-start x a b (rx/attempt x a b 2))
+(quick find x a b (if (v/is? x v/MATCHER) (rx/run! x 0) v/ABSENT))
+(quick group x a b (if (v/is? x v/MATCHER) (rx/group x 0 "group") v/ABSENT))
+(quick group-at x a b (if (and (v/is? x v/MATCHER) (>= (place a) 0)) (rx/group x (place a) "group") v/ABSENT))
+(quick group-count x a b (if (v/is? x v/MATCHER) (v/small (v/length (v/a x))) v/ABSENT))
+(quick match-start x a b (if (v/is? x v/MATCHER) (rx/group x 0 "start") v/ABSENT))
+(quick match-end x a b (if (v/is? x v/MATCHER) (rx/group x 0 "end") v/ABSENT))
+
+;;; Character. The properties of the ASCII characters are in a table.
+(defn properties [] (-> (ptr u64)) (p/alloc-static u64))
+(defn property :inline (Always) [(x u64) (bit i64)] (-> u64)
+  (let [code (cond (v/is? x v/CHAR) (v/code x) (>= (place x) 0) (place x) :else -1)]
+    (cond (< code 0) v/ABSENT
+          (< code 128) (v/boolean (!= 0 (& (v/number (v/at (load (properties)) code)) (<< 1 bit))))
+          :else (v/boolean (!= 0 (& (uc/property code 1) (<< 1 bit)))))))
+(quick letter? x a b (property x 1))
+(quick digit? x a b (property x 2))
+(quick letter-or-digit? x a b (property x 3))
+(quick lower? x a b (property x 4))
+(quick upper? x a b (property x 5))
+(quick space? x a b (property x 7))
+(quick title? x a b (property x 6))
+(quick space-char? x a b (property x 8))
+(quick control? x a b (property x 9))
+(quick alphabetic? x a b (if (v/is? x v/CHAR) v/ABSENT (property x 10)))
+(quick name-start? x a b (property x 13))
+(quick name-part? x a b (property x 14))
+(quick digit-value x a b
+  (let [radix (place a) code (cond (v/is? x v/CHAR) (v/code x) (>= (place x) 0) (place x) :else -1)]
+    (if (or (< radix 2) (> radix 36) (< code 0)) v/ABSENT
+      (let [d (uc/property code 8)] (v/small (if (>= d radix) -1 d))))))
+(quick numeric-value x a b
+  (cond (v/is? x v/CHAR) (v/small (uc/property (v/code x) 7)) (>= (place x) 0) (v/small (uc/property (place x) 7)) :else v/ABSENT))
+(quick to-lower x a b
+  (if (ascii-char? x) (let [c (v/code x)] (if (and (>= c 65) (<= c 90)) (v/character (+ c 32)) x)) v/ABSENT))
+(quick to-upper x a b
+  (if (ascii-char? x) (let [c (v/code x)] (if (and (>= c 97) (<= c 122)) (v/character (- c 32)) x)) v/ABSENT))
+(quick char-of x a b (if (v/is? x v/CHAR) x v/ABSENT))
+(quick text-of x a b
+  (if (or (v/small? x) (v/is? x v/CHAR) (text? x) (v/is? x v/KEY) (v/is? x v/SYM) (v/is? x v/BOOL) (v/is? x v/DOUBLE) (v/is? x v/RECORD))
+    (pr/string x) v/ABSENT))
+(quick char-text x a b (if (ascii-char? x) (utf/single (v/code x)) v/ABSENT))
+(quick int-text x a b (if (>= (place x) 0) (pr/string x) v/ABSENT))
+
+;;; Math and Long
+(quick abs x a b
+  (cond (v/small? x) (let [k (v/number x)] (if (= k -2147483648) v/ABSENT (v/integer (if (< k 0) (- 0 k) k))))
+        (v/is? x v/DOUBLE) (v/floating (math/abs (v/as-float x))) :else v/ABSENT))
+(quick floor x a b (if (v/is? x v/DOUBLE) (v/floating (math/floor (v/as-float x))) v/ABSENT))
+(quick ceil x a b (if (v/is? x v/DOUBLE) (v/floating (math/ceil (v/as-float x))) v/ABSENT))
+(quick root x a b (if (v/is? x v/DOUBLE) (v/floating (math/sqrt (v/as-float x))) v/ABSENT))
+(quick bit-count x a b (if (v/is? x v/LONG) (v/small (p/cast i64 (p/popcount (p/cast u64 (v/number x))))) v/ABSENT))
+(quick leading-zeros x a b
+  (if (and (v/is? x v/LONG) (!= 0 (v/number x))) (v/small (p/cast i64 (p/clz (p/cast u64 (v/number x))))) v/ABSENT))
+(quick trailing-zeros x a b
+  (if (and (v/is? x v/LONG) (!= 0 (v/number x))) (v/small (p/cast i64 (p/ctz (p/cast u64 (v/number x))))) v/ABSENT))
+(quick compare-longs x a b
+  (if (and (v/small? x) (v/small? a))
+    (let [i (v/number x) j (v/number a)] (v/small (cond (< i j) -1 (> i j) 1 :else 0))) v/ABSENT))
+
+;;; Constructors
+(quick new-builder x a b (tb/create false 16))
+(quick new-builder-of x a b
+  (cond (plain? x) (let [sb (tb/create false (+ 16 (v/length x)))] (tb/append! sb x) sb)
+        (>= (place x) 0) (tb/create false (place x)) :else v/ABSENT))
+;;; The text of a StringBuilder that code makes, appends to and converts in
+;;; one expression. Such code has no builder: see built! in clj.lower. A
+;;; value that is not a string goes through append of a builder of its own.
+;;; SLOT is the one that the call of append would have used.
+(quick piece x slot b
+  (if (text? x) x
+    (let [sb (tb/create false 16) r (inv/execute (v/at (load (link/entries)) (cast i64 slot)) (v/intern "append") [sb x])]
+      (if (= r v/FAIL) r (tb/text sb)))))
+(wide pieces unused xs
+  (let [(mut n) 0 (mut ascii) true]
+    (for [x xs] (set! n (+ n (v/length x))) (unless (utf/ascii? x) (set! ascii false)))
+    (if ascii
+      (let [out (v/text-space n) (mut at) (+ out 16)]
+        (for [x xs] (v/copy-over! at (+ x 16) (v/length x)) (set! at (+ at (cast u64 (v/length x)))))
+        (v/end-ascii! out n) out)
+      ; Halves of a character can meet.
+      (let [sb (tb/create false (+ 16 n))] (for [x xs] (tb/append! sb x)) (tb/text sb)))))
+;;; Values of one class that Clojure's own compare orders like compareTo.
+(quick compare-same x y b
+  (if (and (v/small? x) (v/small? y)) (nums/compare x y)
+    (let [t (v/tag x)]
+      (if (and (= t (v/tag y)) (or (= t v/STR) (= t v/KEY) (= t v/SYM))) (nums/compare x y) v/ABSENT))))
+(quick compare x y b (nums/compare x y))
+; Many lists stay short. The storage grows to 10 items next.
+(quick new-list x a b (jl/empty-array 4))
+(quick new-sized-list x a b (if (>= (place x) 0) (jl/empty-array (place x)) v/ABSENT))
+(quick new-entry x a b (vec/entry x a))
+
+;;; What a name can also mean for an instance of a class. The compiler
+;;; looks for a method of a host object or a user type first.
+(defn shared? [(name String)] (-> bool)
+  (block :done
+    (for [s (split "assocN disjoin conj persistent asTransient meta equiv cons without key val replace isEmpty insert reverse read unread readLine write iterator size count get nth valAt containsKey seq assoc getKey getValue getBytes toByteArray longValue intValue doubleValue matches find group start end toString equals compareTo contains indexOf lastIndexOf append setLength" " ")]
+      (when (= s name) (return-from :done true)))
+    false))
+(defn init! [] (-> void)
+  (v/put! (load (link/entries)) link/LIST-CLASS (p/cast u64 (jl/array-class)))
+  (v/put! (load (link/entries)) link/ITERATOR-CLASS (p/cast u64 (jl/iter-class)))
+  (link/install! link/ITERATE (fnptr-of jl/iterate))
+  (gc/root! (properties)) (store! (properties) (v/slots 128))
+  (for [i (range 0 128)] (v/put! (load (properties)) i (v/small (uc/property i 1))))
+  (link/quick! "replace/2" (fnptr-of replace)) (link/quick! "substring/1" (fnptr-of tail))
+  (link/quick! "isEmpty/0" (fnptr-of empty-text)) (link/quick! "indexOf/2" (fnptr-of index-from))
+  (link/quick! "indexOf/1" (fnptr-of index-of)) (link/quick! "text.indexOf/1" (fnptr-of place-of))
+  (link/quick! "startsWith/2" (fnptr-of starts-at)) (link/quick! "codePointAt/1" (fnptr-of code-point))
+  (link/quick! "concat/1" (fnptr-of concat)) (link/quick! "hashCode/0" (fnptr-of hash-text))
+  (link/quick! "setLength/1" (fnptr-of set-length)) (link/quick! "deleteCharAt/1" (fnptr-of delete-char))
+  (link/quick! "setCharAt/2" (fnptr-of set-char)) (link/quick! "insert/2" (fnptr-of insert))
+  (link/quick! "reverse/0" (fnptr-of reverse)) (link/quick! "read/0" (fnptr-of read))
+  (link/quick! "unread/1" (fnptr-of unread)) (link/quick! "readLine/0" (fnptr-of read-line))
+  (link/quick! "read/3" (fnptr-of read-part)) (link/quick! "fresh.read/2" (fnptr-of read-range)) (link/quick! "write/3" (fnptr-of write-part))
+  (link/quick! "toByteArray/0" (fnptr-of to-bytes)) (link/quick! "static.field/0" (fnptr-of remember)) (link/quick! "static.final/0" (fnptr-of remember-now))
+  (link/quick! "getBytes/1" (fnptr-of get-bytes)) (link/quick! "getBytes/0" (fnptr-of get-own-bytes))
+  (link/quick! "new.String/2" (fnptr-of decode)) (link/quick! "new.String/1" (fnptr-of decode-own))
+  (link/quick! "write/1" (fnptr-of write)) (link/quick! "iterator/0" (fnptr-of iterator))
+  (link/quick! "fresh.with-meta/2" (fnptr-of attach))
+  (link/quick! "core.byte-array/1" (fnptr-of zero-bytes)) (link/quick! "core.conj!/2" (fnptr-of conj-to))
+  (link/quick! "core.assoc!/3" (fnptr-of assoc-to)) (link/quick! "core.persistent!/1" (fnptr-of seal-up))
+  (link/quick! "core.transient/1" (fnptr-of open-up))
+  (link/quick! "fresh.piece/1" (fnptr-of piece)) (link/quick! "fresh.pieces/0" (fnptr-of pieces))
+  (link/quick! "fresh.more/0" (fnptr-of more)) (link/quick! "fresh.next-item/0" (fnptr-of next-item))
+  (link/quick! "fresh.matches/2" (fnptr-of attempt-all)) (link/quick! "fresh.lookingAt/2" (fnptr-of attempt-start))
+  (link/quick! "fresh.others/0" (fnptr-of others)) (link/quick! "fresh.replaced/1" (fnptr-of replaced))
+  (link/quick! "Arrays.sort/2" (fnptr-of sort-array))
+  (link/quick! "Arrays.copyOf/2" (fnptr-of copy-array)) (link/quick! "Arrays.copyOfRange/3" (fnptr-of copy-part))
+  (link/quick! "size/0 count/0" (fnptr-of size)) (link/quick! "sym/0" (fnptr-of symbol-of)) (link/quick! "get/1" (fnptr-of item))
+  (link/quick! "nth/1" (fnptr-of element)) (link/quick! "nth/2" (fnptr-of element-or))
+  (link/quick! "valAt/1" (fnptr-of value-at)) (link/quick! "valAt/2" (fnptr-of value-or))
+  (link/quick! "containsKey/1" (fnptr-of has-key)) (link/quick! "seq/0" (fnptr-of seq))
+  (link/quick! "assoc/2" (fnptr-of assoc)) (link/quick! "cons/1" (fnptr-of conj-item)) (link/quick! "without/1" (fnptr-of without-key))
+  (link/quick! "assocN/2" (fnptr-of assoc-index)) (link/quick! "disjoin/1" (fnptr-of disjoin)) (link/quick! "conj/1" (fnptr-of conj-transient))
+  (link/quick! "persistent/0" (fnptr-of persistent)) (link/quick! "asTransient/0" (fnptr-of as-transient))
+  (link/quick! "meta/0" (fnptr-of meta)) (link/quick! "equiv/1" (fnptr-of equiv))
+  (link/quick! "getKey/0 key/0" (fnptr-of entry-key))
+  (link/quick! "getValue/0 val/0" (fnptr-of entry-value)) (link/quick! "longValue/0" (fnptr-of long-value))
+  (link/quick! "new.BigInteger/1" (fnptr-of new-integer)) (link/quick! "new.BigInteger/2" (fnptr-of new-radix-integer))
+  (link/quick! "bitLength/0" (fnptr-of bit-length)) (link/quick! "negate/0" (fnptr-of negate))
+  (link/quick! "intValue/0" (fnptr-of int-value)) (link/quick! "doubleValue/0" (fnptr-of double-value))
+  (link/quick! "java.net.URLEncoder.encode/2" (fnptr-of encode-form)) (link/quick! "java.net.URLDecoder.decode/2" (fnptr-of decode-form))
+  (link/quick! "getClass/0" (fnptr-of class-of)) (link/quick! "matcher/1" (fnptr-of matcher)) (link/quick! "matches/0" (fnptr-of matches))
+  (link/quick! "groupCount/0" (fnptr-of group-count))
+  (link/quick! "find/0" (fnptr-of find)) (link/quick! "group/0" (fnptr-of group))
+  (link/quick! "group/1" (fnptr-of group-at)) (link/quick! "start/0" (fnptr-of match-start))
+  (link/quick! "end/0" (fnptr-of match-end))
+  (link/quick! "Character.isLetter/1" (fnptr-of letter?)) (link/quick! "Character.isDigit/1" (fnptr-of digit?))
+  (link/quick! "Character.isLetterOrDigit/1" (fnptr-of letter-or-digit?))
+  (link/quick! "Character.isLowerCase/1" (fnptr-of lower?)) (link/quick! "Character.isUpperCase/1" (fnptr-of upper?))
+  (link/quick! "Character.isWhitespace/1" (fnptr-of space?))
+  (link/quick! "Character.isTitleCase/1" (fnptr-of title?)) (link/quick! "Character.isSpaceChar/1" (fnptr-of space-char?))
+  (link/quick! "Character.isISOControl/1" (fnptr-of control?)) (link/quick! "Character.isAlphabetic/1" (fnptr-of alphabetic?))
+  (link/quick! "Character.isJavaIdentifierStart/1" (fnptr-of name-start?))
+  (link/quick! "Character.isJavaIdentifierPart/1" (fnptr-of name-part?))
+  (link/quick! "Character.digit/2" (fnptr-of digit-value)) (link/quick! "Character.getNumericValue/1" (fnptr-of numeric-value))
+  (link/quick! "Character.toLowerCase/1" (fnptr-of to-lower)) (link/quick! "Character.toUpperCase/1" (fnptr-of to-upper))
+  (link/quick! "Character.valueOf/1" (fnptr-of char-of)) (link/quick! "Character.toString/1" (fnptr-of char-text))
+  (link/quick! "String.valueOf/1" (fnptr-of text-of)) (link/quick! "Long.toString/1 Integer.toString/1" (fnptr-of int-text))
+  (link/quick! "Math.abs/1" (fnptr-of abs)) (link/quick! "Math.floor/1" (fnptr-of floor))
+  (link/quick! "Math.ceil/1" (fnptr-of ceil)) (link/quick! "Math.sqrt/1" (fnptr-of root))
+  (link/quick! "Long.bitCount/1" (fnptr-of bit-count)) (link/quick! "Long.numberOfLeadingZeros/1" (fnptr-of leading-zeros))
+  (link/quick! "Long.numberOfTrailingZeros/1" (fnptr-of trailing-zeros))
+  (link/quick! "Long.compare/2 Integer.compare/2" (fnptr-of compare-longs))
+  (link/quick! "new.StringBuilder/0" (fnptr-of new-builder)) (link/quick! "new.StringBuilder/1" (fnptr-of new-builder-of))
+  (link/quick! "compareTo/1" (fnptr-of compare-same)) (link/quick! "core.compare/2" (fnptr-of compare))
+  (link/quick! "new.ArrayList/0" (fnptr-of new-list)) (link/quick! "new.ArrayList/1" (fnptr-of new-sized-list))
+  (link/quick! "new.MapEntry/2" (fnptr-of new-entry)))

@@ -7,13 +7,50 @@
 (import "clj.value" :as v)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.collections" :as col)
+(import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
 (import "clj.registry" :as reg)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 
+; A vector of strings, keywords, numbers and other simple values needs one
+; output allocation. If any element requires user code, leave all coercion
+; and its order to the seq path.
+(defn join-simple [(xs u64) (sep String)] (-> u64)
+  (block :done
+    (let [n (v/length xs) (mut size) (if (> n 0) (* (- n 1) (len sep)) 0)]
+      (for [i (range 0 n)]
+        (let [k (pr/simple-size (vec/nth xs i))]
+          (when (< k 0) (return-from :done v/ABSENT))
+          (set! size (+ size k))))
+      (let [out (v/text-space size) (mut pos) 0]
+        (for [i (range 0 n)]
+          (when (> i 0) (v/copy-text! out pos sep) (set! pos (+ pos (len sep))))
+          (let [x (vec/nth xs i) k (pr/simple-size x)]
+            (pr/put-simple! out pos x k) (set! pos (+ pos k))))
+        out))))
+(defn join [(x u64) (separator u64)] (-> u64)
+  (block :done
+    (let [convert (reg/core "str") own (and (v/is? convert v/BUILTIN) (= (inv/entry convert) (bind/address (fnptr-of pr/str-op))))
+          separator (text-of convert own separator) sep (v/string separator)]
+      (when (= separator v/FAIL) (return-from :done v/FAIL))
+      (when (and own (vec/vector? x))
+        (let [r (join-simple x sep)] (unless (= r v/ABSENT) (return-from :done r))))
+      (let [(mut sb) (utf/builder) (mut started) false (mut cur) (col/seq x)]
+        (while (!= cur 0)
+          (when (= cur v/FAIL) (return-from :done v/FAIL))
+          (when started (push-str! (mut sb) sep)) (set! started true)
+          (let [item (col/first-of cur) text (if (= item v/FAIL) item (text-of convert own item))]
+            (when (= text v/FAIL) (return-from :done v/FAIL))
+            (push-str! (mut sb) (v/string text)))
+          (set! cur (col/next-of cur)))
+        (v/finish! (mut sb))))))
+(defn text-of [(convert u64) (own bool) (x u64)] (-> u64)
+  (if own (pr/string x) (inv/one convert x)))
 (defn string-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
+  (string-as (opname self) self n argv))
+(defn string-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
     (cond
       (or (= op "str-upper") (= op "str-lower")) (utf/change-case s (= op "str-upper"))
       (= op "__str-escape-by") (escape x y)
@@ -24,6 +61,7 @@
         (v/finish! (mut out)))
       (= op "subs")
       (cond (or (< n 2) (> n 3)) (v/arity! n op)
+            (= x 0) (v/error! "java.lang.NullPointerException" "Cannot take a substring of nil")
             (not (v/is? x v/STR)) (v/type-error! "Expected string")
             :else (let [lo (nums/index-cast y) hi (if (= n 3) (nums/index-cast z) (v/small (utf/size x)))]
                     (if (or (= lo v/FAIL) (= hi v/FAIL)) v/FAIL (utf/part x (v/number lo) (v/number hi)))))
@@ -34,21 +72,23 @@
         (unless (= op "str-trimr") (while (and (< i j) (<= (get s i) 32)) (set! i (+ i 1))))
         (unless (= op "str-triml") (while (and (< i j) (<= (get s (- j 1)) 32)) (set! j (- j 1))))
         (v/text (sub s i j)))
-      (= op "str-join")
-      (block :done
-        (let [sep (if (= n 1) "" (v/string (inv/one (reg/core "str") y))) (mut cur) (col/seq x)
-              (mut sb) (utf/builder) (mut started) false]
-          (while (!= cur 0)
-            (when (= cur v/FAIL) (return-from :done v/FAIL))
-            (when started (push-str! (mut sb) sep)) (set! started true)
-            (let [text (inv/one (reg/core "str") (col/first-of cur))]
-              (when (= text v/FAIL) (return-from :done v/FAIL))
-              (push-str! (mut sb) (v/string text)))
-            (set! cur (col/next-of cur)))
-          (v/finish! (mut sb))))
+      (= op "str-join") (join x (if (= n 1) (v/intern "") y))
       :else (panic "unknown string operation {}" op))))
+(defn find-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) i (utf/find-index (v/string (arg xs 1)) (arg xs 0) (arg xs 2) false)]
+    (if (< i 0) 0 (v/small i))))
+(defn int-index? [(x u64)] (-> bool)
+  (and (v/small? x) (>= (v/number x) -2147483648) (<= (v/number x) 2147483647)))
+(defn subs-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (and (or (= n 2) (= n 3)) (v/is? x v/STR) (int-index? (load (index argv 1))) (int-index? (load (index argv (- n 1)))))
+      (utf/part x (v/number (load (index argv 1))) (if (= n 3) (v/number (load (index argv 2))) (utf/size x)))
+      (string-fn self n argv))))
 (defn init! [] (-> void)
-  (bind/core! "__str-escape-by str-upper str-lower str-reverse-b subs str-find str-last-find str-join str-trim str-triml str-trimr __jtrim" (fnptr-of string-fn)))
+  (bind/parallel-core! "subs" (fnptr-of subs-op)) (bind/parallel-core! "str-find" (fnptr-of find-op))
+  (bind/parallel-core! "__str-escape-by str-upper str-lower str-reverse-b str-last-find str-join str-trim str-triml str-trimr __jtrim" (fnptr-of string-fn))
+  (install-strings!))
+(bind/each-name install-strings! "clojure.core" string-fn string-as "str-upper" "str-lower" "str-join" "str-trim")
 
 (defn token [(c u8)] (-> String)
   (cond (= c 58) "COLON" (= c 43) "PLUS" (= c 62) "GT" (= c 60) "LT" (= c 61) "EQ"
@@ -82,21 +122,38 @@
               :else (push! (mut b) c))))
     (v/finish! (mut b))))
 
-;;; Keep UTF-16 code units through adjacent character substitutions so a
-;;; pair of surrogate replacements combines when we form the result.
+;;; Characters without a replacement are copied in blocks. Keep UTF-16 code
+;;; units through adjacent character substitutions so a pair of surrogate
+;;; replacements combines when we form the result. The set of
+;;; the ASCII characters that a small plain map replaces comes first, so
+;;; that it is not asked for the others.
 (defn escape [(x u64) (cmap u64)] (-> u64)
   (block :done
-    (let [b (tb/create false (utf/size x)) s (v/string x)]
-      (for [r (runes s)]
-        (let [code (p/cast i64 (.value r)) k (v/character code)
-              value (if (col/dict? cmap) (col/lookup cmap k 0) (inv/one cmap k))]
+    (let [b (tb/create false (utf/size x)) s (v/string x) (mut from) 0 (mut next) 0
+          flat (and (v/is? cmap v/MAP) (= 0 (| (v/b cmap) (v/c cmap)))) (mut low) (: 0 u64) (mut high) (: 0 u64)]
+      (when flat
+        (for [i (range 0 (v/length cmap))]
+          (let [k (v/at (v/a cmap) (* 2 i)) c (if (v/is? k v/CHAR) (v/code k) 128)]
+            (cond (< c 64) (set! low (| low (<< (: 1 u64) (cast u64 c))))
+                  (< c 128) (set! high (| high (<< (: 1 u64) (cast u64 (- c 64)))))
+                  :else (do)))))
+      (while (< next (len s))
+        (let [at next ascii (< (get s at) 128) code (if ascii (cast i64 (get s at)) (cast i64 (.value (rune-at s at))))
+              value (cond (and flat ascii (= 0 (& 1 (>> (if (< code 64) low high) (cast u64 (& code 63)))))) 0
+                          (col/dict? cmap) (col/lookup cmap (v/character code) 0)
+                          :else (inv/one cmap (v/character code)))]
+          (set! next (if ascii (+ at 1) (next-boundary s at)))
           (when (= v/FAIL value) (return-from :done v/FAIL))
-          (if (or (not (v/truth? value)) (v/is? value v/CHAR))
-              (let [cp (if (v/truth? value) (v/code value) code) i (tb/size b)]
+          (when (v/truth? value)
+            (tb/append-text! b (sub s from at))
+            (set! from next)
+            (if (v/is? value v/CHAR)
+              (let [cp (v/code value) i (tb/size b)]
                 (tb/length! b (+ i (if (> cp 65535) 2 1)))
                 (if (<= cp 65535) (tb/put! b i cp)
                     (do (tb/put! b i (uc/high cp)) (tb/put! b (+ i 1) (uc/low cp)))))
               (let [txt (pr/string value)]
                 (when (= v/FAIL txt) (return-from :done txt))
-                (tb/append! b txt)))))
+                (tb/append! b txt))))))
+      (tb/append-text! b (sub s from (len s)))
       (tb/text b))))

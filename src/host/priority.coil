@@ -95,10 +95,12 @@
                           (= moved 0) (v/set-length! s (- pos 1))
                           :else (v/append! owed moved))))
                 (v/put-c! s (v/small -1)) (v/put-b! s (v/c buf)) 0)))))
+; A queue and its iterators share the lock of the queue's state.
+(defn own :cc (cc/NativeCc::C) [(it u64)] (-> u64) (v/d (v/a (v/d it))))
 (defn iterator [(q u64)] (-> u64)
-  (obj/make "java.util.PriorityQueue$Itr"
+  (obj/create "java.util.PriorityQueue$Itr"
             (v/make v/BOX 0 q (v/c (jl/buffer q)) (v/small -1) (v/one v/BOX (v/buffer 2)))
-            "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op))))
+            "next hasNext remove forEachRemaining" (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own))))
 (defn bulk! [(q u64) (nm String) (a u64)] (-> u64)
   (block :done
     (when (= a 0) (return-from :done (jl/npe!)))
@@ -152,20 +154,24 @@
       (= op "clear") (do (for [i (range 0 size)] (v/put-item! b i 0)) (v/set-length! b 0) (jl/bump! b) 0)
       :else (bulk! q op a))))
 (defn construct [(name String) (args (slice u64))] (-> u64)
+  (if (!= name "PriorityQueue") v/ABSENT
+    (create "java.util.PriorityQueue" args
+      "add offer peek element poll remove contains size count isEmpty toString toArray hashCode equals seq iterator comparator addAll containsAll removeAll retainAll removeIf forEach clear"
+      (bind/address (fnptr-of member)))))
+;;; Queues of other modules have the same state and call member.
+(defn create [(name String) (args (slice u64)) (methods String) (fn u64)] (-> u64)
   (block :done
-    (when (!= name "PriorityQueue") (return-from :done v/ABSENT))
-    (let [n (len args) a (arg args 0) capacity (v/is? a v/LONG)
-          ordered (or (ty/isa? (ty/of a) "java.util.SortedSet") (= (ty/cls-name (ty/of a)) "java.util.PriorityQueue"))
+    (let [n (len args) a (arg args 0) capacity (v/is? a v/LONG) from (ty/cls-name (ty/of a))
+          ordered (or (ty/isa? (ty/of a) "java.util.SortedSet") (= from "java.util.PriorityQueue")
+                      (= from "java.util.concurrent.PriorityBlockingQueue"))
           cmp (cond capacity (arg args 1) ordered (obj/invoke a "comparator" [])
-                    (ty/isa? (ty/of a) "java.util.Comparator") a :else 0)
+                    (and (= name "java.util.PriorityQueue") (ty/isa? (ty/of a) "java.util.Comparator")) a :else 0)
           buf (cond capacity (if (<= (v/number a) 0) (v/illegal! "Invalid queue capacity") (v/buffer (v/number a)))
-                    (or (= n 0) (= a cmp)) (v/buffer 11)
+                    (or (= n 0) (and (!= 0 cmp) (= a cmp))) (v/buffer 11)
                     :else (col/collect a))]
       (when (or (= buf v/FAIL) (= cmp v/FAIL)) (return-from :done v/FAIL))
       (for [x (v/view buf)] (when (= x 0) (return-from :done (jl/npe!))))
-      (let [q (obj/make "java.util.PriorityQueue" (v/two v/BOX buf cmp)
-                "add offer peek element poll remove contains size count isEmpty toString toArray hashCode equals seq iterator comparator addAll containsAll removeAll retainAll removeIf forEach clear"
-                (bind/address (fnptr-of member)))]
+      (let [q (obj/owned name (v/two v/BOX buf cmp) methods fn)]
         (v/set-length! q v/JCOLLECTION)
         (if ordered q (heapify! q))))))
 (defn init! [] (-> void)

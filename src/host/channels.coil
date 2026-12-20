@@ -1,6 +1,8 @@
 ;;; POSIX file channels. Positional I/O leaves the descriptor offset
 ;;; unchanged. A channel obtained from a stream shares its close state.
+;;; The descriptor stays open until the last operation that uses it ends.
 (module clj.channels)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -35,7 +37,7 @@
   (gc/root! (modes)) (gc/root! (regions)) (store! (regions) (v/buffer 4)) (store! (modes) (v/table))
   (for [name (split "READ_ONLY READ_WRITE PRIVATE" " ")]
     (let [k (v/intern name)]
-      (v/add! (load (modes)) k (obj/make "java.nio.channels.FileChannel$MapMode" k "toString"
+      (v/add! (load (modes)) k (obj/parallel "java.nio.channels.FileChannel$MapMode" k "toString"
                                           (bind/address (fnptr-of mode-name))))))
   (obj/parents! "sun.nio.ch.FileChannelImpl" "java.nio.channels.FileChannel java.nio.channels.Channel java.nio.channels.SeekableByteChannel java.nio.channels.ByteChannel java.nio.channels.GatheringByteChannel java.nio.channels.ScatteringByteChannel java.nio.channels.ReadableByteChannel java.nio.channels.WritableByteChannel java.nio.channels.InterruptibleChannel java.io.Closeable java.lang.AutoCloseable")
   (obj/parents! "sun.nio.ch.FileLockImpl" "java.nio.channels.FileLock java.lang.AutoCloseable"))
@@ -50,11 +52,12 @@
   (let [(mut stat) (zeroed path/Stat)]
     (if (= 0 (fstat (fd x) (mut stat))) (.size stat) -1)))
 (defn channel [(stream u64) (flags i64)] (-> u64)
-  (if (!= 0 (v/d stream)) (v/d stream)
-    (let [x (obj/make "sun.nio.ch.FileChannelImpl" (v/make v/BOX flags stream 0 0 0)
-                "position read write size force truncate map transferTo transferFrom close isOpen lock tryLock"
-                (bind/address (fnptr-of method)))]
-      (v/put-d! stream x) x)))
+  (let [x (if (!= 0 (v/d stream)) 0
+            (obj/parallel "sun.nio.ch.FileChannelImpl" (v/make v/BOX flags stream 0 0 0)
+              "position read write size force truncate map transferTo transferFrom close isOpen lock tryLock"
+              (bind/address (fnptr-of method))))]
+    (sched/owning (v/b stream)
+      (do (when (= 0 (v/d stream)) (v/put-d! stream x)) (v/d stream)))))
 (defn open! [(file u64) (opts u64) (attrs u64)] (-> u64)
   (block :done
     (let [name (path/raw file) flags (os/open-bits opts 0) (mut mode) 438]
@@ -92,27 +95,33 @@
                         (input/err! "Channel not open for writing - cannot extend file to required size")
                         (and (< length (+ pos n)) (< (c/ftruncate (fd x) (+ pos n)) 0)) (io/io-err!)
                         :else (nb/map-file! (fd x) pos n ro private))))))
+(defstruct Request [(fd i32) (write bool) (ptr (ptr i8)) (size i64) (pos i64) (error i64)])
+(defn perform :cc (cc/NativeCc::C) [(data u64)] (-> i64)
+  (let [q (p/cast (ptr Request) data) (mut r) -1 (mut again) true]
+    (while again
+      (set! r (cond (and (.write q) (>= (.pos q) 0)) (pwrite (.fd q) (.ptr q) (.size q) (.pos q))
+                    (>= (.pos q) 0) (pread (.fd q) (.ptr q) (.size q) (.pos q))
+                    (.write q) (p/cast i64 (c/write (.fd q) (.ptr q) (p/cast isize (.size q))))
+                    :else (p/cast i64 (c/read (.fd q) (.ptr q) (p/cast isize (.size q))))))
+      (set! (.error q) (if (< r 0) (sys/errno) 0))
+      (set! again (= 4 (.error q))))
+    r))
 (defn rw! [(x u64) (buf u64) (write bool) (pos i64)] (-> u64)
   (block :done
     (when (= buf 0) (return-from :done (io/null!)))
     (unless (nb/byte? buf) (return-from :done (v/type-error! "Expected ByteBuffer")))
     (unless (allowed? x (if write os/WRITE os/READ)) (return-from :done (denied! write)))
-    (let [s (nb/state buf) start (.pos s) n (nb/remaining buf)]
+    (let [s (nb/state buf) start (.pos s) n (max 0 (- (.limit s) start))]
       (when (and (not write) (.ro s)) (return-from :done (v/illegal! "Read-only buffer")))
       (when (= n 0) (return-from :done (v/small 0)))
       (let [store (.storage s) off (nb/offset s start)
             b (cond (.direct s) store write (bs/from-array store off n) :else (bs/buffer n))
-            ptr (p/cast (ptr i8) (index (bs/ptr-of b) (if (.direct s) off 0)))]
-        (while true
-          (let [r (cond (and write (>= pos 0)) (pwrite (fd x) ptr n pos)
-                        (>= pos 0) (pread (fd x) ptr n pos)
-                        write (p/cast i64 (c/write (fd x) ptr (p/cast isize n)))
-                        :else (p/cast i64 (c/read (fd x) ptr (p/cast isize n))))]
-            (cond (>= r 0)
-                  (do (when (and (not write) (not (.direct s))) (bs/copy! b 0 store off r))
-                      (nb/advance! buf r) (return-from :done (v/small (if (and (= 0 r) (not write)) -1 r))))
-                  (!= 4 (sys/errno)) (return-from :done (io/io-err!))
-                  :else (do)))) v/FAIL))))
+            (mut q) (Request :fd (fd x) :write write :ptr (p/cast (ptr i8) (index (bs/ptr-of b) (if (.direct s) off 0)))
+                             :size n :pos pos :error 0)
+            r (sched/block! (fnptr-of perform) (p/cast u64 (p/cast (ptr Request) (mut q))))]
+        (if (< r 0) (input/err! (sys/errno-message (.error q)))
+          (do (when (and (not write) (not (.direct s))) (bs/copy! b 0 store off r))
+              (nb/advance! buf r) (v/small (if (and (= 0 r) (not write)) -1 r))))))))
 (defn scatter! [(x u64) (write bool) (arr u64) (start i64) (n i64)] (-> u64)
   (block :done
     (unless (bs/valid? (v/length arr) start n) (return-from :done (bs/bounds!)))
@@ -157,9 +166,25 @@
         (v/put! (v/a all) n r) (set! n (+ 1 n))))
     (for [j (range n (v/length all))] (v/put! (v/a all) j 0))
     (v/set-length! all n) found))
-(defn apply-lock! [(ch u64) (pos i64) (len i64) (kind i16) (wait bool)] (-> i32)
-  (let [(mut l) (Flock :start pos :length len :pid 0 :kind kind :whence 0)]
-    (io/fcntl (fd ch) (if wait 9 8) (mut l))))
+(defstruct LockRequest [(flock Flock) (fd i32) (command i32) (error i64)])
+(defn request-lock :cc (cc/NativeCc::C) [(data u64)] (-> i64)
+  (let [q (p/cast (ptr LockRequest) data) r (io/fcntl (.fd q) (.command q) (mut (.flock q)))]
+    (when (< r 0) (set! (.error q) (sys/errno)))
+    (cast i64 r)))
+; The result is 0 or the error number.
+(defn apply-lock! [(ch u64) (pos i64) (len i64) (kind i16) (wait bool)] (-> i64)
+  (let [(mut q) (LockRequest :flock (Flock :start pos :length len :pid 0 :kind kind :whence 0)
+                             :fd (fd ch) :command (if wait 9 8) :error 0)]
+    (sched/block! (fnptr-of request-lock) (p/cast u64 (p/cast (ptr LockRequest) (mut q))))
+    (.error q)))
+(defn lock-error! [(code i64)] (-> u64) (input/err! (sys/errno-message code)))
+; Claim a range before asking the system for it, as that can take a while.
+(defn claim! [(x u64) (r u64)] (-> bool)
+  (let [took (sched/take!) s (io/state (owner x)) free (not (conflict? (v/a r) (v/b r) (p/cast i64 (v/c r)) (v/length r)))]
+    (when free
+      (when (= 0 (.locks s)) (set! (.locks s) (v/buffer 4)))
+      (v/append! (load (regions)) r) (v/append! (.locks s) r))
+    (sched/drop! took) free))
 (defn lock-method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) data (v/d (load argv)) ch (v/a data) r (v/b data)
         pos (p/cast i64 (v/c r)) len (v/length r) valid (!= 0 (v/d r))]
@@ -174,9 +199,10 @@
             (format! (mut b) "sun.nio.ch.FileLockImpl[{}:{} {} {}]" pos len
                      (if (= v/TRUE (v/c data)) "shared" "exclusive") (if valid "valid" "invalid"))
             (v/finish! (mut b)))
-          (not (open? ch)) (closed!) (not valid) 0
-          (< (apply-lock! ch pos len 2 false) 0) (io/io-err!)
-          :else (do (v/put-d! r 0) 0))))
+          (not (io/use! (owner ch))) (closed!)
+          :else (let [code (if valid (apply-lock! ch pos len 2 false) 0)]
+                  (io/unuse! (owner ch))
+                  (if (!= 0 code) (lock-error! code) (do (v/put-d! r 0) 0))))))
 (defn lock! [(x u64) (args (slice u64)) (wait bool)] (-> u64)
   (let [pos (num (arg args 0) 0) amount (num (arg args 1) 0) shared (= v/TRUE (arg args 2))
         len (if (= 0 amount) (- 9223372036854775807 (max 0 pos)) amount)
@@ -185,19 +211,21 @@
           (< pos 0) (v/illegal! "Negative position") (< len 0) (v/illegal! "Negative size")
           (> pos (- 9223372036854775807 len)) (v/illegal! "Negative position + size")
           (< (fstat (fd x) (mut stat)) 0) (io/io-err!)
-          (conflict? (p/cast u64 (.dev stat)) (.inode stat) pos len)
-          (nb/exception! "java.nio.channels.OverlappingFileLockException")
-          (< (apply-lock! x pos len (if shared 1 3) wait) 0)
-          (if (and (not wait) (or (= 35 (sys/errno)) (= 13 (sys/errno)))) 0 (io/io-err!))
           :else
-          (let [r (v/make v/BOX len (p/cast u64 (.dev stat)) (.inode stat) (p/cast u64 pos) v/TRUE)
-                s (io/state (owner x))]
-            (when (= 0 (.locks s)) (set! (.locks s) (v/buffer 4)))
-            (v/append! (load (regions)) r) (v/append! (.locks s) r)
-            (obj/make "sun.nio.ch.FileLockImpl" (v/make v/BOX 0 x r (v/boolean shared) 0)
-                      "isValid release close position size channel acquiredBy overlaps isShared toString"
-                      (bind/address (fnptr-of lock-method)))))))
+          (let [r (v/make v/BOX len (p/cast u64 (.dev stat)) (.inode stat) (p/cast u64 pos) v/TRUE)]
+            (if (not (claim! x r)) (nb/exception! "java.nio.channels.OverlappingFileLockException")
+              (let [code (apply-lock! x pos len (if shared 1 3) wait)]
+                (when (!= code 0) (v/put-d! r 0))
+                (cond (and (not wait) (or (= 35 code) (= 13 code))) 0
+                      (!= code 0) (lock-error! code)
+                      :else (obj/parallel "sun.nio.ch.FileLockImpl" (v/make v/BOX 0 x r (v/boolean shared) 0)
+                              "isValid release close position size channel acquiredBy overlaps isShared toString"
+                              (bind/address (fnptr-of lock-method))))))))))
 (defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) file (owner (load argv))]
+    (if (or (= name "isOpen") (= name "close") (not (io/use! file))) (operate! self n argv)
+      (let [r (operate! self n argv)] (io/unuse! file) r))))
+(defn operate! [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) x (load argv) args (subslice (slice::new argv n) 1 n)
         a (arg args 0) b (arg args 1) c (arg args 2) value (num a 0)]
     (cond (= name "isOpen") (v/boolean (open? x))

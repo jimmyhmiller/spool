@@ -1,0 +1,149 @@
+;;; The places where namespaces and resources come from: directories and JAR
+;;; files. A JAR file is read in place. What it contains is remembered from
+;;; its first use, as the JVM does, but no descriptor stays open.
+;;;
+;;; The resources that a build put into an executable are an archive, too. It
+;;; comes before all the others, and only there META-INF/versions matters.
+(module clj.classpath)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.vector" :as vec)
+(import "clj.paths" :as path)
+(import "clj.address" :as uri)
+(import "clj.streams" :as io)
+(import "clj.charset" :as cs)
+(import "clj.collections" :as col)
+(import "clj.zip-file" :as zf)
+(import "clj.zip-entry" :as ze)
+(import "clj.jar" :as jar)
+(import "clj.throwable" :as err)
+(import "clj.input" :as input)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.primitive" :as p)
+
+(defn archives [] (-> (ptr u64)) (p/alloc-static u64))
+(defn jar? [(name String)] (-> bool)
+  (and (or (utf/ends? name ".jar") (utf/ends? name ".zip")) (not (path/dir? (v/text name)))))
+; A JAR file that is open for the version that runs.
+(defn jar-file [(name String)] (-> u64) (jar/file! [(path/file name) v/FALSE (v/small 1) (jar/version "21")]))
+(defn own [] (-> (ptr u64)) (p/alloc-static u64))
+(defn embedded [] (-> u64)
+  (cond (!= 0 (load (own))) (load (own))
+        (not (zf/embedded? zf/EMBEDDED)) 0
+        :else (let [x (jar-file zf/EMBEDDED) m (if (= x v/FAIL) x (jar/load-manifest! x))]
+                (if (= m v/FAIL) m (do (gc/publish! (own) x) x)))))
+; What an entry of it is called for the version that runs, or nil.
+(defn embedded-name [(name String)] (-> u64)
+  (let [x (embedded)]
+    (if (or (= x 0) (= x v/FAIL)) x
+      (let [s (zf/state x) variant (v/lookup (.variants s) name)]
+        (cond (!= 0 variant) (.name (ze/state (v/a variant)))
+              (= 0 (zf/lookup s name true)) 0 :else (v/text name))))))
+; The archive at a path, which is closed. Only its directory is in memory.
+(defn archive [(name String)] (-> u64)
+  (let [old (if (zf/embedded? name) (embedded) (v/lookup (load (archives)) name))]
+    (if (!= old 0) old
+      (let [x (zf/open! (v/text name) 1 (cs/resolve 0) false)]
+        (if (= x v/FAIL) x
+          (do (io/close! (.file (zf/state x))) (v/memo! (load (archives)) (v/text name) x)))))))
+; An entry. The one of a directory is also found without the slash at its end.
+(defn entry [(jar u64) (name String)] (-> u64) (zf/lookup (zf/state jar) name true))
+(defn missing! [(jar String) (name String)] (-> u64)
+  (v/error! "java.io.FileNotFoundException"
+    (v/string (v/join (v/string (v/join (v/string (v/join "JAR entry " name)) " not found in ")) jar))))
+; The bytes of an entry.
+(defn bytes [(jar String) (name String)] (-> u64)
+  (block :done
+    (let [x (archive jar) e (if (= x v/FAIL) x (entry x name))]
+      (when (= e v/FAIL) (return-from :done e))
+      (when (= e 0) (return-from :done (missing! jar name)))
+      (let [open (zf/reopen! x) in (if (= open v/FAIL) open (zf/stream open e)) r (if (= in v/FAIL) in (io/all! in))]
+        (when (!= open v/FAIL) (io/close! (.file (zf/state open))))
+        r))))
+;;; The spelling of an entry's place is a JAR URL, jar:file:ARCHIVE!/ENTRY.
+(defn location? [(s String)] (-> bool)
+  (and (utf/starts? s "jar:file:") (match (find s "!/") (Some [_] true) (None [] false))))
+(defn part [(s String) (inner bool)] (-> String)
+  (let [i (match (find s "!/") (Some [i] i) (None [] (len s)))
+        x (uri/decode (v/text (if inner (sub s (+ i 2) (len s)) (sub s 9 i))) false)]
+    (if (= x v/FAIL) (do (v/take-error!) (if inner (sub s (+ i 2) (len s)) (sub s 9 i))) (v/string x))))
+(defn bytes-at [(s String)] (-> u64) (bytes (part s false) (part s true)))
+(defn text-at [(s String)] (-> u64)
+  (let [b (bytes-at s)] (if (= b v/FAIL) b (cs/decode b (cs/resolve 0) false))))
+(defn stream-at [(s String)] (-> u64)
+  (let [b (bytes-at s)] (if (= b v/FAIL) b (io/buffer-in b "sun.net.www.protocol.jar.JarURLConnection$JarURLInputStream"))))
+; Where a root has a file, or nil.
+(defn find-in [(root String) (name String)] (-> u64)
+  (if (jar? root)
+    (let [x (archive root)]
+      (cond (= x v/FAIL) x (= 0 (entry x name)) 0
+            :else (v/join (v/string (v/join (v/string (v/join "jar:file:" root)) "!/")) name)))
+    (let [file (path/join root name)] (if (path/exists? file) file 0))))
+
+(defn place [(name String)] (-> u64) (v/join (v/string (v/join (v/string (v/join "jar:file:" zf/EMBEDDED)) "!/")) name))
+(defn link? [(name u64)] (-> bool) (= 40960 (path/file-kind name false)))
+; Symbolic links are removed, and not followed.
+(defn delete-tree! [(name u64)] (-> bool)
+  (do (when (= 16384 (path/file-kind name false))
+        (let [items (path/listing (path/file (v/string name)) true 0)]
+          (when (and (!= items 0) (!= items v/FAIL))
+            (for [i (range 0 (v/length items))] (delete-tree! (v/a (v/item items i))) (do)))))
+      (or (= 0 (path/file-kind name false)) (path/remove! name))))
+;;; What is embedded can be asked for by name. A directory is no resource.
+(defn embedded-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [names (= "embedded-resource-names" (opname self)) x (embedded) s (if (> n 0) (load argv) 0)]
+    (cond (!= n (if names 0 1)) (v/arity! n (opname self))
+          (= x v/FAIL) x
+          (not names) (v/boolean (and (!= x 0) (v/is? s v/STR) (not (utf/ends? (v/string s) "/"))
+                                      (!= 0 (zf/lookup (zf/state x) (v/string s) false))))
+          (= x 0) (vec/empty)
+          :else (let [b (v/buffer 16)]
+                  (for [e (v/view (.entries (zf/state x)))]
+                    (let [name (.name (ze/state e))] (unless (utf/ends? (v/string name) "/") (v/append! b name) (do))))
+                  (vec/from-buffer b)))))
+;;; The version of Jolt whose behaviour this runtime has, for libraries that
+;;; need a certain one.
+(const VERSION "0.8.34")
+(defn version-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (v/intern VERSION))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) name (path/raw x)]
+    (cond
+      (!= n (if (= nm "rename-file!") 2 1)) (v/arity! n nm)
+      (= 0 name) (v/type-error! (v/string (v/join nm ": expected a path")))
+      (= nm "file-exists?") (if (location? (v/string name))
+                              (let [a (archive (part (v/string name) false))]
+                                (if (= a v/FAIL) (do (v/take-error!) v/FALSE) (v/boolean (!= 0 (entry a (part (v/string name) true))))))
+                              (v/boolean (path/exists? name)))
+      (= nm "directory?") (v/boolean (path/dir? name))
+      (= nm "symlink?") (v/boolean (link? name))
+      (= nm "mkdirs!") (do (path/mkdir! name true) (v/boolean (path/dir? name)))
+      (= nm "delete-file!") (v/boolean (or (= 0 (path/file-kind name false)) (path/remove! name)))
+      (= nm "delete-tree!") (v/boolean (delete-tree! name))
+      (= nm "rename-file!") (if (= 0 (path/raw (arg xs 1))) (v/type-error! "rename-file!: expected a path")
+                              (v/boolean (= 0 (c/rename (path/ptr-of name) (path/ptr-of (path/raw (arg xs 1)))))))
+      (= nm "list-dir")
+      (let [items (path/listing (path/file (v/string name)) false 0)]
+        (cond (= items v/FAIL) items (= items 0) 0
+              :else (let [b (v/buffer (v/length items))]
+                      (for [i (range 0 (v/length items))] (v/append! b (v/item items i))) (vec/from-buffer b))))
+      (= nm "zip-archive?")
+      (let [a (if (path/exists? name) (archive (v/string name)) 0)]
+        (if (= a v/FAIL) (do (v/take-error!) v/FALSE) (v/boolean (!= a 0))))
+      (= nm "zip-entry-names")
+      (let [a (archive (v/string name))]
+        (if (= a v/FAIL) a
+          (let [es (.entries (zf/state a)) b (v/buffer (v/length es))]
+            (for [e (v/view es)] (v/append! b (.name (ze/state e)))) (vec/from-buffer b))))
+      (= nm "jar-entry-string")
+      (cond (not (location? (v/string name))) (v/illegal! "jar-entry-string: expected jar:file:ARCHIVE!/ENTRY")
+            :else (let [a (archive (part (v/string name) false))]
+                    (cond (= a v/FAIL) a (= 0 (entry a (part (v/string name) true))) 0 :else (text-at (v/string name)))))
+      :else (panic "unknown class path operation {}" nm))))
+(defn init! [] (-> void)
+  (gc/root! (archives)) (gc/root! (own)) (store! (archives) (v/table))
+  (bind/parallel-host! "embedded-resource-names embedded-resource?" (fnptr-of embedded-op))
+  (bind/parallel-host! "jolt-version" (fnptr-of version-op))
+  (bind/parallel-host! "file-exists? directory? symlink? mkdirs! delete-file! delete-tree! rename-file! list-dir zip-archive? zip-entry-names jar-entry-string" (fnptr-of op)))

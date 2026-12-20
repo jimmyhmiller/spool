@@ -1,11 +1,30 @@
-;;; Native threads share one mutator lock. Waiting and blocking calls
-;;; publish a stable range of the native stack, including callee-save
-;;; registers, before dropping the lock. The collector can then walk every
-;;; stack without suspending other threads in the middle of an allocation.
+;;; Threads run Clojure code at the same time. Three things coordinate them.
+;;;
+;;; The world. Each thread is INSIDE, free to read and write the heap, or
+;;; OUTSIDE, with a stable range of its native stack published, including
+;;; the callee-save registers. A collection stops the world: it asks every
+;;; thread to poll and waits until all others are outside. A thread stays
+;;; outside for as long as it blocks, so the collector never waits for I/O.
+;;;
+;;; The runtime lock. It guards what consists of several shared tables: the
+;;; classes and namespaces while they change, the compiler, the lists of
+;;; threads and timers. Programs rarely need it while they run. The entry point of a builtin takes it unless the builtin is
+;;; registered as parallel, and it is dropped again around any call back
+;;; into compiled code. A thread waits for the lock outside the world.
+;;;
+;;; Object locks, for host objects which only touch their own state. They
+;;; come from a table, by the address of that state. A thread has at most
+;;; one of them. It gives it up for calls into compiled code and into
+;;; other objects, and whenever it sleeps, as it does with the runtime
+;;; lock, so neither of the two can be part of a deadlock.
+;;;
+;;; Native locks around a few words, which never cover an allocation, a
+;;; poll or a call into Clojure code.
 (module clj.scheduler)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
+(import "coil.atomic" :as atomic)
 
 (extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
 (extern pthread_get_stacksize_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
@@ -18,6 +37,9 @@
 (extern pthread_mutex_lock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_mutex_unlock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_cond_init :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_mutex_destroy :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_cond_destroy :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern pthread_cond_signal :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_cond_broadcast :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_cond_wait :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
 (extern pthread_cond_timedwait_relative_np :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr i64)] (-> i32))
@@ -26,22 +48,63 @@
 (extern pthread_attr_setstacksize :cc (cc/NativeCc::C) [(ptr i8) isize] (-> i32))
 (extern pthread_attr_setdetachstate :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
 (extern pthread_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)) (ptr i8)] (-> i32))
+(extern pthread_key_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8)] (-> i32))
+(extern mprotect :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
+(extern sigaction :cc (cc/NativeCc::C) [i32 (ptr u64) (ptr u64)] (-> i32))
+(extern sigaltstack :cc (cc/NativeCc::C) [(ptr u64) (ptr u64)] (-> i32))
 (extern sched_yield :cc (cc/NativeCc::C) [] (-> i32))
 
 ;;; Registration records are outside the GC. A new thread's owner becomes
 ;;; a strong root before pthread_create, even if it runs much later.
 (defstruct Local [(cell (ptr u64)) (next u64)])
+;;; What a blocked thread or fiber waits for. See "Waiting" below.
+(defstruct Waiter
+  [(key u64) (state i64) (next u64) (prev u64) (home u64) (who u64)])
 ;;; Per-fiber interrupt state follows the logical thread across switches.
 ;;; A kill unwinds through finally arms, bypassing application catch arms.
 (defstruct Slice
-  [(process u64) (pause (fnptr (cc/NativeCc::C) [i64] void)) (until i64)
-   (pinned i64) (pending u64) (unwind u64) (masked bool) (kill bool)])
-(defstruct Thread [(call u64) (lent u64) (fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (handle u64)])
+  [(wait Waiter) (process u64) (pause (fnptr (cc/NativeCc::C) [i64] void)) (until i64)
+   (pinned i64) (outside bool) (pending u64) (unwind u64) (masked bool) (kill bool)
+   (assist (fnptr (cc/NativeCc::C) [bool] bool))])
+(defstruct Thread [(state i64) (mine bool) (domain u64) (ticks i64) (collisions i64) (patience i64) (wakes u64) (since i64) (call u64) (lent u64) (fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (zone u64) (open bool) (perch (ptr i8)) (handle u64) (doom u64)
+   (wait Waiter) (bed (array u64 8)) (doze (array u64 6))])
+;;; Waiters whose keys have the same hash, oldest first. A bucket fills a
+;;; cache line.
+(defstruct Bucket
+  [(latch i64) (count i64) (head u64) (tail u64) (pad (array u64 12))])
 (defstruct Runtime
-  [(mutex (array u64 8)) (condition (array u64 6)) (head u64) (count i64) (waiting i64) (ticks i64) (epoch u64) (live bool)])
+  [(gate (array u64 8)) (turn (array u64 6)) (feast (array u64 6))
+   (safety (array u64 8)) (parked (array u64 6)) (resumed (array u64 6)) (stopping i64) (retire u64)
+   (held i64) (spinning i64) (sleeping i64) (hungry i64) (head u64) (count i64) (peak i64) (limit i64) (reserved i64) (lingering i64)
+   (crowd i64) (live bool) (buckets (array Bucket 64)) (domains (array Bucket 256))])
+;;; pthread_create can succeed long after the host has stopped making
+;;; progress. Budget all pools together, including workers which have not
+;;; arrived yet. Logical threads use carrier slots only.
+(const MAX-NATIVE-THREADS 256)
+;;; Room behind each Thread record for the heap's allocation cache.
+(const CACHE-BYTES 4096)
+(const OUTSIDE 0)
+(const INSIDE 1)
+(const THREAD-LIMIT -1)
 (defn runtime [] (-> (ptr Runtime)) (p/alloc-static Runtime))
-(defn local [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
-(defn current [] (-> (ptr Thread)) (p/cast (ptr Thread) (load (local))))
+(defn full? [] (-> bool)
+  (let [r (runtime)] (>= (+ (.count r) (.reserved r)) (.limit r))))
+;;; Whether a pool whose work can also run on carriers may have another
+;;; thread. The other half is for threads that the program asks for.
+(defn roomy? [] (-> bool)
+  (let [r (runtime)] (< (* 2 (+ (.count r) (.reserved r))) (.limit r))))
+(defn reserve! [] (-> void)
+  (atomic/add (p/cast (ptr i64) (mut (.reserved (runtime)))) 1) (do))
+(defn unreserve! [] (-> void)
+  (when (<= (atomic/sub (p/cast (ptr i64) (mut (.reserved (runtime)))) 1) 0) (panic "unbalanced thread reservation")))
+;;; The current record is in a pthread key's slot, which is read directly.
+;;; It is needed on every allocation, and is twice as fast as a Mach-O
+;;; thread local.
+(defn key [] (-> (ptr i64)) (p/alloc-static i64))
+(defn local :inline (Always) [] (-> (ptr u64))
+  (index (p/cast (ptr u64) (p/thread-pointer)) (load (key))))
+(defn current :inline (Always) [] (-> (ptr Thread)) (p/cast (ptr Thread) (load (local))))
+(defn cache :inline (Always) [] (-> u64) (+ (load (local)) (cast u64 (sizeof Thread))))
 (defn fiber [] (-> u64) (.fiber (current)))
 (defn active [] (-> (ptr Slice)) (p/cast (ptr Slice) (fiber)))
 (defn pinned? [] (-> bool) (and (!= 0 (fiber)) (> (.pinned (active)) 0)))
@@ -49,30 +112,324 @@
   (when (!= 0 (fiber)) (set! (.pinned (active)) (+ (.pinned (active)) 1))))
 (defn unpin! [] (-> void)
   (when (!= 0 (fiber)) (set! (.pinned (active)) (- (.pinned (active)) 1))))
+;;; Whether another thread has sent this thread or fiber a throwable, which
+;;; its next poll raises.
 (defn interrupted? [] (-> bool)
-  (and (!= 0 (fiber)) (not (.masked (active))) (!= 0 (.pending (active)))))
+  (if (= 0 (fiber)) (!= 0 (atomic/read (verdict (current))))
+    (and (!= 0 (atomic/read (notice (active)))) (not (.masked (active))))))
+(defn verdict :inline (Always) [(t (ptr Thread))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.doom t))))
+;;; Send a thread a throwable, for Thread.stop. It counts for the crowd until
+;;; the thread takes it, so that running code polls. The caller holds the
+;;; runtime lock, which a thread needs in order to leave.
+(defn condemn! [(t (ptr Thread)) (ex u64)] (-> void)
+  (when (= 0 (atomic/xchg (verdict t) (p/cast i64 ex))) (join!)))
+;;; Every stack of our own ends with a zone that nobody can touch. The first
+;;; access opens it, and sends the thread or fiber OVERFLOW, which the next poll
+;;; raises as a StackOverflowError. What runs until then has the zone as its
+;;; stack. A later poll closes it again, once the stack is above the limit. All
+;;; compiled functions that call others poll, except for the specialized
+;;; recursive ones of the only thread: they look at the limit in sole. Native
+;;; functions that call themselves have to ask near-limit?.
+(const OVERFLOW 1)
+(const ZONE 393216)
+(const MARGIN 65536)
+(const PAGE 16384)
+; How far a specialized function goes below the limit. It is inside the zone.
+(const PLUNGE 196608)
+(const PERCH 65536)
+;;; Compiled code calls native functions without a poll, but not while a zone
+;;; is open: there could be nothing else in the recursion. It finds how to call
+;;; them in this word, which is the second of the two values then.
+(defstruct Detour [(word (ptr i64)) (straight i64) (around i64) (zones i64)])
+(defn detour [] (-> (ptr Detour)) (p/alloc-static Detour))
+(defn on-overflow! [(word (ptr u64)) (straight u64) (around u64)] (-> void)
+  (let [d (detour)]
+    (set! (.word d) (p/cast (ptr i64) word)) (set! (.straight d) (p/cast i64 straight)) (set! (.around d) (p/cast i64 around))))
+(defn count-zones! [(by i64)] (-> void)
+  (let [d (detour) zones (p/cast (ptr i64) (mut (.zones d))) (mut stale) true]
+    (atomic/add zones by)
+    (while (and stale (!= 0 (p/cast u64 (.word d))))
+      (let [some (!= 0 (atomic/read zones))]
+        (atomic/store (.word d) (if some (.around d) (.straight d)))
+        (set! stale (!= some (!= 0 (atomic/read zones))))))))
+(defn set-zone! [(base u64) (closed bool)] (-> void)
+  (check! (mprotect (p/cast (ptr u8) base) ZONE (if closed 0 3))))
+(defn close-zone! [(t (ptr Thread))] (-> void)
+  (set-zone! (.zone t) true) (set! (.open t) false) (forget-zone!))
+; What is counted for each open zone.
+(defn forget-zone! [] (-> void) (count-zones! -1) (part!))
+(defn open-zone! [(t (ptr Thread))] (-> void)
+  (set-zone! (.zone t) false) (set! (.open t) true) (join!) (count-zones! 1) (overflow! t))
+(defn overflow! [(t (ptr Thread))] (-> void)
+  (if (!= 0 (.fiber t)) (do (atomic/cas (notice (p/cast (ptr Slice) (.fiber t))) 0 OVERFLOW) (do))
+    (when (= 0 (atomic/cas (verdict t) 0 OVERFLOW)) (join!))))
+; The address of the limit of the only thread, while there is one.
+(defn sole [] (-> (ptr u64)) (p/alloc-static u64))
+(defn own-limit! [(t (ptr Thread))] (-> void) (store! (sole) (p/cast u64 (p/cast (ptr u64) (mut (.limit t))))))
+;;; The handler runs on a stack of its own. Any other fault ends the program
+;;; when it happens again.
+(defn on-fault :cc (cc/NativeCc::C) [(signal i32) (info (ptr u64)) (context (ptr u64))] (-> void)
+  (let [x (load (local)) t (p/cast (ptr Thread) x) at (load (index info 3))]
+    (if (and (!= x 0) (!= 0 (.zone t)) (not (.open t)) (>= at (.zone t)) (< at (+ (.zone t) (cast u64 ZONE)))) (open-zone! t)
+      (let [(mut plain) [(: 0 u64) (: 0 u64)]] (sigaction signal (p/cast (ptr u64) (mut plain)) (p/cast (ptr u64) 0)) (do)))))
+(defn watch-faults! [] (-> void)
+  ; SA_SIGINFO and SA_ONSTACK, after the mask.
+  (let [(mut action) [(p/cast u64 (p/cast (ptr i8) (fnptr-of on-fault))) (<< (: 65 u64) 32)]]
+    (for [signal [10 11]] (check! (sigaction (cast i32 signal) (p/cast (ptr u64) (mut action)) (p/cast (ptr u64) 0))))))
+(defn guard-stack! [(t (ptr Thread)) (low u64)] (-> void)
+  (let [base (& (+ low (cast u64 (* 2 PAGE))) (p/cast u64 (- 0 PAGE))) perch (p/cast (ptr i8) (calloc 1 (cast isize PERCH)))
+        (mut place) [(p/cast u64 perch) (cast u64 PERCH) (: 0 u64)]]
+    (when (= 0 (p/cast u64 perch)) (panic "no memory for a signal stack"))
+    (check! (sigaltstack (p/cast (ptr u64) (mut place)) (p/cast (ptr u64) 0)))
+    (set! (.perch t) perch) (set! (.zone t) base)
+    (set! (.limit t) (+ base (cast u64 (+ ZONE MARGIN))))
+    (set-zone! base true)))
+; The system can give the stack to another thread after this.
+(defn leave-stack! [(t (ptr Thread))] (-> void)
+  (when (!= 0 (.zone t))
+    (if (.open t) (forget-zone!) (set-zone! (.zone t) false))
+    (let [(mut place) [(: 0 u64) (cast u64 PERCH) (: 4 u64)]]
+      (check! (sigaltstack (p/cast (ptr u64) (mut place)) (p/cast (ptr u64) 0))))
+    (set! (.zone t) 0) (set! (.open t) false) (free (.perch t))))
+(defn check-zone! [(t (ptr Thread))] (-> void)
+  (let [(mut mark) (: 0 u64) at (p/cast u64 (p/cast (ptr u64) (mut mark)))]
+    (cond (> at (.limit t)) (close-zone! t)
+          (< at (+ (.zone t) (cast u64 ZONE))) (overflow! t)
+          :else (do))))
+(defn acquit! [(t (ptr Thread))] (-> u64)
+  (let [ex (p/cast u64 (atomic/xchg (verdict t) 0))] (when (!= 0 ex) (part!)) ex))
+; Another thread sets this, and then looks for what the fiber waits for.
+(defn notice :inline (Always) [(s (ptr Slice))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.pending s))))
 (defn take-interrupt! [] (-> u64)
-  (if (not (interrupted?)) 0
-    (let [a (active) ex (.pending a)]
-      (set! (.pending a) 0)
+  (cond (not (interrupted?)) 0 (= 0 (fiber)) (acquit! (current))
+    :else (let [a (active) ex (p/cast u64 (atomic/xchg (notice a) 0))]
       (when (.kill a) (set! (.unwind a) ex) (set! (.kill a) false))
       ex)))
 (defn owner [] (-> u64) (.owner (current)))
 (defn multiple? [] (-> bool) (> (.count (runtime)) 1))
-(defn mutex [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.mutex (runtime)))))
-(defn condition [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.condition (runtime)))))
+;;; The crowd is one more than the number of reasons for running code to
+;;; poll: a thread that wants to stop the world, threads that have waited
+;;; too long for the runtime lock, threads that are to be stopped, and mounted
+;;; fibers, which can be interrupted and have a time slice.
+(defn crowd [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.crowd (runtime)))))
+(defn crowded? [] (-> bool) (!= (load (crowd)) 1))
+;;; Compiled code looks at a word of its own instead, which is zero, or the
+;;; value that it asked for while there is a crowd. Whoever finds the crowd
+;;; changed after a write to the word writes again, so that the last write
+;;; is right.
+(defn alarm [] (-> (ptr (ptr u64))) (p/alloc-static (ptr u64)))
+(defn ring [] (-> (ptr u64)) (p/alloc-static u64))
+(defn on-crowd! [(word (ptr u64)) (value u64)] (-> void) (store! (ring) value) (store! (alarm) word) (tell!))
+(defn tell! [] (-> void)
+  (let [word (load (alarm)) (mut stale) (!= 0 (p/cast u64 word))]
+    (while stale
+      (let [many (!= 1 (atomic/read (crowd)))]
+        (atomic/store (p/cast (ptr i64) word) (p/cast i64 (if many (load (ring)) (: 0 u64))))
+        (set! stale (!= many (!= 1 (atomic/read (crowd)))))))))
+(defn join! [] (-> void) (when (= 1 (atomic/add (crowd) 1)) (tell!)))
+(defn part! [] (-> void) (when (= 2 (atomic/sub (crowd) 1)) (tell!)))
+(defn gate [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.gate (runtime)))))
+(defn turn [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.turn (runtime)))))
+(defn feast [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.feast (runtime)))))
+;;; The runtime lock is a word: free, held, or reserved for a thread that
+;;; has waited longer than PATIENCE. A waiter first spins for up to SPIN
+;;; nanoseconds, so that a lock released around a system call changes
+;;; hands without a context switch. Only one thread spins at once; the
+;;; others sleep behind the gate. Each release wakes one sleeper, which
+;;; spins for the following release while the lock is taken by another.
+;;; The gate is only ever taken last and protects nothing but sleeping
+;;; and waking.
+(const FREE 0)
+(const HELD 1)
+(const RESERVED 2)
+(const SPINNERS 1)
+(const SPIN 100000)
+(const PATIENCE 1000000)
+(const SLICE 500000)
+(defn held [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.held (runtime)))))
+(defn try! :inline (Always) [(state i64)] (-> bool)
+  (and (= (atomic/read (held)) state) (= state (atomic/cas (held) state HELD))))
+(defn spin! [] (-> bool)
+  (let [n (p/cast (ptr i64) (mut (.spinning (runtime)))) (mut got) false]
+    (when (< (atomic/add n 1) SPINNERS)
+      (let [until (+ (now) SPIN) (mut waiting) true]
+        (while waiting
+          (for [i (range 0 64)]
+            (when (and waiting (try! FREE)) (set! got true) (set! waiting false)))
+          (when (and waiting (>= (now) until)) (set! waiting false)))))
+    (atomic/sub n 1)
+    got))
+;;; A sleeper is counted before its last attempt and a release reads the
+;;; count after freeing the word, so one of them always sees the other.
+;;; Sleep until a release or the limit. Report whether the lock was taken.
+(defn nap! [(limit i64)] (-> bool)
+  (let [sleeping (p/cast (ptr i64) (mut (.sleeping (runtime))))]
+    (check! (pthread_mutex_lock (gate)))
+    (atomic/add sleeping 1)
+    (let [got (try! FREE) left (- limit (now)) (mut duration) [0 left]]
+      (unless (or got (<= left 0))
+        (let [rc (pthread_cond_timedwait_relative_np (turn) (gate) (p/cast (ptr i64) (mut duration)))]
+          (unless (or (= rc 60) (= rc 4)) (check! rc))))
+      (atomic/sub sleeping 1)
+      (check! (pthread_mutex_unlock (gate)))
+      got)))
+;;; Make running code poll and releases reserve the lock for this thread.
+(defn insist! [] (-> void)
+  (let [hungry (p/cast (ptr i64) (mut (.hungry (runtime))))]
+    (check! (pthread_mutex_lock (gate)))
+    (atomic/add hungry 1) (join!)
+    (while (not (or (try! RESERVED) (try! FREE)))
+      (check! (pthread_cond_wait (feast) (gate))))
+    (part!) (atomic/sub hungry 1)
+    (check! (pthread_mutex_unlock (gate)))))
+(defn contend! [] (-> void)
+  (let [limit (+ (now) PATIENCE) (mut got) (spin!)]
+    (while (not got)
+      (cond (nap! limit) (set! got true)
+            (>= (now) limit) (do (insist!) (set! got true))
+            :else (set! got (spin!))))))
+;;; Take the word itself. The caller is outside the world, or certain that
+;;; nobody holds the lock.
+(defn acquire! [] (-> void)
+  (unless (try! FREE) (contend!)))
+; Free the lock, and report whom to wake if somebody sleeps.
+(defn free-lock! [] (-> (ptr i8))
+  (let [r (runtime) hungry (> (atomic/read (p/cast (ptr i64) (mut (.hungry r)))) 0)]
+    (atomic/store (held) (if hungry RESERVED FREE))
+    (cond hungry (feast)
+          ; A thread can become hungry after the check above.
+          (> (atomic/read (p/cast (ptr i64) (mut (.hungry r)))) 0) (feast)
+          (> (atomic/read (p/cast (ptr i64) (mut (.sleeping r)))) 0) (turn)
+          :else (p/cast (ptr i8) 0))))
+(defn release! [] (-> void)
+  (let [who (free-lock!)]
+    (when (!= 0 (p/cast u64 who))
+      (check! (pthread_mutex_lock (gate)))
+      (check! (pthread_cond_signal who))
+      (check! (pthread_mutex_unlock (gate))))))
 (defn check! [(rc i32)] (-> void) (when (!= rc 0) (panic "pthread error {}" rc)))
-(defn register! [(x u64)] (-> (ptr Thread))
-  (let [r (runtime) t (p/cast (ptr Thread) (calloc 1 (cast isize (sizeof Thread))))]
+;;; The world. The word stopping is set by the thread that wants to stop
+;;; it. Entering stores the thread's state before it reads that word, and
+;;; stopping does the opposite, so one of the two always sees the other.
+(defn stopping [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.stopping (runtime)))))
+(defn safety [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.safety (runtime)))))
+(defn parked [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.parked (runtime)))))
+(defn resumed [] (-> (ptr i8)) (p/cast (ptr i8) (mut (.resumed (runtime)))))
+(defn state [(t (ptr Thread))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.state t))))
+;;; The caller has published its stack range.
+(defn go-outside! [(t (ptr Thread))] (-> void)
+  (atomic/store (state t) OUTSIDE)
+  (when (!= 0 (atomic/read (stopping)))
+    (check! (pthread_mutex_lock (safety)))
+    (check! (pthread_cond_broadcast (parked)))
+    (check! (pthread_mutex_unlock (safety)))))
+(defn come-inside! [(t (ptr Thread))] (-> void)
+  (atomic/store (state t) INSIDE)
+  (while (!= 0 (atomic/read (stopping)))
+    (go-outside! t)
+    (check! (pthread_mutex_lock (safety)))
+    (while (!= 0 (atomic/read (stopping))) (check! (pthread_cond_wait (resumed) (safety))))
+    (check! (pthread_mutex_unlock (safety)))
+    (atomic/store (state t) INSIDE)))
+;;; Leave the world for as long as another thread has stopped it.
+(defn park! :inline (Never) [] (-> void)
+  (let [t (current) (mut regs) (zeroed (array u64 64)) start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+    (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected thread jump"))
+    (set! (.low t) start)
+    (go-outside! t)
+    (come-inside! t)
+    (set! (.low t) 0)))
+;;; Visit the records of all native threads. The list cannot change, so
+;;; the visitor must not block, allocate or leave.
+(defn each-thread! [(f (fnptr (cc/NativeCc::C) [u64 u64] void)) (arg u64)] (-> void)
+  (check! (pthread_mutex_lock (safety)))
+  (let [(mut node) (.head (runtime))]
+    (while (!= 0 node) (f node arg) (set! node (.next (p/cast (ptr Thread) node)))))
+  (check! (pthread_mutex_unlock (safety))))
+(defn others-inside? [] (-> bool)
+  (let [me (load (local)) (mut node) (.head (runtime))]
+    (block :done
+      (while (!= 0 node)
+        (let [t (p/cast (ptr Thread) node)]
+          (when (and (!= node me) (= INSIDE (atomic/read (state t)))) (return-from :done true))
+          (set! node (.next t))))
+      false)))
+;;; Stop all other threads. If another thread was faster, wait until it has
+;;; restarted the world and report false.
+(defn stop-world! [] (-> bool)
+  (cond (not (.live (runtime))) true
+        (!= 0 (atomic/cas (stopping) 0 1)) (do (park!) false)
+        :else
+        (do
+          (join!)
+          (check! (pthread_mutex_lock (safety)))
+          ; Most threads poll within microseconds.
+          (let [until (+ (now) 20000)]
+            (while (and (others-inside?) (< (now) until)) (do)))
+          (while (others-inside?) (check! (pthread_cond_wait (parked) (safety))))
+          (check! (pthread_mutex_unlock (safety)))
+          true)))
+(defn start-world! [] (-> void)
+  (when (.live (runtime))
+    (check! (pthread_mutex_lock (safety)))
+    (atomic/store (stopping) 0)
+    (check! (pthread_cond_broadcast (resumed)))
+    (check! (pthread_mutex_unlock (safety)))
+    (part!)))
+;;; Who holds the runtime lock is tracked even while there is one thread
+;;; and the word itself is left alone.
+(defn mine? :inline (Always) [] (-> bool) (.mine (current)))
+(defn wait-for-lock! :inline (Never) [(t (ptr Thread))] (-> void)
+  (let [(mut regs) (zeroed (array u64 64)) start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+    (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected thread jump"))
+    (set! (.low t) start)
+    (go-outside! t)
+    (contend!)
+    (come-inside! t)
+    (set! (.low t) 0)))
+(defn lock! [] (-> void)
+  (let [t (current)]
+    (set! (.mine t) true)
+    (when (and (.live (runtime)) (not (try! FREE))) (wait-for-lock! t))))
+(defn unlock! [] (-> void)
+  (set! (.mine (current)) false)
+  (when (.live (runtime)) (release!)))
+;;; Take the lock unless this thread has it. Pass the result to drop!.
+(defn take! [] (-> bool) (if (mine?) false (do (lock!) true)))
+(defn drop! [(took bool)] (-> void) (when took (unlock!)))
+;;; Whether the thread holds any lock that it must not keep in a call.
+(defn bound? :inline (Always) [] (-> bool) (let [t (current)] (or (.mine t) (!= 0 (.domain t)))))
+(defn demand! [] (-> void) (unless (mine?) (panic "the runtime lock is not held")))
+;;; With a limit, the result is null if there are too many threads. Those
+;;; who hold the runtime lock can read the list without the native lock.
+(defn register! [(x u64) (limited bool)] (-> (ptr Thread))
+  (let [r (runtime) t (p/cast (ptr Thread) (calloc 1 (cast isize (+ CACHE-BYTES (sizeof Thread)))))]
     (when (= 0 (p/cast u64 t)) (panic "native thread registration failed"))
-    (set! (.next t) (.head r)) (set! (.head r) (p/cast u64 t)) (set! (.owner t) x)
-    (set! (.count r) (+ 1 (.count r))) t))
-(defn enter! [(t (ptr Thread))] (-> void)
+    (check! (pthread_mutex_init (bed t) (p/cast (ptr i8) 0)))
+    (check! (pthread_cond_init (doze t) (p/cast (ptr i8) 0)))
+    (set! (.who (p/cast (ptr Waiter) (mut (.wait t)))) (p/cast u64 t))
+    (set! (.owner t) x)
+    (check! (pthread_mutex_lock (safety)))
+    (let [refused (and limited (full?))]
+      (unless refused
+        (set! (.next t) (.head r)) (atomic/store (p/cast (ptr i64) (mut (.head r))) (p/cast i64 t))
+        (set! (.count r) (+ 1 (.count r)))
+        (when (= 1 (.count r)) (own-limit! t))
+        (when (> (.count r) (.peak r)) (set! (.peak r) (.count r))))
+      (check! (pthread_mutex_unlock (safety)))
+      (if refused (do (discard! t) (p/cast (ptr Thread) 0)) t))))
+(defn discard! [(t (ptr Thread))] (-> void)
+  (check! (pthread_cond_destroy (doze t)))
+  (check! (pthread_mutex_destroy (bed t)))
+  (free (p/cast (ptr i8) t)))
+(defn enter! [(t (ptr Thread)) (own bool)] (-> void)
   (store! (local) (p/cast u64 t))
   (set! (.high t) (pthread_get_stackaddr_np (pthread_self)))
-  (set! (.limit t) (+ 131072 (- (.high t) (pthread_get_stacksize_np (pthread_self))))))
+  (let [low (- (.high t) (pthread_get_stacksize_np (pthread_self)))]
+    (set! (.limit t) (+ 131072 low))
+    (when own (guard-stack! t low))))
 ;;; Keep enough stack for exception construction, unwinding and GC.
-(defn near-limit? [] (-> bool)
+(defn near-limit? :inline (Always) [] (-> bool)
   (let [(mut mark) (: 0 u64)] (< (p/cast u64 (p/cast (ptr u64) (mut mark))) (.limit (current)))))
 (defn root! [(cell (ptr u64))] (-> void)
   (let [t (current) l (p/cast (ptr Local) (calloc 1 (cast isize (sizeof Local))))]
@@ -80,23 +437,43 @@
     (set! (.cell l) cell) (set! (.next l) (.locals t)) (set! (.locals t) (p/cast u64 l))))
 (defn unregister! [(t (ptr Thread))] (-> void)
   (let [r (runtime) (mut prev) (p/cast (ptr u64) (mut (.head r)))]
+    (acquit! t)
+    (check! (pthread_mutex_lock (safety)))
     (while (!= (load (index prev 0)) (p/cast u64 t))
       (set! prev (p/cast (ptr u64) (mut (.next (p/cast (ptr Thread) (load (index prev 0))))))))
-    (store! (index prev 0) (.next t)) (set! (.count r) (- (.count r) 1))
+    (store! (index prev 0) (.next t))
+    (when (= 2 (.count r)) (own-limit! (p/cast (ptr Thread) (.head r))))
+    ; Whoever is alone now sees all that this thread has done. See alone?.
+    (atomic/sub (p/cast (ptr i64) (mut (.count r))) 1)
+    (check! (pthread_cond_broadcast (parked)))
+    (check! (pthread_mutex_unlock (safety)))
     (while (!= 0 (.locals t))
       (let [slot (p/cast (ptr Local) (.locals t))]
         (set! (.locals t) (.next slot))
         (free (p/cast (ptr i8) slot))))
-    (free (p/cast (ptr i8) t))))
+    (discard! t)))
+;;; The heap takes back a thread's allocation cache when it leaves.
+(defn on-leave! [(f (fnptr (cc/NativeCc::C) [] void))] (-> void)
+  (set! (.retire (runtime)) (p/cast u64 (p/cast (ptr i8) f))))
 (defn start! [] (-> void)
-  (check! (pthread_mutex_init (mutex) (p/cast (ptr i8) 0)))
-  (check! (pthread_cond_init (condition) (p/cast (ptr i8) 0)))
-  (enter! (register! 0)))
+  (let [(mut k) (: 0 u64)]
+    (check! (pthread_key_create (mut k) (p/cast (ptr i8) 0)))
+    (store! (key) (p/cast i64 k)))
+  (set! (.limit (runtime)) MAX-NATIVE-THREADS) (set! (.crowd (runtime)) 1)
+  (check! (pthread_mutex_init (safety) (p/cast (ptr i8) 0)))
+  (check! (pthread_cond_init (parked) (p/cast (ptr i8) 0)))
+  (check! (pthread_cond_init (resumed) (p/cast (ptr i8) 0)))
+  (check! (pthread_mutex_init (gate) (p/cast (ptr i8) 0)))
+  (check! (pthread_cond_init (turn) (p/cast (ptr i8) 0)))
+  (check! (pthread_cond_init (feast) (p/cast (ptr i8) 0)))
+  ; Bootstrap and the command line are runtime code.
+  (let [t (register! 0 false)] (set! (.state t) INSIDE) (set! (.mine t) true) (watch-faults!) (enter! t true)))
 ;;; Stay single-threaded during bootstrap. In particular a corpus worker
 ;;; forks from an unlocked image and starts its own scheduler on demand.
 (defn activate! [] (-> void)
   (unless (.live (runtime))
-    (check! (pthread_mutex_lock (mutex))) (set! (.live (runtime)) true)))
+    (when (mine?) (atomic/store (held) HELD))
+    (set! (.live (runtime)) true)))
 (defn now [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 6)))
 (const FOREVER 9223372036854775807)
 (defn deadline [(nanos i64)] (-> i64)
@@ -104,75 +481,402 @@
 (defn ms [(millis i64)] (-> i64)
   (cond (<= millis 0) (now) (> millis 9223372036854) FOREVER :else (deadline (* millis 1000000))))
 (defn expired? [(until i64)] (-> bool) (and (!= until FOREVER) (>= (now) until)))
-(defn wake! [] (-> void)
-  (when (> (.waiting (runtime)) 0) (check! (pthread_cond_broadcast (condition)))))
-(defn signal! [] (-> void)
-  (let [r (runtime)] (set! (.epoch r) (p/iadd (.epoch r) 1))) (wake!))
+;;; A latch guards a few words for a few instructions, without any call
+;;; that could allocate, poll or block. Its holder can only be delayed by
+;;; the operating system, so waiting threads spin and then yield.
+; isb; ret
+(defn pause-cpu! :cc (cc/NativeCc::C) [] (-> void)
+  (p/machine-code (Aarch64) 0xdf 0x3f 0x03 0xd5 0xc0 0x03 0x5f 0xd6))
+(defn latch-slow! :inline (Never) [(cell (ptr i64))] (-> void)
+  (let [(mut tries) 0 (mut pause) 1]
+    (while (or (!= 0 (atomic/read cell)) (!= 0 (atomic/cas cell 0 1)))
+      (set! tries (+ tries pause))
+      ; Looking at the latch slows its holder down.
+      (if (< tries 400) (do (for [i (range 0 pause)] (pause-cpu!)) (when (< pause 32) (set! pause (* 2 pause))))
+        (do (set! tries 0) (set! pause 1) (sched_yield) (do))))))
+(defn latch! :inline (Always) [(cell (ptr i64))] (-> void)
+  (when (!= 0 (atomic/cas cell 0 1)) (latch-slow! cell)))
+(defn unlatch! :inline (Always) [(cell (ptr i64))] (-> void) (atomic/store cell 0))
+;;; Let a collection proceed. Threads which spin call this.
+(defn give-way! [] (-> void) (when (!= 0 (atomic/read (stopping))) (park!)))
+;;; Waiting. A thread or a fiber waits for a key, usually the address of
+;;; the object whose state it needs to change, and whoever changes that
+;;; state signals the key. Nobody else wakes up. Waiting has two steps:
+;;;
+;;;   (prepare! key)          from here on no signal is missed
+;;;   (commit! until)         sleep until a signal or the deadline
+;;;   or (cancel!)            the state has changed in the meantime
+;;;
+;;; The state can be checked between the steps, which needs no lock at
+;;; all, or before them while holding a lock that the signaling thread
+;;; takes for its change. await! is both steps; commit! gives up the
+;;; runtime lock while it sleeps. Returning does not mean that the state
+;;; is right, only that it is time to look again.
+;;;
+;;; A waiter belongs to one thread or fiber, which can wait for one key at
+;;; a time. It is idle, linked in the bucket of its key, or taken: removed
+;;; by a signal or an interrupt which is going to wake it. A taken waiter
+;;; has to wait for that, so a wakeup never arrives late, during some
+;;; other wait. The fibers of a carrier return to it through a list which
+;;; is linked through the same waiters.
+(const IDLE 0)
+(const LINKED 1)
+(const TAKEN 2)
+(const WOKEN 3)
+; A fiber that waits for claim-fiber! instead of a key.
+(const ARMED 4)
+(const BUCKETS 64)
+(defn waiter-at :inline (Always) [(w u64)] (-> (ptr Waiter)) (p/cast (ptr Waiter) w))
+(defn phase [(w (ptr Waiter))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.state w))))
+(defn bed [(t (ptr Thread))] (-> (ptr i8)) (p/cast (ptr i8) (mut (.bed t))))
+(defn doze [(t (ptr Thread))] (-> (ptr i8)) (p/cast (ptr i8) (mut (.doze t))))
+(defn waiter [] (-> (ptr Waiter))
+  (if (= 0 (fiber)) (p/cast (ptr Waiter) (mut (.wait (current)))) (p/cast (ptr Waiter) (mut (.wait (active))))))
+(defn bucket [(key u64)] (-> (ptr Bucket))
+  (index (p/cast (ptr Bucket) (mut (.buckets (runtime)))) (p/cast i64 (>> (p/imul key (: 11400714819323198485 u64)) 58))))
+(defn shut! [(b (ptr Bucket))] (-> void) (latch! (p/cast (ptr i64) (mut (.latch b)))))
+(defn open! [(b (ptr Bucket))] (-> void) (unlatch! (p/cast (ptr i64) (mut (.latch b)))))
+(defn unlink! [(b (ptr Bucket)) (w (ptr Waiter)) (state i64)] (-> void)
+  (if (= 0 (.prev w)) (set! (.head b) (.next w)) (set! (.next (waiter-at (.prev w))) (.next w)))
+  (if (= 0 (.next w)) (set! (.tail b) (.prev w)) (set! (.prev (waiter-at (.next w))) (.prev w)))
+  (set! (.next w) 0) (set! (.prev w) 0)
+  (atomic/sub (p/cast (ptr i64) (mut (.count b))) 1)
+  (atomic/store (phase w) state))
+(defn prepare! [(key u64)] (-> void)
+  (let [w (waiter) b (bucket key)]
+    (when (!= IDLE (.state w)) (panic "a thread waits twice"))
+    (set! (.key w) key)
+    (shut! b)
+    (set! (.prev w) (.tail b)) (set! (.next w) 0)
+    (if (= 0 (.tail b)) (set! (.head b) (p/cast u64 w)) (set! (.next (waiter-at (.tail b))) (p/cast u64 w)))
+    (set! (.tail b) (p/cast u64 w))
+    (atomic/store (phase w) LINKED)
+    (atomic/add (p/cast (ptr i64) (mut (.count b))) 1)
+    (open! b)))
+;;; Give up waiting. This fails if the waiter is taken already.
+(defn withdraw! [(w (ptr Waiter))] (-> bool)
+  (if (= IDLE (atomic/read (phase w))) true
+    (let [b (bucket (.key w))]
+      (shut! b)
+      (let [linked (= LINKED (.state w))]
+        (when linked (unlink! b w IDLE))
+        (open! b) linked))))
+;;; Wake the owner of a taken waiter. A thread leaves its bed only after
+;;; we have let go of it, so its record is there for as long as we use it.
+(defn rouse! [(raw u64)] (-> void)
+  (let [w (waiter-at raw)]
+    (if (= 0 (.home w))
+      (let [t (p/cast (ptr Thread) (.who w))]
+        (check! (pthread_mutex_lock (bed t)))
+        (atomic/store (phase w) WOKEN)
+        (check! (pthread_cond_signal (doze t)))
+        (check! (pthread_mutex_unlock (bed t))))
+      (let [inbox (p/cast (ptr i64) (.home w)) home (.home w) (mut old) (atomic/read inbox) (mut seen) (: 0 i64) (mut sent) false]
+        (while (not sent)
+          (set! (.next w) (p/cast u64 old))
+          (set! seen (atomic/cas inbox old (p/cast i64 raw)))
+          (if (= seen old) (set! sent true) (set! old seen)))
+        (signal! home)))))
+(const ALL 0)
+(const OLDEST 1)
+(const LATEST 2)
+(defn notify! [(key u64) (whom i64)] (-> bool)
+  (let [b (bucket key)]
+    (if (= 0 (atomic/read (p/cast (ptr i64) (mut (.count b)))))
+      false
+      (let [(mut first) (: 0 u64) (mut last) (: 0 u64) (mut node) (: 0 u64)]
+        (shut! b)
+        (set! node (if (= whom LATEST) (.tail b) (.head b)))
+        (while (!= 0 node)
+          (let [w (waiter-at node) next (if (= whom LATEST) (.prev w) (.next w))]
+            (set! node next)
+            (when (= key (.key w))
+              (unlink! b w TAKEN)
+              (if (= 0 last) (set! first (p/cast u64 w)) (set! (.next (waiter-at last)) (p/cast u64 w)))
+              (set! last (p/cast u64 w))
+              (unless (= whom ALL) (set! node 0)))))
+        (open! b)
+        (if (= 0 first) false
+          (let [t (current)]
+            (if (= 0 (.domain t)) (rouse-all! first)
+              (do (set! (.next (waiter-at last)) (.wakes t)) (set! (.wakes t) first)))
+            true))))))
+;;; With an object lock, waking others is put off until the lock is free,
+;;; since it takes long and they are likely to need the lock.
+(defn rouse-all! [(list u64)] (-> void)
+  (let [(mut first) list]
+    (while (!= 0 first)
+      (let [w first] (set! first (.next (waiter-at w))) (rouse! w)))))
+(defn pay-wakes! :inline (Never) [] (-> void)
+  (let [t (current) list (.wakes t)] (set! (.wakes t) 0) (rouse-all! list)))
+;;; Wake all who wait for a key.
+(defn signal! [(key u64)] (-> void) (notify! key ALL) (do))
+;;; Wake the one who has waited the longest, if one is enough for the
+;;; change. If it then leaves without making use of the change, for
+;;; example due to an interrupt, it must pass the signal on.
+(defn signal-one! [(key u64)] (-> void) (notify! key OLDEST) (do))
+;;; Wake the one who has just begun to wait, if they are all alike. It is
+;;; the most likely not to be asleep yet. Report if there was anybody.
+(defn signal-latest! [(key u64)] (-> bool) (notify! key LATEST))
+;;; Wake a certain thread or fiber from whatever it waits for.
+(defn disturb! [(w (ptr Waiter))] (-> void)
+  (when (= LINKED (atomic/read (phase w)))
+    (let [b (bucket (.key w))]
+      (shut! b)
+      (let [linked (= LINKED (.state w))]
+        (when linked (unlink! b w TAKEN))
+        (open! b)
+        (when linked (rouse! (p/cast u64 w)))))))
+(defn disturb-owner :cc (cc/NativeCc::C) [(node u64) (x u64)] (-> void)
+  (let [t (p/cast (ptr Thread) node)]
+    (when (and (= x (.owner t)) (= 0 (.fiber t))) (disturb! (p/cast (ptr Waiter) (mut (.wait t)))))))
+(defn disturb-thread! [(x u64)] (-> void) (each-thread! (fnptr-of disturb-owner) x))
+;;; Threads that wait for the end of all others.
+(defn ending [] (-> u64) (p/cast u64 (p/cast (ptr i64) (mut (.count (runtime))))))
 (const YIELD -1)
 (const DIRECT -2)
 (defn pause! [(until i64)] (-> void)
-  (let [f (.pause (active))] (f until)))
-(defn await! [(until i64)] (-> void)
-  (if (!= 0 (fiber)) (pause! until) (native-await! until)))
-(defn native-await! [(until i64)] (-> void)
+  (let [f (.pause (active)) word (suspend!) held (mine?)]
+    (when held (unlock!))
+    (f until)
+    (when held (lock!))
+    (recover! word)))
+;;; The running fiber is about to pause until somebody who knows of it
+;;; calls claim-fiber! and wakes it. No key refers to it, so that it can be collected
+;;; with what it waits for. As with keys, look at the state again after
+;;; arm!. Then either pause with DIRECT, or disarm!. If that fails, the
+;;; fiber is being woken and has to pause for a moment all the same.
+(defn arm! [] (-> void) (atomic/store (phase (waiter)) ARMED) (do))
+(defn disarm! [] (-> bool) (= ARMED (atomic/cas (phase (waiter)) ARMED IDLE)))
+(defn claim-fiber! [(w (ptr Waiter))] (-> bool) (= ARMED (atomic/cas (phase w) ARMED TAKEN)))
+;;; Going to sleep and being woken takes several microseconds, for both
+;;; threads. So watch for the wakeup a moment before that. A few threads
+;;; may do so at the same time, and each for as long as it has been worth
+;;; it lately.
+(const LINGER 20000)
+(const BRIEF 1000)
+(const LINGERERS 4)
+(defn lingering [] (-> (ptr i64)) (p/cast (ptr i64) (mut (.lingering (runtime)))))
+(defn linger! [(w (ptr Waiter)) (end i64)] (-> void)
+  (when (< (atomic/add (lingering) 1) LINGERERS)
+    (while (and (!= WOKEN (atomic/read (phase w))) (< (now) end))
+      (for [i (range 0 8)] (pause-cpu!))))
+  (atomic/sub (lingering) 1) (do))
+(defn sleep! [(t (ptr Thread)) (until i64)] (-> void)
+  (let [start (now) patience (max BRIEF (.patience t)) end (+ start patience)]
+    (linger! (p/cast (ptr Waiter) (mut (.wait t))) (if (= until FOREVER) end (min end until)))
+    (lie-down! t until)
+    (set! (.patience t) (if (< (- (now) start) LINGER) LINGER (/ patience 2)))))
+(defn lie-down! [(t (ptr Thread)) (until i64)] (-> void)
+  (let [w (p/cast (ptr Waiter) (mut (.wait t))) (mut limit) until (mut waiting) true]
+    (check! (pthread_mutex_lock (bed t)))
+    (while (and waiting (!= WOKEN (atomic/read (phase w))))
+      (if (= limit FOREVER) (check! (pthread_cond_wait (doze t) (bed t)))
+        (let [left (- limit (now)) (mut duration) [(/ left 1000000000) (% left 1000000000)]]
+          (if (> left 0)
+            (let [rc (pthread_cond_timedwait_relative_np (doze t) (bed t) (p/cast (ptr i64) (mut duration)))]
+              (unless (or (= rc 60) (= rc 4)) (check! rc)))
+            (do (set! limit FOREVER)
+                (when (withdraw! w) (set! waiting false)))))))
+    (atomic/store (phase w) IDLE)
+    (check! (pthread_mutex_unlock (bed t)))))
+(defn native-commit! [(until i64)] (-> void)
   (activate!)
-  (let [t (current) r (runtime) remaining (- until (now))]
-    (when (> remaining 0)
-      (let [(mut duration) [(/ remaining 1000000000) (% remaining 1000000000)]
-            (mut regs) (zeroed (array u64 64)) start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
-        (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected thread jump"))
-        (set! (.low t) start) (set! (.waiting r) (+ 1 (.waiting r)))
-        (let [rc (if (= until FOREVER) (pthread_cond_wait (condition) (mutex))
-                     (pthread_cond_timedwait_relative_np (condition) (mutex) (p/cast (ptr i64) (mut duration))))]
-          (set! (.low t) 0) (set! (.waiting r) (- (.waiting r) 1))
-          (unless (or (= rc 60) (= rc 4)) (check! rc)))))))
+  (let [t (current) word (suspend!) held (.mine t) (mut regs) (zeroed (array u64 64)) start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+    (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected thread jump"))
+    (set! (.low t) start)
+    (go-outside! t)
+    (when held (set! (.mine t) false) (release!))
+    (sleep! t until)
+    (when held (acquire!) (set! (.mine t) true))
+    (come-inside! t)
+    (set! (.low t) 0)
+    (recover! word)))
+(defn commit! [(until i64)] (-> void)
+  (if (= 0 (fiber)) (native-commit! until) (pause! until)))
+(defn cancel! [] (-> void) (unless (withdraw! (waiter)) (commit! FOREVER)))
+(defn await! [(key u64) (until i64)] (-> void) (prepare! key) (commit! until))
+;;; Object locks. The word is free, held, or held with sleepers.
+(const CONTENDED 2)
+(defn domain [(x u64)] (-> u64)
+  (p/cast u64 (index (p/cast (ptr Bucket) (mut (.domains (runtime))))
+                     (p/cast i64 (>> (p/imul (>> x 4) (: 11400714819323198485 u64)) 56)))))
+(defn cell :inline (Always) [(word u64)] (-> (ptr i64)) (p/cast (ptr i64) word))
+;;; Take a free lock, or let go of one and tell whether there are sleepers.
+;;; The only thread needs no atomic operation, but still marks the lock: it
+;;; can start a thread while it has it. A library's thread that arrives stops
+;;; the world first, and that is never between the two steps. Reading the
+;;; number of threads shows everything that the ones that ended have written.
+(defn alone? :inline (Always) [] (-> bool) (= 1 (atomic/read (p/cast (ptr i64) (mut (.count (runtime)))))))
+(defn grab! :inline (Always) [(word (ptr i64))] (-> bool)
+  (if (alone?) (if (= FREE (load word)) (do (store! word HELD) true) false)
+    (= FREE (atomic/cas word FREE HELD))))
+(defn drop-word! :inline (Always) [(word (ptr i64))] (-> bool)
+  (if (alone?) (let [old (load word)] (store! word FREE) (= old CONTENDED))
+    (= CONTENDED (atomic/xchg word FREE))))
+;;; A guard belongs to one thread or fiber, which can take it again and
+;;; keeps it while it sleeps, waits for input or runs compiled code. It
+;;; must be let go by the one that has it. All zero is a free guard.
+(defstruct Guard [(word i64) (depth i64) (holder u64)])
+; Where compiled code finds the holder.
+(defn HOLDER-AT [] (-> i64) (p/cast i64 (p/cast (ptr u64) (mut (.holder (p/cast (ptr Guard) (: 0 u64)))))))
+(defn myself :inline (Always) [] (-> u64)
+  (let [t (current)] (if (= 0 (.fiber t)) (p/cast u64 t) (.fiber t))))
+;;; Whether an operation without a safepoint can do without this guard:
+;;; nobody has it, and no other thread can arrive before the operation ends.
+(defn spare? :inline (Always) [(g (ptr Guard))] (-> bool) (and (alone?) (= 0 (.holder g))))
+(defn hold! [(g (ptr Guard))] (-> void)
+  (let [me (myself) word (p/cast (ptr i64) (mut (.word g)))]
+    (if (= me (.holder g)) (set! (.depth g) (+ 1 (.depth g)))
+      (do (unless (grab! word) (insist-on! (p/cast u64 word)))
+          (set! (.holder g) me) (set! (.depth g) 1)))))
+(defn let-loose! [(g (ptr Guard))] (-> void)
+  (if (> (.depth g) 1) (set! (.depth g) (- (.depth g) 1))
+    (let [word (p/cast (ptr i64) (mut (.word g)))]
+      (set! (.holder g) 0)
+      (when (drop-word! word) (signal-one! (p/cast u64 word))))))
+;;; The value of an expression that runs with a guard. The expression must
+;;; not leave a block around this form.
+(defn holding [(guard Code) (body Code)] (-> Code)
+  `(let [g ~guard] (hold! g) (let [r ~body] (let-loose! g) r)))
+;;; How often this thread did not get an object lock at once.
+(defn collisions [] (-> i64) (.collisions (current)))
+(defn seize-slow! :inline (Never) [(word u64)] (-> void)
+  (set! (.collisions (current)) (+ 1 (.collisions (current))))
+  (insist-on! word))
+(defn insist-on! :inline (Never) [(word u64)] (-> void)
+  (let [(mut got) false (mut tries) (if (mine?) SPINS 0)]
+    ; A holder that waits for the runtime lock must not wait for a
+    ; thread that has it and spins.
+    (while (and (not got) (< tries SPINS))
+      (set! tries (+ tries 1))
+      (if (and (= FREE (atomic/read (cell word))) (= FREE (atomic/cas (cell word) FREE HELD))) (set! got true)
+        (do (pause-cpu!) (when (= 0 (& tries 63)) (give-way!)))))
+    (while (not got)
+      (prepare! word)
+      (if (= FREE (atomic/xchg (cell word) CONTENDED)) (do (cancel!) (set! got true))
+        (do (commit! FOREVER)
+            (when (= FREE (atomic/xchg (cell word) CONTENDED)) (set! got true)))))))
+(const SPINS 1000)
+(defn seize! :inline (Always) [(word u64)] (-> void)
+  (unless (grab! (cell word)) (seize-slow! word))
+  (set! (.domain (current)) word))
+;;; The same question as spare? for the lock of an object's state.
+(defn unlocked? :inline (Always) [(state u64)] (-> bool) (and (alone?) (= FREE (load (cell (domain state))))))
+(defn let-go! :inline (Always) [(word u64)] (-> void)
+  (set! (.domain (current)) 0)
+  (when (drop-word! (cell word)) (signal-one! word))
+  (when (!= 0 (.wakes (current))) (pay-wakes!)))
+;;; Give up the object lock for a while. Pass the result to recover!.
+(defn suspend! [] (-> u64)
+  (let [word (.domain (current))] (when (!= 0 word) (let-go! word)) word))
+(defn recover! [(word u64)] (-> void) (when (!= 0 word) (seize! word)))
+;;; Take the lock of an object's state instead of the one for another
+;;; object. Pass the result to leave-object!.
+(const SAME 1)
+(defn enter-object! :inline (Always) [(state u64)] (-> u64)
+  (let [word (domain state) prior (.domain (current))]
+    (if (= word prior) SAME
+      (do (when (!= 0 prior) (let-go! prior)) (seize! word) prior))))
+(defn leave-object! :inline (Always) [(token u64)] (-> void)
+  (when (!= token SAME) (let-go! (.domain (current))) (recover! token)))
+;;; The value of an expression that runs with the lock of an object's state.
+;;; The expression must not leave a block around this form.
+(defn owning [(state Code) (body Code)] (-> Code)
+  `(let [token (enter-object! ~state)] (let [r ~body] (leave-object! token) r)))
 ;;; Only untraced I/O buffers and operating-system resources may be
 ;;; changed from the blocking callback. No Clojure operations or allocation.
 (defn block! [(f (fnptr (cc/NativeCc::C) [u64] i64)) (arg u64)] (-> i64)
   (if (not (multiple?)) (f arg) (outside! f arg)))
+;;; The running fiber is about to keep its carrier from running others.
+(defn depart! [] (-> void)
+  (when (!= 0 (fiber)) (set! (.outside (active)) true) (stay? true) (do)))
 ;;; A library can create its own thread and enter a callback at any time,
 ;;; including while its caller is the only registered Clojure thread.
 (defn outside! [(f (fnptr (cc/NativeCc::C) [u64] i64)) (arg u64)] (-> i64)
   (activate!)
-  (let [t (current) (mut regs) (zeroed (array u64 64))
-          start (p/cast u64 (p/cast (ptr u64) (mut regs)))]
+  (let [t (current) word (suspend!) held (.mine t) (mut regs) (zeroed (array u64 64))
+          start (p/cast u64 (p/cast (ptr u64) (mut regs))) already (and (!= 0 (fiber)) (.outside (active)))]
       (when (!= 0 (_setjmp (p/cast (ptr u8) start))) (panic "unexpected blocking jump"))
+      (depart!)
       (set! (.low t) start)
-      (check! (pthread_mutex_unlock (mutex)))
+      (go-outside! t)
+      (when held (set! (.mine t) false) (release!))
       (let [r (f arg)]
-        (check! (pthread_mutex_lock (mutex)))
-        (set! (.low t) 0) r)))
+        (when (!= 0 (fiber)) (set! (.outside (active)) already))
+        (when held (acquire!) (set! (.mine t) true))
+        (come-inside! t)
+        (set! (.low t) 0) (recover! word) r)))
+;;; A library calls back on a thread that is outside, or on a thread of its
+;;; own that has no record yet. The callback has the lock.
+(defn come-back! [] (-> bool)
+  (let [new (= 0 (load (local)))]
+    (acquire!)
+    (when new (enter! (register! 0 false) false))
+    (come-inside! (current)) (set! (.mine (current)) true)
+    (when new
+      (install-roots!)
+      ; The only thread so far may be in the middle of an operation that it
+      ; does without a lock. It is done with that once it stops.
+      (when (stop-world!) (start-world!)))
+    new))
+(defn go-back! [] (-> void)
+  (depart!)
+  (set! (.mine (current)) false)
+  (go-outside! (current))
+  (release!))
 (defn yield-now :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
   (sched_yield) 0)
+;;; Wait a moment for another thread that is about to release a word.
+(defn relax! [] (-> void)
+  (if (!= 0 (atomic/read (stopping))) (park!)
+    (do (block! (fnptr-of yield-now) 0) (do))))
 (defn yield! [] (-> void)
   (if (= 0 (fiber)) (do (block! (fnptr-of yield-now) 0) (do)) (pause! YIELD)))
+;;; Others may be able to take over fibers that wait for the running one.
+(defn stay? [(leaving bool)] (-> bool) (let [f (.assist (active))] (f leaving)))
 (defn poll! [] (-> void)
-  (let [r (runtime)]
-    (when (> (.count r) 1)
-      (set! (.ticks r) (+ (.ticks r) 1))
-      (when (= 0 (& (.ticks r) 127))
-        (when (>= (.ticks r) 1024) (set! (.ticks r) 0) (block! (fnptr-of yield-now) 0))
-        (when (and (!= 0 (fiber)) (not (pinned?)) (expired? (.until (active)))) (pause! YIELD))))))
+  (when (crowded?)
+    (when (.open (current)) (check-zone! (current)))
+    (when (!= 0 (atomic/read (stopping))) (park!))
+    (let [r (runtime) t (current)]
+      (set! (.ticks t) (+ (.ticks t) 1))
+      (when (= 0 (& (.ticks t) 127))
+        (when (and (.mine t) (>= (.ticks t) 1024))
+          (set! (.ticks t) 0)
+          ; Let a hungry thread run, but not more often than every SLICE.
+          (let [at (now)]
+            (cond (= 0 (.hungry r)) (set! (.since t) 0)
+                  (= 0 (.since t)) (set! (.since t) at)
+                  (> (- at (.since t)) SLICE) (do (set! (.since t) 0) (block! (fnptr-of yield-now) 0))
+                  :else (do))))
+        (when (and (!= 0 (fiber)) (expired? (.until (active))) (not (stay? false)) (not (pinned?))) (pause! YIELD))))))
 (defn launch! [(x u64) (worker (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i32)
   (activate!)
-  (let [t (register! x) (mut attr) (zeroed (array u64 8)) ptr (p/cast (ptr i8) (mut attr))]
-    (check! (pthread_attr_init ptr))
-    (check! (pthread_attr_setstacksize ptr 8388608))
-    (check! (pthread_attr_setdetachstate ptr 2))
-    (let [rc (pthread_create (p/cast (ptr u64) (mut (.handle t))) ptr worker (p/cast (ptr i8) t))]
-      (check! (pthread_attr_destroy ptr))
-      (when (!= rc 0) (unregister! t)) rc)))
+  (block :done
+    (let [t (register! x true) (mut attr) (zeroed (array u64 8)) ptr (p/cast (ptr i8) (mut attr))]
+      (when (= 0 (p/cast u64 t)) (return-from :done (cast i32 THREAD-LIMIT)))
+      (check! (pthread_attr_init ptr))
+      (check! (pthread_attr_setstacksize ptr 8388608))
+      (check! (pthread_attr_setdetachstate ptr 2))
+      (let [rc (pthread_create (p/cast (ptr u64) (mut (.handle t))) ptr worker (p/cast (ptr i8) t))]
+        (check! (pthread_attr_destroy ptr))
+        (when (!= rc 0) (let [took (take!)] (unregister! t) (drop! took))) rc))))
 (defn initializer [] (-> (ptr u64)) (p/alloc-static u64))
 (defn on-arrival! [(f (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (store! (initializer) (p/cast u64 (p/cast (ptr i8) f))))
-(defn arrive! [(ctx (ptr i8))] (-> u64)
-  (check! (pthread_mutex_lock (mutex)))
-  (initialize! (p/cast (ptr Thread) ctx)))
-(defn initialize! [(t (ptr Thread))] (-> u64)
-  (enter! t)
+(defn install-roots! [] (-> void)
   (when (!= 0 (load (initializer)))
-    (let [f (p/cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (load (initializer))))] (f)))
-  (owner))
+    (let [f (p/cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (load (initializer))))] (f))))
+;;; A new thread starts and ends with the runtime lock.
+(defn arrive! [(ctx (ptr i8))] (-> u64)
+  (let [t (p/cast (ptr Thread) ctx)]
+    (enter! t true)
+    (acquire!) (come-inside! t) (set! (.mine t) true)
+    (install-roots!)
+    (owner)))
 (defn leave! [] (-> void)
-  (unregister! (current)) (store! (local) 0)
-  (signal!) (check! (pthread_mutex_unlock (mutex))))
+  (signal! (owner)) (signal! (ending))
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (.retire (runtime))))] (f))
+  (leave-stack! (current)) (unregister! (current)) (store! (local) 0)
+  (release!))

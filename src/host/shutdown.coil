@@ -1,0 +1,84 @@
+;;; The end of the program. The threads that the program has registered with
+;;; Runtime.addShutdownHook run first, all at once, and the process ends when
+;;; they have. That is also so when a signal asks for it; there is nothing to
+;;; do then without any hook, and the signal ends the process as usual.
+(module clj.shutdown)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.threads" :as th)
+(import "clj.scheduler" :as sched)
+(import "clj.throwable" :as err)
+(import "clj.types" :as ty)
+(import "clj.unbox" :as ub)
+(import "clj.bind" :as bind)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(extern sigaction :cc (cc/NativeCc::C) [i32 (ptr u64) (ptr u64)] (-> i32))
+;;; A buffer, and whether the hooks run already. The runtime lock covers both.
+(defn hooks [] (-> (ptr u64)) (p/alloc-static u64))
+(defn closing [] (-> (ptr bool)) (p/alloc-static bool))
+(defn ends [] (-> (ptr (array i32 2))) (p/alloc-static (array i32 2)))
+(defn refused! [] (-> u64) (v/error! "java.lang.IllegalStateException" "Shutdown in progress"))
+(defn begin! [] (-> u64) (let [took (sched/take!)] (store! (closing) true) (sched/drop! took) (load (hooks))))
+;;; Whoever else wants to end the program meanwhile waits for the hooks, too.
+(defn exit! [(code i32)] (-> never)
+  (let [all (begin!)]
+    (for [t (v/view all)]
+      (when (= th/NEW (.status (th/state t))) (when (= v/FAIL (th/start! t)) (v/take-error!) (do))))
+    (for [t (v/view all)]
+      (while (th/alive? t) (when (= v/FAIL (th/join! t sched/FOREVER)) (v/take-error!) (do))))
+    (c/exit code)))
+
+;;; A signal only leaves its number for the thread that waits for it.
+(defn on-signal :cc (cc/NativeCc::C) [(signal i32)] (-> void)
+  (let [(mut byte) (cast u8 signal)] (c/write (get (load (ends)) 1) (p/cast (ptr i8) (mut byte)) 1) (do)))
+(defn next-signal :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
+  (let [(mut byte) (: 0 u8)]
+    (while (!= 1 (c/read (get (load (ends)) 0) (p/cast (ptr i8) (mut byte)) 1)))
+    (cast i64 byte)))
+(defn watch :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (exit! (p/cast i32 (+ 128 (sched/block! (fnptr-of next-signal) 0)))))
+(defn watch! [] (-> u64)
+  (let [thread (th/create (bind/parallel (bind/address (fnptr-of watch)) "signals" 0) (v/text "SIGTERM handler") 0 false false)]
+    (cond (= thread v/FAIL) thread
+          (< (os/pipe-cloexec (p/cast (ptr i32) (ends))) 0) (v/error! "java.io.IOException" (os/errno-message (os/errno)))
+          :else
+          (do (set! (.daemon (th/state thread)) true)
+              (if (= v/FAIL (th/start! thread)) v/FAIL
+                ; SA_ONSTACK and SA_RESTART, after the mask.
+                (let [(mut before) [(: 0 u64) (: 0 u64)] (mut action) [(p/cast u64 (p/cast (ptr i8) (fnptr-of on-signal))) (<< (: 3 u64) 32)]]
+                  ; SIGHUP, SIGINT and SIGTERM, as a JVM does, but for one that
+                  ; whoever started this process had it ignore.
+                  (for [signal [1 2 15]]
+                    (sigaction (cast i32 signal) (p/cast (ptr u64) 0) (p/cast (ptr u64) (mut before)))
+                    (when (!= 1 (get before 0)) (sigaction (cast i32 signal) (p/cast (ptr u64) (mut action)) (p/cast (ptr u64) 0)) (do)))
+                  0))))))
+(defn hook? [(x u64)] (-> bool) (and (v/is? x v/OBJECT) (ty/isa? (ty/of x) "java.lang.Thread")))
+(defn add! [(x u64)] (-> u64)
+  (cond (= x 0) (ub/npe! "hook")
+        (not (hook? x)) (err/cast-error! x "java.lang.Thread")
+        :else
+        (let [took (sched/take!) old (load (hooks)) first (= 0 (v/length old))
+              result (cond (load (closing)) (refused!)
+                           (member? old x) (v/illegal! "Hook previously registered")
+                           (!= th/NEW (.status (th/state x))) (v/illegal! "Hook already running")
+                           :else (let [all (v/buffer (+ 1 (v/length old)))]
+                                   (for [t (v/view old)] (v/append! all t))
+                                   (v/append! all x) (gc/publish! (hooks) all) 0))
+              watched (and first (= result 0) (= 0 (get (load (ends)) 1)))]
+          (sched/drop! took)
+          (if watched (watch!) result))))
+(defn member? [(all u64) (x u64)] (-> bool)
+  (block :found (for [t (v/view all)] (when (= t x) (return-from :found true))) false))
+(defn remove! [(x u64)] (-> u64)
+  (if (= x 0) (ub/npe! "hook")
+    (let [took (sched/take!) old (load (hooks)) known (member? old x)
+          result (cond (load (closing)) (refused!)
+                       (not known) v/FALSE
+                       :else (let [all (v/buffer (v/length old))]
+                               (for [t (v/view old)] (when (!= t x) (v/append! all t) (do)))
+                               (gc/publish! (hooks) all) v/TRUE))]
+      (sched/drop! took) result)))
+(defn init! [] (-> void) (gc/root! (hooks)) (store! (hooks) (v/buffer 0)))

@@ -2,6 +2,7 @@
 ;;; filter streams and seekable files. Single-byte and bulk operations
 ;;; stay distinct when calling a user supplied stream.
 (module clj.data-io)
+(import "clj.scheduler" :as sched)
 (import "clj.channels" :as channels)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
@@ -16,6 +17,7 @@
 (import "clj.unbox" :as ub)
 (import "clj.invoke" :as inv)
 (import "clj.paths" :as paths)
+(import "clj.links" :as link)
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.string" :use [format!])
 (import "coil.primitive" :as p)
@@ -86,7 +88,7 @@
                 (> (v/number r) (- n i)) (return-from :done (input/err! "Invalid read count"))
                 :else (set! i (+ i (v/number r))))))) 0))
 (defn take! [(in u64) (n i64)] (-> u64)
-  (let [arr (ar/allocate (v/intern "[B") n (v/small 0))]
+  (let [arr (ar/allocate (ar/kind-at 1) n 0)]
     (if (= v/FAIL (fully! in arr 0 n)) v/FAIL (bs/unpack arr))))
 (defn read-utf! [(in u64)] (-> u64)
   (let [len (take! in 2)]
@@ -126,18 +128,21 @@
     (cond (= c io/ERR) v/FAIL (= c -1) (eof!) (= what "Boolean") (v/boolean (!= c 0))
           (= what "Byte") (bs/signed (p/cast u8 c)) :else (v/small c))))
 (defn read-primitive! [(in u64) (what String)] (-> u64)
-  (let [size (width what)]
+  (let [size (width what) (mut bits) (: 0 u64)]
     (cond (= size 0) v/ABSENT (= size 1) (read-single! in what)
-          :else (let [b (take! in size)]
-            (if (= b v/FAIL) b
-              (let [bits (bs/uint b 0 size false)]
-                (cond (= what "UnsignedShort") (v/small (p/cast i64 bits))
-                      (= what "Short") (v/small (p/cast i64 (p/cast i16 bits)))
-                      (= what "Char") (v/character (p/cast i64 bits))
-                      (= what "Int") (v/small (p/cast i64 (p/cast i32 bits)))
-                      (= what "Long") (v/integer (p/cast i64 bits))
-                      (= what "Float") (jm/from-bits (p/cast u32 bits))
-                      :else (v/one v/DOUBLE bits))))))))
+          (not (word! in size (mut bits))) v/FAIL
+          (= what "UnsignedShort") (v/small (p/cast i64 bits))
+          (= what "Short") (v/small (p/cast i64 (p/cast i16 bits)))
+          (= what "Char") (v/character (p/cast i64 bits))
+          (= what "Int") (v/small (p/cast i64 (p/cast i32 bits)))
+          (= what "Long") (v/integer (p/cast i64 bits))
+          (= what "Float") (jm/from-bits (p/cast u32 bits))
+          :else (v/one v/DOUBLE bits))))
+; The bytes of one number, or false with an exception.
+(defn word! [(in u64) (size i64) (bits (ptr u64))] (-> bool)
+  (or (io/take-word! in size bits)
+      (let [b (take! in size)]
+        (if (= b v/FAIL) false (do (store! bits (bs/uint b 0 size false)) true)))))
 (defn skip-bytes! [(in u64) (n i64)] (-> u64)
   (block :done
     (let [(mut total) 0]
@@ -169,13 +174,12 @@
         (= what "UTF") (modified-utf x)
         :else (let [s (v/string x) n (utf/units s) chars (utf/encode s) w (if (= what "Chars") 2 1) b (bs/buffer (* w n))]
                 (for [i (range 0 n)] (bs/push-uint! b w false (p/cast u64 (load (index chars i))))) b)))
-(defn primitive-bytes [(what String) (x u64)] (-> u64)
+; The bits of a number of a certain type. The result is 0, or FAIL.
+(defn primitive-bits [(what String) (x u64) (out (ptr u64))] (-> u64)
   (block :done
     (let [w (width what)]
-      (when (= w 0) (return-from :done v/ABSENT))
       (when (= x 0) (return-from :done (ub/npe! "Cannot unbox null")))
-      (let [b (bs/buffer w)
-            bits (cond (= what "Boolean") (cond (= x v/TRUE) (: 1 u64) (= x v/FALSE) 0
+      (let [bits (cond (= what "Boolean") (cond (= x v/TRUE) (: 1 u64) (= x v/FALSE) 0
                                                 :else (return-from :done (v/type-error! "Expected boolean")))
                        (and (= what "Char") (v/is? x v/CHAR)) (p/cast u64 (v/code x))
                        (not (number/number? x)) (return-from :done (v/type-error! "Expected number"))
@@ -185,7 +189,14 @@
                        :else (let [val (ub/integer x (!= w 8))]
                                (when (= val v/FAIL) (return-from :done val))
                                (p/cast u64 (v/number val))))]
-        (bs/push-uint! b w false bits) b))))
+        (store! out bits) 0))))
+(defn write-primitive! [(holder u64) (out u64) (what String) (x u64)] (-> u64)
+  (let [w (width what) (mut bits) (: 0 u64)]
+    (cond (= w 0) v/ABSENT
+          (= v/FAIL (primitive-bits what x (mut bits))) v/FAIL
+          :else (written! holder w
+                  (if (or (io/stream? out) (> w 1)) (io/put-word! out w bits)
+                    (obj/invoke out "write" [(if (= what "Boolean") (v/small (p/cast i64 bits)) x)]))))))
 (defn written! [(holder u64) (n i64) (r u64)] (-> u64)
   (if (= r v/FAIL) v/FAIL
     (do (when (v/is? holder v/BYTE-OUT)
@@ -199,15 +210,13 @@
         (unless (bs/array? a) (return-from :done (if (= 0 a) (length-npe!) (v/type-error! "Expected byte array"))))
         (let [off (num (arg args 1) 0) n (num (arg args 2) (v/length a))]
           (unless (bs/valid? (v/length a) off n) (return-from :done (range! off n (v/length a))))
-          (return-from :done (written! holder n (if (io/stream? out) (io/put! out (bs/from-array a off n))
+          (return-from :done (written! holder n (if (io/stream? out) (io/write-array! out a off n)
                                                  (obj/invoke out "write" [a (v/small off) (v/small n)]))))))
-      (let [b (if (or (= what "Bytes") (= what "Chars") (= what "UTF")) (string-bytes what a)
-                  (primitive-bytes (if (= what "") "Byte" what) a))]
-        (cond (or (= b v/FAIL) (= b v/ABSENT)) b (= (v/length b) 0) 0
-              :else (written! holder (v/length b)
-                      (if (and single (not (io/stream? out)))
-                          (obj/invoke out "write" [(if (= what "Boolean") (v/small (if (= a v/TRUE) 1 0)) a)])
-                          (io/put! out b))))))))
+      (unless (or (= what "Bytes") (= what "Chars") (= what "UTF"))
+        (return-from :done (write-primitive! holder out (if (= what "") "Byte" what) a)))
+      (let [b (string-bytes what a)]
+        (cond (= b v/FAIL) b (= (v/length b) 0) 0
+              :else (written! holder (v/length b) (io/put! out b)))))))
 (defn missing! [(in bool) (name String) (args (slice u64))] (-> u64)
   (let [(mut b) (utf/builder) write-single (or (= name "writeByte") (= name "writeBoolean")
              (and (= name "write") (v/is? (arg args 0) v/LONG)))
@@ -233,11 +242,73 @@
           :else (let [r (if in (read! x parent false name args) (write! x parent name args))]
                   (if (= r v/ABSENT) (io/member x name args) r)))))
 
+;;; The operations of DataInputStream and DataOutputStream on operands that
+;;; need no conversion, for compiled calls. See clj.quick: the result is
+;;; ABSENT, before any effect, if the general path has to do the call.
+(defn source? :inline (Always) [(x u64)] (-> bool) (and (v/is? x v/BYTE-IN) (= io/FILTER (v/length x)) (!= 0 (v/c x))))
+(defn sink? :inline (Always) [(x u64)] (-> bool)
+  (and (v/is? x v/BYTE-OUT) (= io/FILTER (v/length x)) (v/is? (v/c x) v/BYTE-OUT)))
+(defn int? :inline (Always) [(x u64)] (-> bool)
+  (and (v/small? x) (= (v/number x) (p/cast i64 (p/cast i32 (v/number x))))))
+(defn number-writer [(name Code) (size Code) (x Code) (test Code) (bits Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(out u64) (second i64) (third (ptr u64))] (-> u64)
+     (let [~x (p/cast u64 second)]
+       (cond (not (and (sink? out) ~test)) v/ABSENT
+             (io/room? (v/c out) ~size) (do (io/add-word! (v/c out) ~size ~bits) (written! out ~size 0))
+             :else (written! out ~size (io/put-word! (v/c out) ~size ~bits))))))
+(number-writer quick-write-byte 1 x (int? x) (p/cast u64 (v/number x)))
+(number-writer quick-write-short 2 x (int? x) (p/cast u64 (v/number x)))
+(number-writer quick-write-int 4 x (int? x) (p/cast u64 (v/number x)))
+(number-writer quick-write-long 8 x (v/small? x) (p/cast u64 (v/number x)))
+(number-writer quick-write-double 8 x (and (v/is? x v/DOUBLE) (= (v/as-float x) (v/as-float x))) (v/a x))
+(number-writer quick-write-boolean 1 x (v/is? x v/BOOL) (if (= x v/TRUE) (: 1 u64) (: 0 u64)))
+; The write method with one operand. The streams below that compress or
+; check what they get have methods of their own.
+(defn quick-write [(x u64) (a u64)] (-> u64)
+  (cond (or (not (sink? x)) (> (v/length (v/c x)) io/PUSHBACK)) v/ABSENT
+        (int? a) (written! x 1 (io/put-one! (v/c x) (v/number a)))
+        (bs/array? a) (written! x (v/length a) (io/write-array! (v/c x) a 0 (v/length a)))
+        :else v/ABSENT))
+(defn number-reader [(name Code) (size Code) (bits Code) (val Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(in u64) (second i64) (third (ptr u64))] (-> u64)
+     (if (not (source? in)) v/ABSENT
+       (let [src (v/c in) at (io/reach! src ~size)]
+         (if (!= 0 at) (let [~bits (io/big-endian at ~size)] ~val)
+           (let [(mut word) (: 0 u64)] (if (io/take-word! src ~size (mut word)) (let [~bits word] ~val) v/ABSENT)))))))
+(number-reader quick-read-byte 1 w (v/small (p/cast i64 (p/cast i8 w))))
+(number-reader quick-read-unsigned-byte 1 w (v/small (p/cast i64 w)))
+(number-reader quick-read-boolean 1 w (v/boolean (!= w 0)))
+(number-reader quick-read-short 2 w (v/small (p/cast i64 (p/cast i16 w))))
+(number-reader quick-read-unsigned-short 2 w (v/small (p/cast i64 w)))
+(number-reader quick-read-char 2 w (v/character (p/cast i64 w)))
+(number-reader quick-read-int 4 w (v/small (p/cast i64 (p/cast i32 w))))
+(number-reader quick-read-long 8 w (v/integer (p/cast i64 w)))
+(number-reader quick-read-double 8 w (v/one v/DOUBLE w))
+(defn quick-read-fully :cc (cc/NativeCc::C) [(in u64) (second i64) (third (ptr u64))] (-> u64)
+  (let [arr (p/cast u64 second)]
+    (if (not (and (source? in) (bs/array? arr))) v/ABSENT
+      (let [src (v/c in) n (v/length arr) at (io/reach! src n)]
+        (if (!= 0 at) (do (bs/fill! arr 0 at n) 0) (fully! src arr 0 n))))))
+(defn init! [] (-> void)
+  (link/quick! "writeByte/1" (fnptr-of quick-write-byte)) (link/quick! "writeShort/1" (fnptr-of quick-write-short))
+  (link/quick! "writeInt/1" (fnptr-of quick-write-int)) (link/quick! "writeLong/1" (fnptr-of quick-write-long))
+  (link/quick! "writeDouble/1" (fnptr-of quick-write-double)) (link/quick! "writeBoolean/1" (fnptr-of quick-write-boolean))
+  (link/quick! "readByte/0" (fnptr-of quick-read-byte)) (link/quick! "readUnsignedByte/0" (fnptr-of quick-read-unsigned-byte))
+  (link/quick! "readBoolean/0" (fnptr-of quick-read-boolean)) (link/quick! "readShort/0" (fnptr-of quick-read-short))
+  (link/quick! "readUnsignedShort/0" (fnptr-of quick-read-unsigned-short)) (link/quick! "readChar/0" (fnptr-of quick-read-char))
+  (link/quick! "readInt/0" (fnptr-of quick-read-int)) (link/quick! "readLong/0" (fnptr-of quick-read-long))
+  (link/quick! "readDouble/0" (fnptr-of quick-read-double)) (link/quick! "readFully/1" (fnptr-of quick-read-fully)))
+
 ;;; The input and output sides of a RandomAccessFile share one descriptor
 ;;; and its offset. Only the input side owns and finalizes the descriptor.
+;;; An operation has the guard of the input side. Closing doesn't wait for it.
 (defn file-size [(fd i32)] (-> i64)
-  (let [pos (c/lseek fd 0 1) end (c/lseek fd 0 2)] (c/lseek fd pos 0) end))
-(defn file-method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [(mut st) (p/zeroed paths/Stat)] (if (= 0 (io/fstat fd (mut st))) (.size st) -1)))
+(defn file-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) input (v/a (v/d (load argv)))]
+    (if (or (= name "close") (= name "getChannel") (not (io/use! input))) (file-method self n argv)
+      (let [r (sched/holding (io/guard (v/b input)) (file-method self n argv))] (io/unuse! input) r))))
+(defn file-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) args (subslice (slice::new argv n) 1 n) x (load argv)
         data (v/d x) input (v/a data) output (v/b data) s (io/state input)
         fd (.fd s) amount (num (arg args 0) 0)]
@@ -248,7 +319,7 @@
                (not (bs/valid? (v/length (arg args 0)) (num (arg args 1) 0) (num (arg args 2) 0))))
           (v/raise! (v/two v/ERROR (v/intern "java.lang.IndexOutOfBoundsException") 0))
           (= name "getFilePointer") (v/integer (c/lseek fd 0 1))
-          (= name "length") (v/integer (file-size fd))
+          (= name "length") (let [size (file-size fd)] (if (< size 0) (io/io-err!) (v/integer size)))
           (= name "seek") (cond (< amount 0) (input/err! "Negative seek offset")
                                 (< (c/lseek fd amount 0) 0) (io/io-err!) :else 0)
           (= name "setLength")
@@ -273,11 +344,11 @@
           (paths/has-nul? (v/string path)) (v/error! "java.io.FileNotFoundException" "Invalid file path")
           (paths/dir? path) (io/open-failed! path 21)
           :else
-          (let [fd (c/open (p/cast (ptr i8) (data (v/string path))) (p/cast i32 (| flags 0x1000000)) (: 438 i32))]
-            (if (< fd 0) (io/open-failed! path (os/errno))
+          (let [fd (paths/open! path (p/cast i32 (| flags 0x1000000)))]
+            (if (< fd 0) (io/open-failed! path (p/cast i64 (- 0 fd)))
                 (let [in (io/assign-fd! (io/instance v/BYTE-IN io/FILE "java.io.FileInputStream" path) fd true)
                       out (io/assign-fd! (io/instance v/BYTE-OUT io/FILE "java.io.FileOutputStream" path) fd false)
                       payload (v/make v/BOX 0 in out (v/boolean writable) 0)]
-                  (obj/make "java.io.RandomAccessFile" payload
+                  (obj/parallel "java.io.RandomAccessFile" payload
                     "close getChannel getFilePointer length seek setLength skipBytes read readFully readLine readUTF readByte readBoolean readChar readInt readShort readLong readUnsignedByte readUnsignedShort readFloat readDouble write writeBoolean writeByte writeChar writeShort writeInt writeLong writeFloat writeDouble writeBytes writeChars writeUTF"
-                    (bind/address (fnptr-of file-method)))))))))
+                    (bind/address (fnptr-of file-op)))))))))

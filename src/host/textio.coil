@@ -2,6 +2,7 @@
 ;;; Stateful non-Unicode codecs use one ICU converter per open stream.
 (module clj.textio)
 (import "clj.value" :as v)
+(import "clj.scheduler" :as sched)
 (import "clj.text-buffer" :as tb)
 (import "clj.input" :as input :use [num])
 (import "clj.bytes" :as bs)
@@ -9,6 +10,7 @@
 (import "clj.streams" :as io)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
+(import "clj.locale" :as locale)
 (import "clj.print" :as pr)
 (import "clj.format" :as fmt)
 (import "clj.types" :as ty)
@@ -159,13 +161,17 @@
   (cond (= src v/FAIL) src (= src 0) (io/null!) (not (io/in? src)) (v/type-error! "Expected InputStream")
         :else (let [ctx (make-codec src encoding true)]
                 (if (= ctx v/FAIL) ctx
-                    (input/instance input/DELEGATE cl (bind/builtin (bind/address (fnptr-of reader-op)) cl ctx))))))
+                  (let [r (input/instance input/DELEGATE cl (bind/parallel (bind/address (fnptr-of reader-op)) cl ctx))]
+                    (when (io/stream? src) (set! (.guard (input/state r)) (io/guard-of src)))
+                    r)))))
 (const ENCODER 3)
 (const BUFFERED 4)
 (const PRINTER 5)
-(const PRINT-STREAM 6)
+(const PRINT-STREAM io/PRINT-STREAM)
+;;; A chain of writers shares the guard of the innermost one, or of the
+;;; native stream below it.
 (defstruct Output
-  [(target u64) (ctx u64) (limit i64) (pending i64) (closed bool) (trouble bool) (auto bool)])
+  [(own sched/Guard) (guard u64) (target u64) (ctx u64) (limit i64) (pending i64) (closed bool) (trouble bool) (auto bool)])
 (defn output [(w u64)] (-> (ptr Output)) (p/cast (ptr Output) (v/d w)))
 (defn encode! [(ctx u64) (text u64) (end bool)] (-> u64)
   (let [st (codec ctx) cs (.cs st) k (.kind st) s (v/string text)]
@@ -202,6 +208,20 @@
           :else (let [n (utf/units (v/string s))]
                   (v/append! (v/a w) s) (set! (.pending o) (+ n (.pending o)))
                   (if (>= (.pending o) (.limit o)) (emit! w false) 0)))))
+;;; Bytes pass the writer below a PrintStream, which has encoded the text
+;;; before them.
+(defn write-bytes! [(w u64) (blob u64)] (-> u64)
+  (let [o (output w) below (.target o)]
+    (cond (= blob v/FAIL) blob (.closed o) (io/closed!) (.closed (output below)) (io/closed!)
+          (= v/FAIL (emit! below false)) v/FAIL
+          (= v/FAIL (io/put! (.target (output below)) blob)) v/FAIL
+          :else (io/flush! (.target (output below))))))
+; The arguments of write as a blob.
+(defn byte-args [(args (slice u64))] (-> u64)
+  (let [x (arg args 0) off (num (arg args 1) 0) n (if (= 1 (len args)) (if (v/is? x v/LONG) 1 (v/length x)) (num (arg args 2) 0))]
+    (cond (v/is? x v/LONG) (let [b (bs/buffer 1)] (bs/push! b (p/cast u8 (v/number x))) b)
+          (not (bs/valid? (v/length x) off n)) (bs/bounds!)
+          :else (bs/from-array x off n))))
 (defn flush! [(w u64)] (-> u64)
   (let [o (output w) k (v/length w)]
     (cond (.closed o) (io/closed!)
@@ -216,16 +236,27 @@
           (when (= k ENCODER) (release (.ctx o)))
           (let [r (if (= k ENCODER) (io/close! (.target o)) (pr/close! (.target o)))]
             (if (= 0 err) r (v/raise! err)))))))
+(defn layered? [(w u64)] (-> bool) (and (v/is? w v/WRITER) (!= 0 (v/d w))))
+(defn take! :inline (Always) [(w u64)] (-> u64)
+  (if (not (layered? w)) 0
+    (let [g (.guard (output w))] (sched/hold! (p/cast (ptr sched/Guard) g)) g)))
+(defn give! :inline (Always) [(g u64)] (-> void)
+  (when (!= 0 g) (sched/let-loose! (p/cast (ptr sched/Guard) g))))
 (defn writer-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [args (slice::new argv n) w (arg args 0) op (arg args 1) val (arg args 2)]
+  (let [w (load argv) g (take! w) r (perform! w (slice::new argv n))] (give! g) r))
+(defn perform! [(w u64) (args (slice u64))] (-> u64)
+  (let [op (arg args 1) val (arg args 2)]
     (handle! w (cond (= op (v/kw "write")) (write! w val) (= op (v/kw "flush")) (flush! w)
+                     (= op (v/kw "bytes")) (write-bytes! w val)
                      :else (close! w)))))
 (defn make-writer [(k i64) (cl String) (parent u64) (ctx u64) (auto bool) (limit i64)] (-> u64)
   (cond (= v/FAIL parent) parent (= 0 parent) (io/null!)
         (< limit 1) (v/illegal! "Buffer size <= 0")
         :else
-        (let [f (bind/builtin (bind/address (fnptr-of writer-op)) cl 0)
+        (let [f (bind/parallel (bind/address (fnptr-of writer-op)) cl 0)
               w (v/make v/WRITER k (v/buffer 8) (ty/named cl) f (gc/allocate (sizeof Output) false)) s (output w)]
+          (set! (.guard s) (cond (io/stream? parent) (io/guard-of parent) (layered? parent) (.guard (output parent))
+                                 :else (v/d w)))
           (set! (.target s) parent) (set! (.ctx s) ctx) (set! (.auto s) auto) (set! (.limit s) limit) w)))
 (defn writer [(out u64) (encoding u64) (cl String)] (-> u64)
   (cond (= out v/FAIL) out (= out 0) (io/null!) (not (io/out? out)) (v/type-error! "Expected OutputStream")
@@ -259,6 +290,18 @@
   (cond (= result v/FAIL) result
         (and (>= (v/length w) PRINTER) (.auto (output w)) (= v/FAIL (pr/flush! w))) v/FAIL
         :else result))
+; Append a character or a string to a builder or an open StringWriter.
+; A writer may be the target of a with-out-str hook, which sees all output.
+(defn append-value :cc (cc/NativeCc::C) [(x u64) (item i64) (unused (ptr u64))] (-> u64)
+  (let [s (p/cast u64 item)
+        b (cond (v/is? x v/STRING-BUILDER) x
+                (and (v/is? x v/WRITER) (= 0 (v/length x)) (= 0 (v/c x))
+                     (or (= 0 (load (pr/hook))) (= 0 (load (pr/routed))) (!= x (reg/value (load (pr/route)))))) (v/a x)
+                :else 0)]
+    (cond (= b 0) v/ABSENT
+          (v/is? s v/CHAR) (do (tb/enter! b) (tb/append-code! b (v/code s)) (tb/leave! b) x)
+          (v/is? s v/STR) (do (tb/enter! b) (tb/append! b s) (tb/leave! b) x)
+          :else v/ABSENT)))
 (defn write-value [(xs (slice u64)) (append bool)] (-> u64)
   (let [x (arg xs 0) off (num (arg xs 1) 0) end (num (arg xs 2) 0) range (= 3 (len xs))]
     (cond (and (= x 0) (not append)) (io/null!)
@@ -267,6 +310,8 @@
           :else (let [text (if (= 0 x) (v/text "null") (pr/string x))]
                   (if (and range (!= text v/FAIL)) (utf/subs (v/string text) off (if append end (+ off end))) text)))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [g (take! x) r (operate! x nm args)] (give! g) r))
+(defn operate! [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [k (v/length x) y (arg args 0) z (arg args 1)]
     (cond
       (= nm "close") (pr/close! x)
@@ -278,17 +323,22 @@
             (v/boolean (.trouble o))))
       (and (= nm "getEncoding") (= k ENCODER)) (let [s (output x)] (if (.closed s) 0 (name (codec (.ctx s)))))
       (and (= nm "getBuffer") (= k 0)) (v/a x)
+      (and (= k PRINT-STREAM) (or (= nm "write") (= nm "writeBytes")) (or (v/is? y v/LONG) (bs/array? y)))
+      (handle! x (write-bytes! x (byte-args args)))
       (= nm "newLine") (pr/append! x (v/text "\n"))
       (or (= nm "write") (= nm "append"))
       (let [append (= nm "append") s (write-value args append) result (pr/append! x s)]
         (if (= result v/FAIL) v/FAIL (if append x 0)))
       (or (= nm "print") (= nm "println"))
-      (let [value (if (= 0 (len args)) 0 (pr/append! x (if (= 0 y) (v/text "null") (write-value args true))))]
-        (if (or (= nm "print") (= v/FAIL value)) value (auto-flush! x (pr/append! x (v/text "\n")))))
+      ; A line is written at once.
+      (let [value (cond (= 0 (len args)) (v/text "") (= 0 y) (v/text "null") :else (write-value args true))]
+        (cond (= v/FAIL value) value (= nm "print") (pr/append! x value)
+              :else (auto-flush! x (pr/append! x (v/join (v/string value) "\n")))))
       (or (= nm "printf") (= nm "format"))
-      (let [offset (if (v/is? y v/STR) 0 1) fmt (arg args offset) a (arg args (+ 1 offset))]
-        (cond (= fmt 0) (io/null!)
+      (let [offset (if (v/is? y v/STR) 0 1) fmt (arg args offset) a (arg args (+ 1 offset))
+            loc (if (or (= 0 offset) (= y 0)) 0 (locale/of y))]
+        (cond (= loc v/FAIL) loc (= fmt 0) (io/null!)
               (v/is? a v/ARRAY)
-              (auto-flush! x (fmt/format-to! x fmt (slice::new (v/raw (v/a a)) (v/length a)) "," "."))
-              :else (auto-flush! x (fmt/format-to! x fmt (subslice args (+ 1 offset) (len args)) "," "."))))
+              (auto-flush! x (fmt/format-to! x fmt (slice::new (v/raw (v/a a)) (v/length a)) loc))
+              :else (auto-flush! x (fmt/format-to! x fmt (subslice args (+ 1 offset) (len args)) loc))))
       :else v/ABSENT)))

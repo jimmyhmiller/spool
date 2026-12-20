@@ -1,0 +1,201 @@
+;;; The file system of an archive, for java.nio.file. It can be read and not
+;;; changed. Its paths are Paths with the file system in their second word.
+;;; The file system has the open archive, the table of what is in it, the URI
+;;; of the archive, and whether it is closed. A name in that table is absolute
+;;; and has a node: the size, the entry, and the sorted names of a directory.
+(module clj.archive-files)
+(import "clj.address" :as uri)
+(import "clj.bind" :as bind :use [arg opname])
+(import "clj.channels" :as channels)
+(import "clj.charset" :as cs)
+(import "clj.classpath" :as cp)
+(import "clj.collections" :as col)
+(import "clj.files" :as files)
+(import "clj.heap" :as gc)
+(import "clj.invoke" :as inv)
+(import "clj.nio-os" :as sys)
+(import "clj.objects" :as obj)
+(import "clj.paths" :as path)
+(import "clj.registry" :as reg)
+(import "clj.scheduler" :as sched)
+(import "clj.streams" :as io)
+(import "clj.throwable" :as err)
+(import "clj.types" :as ty)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.zip-entry" :as ze)
+(import "clj.zip-file" :as zf)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(defn closed? [(fs u64)] (-> bool) (= v/TRUE (v/d fs)))
+(defn closed! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.nio.file.ClosedFileSystemException") 0)))
+(defn embedded? [(fs u64)] (-> bool) (zf/embedded? (v/string (.name (zf/state (v/a fs))))))
+(defn read-only! [(fs u64)] (-> u64)
+  (if (embedded? fs) (v/raise! (v/two v/ERROR (v/intern "java.nio.file.ReadOnlyFileSystemException") 0))
+    (bind/unimplemented! "Changing an archive through its file system: " (v/string (.name (zf/state (v/a fs)))))))
+;;; The file systems that were opened with a URI, until they are closed.
+(defn opened [] (-> (ptr u64)) (p/alloc-static u64))
+
+; Add a node and those of the directories above it.
+(defn add! [(table u64) (name String) (entry u64)] (-> void)
+  (when (= 0 (v/lookup table name))
+    (let [dir (or (= entry 0) (utf/ends? (v/string (.name (ze/state entry))) "/")) parent (path/parent name)]
+      (v/fill! table (v/text name) (v/make v/BOX (if dir 0 (.size (ze/state entry))) entry (if dir (v/buffer 2) 0) 0 0))
+      (when (!= 0 parent)
+        (add! table (v/string parent) 0)
+        (v/append! (v/b (v/lookup table (v/string parent))) (v/text (path/basename name))) (do)))))
+(defn nodes [(archive u64)] (-> u64)
+  (let [table (v/table)]
+    (add! table "/" 0)
+    (for [e (v/view (.entries (zf/state archive)))]
+      (let [name (path/normalize (v/string (v/join "/" (v/string (.name (ze/state e))))))] (add! table (v/string name) e)))
+    (for [i (range 0 (v/rows table))]
+      (let [node (v/item table (+ 1 (* 2 i)))]
+        (when (and (!= 0 (v/item table (* 2 i))) (!= 0 (v/b node)))
+          (v/put-b! node (col/collect (inv/one (reg/core "sort") (vec/from-buffer (v/b node)))))))) table))
+(defn create! [(file u64) (place u64)] (-> u64)
+  (let [archive (zf/open! file 1 (cs/resolve 0) false)]
+    (if (= archive v/FAIL) archive (v/make v/FILE-SYSTEM 0 archive (nodes archive) place v/FALSE))))
+(defn close! [(fs u64)] (-> u64)
+  (if (closed? fs) 0
+    (let [took (sched/take!)]
+      (v/put-d! fs v/TRUE)
+      (when (= fs (v/lookup (load (opened)) (v/string (v/c fs)))) (v/add! (load (opened)) (v/c fs) 0))
+      (sched/drop! took)
+      (io/close! (.file (zf/state (v/a fs)))))))
+
+;;; The URI of an archive is jar:file:ARCHIVE, and that of a file in it has
+;;; !/NAME at the end. The embedded archive has no place in a directory.
+(defn archive-uri? [(x u64)] (-> bool) (and (v/is? x v/URI) (utf/starts? (v/string (v/a x)) "jar:")))
+(defn archive-file [(x u64)] (-> u64)
+  (let [s (v/string (v/a x)) name (cp/part s false)]
+    (cond (not (utf/starts? s "jar:file:"))
+          (v/error! "java.nio.file.ProviderNotFoundException" (v/string (v/join "Provider not installed for " s)))
+          (zf/embedded? name) (path/path name)
+          :else (path/path (v/string (path/canonical name false))))))
+(defn place [(file u64)] (-> u64)
+  (if (zf/embedded? (path/text file)) (v/join "jar:file:" (path/text file))
+    (v/join "jar:" (v/string (v/a (uri/from-file file false))))))
+(defn find! [(x u64)] (-> u64)
+  (let [file (if (= x 0) (io/null!) (archive-file x)) key (if (= file v/FAIL) file (place file))
+        fs (if (= key v/FAIL) key (v/lookup (load (opened)) (v/string key)))]
+    (if (= fs 0) (v/error! "java.nio.file.FileSystemNotFoundException" (v/string key)) fs)))
+(defn open-at! [(x u64) (env u64)] (-> u64)
+  (block :done
+    (let [file (archive-file x) key (if (= file v/FAIL) file (place file))
+          create (if (v/is? env v/MAP) (col/get-key env (v/text "create") 0) 0)]
+      (when (= key v/FAIL) (return-from :done key))
+      (when (!= 0 (v/lookup (load (opened)) (v/string key)))
+        (return-from :done (v/error! "java.nio.file.FileSystemAlreadyExistsException" (v/string key))))
+      (when (and (or (= create v/TRUE) (and (v/is? create v/STR) (= "true" (v/string create))))
+                 (not (zf/embedded? (path/text file))) (not (path/exists? (path/raw file))))
+        (return-from :done (bind/unimplemented! "Creating an archive through its file system: " (path/text file))))
+      (let [fs (create! file key)]
+        (when (= fs v/FAIL) (return-from :done fs))
+        (let [took (sched/take!) old (v/lookup (load (opened)) (v/string key))]
+          (when (= old 0) (v/add! (load (opened)) key fs))
+          (sched/drop! took)
+          (if (= old 0) fs
+            (do (io/close! (.file (zf/state (v/a fs))))
+                (v/error! "java.nio.file.FileSystemAlreadyExistsException" (v/string key)))))))))
+(defn static [(nm String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0)]
+    (cond (= nm "getDefault") (load (path/fs-cell))
+          (= nm "getFileSystem") (if (and (v/is? x v/URI) (utf/starts? (v/string (v/a x)) "file:")) (load (path/fs-cell)) (find! x))
+          (!= nm "newFileSystem") v/ABSENT
+          (= x 0) (io/null!)
+          (v/is? x v/URI) (open-at! x (arg xs 1))
+          (not (v/is? x v/PATH)) (err/cast-error! x "java.net.URI")
+          (!= 0 (path/system x)) (bind/unimplemented! "Opening an archive inside another archive: " (path/text x))
+          :else (create! x (place x)))))
+(defn path-in [(fs u64) (s u64)] (-> u64)
+  (let [x (path/path (v/string s))] (if (= x v/FAIL) x (v/two v/PATH (v/a x) fs))))
+(defn path-at [(x u64)] (-> u64)
+  (let [fs (find! x) name (cp/part (v/string (v/a x)) true)]
+    (if (= fs v/FAIL) fs (path-in fs (v/join "/" name)))))
+
+; The stream of a file. Its options can only ask for reading.
+(defn open! [(x u64) (opts u64)] (-> u64)
+  (let [fs (path/system x) node (path/node x)]
+    (cond (closed? fs) (closed!)
+          (< (sys/open-bits opts sys/READ) 0) v/FAIL
+          (= node 0) (path/missing! x)
+          (!= 0 (v/b node)) (v/raise! (err/file-exception "java.nio.file.FileSystemException" (path/raw x) 0 (v/text "is a directory")))
+          :else (zf/stream (v/a fs) (v/a node)))))
+;;; A channel is that of a file without a name, with the same content. The JVM
+;;; does this, too.
+(defn channel! [(x u64) (opts u64)] (-> u64)
+  (block :done
+    (let [bits (sys/open-bits opts 0)]
+      (when (< bits 0) (return-from :done v/FAIL))
+      (when (closed? (path/system x)) (return-from :done (closed!)))
+      (when (sys/has? bits (| (| sys/WRITE sys/APPEND) (| sys/DELETE (| sys/TRUNCATE (| sys/CREATE sys/EXCLUSIVE)))))
+        (return-from :done (read-only! (path/system x))))
+      (let [in (open! x 0) b (if (= in v/FAIL) in (io/all! in)) file (if (= b v/FAIL) b (path/temp! 0 (v/text "archive") 0 false v/PATH))
+            out (if (= file v/FAIL) file (sys/open! file true 0))]
+        (when (= out v/FAIL) (return-from :done out))
+        (let [put (io/put! out b) shut (io/close! out)
+              ch (if (or (= put v/FAIL) (= shut v/FAIL)) v/FAIL (channels/open! file 0 0))]
+          (path/remove! (path/raw file)) ch)))))
+
+(defn exists [(x u64)] (-> u64) (if (= 0 (path/node x)) (path/missing! x) 0))
+(defn path-member [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [fs (path/system x) s (path/text x)]
+    (cond (= nm "toFile") (obj/unsupported!)
+          (= nm "register") (obj/unsupported!)
+          (= nm "toAbsolutePath") (if (path/absolute? s) x (path/like x (v/join "/" s)))
+          (= nm "toUri") (uri/parse (v/string (v/join (v/string (v/join (v/string (v/c fs)) "!"))
+                                                      (v/string (uri/escape (v/string (path/key x)) "path" false)))) false false)
+          (= nm "toRealPath") (cond (closed? fs) (closed!) (= v/FAIL (exists x)) v/FAIL :else (path/like x (path/key x)))
+          :else (files/path-member x nm xs))))
+(defn store-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) fs (v/d (load argv)) own (embedded? fs)]
+    (cond (= nm "name") (if own (v/intern "jolt-embedded-resources") (v/join (v/string (.name (zf/state (v/a fs)))) "/"))
+          (= nm "type") (v/intern (if own "embedded" "zipfs"))
+          (= nm "isReadOnly") v/TRUE
+          own (v/small 0) :else (obj/unsupported!))))
+(defn store [(fs u64)] (-> u64)
+  (obj/adapter "java.nio.file.FileStore" fs "name type isReadOnly getBlockSize getTotalSpace getUsableSpace getUnallocatedSpace"
+               (bind/address (fnptr-of store-op)) obj/NOTHING))
+(defn filesystem [(fs u64) (nm String) (xs (slice u64))] (-> u64)
+  (cond (= 0 (v/a fs)) (if (= nm "getRootDirectories") (vec/from [(path/path "/")]) (files/filesystem nm xs))
+        (= nm "close") (close! fs)
+        (= nm "isOpen") (v/boolean (not (closed? fs)))
+        (= nm "isReadOnly") v/TRUE
+        (= nm "getSeparator") (v/text "/")
+        (= nm "supportedFileAttributeViews") (col/assoc (col/set-new) (v/text "basic") (v/text "basic"))
+        (or (= nm "getUserPrincipalLookupService") (= nm "newWatchService")) (obj/unsupported!)
+        (closed? fs) (closed!)
+        (= nm "getPath") (let [p (files/get-path xs)] (if (= p v/FAIL) p (path-in fs (v/a p))))
+        (= nm "getRootDirectories") (vec/from [(path-in fs (v/text "/"))])
+        (= nm "getFileStores") (vec/from [(store fs)])
+        :else (files/filesystem nm xs)))
+(defn basic? [(x u64)] (-> bool)
+  (if (v/is? x v/CLASS) (= "java.nio.file.attribute.BasicFileAttributes" (ty/cls-name x))
+    (let [s (v/string x)] (or (utf/starts? s "basic:") (= (sys/field-name s) s)))))
+;;; The methods of Files that are different for an archive, if one of the two
+;;; first arguments is in one. The others ask for what paths, open! and the
+;;; state of a file answer.
+(defn file-op [(nm String) (xs (slice u64))] (-> u64)
+  (let [x (arg xs 0) y (arg xs 1) a (path/system x) b (path/system y) fs (if (= a 0) b a)]
+    (cond
+      (or (and (!= a 0) (closed? a)) (and (!= b 0) (closed? b))) (closed!)
+      (= nm "isSameFile")
+      (cond (!= a b) v/FALSE (col/equal? (path/key x) (path/key y)) v/TRUE
+            (or (= v/FAIL (exists x)) (= v/FAIL (exists y))) v/FAIL :else v/FALSE)
+      (and (= nm "move") (!= a b) (sys/option? (arg xs 2) "ATOMIC_MOVE"))
+      (v/raise! (err/file-exception "java.nio.file.AtomicMoveNotSupportedException" 0 0
+                  (v/text "Atomic move between providers is not supported")))
+      (or (= nm "move") (and (= nm "copy") (!= b 0)) (utf/starts? nm "create") (utf/starts? nm "delete") (utf/starts? nm "write")
+          (utf/starts? nm "set") (= nm "newOutputStream") (= nm "newBufferedWriter")) (read-only! (if (= b 0) a b))
+      (or (= nm "getOwner") (= nm "getPosixFilePermissions") (= nm "readSymbolicLink")) (obj/unsupported!)
+      (and (or (= nm "getAttribute") (= nm "readAttributes")) (not (basic? y))) (obj/unsupported!)
+      (= nm "isSymbolicLink") v/FALSE
+      (= nm "isReadable") (v/boolean (!= 0 (path/node x)))
+      (or (= nm "isWritable") (= nm "isExecutable")) v/FALSE
+      (= nm "getFileStore") (if (= v/FAIL (exists x)) v/FAIL (store fs))
+      (= nm "getFileAttributeView") (if (= "java.nio.file.attribute.BasicFileAttributeView" (ty/cls-name y)) v/ABSENT 0)
+      :else v/ABSENT)))
+(defn init! [] (-> void) (gc/root! (opened)) (store! (opened) (v/table)))

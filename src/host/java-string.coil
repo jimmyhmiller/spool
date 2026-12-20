@@ -1,7 +1,9 @@
 (module clj.java-string)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.text-buffer" :as tb)
 (import "clj.utf" :as utf)
+(import "clj.locale" :as locale)
 (import "clj.heap" :as gc)
 (import "clj.unicode" :as uc)
 (import "clj.characters" :as ch)
@@ -31,9 +33,20 @@
           (unless (= diff 0) (return-from :done diff))
           (set! i (+ i (ch/width x))) (set! j (+ j (ch/width y)))))
       (- n m))))
+(defn fold-ascii [(x u8)] (-> i64)
+  (cast i64 (if (and (>= x 65) (<= x 90)) (+ x 32) x)))
+(defn compare-ascii [(a String) (b String)] (-> i64)
+  (block :done
+    (for [i (range 0 (min (len a) (len b)))]
+      (let [x (get a i) y (get b i)]
+        (when (!= x y)
+          (let [d (- (fold-ascii x) (fold-ascii y))]
+            (unless (= d 0) (return-from :done d))))))
+    (- (len a) (len b))))
 (defn ci-compare [(x u64) (y u64)] (-> u64)
   (cond (or (= x 0) (= y 0)) (ub/npe! "null string")
         (not (and (v/is? x v/STR) (v/is? y v/STR))) (v/type-error! "Expected string")
+        (and (utf/ascii? x) (utf/ascii? y)) (v/small (compare-ascii (v/string x) (v/string y)))
         :else (let [a (v/string x) b (v/string y)]
                 (v/small (compare-region (utf/encode a) (utf/units a) (utf/encode b) (utf/units b) true)))))
 (defn ci-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -42,7 +55,7 @@
   (gc/root! (comparator))
   (let [name "java.lang.String$CaseInsensitiveComparator"]
     (obj/parents! name "java.util.Comparator java.io.Serializable")
-    (store! (comparator) (obj/make name 0 "compare invoke" (bind/address (fnptr-of ci-op))))))
+    (store! (comparator) (obj/parallel name 0 "compare invoke" (bind/address (fnptr-of ci-op))))))
 (defn bad-call! [(x u64) (name String) (n i64)] (-> u64)
   (let [(mut b) (utf/builder) cl (ty/cls-name (ty/of x))]
     (if (= n 0) (format! (mut b) "No matching field found: {} for class {}" name cl)
@@ -72,8 +85,8 @@
                     (cs/from-array x a (- end a) 0)))
           :else (let [text (if (= 0 x) (v/intern "null") (pr/string x))]
                   (if (or (not section) (= v/FAIL text)) text
-                    (let [s (v/string text) len (utf/units s)]
-                      (if (or (< a 0) (< j a) (> j len)) (utf/range! a j len false) (utf/subs s a j))))))))
+                    (let [len (utf/size text)]
+                      (if (or (< a 0) (< j a) (> j len)) (utf/range! a j len false) (utf/part text a j))))))))
 (defn get-chars [(src (ptr u16)) (n i64) (args (slice u64))] (-> u64)
   (let [a (num (arg args 0) 0) b (num (arg args 1) n) dst (arg args 2)
         off (num (arg args 3) 0) end (+ off (- b a))]
@@ -82,63 +95,103 @@
           (not (input/is-chars? dst)) (v/type-error! "Expected char[]")
           (or (< off 0) (> end (v/length dst))) (utf/range! off end (v/length dst) false)
           :else (do (for [i (range 0 (- b a))] (v/put-item! dst (+ i off) (v/character (ch/unit src (+ a i))))) 0))))
+; Copy a UTF-16 range without converting the rest of the string.
+(defn copy-chars [(text u64) (args (slice u64))] (-> u64)
+  (let [a (num (arg args 0) 0) b (num (arg args 1) (v/length text)) dst (arg args 2)
+        off (num (arg args 3) 0) end (+ off (- b a))]
+    (if (and (utf/ascii? text) (>= a 0) (<= a b) (<= b (v/length text)) (!= 0 dst) (input/is-chars? dst)
+             (v/packed? dst) (>= off 0) (<= end (v/length dst)))
+      (do (utf/widen-ascii! (index (p/cast (ptr u16) (v/a dst)) off) (p/cast (ptr u8) (+ (+ text 16) (cast u64 a))) (- b a)) 0)
+      (let [s (v/string text)] (get-chars (utf/encode s) (utf/units s) args)))))
 (defn as-stream [(chars (ptr u16)) (n i64) (points bool)] (-> u64)
   (let [b (v/buffer n) (mut i) 0]
     (while (< i n)
       (let [c (if points (ch/at chars i n) (ch/unit chars i))]
         (v/append! b (v/small c)) (set! i (+ i (ch/width c)))))
     (pipeline/from-seq b 1)))
+; Change a builder after all the arguments have been converted, since a
+; conversion can call user code. Report the size if the positions turn out
+; to be wrong, for the caller to raise the error, and -1 otherwise.
+(const REPLACE 0)
+(const APPEND 1)
+(const DELETE-AT 2)
+(const SET-AT 3)
+(const SET-LENGTH 4)
+(const RESERVE 5)
+(const TRIM-STORAGE 6)
+(const REVERSE 7)
+(defn change! [(x u64) (op i64) (i i64) (j i64) (s u64)] (-> i64)
+  (tb/enter! x)
+  (let [size (tb/size x) end (if (= op DELETE-AT) (+ i 1) (min size j))
+        bad (cond (= op REPLACE) (or (< i 0) (< end i))
+                  (or (= op DELETE-AT) (= op SET-AT)) (or (< i 0) (>= i size)) :else false)]
+    (unless bad
+      (cond (= op APPEND) (tb/append! x s)
+            (= op SET-AT) (tb/put! x i j)
+            (= op SET-LENGTH) (tb/length! x i)
+            (= op RESERVE) (do (tb/ensure! x i) (do))
+            (= op TRIM-STORAGE) (when (> (tb/capacity x) size) (tb/resize! x size) (do))
+            (= op REVERSE) (tb/reverse! x)
+            :else (tb/splice! x i end (v/string s))))
+    (tb/leave! x)
+    (if bad size -1)))
 (defn mutate [(x u64) (name String) (xs (slice u64))] (-> u64)
-  (let [n (len xs) a (arg xs 0) b (arg xs 1) c (arg xs 2) size (tb/size x)]
+  (let [n (len xs) a (arg xs 0) b (arg xs 1) c (arg xs 2)]
     (cond
       (= name "capacity") (v/small (tb/capacity x))
-      (= name "trimToSize") (do (when (> (tb/capacity x) size) (tb/resize! x size)) 0)
-      (= name "reverse") (do (tb/reverse! x) x)
+      (= name "trimToSize") (do (change! x TRIM-STORAGE 0 0 0) 0)
+      (= name "reverse") (do (change! x REVERSE 0 0 0) x)
       (= name "appendCodePoint")
       (let [cp (index-arg a)]
         (cond (!= 0 (load (v/pending))) v/FAIL (not (uc/valid? cp)) (uc/invalid! cp)
-              :else (do (tb/append! x (utf/single cp)) x)))
+              :else (do (change! x APPEND 0 0 (utf/single cp)) x)))
       (or (= name "append") (= name "insert"))
       (let [ins (= name "insert") narg (- n (if ins 1 0))]
         (cond (not (or (= narg 1) (= narg 3))) (bad-call! x name n)
               (and (not ins) (= narg 1) (v/is? a v/CHAR))
-              (do (tb/length! x (+ 1 size)) (tb/put! x size (v/code a)) x)
+              (do (tb/enter! x) (tb/append-code! x (v/code a)) (tb/leave! x) x)
               :else
-              (let [i (if ins (index-arg a) size)]
+              (let [i (if ins (index-arg a) 0) size (tb/size x)]
                 (cond (!= 0 (load (v/pending))) v/FAIL
-                      (or (< i 0) (> i size)) (utf/range! i size size true)
+                      (and ins (or (< i 0) (> i size))) (utf/range! i size size true)
                       :else (let [s (part (if ins (subslice xs 1 n) xs))]
-                              (if (= s v/FAIL) s (do (tb/splice! x i i (v/string s)) x)))))))
+                              (if (= s v/FAIL) s
+                                (let [bad (change! x (if ins REPLACE APPEND) i i s)]
+                                  (if (< bad 0) x (utf/range! i bad bad true)))))))))
       (or (= name "ensureCapacity") (= name "setLength"))
       (let [i (index-arg a)]
         (cond (!= 0 (load (v/pending))) v/FAIL
-              (= name "ensureCapacity") (do (tb/ensure! x i) 0)
+              (= name "ensureCapacity") (do (change! x RESERVE i 0 0) 0)
               (< i 0) (v/error! "java.lang.StringIndexOutOfBoundsException"
                        (v/string (v/join "String index out of range: " (pr/text a))))
-              :else (do (tb/length! x i) 0)))
+              :else (do (change! x SET-LENGTH i 0 0) 0)))
       (or (= name "deleteCharAt") (= name "setCharAt"))
-      (let [i (index-arg a)]
+      (let [i (index-arg a) delete (= name "deleteCharAt") size (tb/size x)]
         (cond (!= 0 (load (v/pending))) v/FAIL (or (< i 0) (>= i size)) (ch/bounds! i size true)
-              (= name "deleteCharAt") (do (tb/splice! x i (+ 1 i) "") x)
-              (not (v/is? b v/CHAR)) (ub/char b)
-              :else (do (tb/put! x i (v/code b)) 0)))
+              (and (not delete) (not (v/is? b v/CHAR))) (ub/char b)
+              :else (let [bad (if delete (change! x DELETE-AT i 0 (v/intern "")) (change! x SET-AT i (v/code b) 0))]
+                      (cond (>= bad 0) (ch/bounds! i bad true) delete x :else 0))))
       (or (= name "delete") (= name "replace"))
-      (let [i (index-arg a) j (min size (index-arg b))]
-        (cond (!= 0 (load (v/pending))) v/FAIL (or (< i 0) (< j i)) (utf/range! i j size true)
+      (let [i (index-arg a) j (index-arg b)]
+        (cond (!= 0 (load (v/pending))) v/FAIL
               (and (= name "replace") (= c 0)) (ub/npe! "null replacement")
-              :else (do (tb/splice! x i j (v/string c)) x)))
+              :else (let [bad (change! x REPLACE i j (if (= name "replace") c (v/intern "")))]
+                      (if (< bad 0) x (utf/range! i (min bad j) bad true)))))
       :else v/ABSENT)))
 (defn space? [(code i64) (trim bool)] (-> bool)
   (if trim (<= code 32) (!= 0 (& (uc/property code 1) 128))))
 (defn strip [(x u64) (name String)] (-> u64)
-  (let [s (v/string x) units (utf/units s) p (utf/encode s)
+  (let [s (v/string x) ascii (utf/ascii? x) units (if ascii (len s) (utf/units s))
+        p (if ascii (p/cast (ptr u16) 0) (utf/encode s))
         trim (= name "trim") (mut a) 0 (mut end) units]
     (unless (= name "stripTrailing")
-      (while (and (< a end) (space? (ch/unit p a) trim)) (set! a (+ 1 a))))
+      (while (and (< a end) (space? (if ascii (cast i64 (get s a)) (ch/unit p a)) trim)) (set! a (+ 1 a))))
     (unless (= name "stripLeading")
-      (while (and (< a end) (space? (ch/unit p (- end 1)) trim)) (set! end (- end 1))))
+      (while (and (< a end) (space? (if ascii (cast i64 (get s (- end 1))) (ch/unit p (- end 1))) trim))
+        (set! end (- end 1))))
     (cond (= name "isBlank") (v/boolean (= a end))
           (and (= 0 a) (= units end)) x
+          ascii (utf/part x a end)
           :else (utf/decode (index p a) (- end a)))))
 (defn region [(s String) (a i64) (other u64) (b i64) (count i64) (fold bool)] (-> u64)
   (let [o (v/string other)]
@@ -147,25 +200,95 @@
           (<= count 0) v/TRUE
           :else (v/boolean (= 0 (compare-region (index (utf/encode s) a) count
                   (index (utf/encode o) b) count fold))))))
+; Resolve the method name once at compile time. The entry checks the
+; receiver and operands before bypassing overload selection. A miss
+; delegates to the original call, including reflection and its errors.
+(const TRIM 0)
+(const BLANK 1)
+(const UPPER 2)
+(const LOWER 3)
+(const EQUAL 4)
+(const EQUAL-CI 5)
+(const COMPARE 6)
+(const STARTS 7)
+(const ENDS 8)
+(const CONTAINS 9)
+(const INDEX 10)
+(const LAST-INDEX 11)
+(const CHAR-AT 12)
+(const TO-STRING 13)
+(defn method-id [(name String) (n i64)] (-> i64)
+  (cond (= n 0)
+        (cond (= name "toString") TO-STRING (= name "trim") TRIM (= name "isBlank") BLANK
+              (= name "toUpperCase") UPPER (= name "toLowerCase") LOWER :else -1)
+        (= n 1)
+        (cond (= name "charAt") CHAR-AT (= name "equals") EQUAL (= name "equalsIgnoreCase") EQUAL-CI
+              (= name "compareTo") COMPARE (= name "startsWith") STARTS (= name "endsWith") ENDS
+              (= name "contains") CONTAINS (= name "indexOf") INDEX (= name "lastIndexOf") LAST-INDEX
+              :else -1)
+        :else -1))
+(defn direct :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (and (= id TO-STRING) (v/is? x v/STRING-BUILDER)) (tb/text x)
+          (= id CHAR-AT)
+          (if (and (v/small? y) (>= (v/number y) 0) (<= (v/number y) 2147483647))
+            (let [i (v/number y)]
+              (cond (and (v/is? x v/STRING-BUILDER) (< i (tb/size x))) (tb/nth x i)
+                    (and (v/is? x v/STR) (< i (v/length x)) (utf/ascii? x))
+                    (v/character (cast i64 (get (v/string x) i)))
+                    (and (v/is? x v/STR) (< i (utf/size x))) (utf/at x i 0)
+                    :else v/ABSENT))
+            v/ABSENT)
+          (not (v/is? x v/STR)) v/ABSENT
+          (= id TO-STRING) x
+          (= id TRIM) (strip x "trim")
+          (= id BLANK) (strip x "isBlank")
+          (or (= id UPPER) (= id LOWER)) (utf/change-case (v/string x) (= id UPPER))
+          (and (= id INDEX) (v/small? y) (>= (v/number y) 0) (< (v/number y) 128) (utf/ascii? x))
+          (v/small (utf/find-byte (v/string x) (cast u8 (v/number y)) 0 (v/length x)))
+          (not (v/is? y v/STR)) v/ABSENT
+          :else
+          (let [s (v/string x) t (v/string y)]
+            (cond (= id EQUAL) (v/boolean (= s t))
+                  (= id EQUAL-CI) (v/boolean (= (v/small 0) (ci-compare x y)))
+                  (= id COMPARE) (v/small (utf/cmp s t))
+                  (= id STARTS) (v/boolean (utf/starts? s t))
+                  (= id ENDS) (v/boolean (utf/ends? s t))
+                  (= id CONTAINS) (v/boolean (>= (utf/find-bytes s t 0 (len s)) 0))
+                  (= id INDEX) (v/small (utf/search s t 0 false))
+                  (= id LAST-INDEX) (v/small (if (= 0 (len t)) (utf/units s) (utf/search s t (len s) true)))
+                  :else v/ABSENT)))))
+(defn substring :cc (cc/NativeCc::C) [(x u64) (start i64) (end (ptr u64))] (-> u64)
+  (let [a (p/cast u64 start) b (p/cast u64 end)]
+    (if (and (v/is? x v/STR) (v/small? a) (v/small? b)
+             (<= a (v/small 2147483647)) (<= b (v/small 2147483647)))
+        (utf/part x (v/number a) (v/number b))
+        v/ABSENT)))
 (defn member [(x u64) (name String) (args (slice u64))] (-> u64)
   (block :done
-    (let [builder (v/is? x v/STRING-BUILDER) n (len args) a (arg args 0) b (arg args 1)
-          result (if builder (mutate x name args) (rx/string-member x name args))]
-      (unless (= result v/ABSENT) (return-from :done result))
+    (let [builder (v/is? x v/STRING-BUILDER) n (len args) a (arg args 0) b (arg args 1)]
+      (when (and builder (= n 1) (= name "append") (v/is? a v/STR))
+        (change! x APPEND 0 0 a) (return-from :done x))
       (when (= name "length")
         (return-from :done (if (= n 0) (v/small (if builder (tb/size x) (utf/size x))) (bad-call! x name n))))
+      (when (= name "toString") (return-from :done (if builder (tb/text x) x)))
+      (when (and (not builder) (= name "equals") (= n 1))
+        (return-from :done (v/boolean (and (v/is? a v/STR) (= (v/string x) (v/string a))))))
       (when (= name "charAt")
         (let [i (index-arg a) size (if builder (tb/size x) (utf/size x))]
           (return-from :done (cond (!= n 1) (bad-call! x name n)
               (!= 0 (load (v/pending))) v/FAIL
               (or (< i 0) (>= i size)) (ch/bounds! i size true)
               builder (tb/nth x i) :else (utf/at x i 0)))))
+      (when (and (not builder) (= n 4) (= name "getChars")) (return-from :done (copy-chars x args)))
+      (when builder
+        (let [result (mutate x name args)]
+          (unless (= result v/ABSENT) (return-from :done result))))
       (let [text (if builder (tb/text x) x) s (v/string text)]
         (cond
-          (= name "toString") text
           (ch/walk? name) (ch/walk name text args true)
           (= name "isEmpty") (v/boolean (= 0 (len s)))
-          (= name "getChars") (get-chars (utf/encode s) (utf/units s) args)
+          (= name "getChars") (copy-chars text args)
           (or (= name "chars") (= name "codePoints")) (as-stream (utf/encode s) (utf/units s) (= name "codePoints"))
           (or (= name "substring") (= name "subSequence"))
           (if (or (= n 2) (and (= n 1) (= name "substring")))
@@ -194,7 +317,7 @@
             (if (!= 0 (load (v/pending))) v/FAIL (region s i y j k (and (= 1 off) (= v/TRUE a)))))
           (or (= name "trim") (= name "isBlank") (= name "strip")
               (= name "stripLeading") (= name "stripTrailing")) (strip x name)
-          (= name "getBytes") (let [r (cs/encode x a false)] (if (= r v/FAIL) r (bs/to-array r)))
+          (= name "getBytes") (cs/encode-array x a)
           (= name "toCharArray")
           (let [k (if (utf/ascii? text) (len s) (utf/units s)) ptr (utf/encode s)]
             (v/make v/ARRAY k (p/cast u64 ptr) (v/intern "[C") v/A-CHAR 0))
@@ -212,11 +335,18 @@
                   (or (= 1 k) (= 0 (len s))) x
                   (> (* k (len s)) 2147483647) (v/error! "java.lang.OutOfMemoryError" "Required length exceeds implementation limit")
                   :else (let [(mut out) (utf/builder)] (for [i (range 0 k)] (push-str! (mut out) s)) (v/finish! (mut out)))))
-          (= name "toUpperCase") (utf/change-case s true)
-          (= name "toLowerCase") (utf/change-case s false)
-          :else v/ABSENT)))))
+          (or (= name "toUpperCase") (= name "toLowerCase"))
+          (let [loc (if (= n 1) (locale/of a) 0)]
+            (cond (> n 1) (bad-call! x name n) (= loc v/FAIL) loc :else (locale/change-case s (= name "toUpperCase") loc)))
+          :else (rx/string-member x name args))))))
 
-;;; StringTokenizer uses a set of delimiter characters, not a regex.
+;;; StringTokenizer uses a set of delimiter characters, not a regex. A byte
+;;; of a multibyte character never equals an ASCII delimiter, so that a set
+;;; of these only needs to look at the bytes.
+(defn byte-in? :inline (Always) [(s String) (pos i64) (delims String)] (-> bool)
+  (block :found
+    (let [c (get s pos)]
+      (for [j (range 0 (len delims))] (when (= c (get delims j)) (return-from :found true))) false)))
 (defn delim? [(s String) (pos i64) (delims String)] (-> bool)
   (block :found
     (let [ch (.value (rune-at s pos))]
@@ -226,6 +356,24 @@
     (let [s (v/string (v/a x)) d (v/string (v/b x)) keep (= v/TRUE (v/c x))
           (mut i) (v/length x) (mut n) 0]
       (when (= (v/b x) 0) (return-from :done (ub/npe! "null delimiters")))
+      ; With a single delimiter the end of a token is found at once.
+      (when (and (not keep) (not count) (= 1 (len d)))
+        (let [c (get d 0)]
+          (while (and (< i (len s)) (= c (get s i))) (set! i (+ i 1)))
+          (return-from :done
+            (cond (>= i (len s)) (if consume (obj/exhausted!) v/FALSE)
+                  (not consume) v/TRUE
+                  :else (let [at (utf/find-byte s c i (len s)) end (if (< at 0) (len s) at) r (v/text (sub s i end))]
+                          (when (utf/ascii? (v/a x)) (v/cache-count! r (- end i)))
+                          (v/set-length! x end) r)))))
+      (when (and (not keep) (not count) (utf/ascii? (v/b x)))
+        (while (and (< i (len s)) (byte-in? s i d)) (set! i (+ i 1)))
+        (return-from :done
+          (cond (>= i (len s)) (if consume (obj/exhausted!) v/FALSE)
+                (not consume) v/TRUE
+                :else (let [start i]
+                        (while (and (< i (len s)) (not (byte-in? s i d))) (set! i (+ i 1)))
+                        (v/set-length! x i) (v/text (sub s start i))))))
       (while (< i (len s))
         (if (and (not keep) (delim? s i d)) (set! i (next-boundary s i))
             (let [start i]
@@ -238,15 +386,18 @@
                 (return-from :done (v/text (sub s start i)))))))
       (cond count (v/small n) consume (obj/exhausted!) :else v/FALSE))))
 (defn pull-token :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [x (v/c self) has (token x false false)]
-    (cond (= has v/FAIL) has (= has v/FALSE) v/END :else (token x true false))))
+  (let [x (v/c self)]
+    (let [has (token x false false)]
+      (cond (= has v/FAIL) has (= has v/FALSE) v/END :else (token x true false)))))
 (defn token-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) x (v/d (load argv))]
     (when (= n 2) (v/put-b! x (load (index argv 1))))
-    (if (= name "asIterator") (obj/cursor (bind/builtin (bind/address (fnptr-of pull-token)) "nextElement" x))
+    (if (= name "asIterator") (obj/cursor (bind/parallel (bind/address (fnptr-of pull-token)) "nextElement" x))
       (token x (utf/starts? name "next") (= name "countTokens")))))
+; The place in the text is the only state. Threads that share a tokenizer
+; can get a token twice, as on the JVM.
 (defn tokenizer [(args (slice u64))] (-> u64)
   (let [s (arg args 0) d (if (= 1 (len args)) (v/intern " \t\n\r\xc;") (arg args 1))]
     (if (= s 0) (ub/npe! "null string")
-      (obj/make "java.util.StringTokenizer" (v/make v/BOX 0 s d (arg args 2) 0)
+      (obj/parallel "java.util.StringTokenizer" (v/make v/BOX 0 s d (arg args 2) 0)
          "nextToken nextElement hasMoreTokens hasMoreElements countTokens asIterator" (bind/address (fnptr-of token-op))))))

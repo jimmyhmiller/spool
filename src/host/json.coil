@@ -1,0 +1,540 @@
+;;; JSON text for clojure.data.json, cheshire.core and jsonista.core.
+;;;
+;;; The reader keeps one stack of values for everything that is still open.
+;;; A container starts with a word for the enclosing one. Nothing recurs, so
+;;; the depth of a document does not matter. Malformed input throws what the
+;;; reader of clojure.data.json throws, class and message.
+;;;
+;;; The writer handles the types it knows. It gives up with ABSENT for any
+;;; other, and the library then encodes the whole value in Clojure.
+(module clj.json)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.utf" :as utf)
+(import "clj.numeric" :as num)
+(import "clj.digits" :as dg)
+(import "clj.print" :as pr)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind :use [arg])
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+
+;;; Text is scanned a word at a time. The bytes of a string lie in front of
+;;; its terminator and a cache, so a word that starts inside can be loaded.
+;;; Of the marked bytes the lowest is exact. Others can follow a borrow.
+(const ONES (: 0x0101010101010101 u64))
+(const HIGH (: 0x8080808080808080 u64))
+(defn word :inline (Always) [(at u64)] (-> u64) (load (p/cast (ptr u64) at)))
+(defn zeros :inline (Always) [(w u64)] (-> u64) (& (& (p/isub w ONES) (^ w -1)) HIGH))
+(defn quotes :inline (Always) [(w u64)] (-> u64) (| (zeros (^ w 0x2222222222222222)) (zeros (^ w 0x5c5c5c5c5c5c5c5c))))
+(defn controls :inline (Always) [(w u64)] (-> u64) (& (& (p/isub w 0x2020202020202020) (^ w -1)) HIGH))
+(defn lowest :inline (Always) [(marks u64)] (-> i64) (>> (p/cast i64 (p/ctz marks)) 3))
+(defn low-bytes :inline (Always) [(w u64) (n i64)] (-> u64) (& w (- (<< (: 1 u64) (p/cast u64 (* 8 n))) 1)))
+(defn copy-words! :inline (Always) [(to u64) (from u64) (n i64)] (-> void)
+  ; All whole words. The caller deals with the rest.
+  (let [(mut i) (: 0 u64) end (p/cast u64 (& n -8))]
+    (while (< i end) (store! (p/cast (ptr u64) (+ to i)) (word (+ from i))) (set! i (+ i 8)))))
+(defn same-bytes? :inline (Always) [(a u64) (b u64) (n i64)] (-> bool)
+  (let [(mut i) (: 0 u64) whole (p/cast u64 (& n -8)) rest (& n 7)]
+    (while (and (< i whole) (= (word (+ a i)) (word (+ b i)))) (set! i (+ i 8)))
+    (and (= i whole) (or (= rest 0) (= 0 (low-bytes (^ (word (+ a i)) (word (+ b i))) rest))))))
+
+(const STRINGS 0)
+(const KEYWORDS 1)
+(const CALLS 2)
+(const KEYS 128)
+(const NONE -1)
+(defstruct Parse
+  [(text u64) (at i64) (size i64) (wide u64) (stack u64) (n i64) (room i64) (open i64)
+   (keys i64) (key-fn u64) (cache u64) (hashed bool) (strict bool) (signed bool)])
+(defn eof! [(msg String)] (-> u64) (v/error! "java.io.EOFException" msg))
+(defn bad! [(msg String)] (-> u64) (v/error! "java.lang.Exception" msg))
+(defn bad-number! [] (-> u64) (bad! "JSON error (invalid number literal)"))
+(defn no-clause! [(code i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "No matching clause: {}" code) (v/illegal! (v/string (v/finish! (mut b))))))
+(defn peek :inline (Always) [(t (ptr Parse)) (i i64)] (-> u8) (load (p/cast (ptr u8) (+ (.text t) (p/cast u64 i)))))
+(defn rest-of [(t (ptr Parse))] (-> String)
+  (cast String (slice::new (p/cast (ptr u8) (.text t)) (.size t))))
+;;; The character at an offset, which is in front of a character.
+(defn code-at [(t (ptr Parse)) (i i64)] (-> i64) (p/cast i64 (.value (rune-at (rest-of t) i))))
+(defn bad-character! [(t (ptr Parse)) (before String) (after String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (push-str! (mut b) before) (utf/write! (mut b) (code-at t (.at t))) (push-str! (mut b) after)
+    (bad! (v/string (v/finish! (mut b))))))
+(defn not-a-key! [(t (ptr Parse))] (-> u64)
+  (bad-character! t "JSON error (non-string key in object), found `" "`, expected `\"`"))
+(defn space! :inline (Always) [(t (ptr Parse))] (-> void)
+  (let [(mut i) (.at t) end (.size t)]
+    (while (and (< i end) (let [c (peek t i)] (and (<= c 32) (or (= c 32) (= c 10) (= c 13) (= c 9))))) (set! i (+ i 1)))
+    (set! (.at t) i)))
+(defn push! [(t (ptr Parse)) (x u64)] (-> void)
+  (when (= (.n t) (.room t))
+    (set! (.stack t) (v/duplicate (.stack t) (.n t) (* 2 (.room t)))) (set! (.room t) (* 2 (.room t))))
+  ; No other thread sees this stack.
+  (store! (index (v/raw (.stack t)) (.n t)) x)
+  (set! (.n t) (+ 1 (.n t))))
+(defn begin! [(t (ptr Parse)) (object bool)] (-> void)
+  (let [n (.n t)] (push! t (v/small (+ (* 2 (.open t)) (if object 1 0)))) (set! (.open t) n)))
+(defn object? :inline (Always) [(t (ptr Parse))] (-> bool) (!= 0 (& 1 (v/number (v/at (.stack t) (.open t))))))
+(defn members [(t (ptr Parse))] (-> (slice u64))
+  (slice::new (index (v/raw (.stack t)) (+ 1 (.open t))) (- (- (.n t) (.open t)) 1)))
+(defn end! [(t (ptr Parse))] (-> void)
+  (set! (.n t) (.open t)) (set! (.open t) (>> (v/number (v/at (.stack t) (.open t))) 1)))
+
+;;; The first quote, backslash, or unwanted control character from i on.
+(defn run-end :inline (Always) [(t (ptr Parse)) (from i64)] (-> i64)
+  (let [(mut i) from (mut found) NONE size (.size t) strict (.strict t) (mut wide) (.wide t)]
+    (while (and (= found NONE) (< i size))
+      (let [w (word (+ (.text t) (p/cast u64 i))) marks (| (quotes w) (if strict (controls w) 0))]
+        (if (= marks 0) (do (set! wide (| wide w)) (set! i (+ i 8)))
+            (let [k (lowest marks)] (set! wide (| wide (low-bytes w k))) (set! found (+ i k))))))
+    (set! (.wide t) wide)
+    (if (or (= found NONE) (> found size)) size found)))
+(defn text-at [(t (ptr Parse)) (from i64) (n i64)] (-> u64)
+  (let [s (v/text-space n) to (+ s 16) src (+ (.text t) (p/cast u64 from)) whole (p/cast u64 (& n -8))]
+    (copy-words! to src n)
+    ; The last word also holds the terminator.
+    (when (!= 0 (& n 7)) (store! (p/cast (ptr u64) (+ to whole)) (low-bytes (word (+ src whole)) (& n 7))))
+    (when (= 0 (& HIGH (.wide t))) (v/cache-count! s n))
+    s))
+(defn hex [(c u8)] (-> i64) (let [d (num/digit c)] (if (< d 16) d -1)))
+;;; Four hex digits at i, or -1.
+(defn hex4 [(t (ptr Parse)) (i i64)] (-> i64)
+  (if (> (+ i 4) (.size t)) -1
+    (let [a (hex (peek t i)) b (hex (peek t (+ i 1))) c (hex (peek t (+ i 2))) d (hex (peek t (+ i 3)))]
+      (if (< (| (| a b) (| c d)) 0) -1 (| (| (<< a 12) (<< b 8)) (| (<< c 4) d))))))
+;;; What Integer/parseInt makes of other characters, which can be a sign.
+;;; FAIL, or else the value as a small integer.
+(defn odd-hex! [(t (ptr Parse)) (i i64)] (-> u64)
+  (block :done
+    (let [s (rest-of t) (mut end) i]
+      (for [k (range 0 4)]
+        (when (>= end (len s)) (return-from :done (eof! "JSON error (end-of-file inside Unicode character escape)")))
+        (set! end (next-boundary s end)))
+      (let [sign (peek t i) (mut b) (utf/builder)
+            a (if (= end (+ i 4)) (hex (peek t (+ i 1))) -1) d (hex (peek t (+ i 2))) e (hex (peek t (+ i 3)))]
+        (if (and (.signed t) (or (= sign 43) (= sign 45)) (>= (| a (| d e)) 0))
+          (let [x (| (<< a 8) (| (<< d 4) e))]
+            (if (or (= sign 43) (= x 0)) (v/small x)
+              (do (format! (mut b) "Value out of range for char: -{}" x) (v/illegal! (v/string (v/finish! (mut b)))))))
+          (do (format! (mut b) "For input string: \"{}\" under radix 16" (sub s i end))
+              (v/error! "java.lang.NumberFormatException" (v/string (v/finish! (mut b))))))))))
+(const REPLACEMENT 0xfffd)
+;;; The rest of a string that has an escape at i. No escape is shorter than
+;;; the character it stands for.
+(defn escaped! [(t (ptr Parse)) (start i64) (first i64)] (-> u64)
+  (block :done
+    (let [(mut b) (utf/builder) s (rest-of t) (mut from) start (mut i) first]
+      (while true
+        (push-str! (mut b) (sub s from i))
+        (when (>= i (.size t)) (return-from :done (eof! "JSON error (end-of-file inside string)")))
+        (let [c (peek t i)]
+          (cond
+            (= c 34) (do (set! (.at t) (+ i 1)) (return-from :done (v/finish! (mut b))))
+            (!= c 92) (return-from :done (bad! "JSON error (unescaped control character in string)"))
+            :else (do)))
+        (when (>= (+ i 1) (.size t)) (return-from :done (eof! "JSON error (end-of-file inside escaped char)")))
+        (let [c (peek t (+ i 1))]
+          (set! i (+ i 2))
+          (cond
+            (or (= c 34) (= c 92) (= c 47)) (push! (mut b) c)
+            (= c 98) (push! (mut b) 8) (= c 102) (push! (mut b) 12) (= c 110) (push! (mut b) 10)
+            (= c 114) (push! (mut b) 13) (= c 116) (push! (mut b) 9)
+            (= c 117)
+            (let [(mut code) (hex4 t i)]
+              (when (< code 0)
+                (let [r (odd-hex! t i)] (when (= r v/FAIL) (return-from :done r)) (set! code (v/number r))))
+              (set! i (+ i 4))
+              (when (and (>= code 0xd800) (<= code 0xdfff))
+                (let [low (if (and (< code 0xdc00) (< (+ i 1) (.size t)) (= 92 (peek t i)) (= 117 (peek t (+ i 1)))) (hex4 t (+ i 2)) -1)]
+                  (if (and (>= low 0xdc00) (<= low 0xdfff))
+                    (do (set! code (+ 0x10000 (+ (<< (- code 0xd800) 10) (- low 0xdc00)))) (set! i (+ i 6)))
+                    (set! code REPLACEMENT))))
+              (utf/write! (mut b) code))
+            :else (let [code (code-at t (- i 1))]
+                    (return-from :done (no-clause! (if (> code 0xffff) (+ 0xd800 (>> (- code 0x10000) 10)) code))))))
+        (set! from i) (set! i (run-end t i)))
+      v/FAIL)))
+;;; The cursor is behind the quote.
+(defn string! [(t (ptr Parse))] (-> u64)
+  (set! (.wide t) 0)
+  (let [start (.at t) end (run-end t start)]
+    (if (and (< end (.size t)) (= 34 (peek t end)))
+      (do (set! (.at t) (+ end 1)) (text-at t start (- end start)))
+      (escaped! t start end))))
+(defn make-key [(t (ptr Parse)) (s u64)] (-> u64)
+  (if (= KEYWORDS (.keys t)) (v/named v/KEY (v/string s)) s))
+;;; Objects tend to repeat their keys. The cache is used for nothing else,
+;;; and finds a key by its text.
+(defn key! [(t (ptr Parse))] (-> u64)
+  (set! (.wide t) 0)
+  (let [start (.at t) end (run-end t start) n (- end start)]
+    (cond
+      (= CALLS (.keys t)) (let [s (string! t)] (if (= s v/FAIL) s (inv/one (.key-fn t) s)))
+      (or (>= end (.size t)) (!= 34 (peek t end)))
+      (let [s (escaped! t start end)] (if (= s v/FAIL) s (make-key t s)))
+      :else
+      (let [src (+ (.text t) (p/cast u64 start)) head (low-bytes (word src) (min n 7))
+            tail (if (> n 8) (word (- (+ src (p/cast u64 n)) 8)) 0)
+            hash (p/imul (^ (p/iadd head (p/cast u64 n)) (p/imul tail 0x9e3779b97f4a7c15)) 0xff51afd7ed558ccd)
+            slot (p/cast i64 (>> hash 57))]
+        (set! (.at t) (+ end 1))
+        (when (= 0 (.cache t)) (set! (.cache t) (v/slots KEYS)))
+        (let [old (v/at (.cache t) slot) s (if (or (= old 0) (= STRINGS (.keys t))) old (v/a old))]
+          (if (and (!= s 0) (= n (v/length s)) (same-bytes? (+ s 16) src n)) old
+            (let [text (text-at t start n) k (make-key t text)]
+              ; Only a name that is spelled like its text is found again.
+              (when (or (= k text) (= (v/string k) (v/string text))) (v/put! (.cache t) slot k))
+              k)))))))
+(defn member-key! [(t (ptr Parse))] (-> u64)
+  (set! (.at t) (+ 1 (.at t)))
+  (let [k (key! t)]
+    (if (= k v/FAIL) k
+      (do (push! t k) (space! t)
+          (if (and (< (.at t) (.size t)) (= 58 (peek t (.at t)))) (do (set! (.at t) (+ 1 (.at t))) 0)
+              (bad! "JSON error (missing `:` in object)"))))))
+
+(defn digit? :inline (Always) [(t (ptr Parse)) (i i64)] (-> bool)
+  (and (< i (.size t)) (let [c (peek t i)] (and (>= c 48) (<= c 57)))))
+(defn power-of-ten [(n i64)] (-> f64)
+  (let [(mut x) 1.0] (for [i (range 0 n)] (set! x (* x 10.0))) x))
+(defn number! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (let [start (.at t) size (.size t) neg (= 45 (peek t start)) (mut i) (if neg (+ start 1) start)
+          (mut mant) (: 0 u64) (mut digits) 0 (mut scale) 0 (mut exp) 0 (mut real) false]
+      (unless (digit? t i) (return-from :done (bad-number!)))
+      (if (= 48 (peek t i))
+        (do (set! i (+ i 1)) (when (digit? t i) (return-from :done (bad-number!))))
+        (while (digit? t i)
+          (when (< digits 18) (set! mant (+ (* mant 10) (- (p/cast u64 (peek t i)) 48))))
+          (set! digits (+ digits 1)) (set! i (+ i 1))))
+      (when (and (< i size) (= 46 (peek t i)))
+        (set! real true) (set! i (+ i 1))
+        (unless (digit? t i) (return-from :done (bad-number!)))
+        (while (digit? t i)
+          ; Leading zeros do not count for the precision.
+          (let [d (- (p/cast u64 (peek t i)) 48)]
+            (when (< digits 18) (set! mant (+ (* mant 10) d)) (set! scale (+ scale 1)))
+            (when (or (> digits 0) (!= d 0)) (set! digits (+ digits 1))))
+          (set! i (+ i 1))))
+      (when (and (< i size) (= 101 (| 32 (peek t i))))
+        (set! real true) (set! i (+ i 1))
+        (let [c (if (< i size) (code-at t i) -1) sign (or (= c 43) (= c 45))]
+          (when sign (set! i (+ i 1)))
+          (unless (digit? t i) (return-from :done (if sign (bad-number!) (no-clause! (if (> c 0xffff) (+ 0xd800 (>> (- c 0x10000) 10)) c)))))
+          (while (digit? t i)
+            (when (< exp 100000) (set! exp (+ (* exp 10) (- (p/cast i64 (peek t i)) 48)))) (set! i (+ i 1)))
+          (when (= c 45) (set! exp (- 0 exp)))))
+      (when (< i size)
+        (let [c (peek t i)]
+          (unless (or (= c 44) (= c 93) (= c 125) (= c 32) (= c 10) (= c 13) (= c 9)) (return-from :done (bad-number!)))))
+      (set! (.at t) i)
+      (let [raw (cast String (slice::new (p/cast (ptr u8) (+ (.text t) (p/cast u64 start))) (- i start)))]
+        (cond
+          (and (not real) (<= digits 18)) (let [x (p/cast i64 mant)] (v/integer (if neg (- 0 x) x)))
+          (not real) (num/parse-int raw 10 false)
+          ; Both operands are exact, so the result is rounded just once.
+          (and (<= digits 18) (<= mant 9007199254740992) (<= (- exp scale) 22) (>= (- exp scale) -22))
+          (let [e (- exp scale) m (cast f64 mant) x (if (< e 0) (/ m (power-of-ten (- 0 e))) (* m (power-of-ten e)))]
+            (v/floating (if neg (* -1.0 x) x)))
+          :else (num/parse-real raw))))))
+
+(defn expect! [(t (ptr Parse)) (what String) (x u64) (msg String)] (-> u64)
+  (let [n (len what) at (.at t)]
+    (if (and (<= (+ at n) (.size t)) (= what (cast String (slice::new (p/cast (ptr u8) (+ (.text t) (p/cast u64 at))) n))))
+      (do (set! (.at t) (+ at n)) x) (bad! msg))))
+(defn array! [(t (ptr Parse))] (-> u64)
+  (let [x (vec/from (members t))] (end! t) x))
+;;; Whether two keys of a map are the same. Keywords are unique.
+(defn repeated? [(t (ptr Parse)) (xs (slice u64))] (-> bool)
+  (block :done
+    (for [i (range 1 (/ (len xs) 2))]
+      (let [k (get xs (* 2 i))]
+        (for [j (range 0 i)]
+          (let [o (get xs (* 2 j))]
+            (when (or (= k o) (and (= STRINGS (.keys t)) (= (v/length k) (v/length o)) (same-bytes? (+ k 16) (+ o 16) (v/length k))))
+              (return-from :done true))))))
+    false))
+(defn object! [(t (ptr Parse))] (-> u64)
+  (let [xs (members t) n (len xs)
+        x (cond (.hashed t) (col/hashed xs false)
+                (or (> n 16) (= CALLS (.keys t)) (repeated? t xs)) (col/from-pairs xs false)
+                :else (let [m (v/flat-space! v/MAP (/ n 2) 0)] (v/block-copy! (v/a m) 0 (p/cast u64 (data xs)) 0 n) m))]
+    (end! t) x))
+;;; A value, or ABSENT if a container has been opened and has a value to come.
+(defn value! [(t (ptr Parse))] (-> u64)
+  (space! t)
+  (if (>= (.at t) (.size t)) (eof! "JSON error (end-of-file)")
+    (let [c (peek t (.at t))]
+      (cond
+        (= c 34) (do (set! (.at t) (+ 1 (.at t))) (string! t))
+        (or (= c 45) (and (>= c 48) (<= c 57))) (number! t)
+        (= c 123)
+        (do (set! (.at t) (+ 1 (.at t))) (space! t)
+            (cond (>= (.at t) (.size t)) (eof! "JSON error (EOF in object)")
+                  (= 125 (peek t (.at t))) (do (set! (.at t) (+ 1 (.at t))) (if (.hashed t) (col/hashed [] false) (col/map-new)))
+                  (!= 34 (peek t (.at t))) (not-a-key! t)
+                  :else (do (begin! t true) (if (= v/FAIL (member-key! t)) v/FAIL v/ABSENT))))
+        (= c 91)
+        (do (set! (.at t) (+ 1 (.at t))) (space! t)
+            (cond (>= (.at t) (.size t)) (eof! "JSON error (EOF in array)")
+                  (= 93 (peek t (.at t))) (do (set! (.at t) (+ 1 (.at t))) (vec/empty))
+                  (= 44 (peek t (.at t))) (bad! "JSON error (invalid array)")
+                  :else (do (begin! t false) v/ABSENT)))
+        (= c 116) (expect! t "true" v/TRUE "JSON error (expected true)")
+        (= c 102) (expect! t "false" v/FALSE "JSON error (expected false)")
+        (= c 110) (expect! t "null" v/NIL "JSON error (expected null)")
+        :else (bad-character! t "JSON error (unexpected character): " "")))))
+;;; Behind a value in a container. The result is the container, if it ends
+;;; here, or ABSENT if another value has to follow, or FAIL.
+(defn after! [(t (ptr Parse))] (-> u64)
+  (space! t)
+  (let [object (object? t) more (< (.at t) (.size t)) c (if more (peek t (.at t)) 0)]
+    (cond
+      (not more) (eof! (if object "JSON error (EOF in object)" "JSON error (EOF in array)"))
+      (and (= c 93) (not object)) (do (set! (.at t) (+ 1 (.at t))) (array! t))
+      (and (= c 125) object) (do (set! (.at t) (+ 1 (.at t))) (object! t))
+      (!= c 44) (bad! (if object "JSON error (missing entry in object)" "JSON error (invalid array)"))
+      (not object) (do (set! (.at t) (+ 1 (.at t))) v/ABSENT)
+      :else
+      (do (set! (.at t) (+ 1 (.at t))) (space! t)
+          (cond (>= (.at t) (.size t)) (eof! "JSON error (EOF in object)")
+                (= 34 (peek t (.at t))) (if (= v/FAIL (member-key! t)) v/FAIL v/ABSENT)
+                (= 125 (peek t (.at t))) (bad! "JSON error empty entry in object is not allowed")
+                :else (not-a-key! t))))))
+(defn parse! [(t (ptr Parse))] (-> u64)
+  (block :done
+    (while true
+      (let [(mut x) (value! t)]
+        (while (!= x v/ABSENT)
+          (when (or (= x v/FAIL) (= NONE (.open t))) (return-from :done x))
+          (push! t x)
+          (set! x (after! t)))))
+    v/FAIL))
+;;; (json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex?)
+(defn parse-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) s (arg xs 0) f (arg xs 1)]
+    (cond
+      (!= n 7) (v/arity! n "json-parse-string")
+      (= s 0) (v/error! "java.lang.NullPointerException" "JSON text is null")
+      (not (v/is? s v/STR)) (bind/wrong-type! "Expected JSON text" s)
+      :else
+      (let [(mut t) (Parse :text (+ s 16) :at 0 :size (v/length s) :wide 0 :stack (v/slots 32) :n 0 :room 32 :open NONE
+                      :keys (cond (not (v/truth? f)) STRINGS (or (= f v/TRUE) (= f (reg/core "keyword"))) KEYWORDS :else CALLS)
+                      :key-fn f :cache 0 :hashed (v/truth? (arg xs 4)) :strict (v/truth? (arg xs 5)) :signed (v/truth? (arg xs 6)))]
+        (space! (mut t))
+        (if (and (>= (.at t) (.size t)) (not (v/truth? (arg xs 2)))) (arg xs 3) (parse! (mut t)))))))
+
+;;; The text so far, and what the caller wants. A type of value that has the
+;;; default method of data.json is marked in known.
+(defstruct Write
+  [(data u64) (at i64) (room i64) (flags i64) (guard u64) (known u64) (number StringBuilder)])
+(const SLASH 1)
+(const NON-ASCII 2)
+(const SEPARATORS 4)
+(const UPPER 8)
+(const NAMESPACES 16)
+(const CHARACTERS 32)
+(const NONFINITE 64)
+(const NIL-KEY 128)
+(const OWN-SEPARATORS 256)
+(defn wants? :inline (Always) [(w (ptr Write)) (flag i64)] (-> bool) (!= 0 (& flag (.flags w))))
+(defn grow! :inline (Never) [(w (ptr Write)) (n i64)] (-> void)
+  (let [room (max (* 2 (.room w)) (+ (.at w) n)) to (gc/uninitialized-bytes! room)]
+    (c/memcpy (p/cast (ptr i8) to) (p/cast (ptr i8) (.data w)) (p/cast isize (.at w)))
+    (set! (.data w) to) (set! (.room w) room)))
+;;; The place for n bytes more, which the caller has to write and count.
+(defn space-for! :inline (Always) [(w (ptr Write)) (n i64)] (-> u64)
+  (when (> (+ (.at w) n) (.room w)) (grow! w n))
+  (+ (.data w) (p/cast u64 (.at w))))
+(defn wrote! :inline (Always) [(w (ptr Write)) (n i64)] (-> void) (set! (.at w) (+ (.at w) n)))
+(defn byte! :inline (Always) [(w (ptr Write)) (c u8)] (-> void)
+  (store! (p/cast (ptr u8) (space-for! w 1)) c) (wrote! w 1))
+(defn raw! [(w (ptr Write)) (s String)] (-> void)
+  (c/memcpy (p/cast (ptr i8) (space-for! w (len s))) (p/cast (ptr i8) (data s)) (p/cast isize (len s))) (wrote! w (len s)))
+(defn unicode! [(w (ptr Write)) (code i64)] (-> void)
+  (let [digits (if (wants? w UPPER) "0123456789ABCDEF" "0123456789abcdef") to (p/cast (ptr u8) (space-for! w 6))]
+    (store! to 92) (store! (index to 1) 117)
+    (for [i (range 0 4)] (store! (index to (+ i 2)) (byte-at digits (& 15 (>> code (- 12 (* 4 i)))))))
+    (wrote! w 6)))
+(defn short! [(w (ptr Write)) (c u8)] (-> void) (byte! w 92) (byte! w c))
+;;; The character at an offset, of which the result is the next one.
+(defn special! [(w (ptr Write)) (s String) (i i64)] (-> i64)
+  (let [c (byte-at s i)]
+    (if (< c 128)
+      (do (cond (or (= c 34) (= c 92) (= c 47)) (short! w c) (= c 8) (short! w 98) (= c 12) (short! w 102)
+                (= c 10) (short! w 110) (= c 13) (short! w 114) (= c 9) (short! w 116) :else (unicode! w (p/cast i64 c)))
+          (+ i 1))
+      (let [end (next-boundary s i) code (p/cast i64 (.value (rune-at s i))) every (wants? w NON-ASCII)
+            separator (or (= code 0x2028) (= code 0x2029))]
+        (cond (and (> code 0xffff) every)
+              (let [x (- code 0x10000)] (unicode! w (+ 0xd800 (>> x 10))) (unicode! w (+ 0xdc00 (& x 1023))))
+              (if separator (or (wants? w SEPARATORS) (and every (not (wants? w OWN-SEPARATORS)))) every) (unicode! w code)
+              :else (raw! w (sub s i end)))
+        end))))
+(defn text! [(w (ptr Write)) (x u64)] (-> void)
+  (let [n (v/length x) src (+ x 16) (mut i) 0
+        slash (if (wants? w SLASH) (: 0x2f2f2f2f2f2f2f2f u64) (: 0x2222222222222222 u64))
+        high (if (wants? w (| NON-ASCII SEPARATORS)) HIGH 0)]
+    (byte! w 34)
+    (while (< i n)
+      (let [(mut to) (space-for! w (+ 16 (- n i))) (mut marks) (: 0 u64) start i]
+        ; Nothing to escape is in front of the marked byte. The terminator
+        ; is a control character, so the end of the text is marked, too.
+        (while (= marks 0)
+          (let [a (word (+ src (p/cast u64 i)))]
+            (set! marks (| (| (quotes a) (controls a)) (| (zeros (^ a slash)) (& a high))))
+            (store! (p/cast (ptr u64) to) a)
+            (if (= marks 0) (do (set! i (+ i 8)) (set! to (+ to 8))) (set! i (+ i (lowest marks))))))
+        (wrote! w (- i start))
+        (when (< i n) (set! i (special! w (v/string x) i)))))
+    (byte! w 34)))
+(const PAIRS "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+(defn integer! [(w (ptr Write)) (x i64)] (-> void)
+  (let [neg (< x 0) (mut m) (if neg (p/isub (: 0 u64) (p/cast u64 x)) (p/cast u64 x)) (mut limit) (: 10 u64) (mut digits) 1]
+    (while (and (< digits 19) (>= m limit)) (set! limit (* limit 10)) (set! digits (+ digits 1)))
+    (when (and (= digits 19) (>= m 10000000000000000000)) (set! digits 20))
+    (let [n (if neg (+ digits 1) digits) to (p/cast (ptr u8) (space-for! w n)) (mut i) n]
+      (when neg (store! to 45))
+      (while (>= m 10)
+        (let [two (p/cast i64 (* 2 (% m 100)))]
+          (set! i (- i 2)) (set! m (/ m 100))
+          (store! (index to i) (byte-at PAIRS two)) (store! (index to (+ i 1)) (byte-at PAIRS (+ two 1)))))
+      (when (> i (if neg 1 0)) (store! (index to (- i 1)) (p/cast u8 (+ 48 m))))
+      (wrote! w n))))
+(defn real! [(w (ptr Write)) (x f64)] (-> u64)
+  (if (= 0.0 (- x x))
+    (do (clear! (mut (.number w))) (dg/render-real! (mut (.number w)) x false) (raw! w (as-str (.number w))) 0)
+    (if (not (wants? w NONFINITE)) v/ABSENT
+      (do (raw! w (cond (!= x x) "\"NaN\"" (> x 0.0) "\"Infinity\"" :else "\"-Infinity\"")) 0))))
+(defn name! [(w (ptr Write)) (x u64)] (-> void) (text! w (if (wants? w NAMESPACES) (v/a x) (v/c x))))
+(defn key-of! [(w (ptr Write)) (k u64)] (-> u64)
+  (let [t (v/tag k)]
+    (cond (or (= t v/KEY) (= t v/SYM)) (do (name! w k) 0)
+          (= t v/STR) (do (text! w k) 0)
+          (= t v/LONG) (do (byte! w 34) (integer! w (v/number k)) (byte! w 34) 0)
+          (and (= k 0) (wants? w NIL-KEY)) (do (raw! w "\"\"") 0)
+          :else v/ABSENT)))
+(defn writer-method [(x u64)] (-> u64)
+  (let [f (ty/dispatch "clojure.data.json/JSONWriter" "-write" x 0)]
+    (when (= f v/FAIL) (v/take-error!) (do)) f))
+;;; Whether this type is written by the same method as a vector, or a map.
+(defn default? [(w (ptr Write)) (x u64)] (-> bool)
+  (if (= 0 (.guard w)) true
+    (let [bit (<< (: 1 u64) (p/cast u64 (& 63 (v/tag x)))) plain (< (v/tag x) 64)]
+      (if (and plain (!= 0 (& bit (.known w)))) true
+        (let [same (= (writer-method x) (writer-method (if (v/is? x v/MAP) (col/map-new) (vec/empty))))]
+          (when (and same plain) (set! (.known w) (| bit (.known w)))) same)))))
+;;; Entries of a map in turn, or the elements of a set, which are both.
+(defn entries! [(w (ptr Write)) (from u64) (n i64) (start i64) (set bool) (depth i64)] (-> u64)
+  (block :done
+    (for [i (range 0 n)]
+      (let [at (+ from (p/cast u64 (* 16 i))) k (v/at at 0)]
+        (when (!= (.at w) start) (byte! w 44))
+        (unless set
+          (when (!= 0 (key-of! w k)) (return-from :done v/ABSENT))
+          (byte! w 58))
+        (let [r (emit! w (if set k (v/at at 1)) depth)] (when (!= r 0) (return-from :done r)))))
+    0))
+(defn nodes! [(w (ptr Write)) (node u64) (shift i64) (start i64) (set bool) (depth i64)] (-> u64)
+  (block :done
+    (let [bits (v/at node 0)]
+      (when (or (>= shift 32) (col/pairs-only? bits))
+        (return-from :done (entries! w (+ node 8) (if (>= shift 32) (p/cast i64 bits) (col/branches bits)) start set depth)))
+      (let [(mut rest) bits (mut i) 1]
+        (while (!= 0 rest)
+          (let [b (col/leading rest) own (col/paired? rest b)
+                r (if own (entries! w (+ node (p/cast u64 (* 8 i))) 1 start set depth)
+                      (nodes! w (v/at node i) (+ shift 5) start set depth))]
+            (when (!= r 0) (return-from :done r))
+            (set! i (+ i (if own 2 1))) (set! rest (col/without-branch rest b))))))
+    0))
+(defn dict! [(w (ptr Write)) (x u64) (depth i64)] (-> u64)
+  (let [set (v/is? x v/SET) n (v/length x)]
+    (byte! w (if set 91 123))
+    (let [start (.at w)
+          r (cond (= n 0) 0
+                  (!= 0 (v/c x)) (if (default? w x) (entries! w (col/pairs x) n start set depth) v/ABSENT)
+                  (= 0 (v/b x)) (entries! w (v/a x) n start set depth)
+                  :else (nodes! w (v/a x) 0 start set depth))]
+      (byte! w (if set 93 125)) r)))
+(defn vector! [(w (ptr Write)) (x u64) (depth i64)] (-> u64)
+  (block :done
+    (byte! w 91)
+    (let [n (v/length x) (mut i) 0]
+      (while (< i n)
+        (let [part (vec/span x i)]
+          (for [item part]
+            (when (> i 0) (byte! w 44))
+            (let [r (emit! w item depth)] (when (!= r 0) (return-from :done r)))
+            (set! i (+ i 1))))))
+    (byte! w 93) 0))
+(defn seq! [(w (ptr Write)) (x u64) (depth i64)] (-> u64)
+  (block :done
+    (unless (default? w x) (return-from :done v/ABSENT))
+    (byte! w 91)
+    (let [(mut s) (col/seq x) start (.at w)]
+      (while (!= s 0)
+        (when (= s v/FAIL) (return-from :done s))
+        (when (!= start (.at w)) (byte! w 44))
+        (let [item (col/first-of s)]
+          (when (= item v/FAIL) (return-from :done item))
+          (let [r (emit! w item depth)] (when (!= r 0) (return-from :done r))))
+        (set! s (col/next-of s))))
+    (byte! w 93) 0))
+;;; 0 when the value is written, ABSENT if it is none of ours, or FAIL.
+(defn emit! [(w (ptr Write)) (x u64) (depth i64)] (-> u64)
+  (let [t (v/tag x)]
+    (cond
+      (= t v/STR) (do (text! w x) 0)
+      (= t v/LONG) (do (integer! w (v/number x)) 0)
+      (or (= t v/MAP) (= t v/SET) (= t v/VECTOR) (= t v/ENTRY) (= t v/LAZY) (and (!= t v/OBJECT) (col/seq? x)))
+      (cond (and (> depth 64) (sched/near-limit?)) (pr/stack-overflow!)
+            (or (= t v/MAP) (= t v/SET)) (dict! w x (+ depth 1))
+            (or (= t v/VECTOR) (= t v/ENTRY)) (vector! w x (+ depth 1))
+            :else (seq! w x (+ depth 1)))
+      (= x v/TRUE) (do (raw! w "true") 0) (= x v/FALSE) (do (raw! w "false") 0) (= x 0) (do (raw! w "null") 0)
+      (= t v/DOUBLE) (real! w (v/as-float x))
+      (or (= t v/KEY) (= t v/SYM)) (do (name! w x) 0)
+      (and (= t v/CHAR) (wants? w CHARACTERS)) (do (text! w (utf/single (v/code x))) 0)
+      (= t v/BIGINT) (do (raw! w (v/string (num/radix-text x 10))) 0)
+      (= t v/RATIO) (real! w (num/real x))
+      :else v/ABSENT)))
+;;; The library passes samples of the types that are written here, each with
+;;; the method that data.json has for it. Do nothing here if the program has
+;;; given any of them another one. The last answer is kept for as long as no
+;;; type or protocol changes.
+(defn checked [] (-> (ptr u64)) (p/alloc-static u64))
+(defn defaults? [(guard u64)] (-> bool)
+  (let [now (ty/epoch) old (gc/acquire (checked))]
+    (if (and (!= old 0) (= guard (v/a old)) (= now (v/b old))) (= v/TRUE (v/c old))
+      (let [ok (block :done
+                 (for [i (range 0 (/ (v/length guard) 2))]
+                   (when (!= (writer-method (vec/nth guard (* 2 i))) (vec/nth guard (+ 1 (* 2 i)))) (return-from :done false)))
+                 true)]
+        (gc/publish! (checked) (v/make v/BOX 0 guard now (v/boolean ok) 0)) ok))))
+;;; (json-generate-string value flags guard), nil if the caller has to do it
+(defn generate-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) flags (arg xs 1) given (arg xs 2) guard (if (v/is? given v/VECTOR) given 0)]
+    (cond
+      (!= n 3) (v/arity! n "json-generate-string")
+      (not (v/is? flags v/LONG)) (bind/wrong-type! "Expected flags" flags)
+      (and (!= guard 0) (not (defaults? guard))) 0
+      :else
+      (let [(mut w) (Write :data (gc/uninitialized-bytes! 240) :at 0 :room 240 :flags (v/number flags) :guard guard :known 0 :number (utf/builder))
+            r (emit! (mut w) x 0)]
+        (cond (= r v/ABSENT) 0 (= r v/FAIL) r
+              :else (v/text (cast String (slice::new (p/cast (ptr u8) (.data w)) (.at w)))))))))
+(defn install! [] (-> void)
+  (gc/root! (checked))
+  (bind/parallel-host! "json-parse-string" (fnptr-of parse-op))
+  (bind/parallel-host! "json-generate-string" (fnptr-of generate-op)))

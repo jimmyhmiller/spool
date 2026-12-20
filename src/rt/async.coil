@@ -22,82 +22,104 @@
 
 (defn active [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defstruct Process
-  [(out u64) (stack u64) (current u64) (step u64) (arg u64) (fiber-id u64) (request u64)
-   (cps bool) (fiber bool) (running bool) (waiting bool)])
+  [(out u64) (stack u64) (current u64) (step u64) (arg u64) (request u64)
+   (cps bool) (fiber bool) (waiting bool)])
 (defn process [(raw u64)] (-> (ptr Process)) (p/cast (ptr Process) raw))
 (defn publish! [(x u64) (value u64)] (-> void)
   (when (and (!= 0 value) (= v/FAIL (ports/blocking! x true value false))) (dispatch/error! (v/take-error!)))
   (ports/close! x))
+; The end of a process is a box with its error, the number 1 once that is
+; known, and the channels that wait for it. It has an object lock.
 (defn complete! [(proc (ptr Process)) (result u64)] (-> void)
-  (let [x (.out proc) signal (.completion (ports/state x)) ex (if (= result v/FAIL) (v/take-error!) 0)]
-    (v/put-a! signal ex) (v/set-length! signal 1)
-    (let [watchers (v/b signal)]
-      (v/put-b! signal 0)
-      (when (!= 0 watchers)
-        (for [m (v/view watchers)] (publish! m ex))))
+  (let [x (.out proc) end (.completion (ports/state x)) ex (if (= result v/FAIL) (v/take-error!) 0)
+        token (sched/enter-object! end) watchers (v/b end)]
+    (v/put-a! end ex) (v/set-length! end 1) (v/put-b! end 0)
+    (sched/leave-object! token)
+    (when (!= 0 watchers) (for [m (v/view watchers)] (publish! m ex)))
     (publish! x (if (= v/FAIL result) 0 result))
     (when (!= 0 ex) (dispatch/error! ex))))
 (defn monitor! [(x u64)] (-> u64)
   (let [m (ports/chan (v/small 1) 0 0)
-        signal (if (ports/channel? x) (.completion (ports/state x)) 0)]
-    (cond (= 0 signal) (publish! m 0)
-          (> (v/length signal) 0) (publish! m (v/a signal))
-          :else (do (when (= 0 (v/b signal)) (v/put-b! signal (v/buffer 2))) (v/append! (v/b signal) m) (do))) m))
+        end (if (ports/channel? x) (.completion (ports/state x)) 0)]
+    (if (= 0 end) (publish! m 0)
+      (let [token (sched/enter-object! end) over (> (v/length end) 0)]
+        (unless over
+          (when (= 0 (v/b end)) (v/put-b! end (v/buffer 2)))
+          (v/append! (v/b end) m) (do))
+        (sched/leave-object! token)
+        (when over (publish! m (v/a end)))))
+    m))
 (defn finish :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= 1 n) (load argv) (v/arity! n "go completion")))
-(defn resume :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [proc (process (v/c self))]
-    (set! (.arg proc) (load argv))
-    (set! (.waiting proc) false)
-    (unless (.running proc) (fib/wake! (.fiber-id proc))) 0))
 (defn park! [(x u64) (write bool) (value u64) (k u64) (intr bool)] (-> u64)
-  (let [raw (load (active)) proc (process raw)]
+  (let [proc (process (load (active)))]
     (cond
-      (= raw 0) (let [r (ports/blocking! x write value intr)] (if (= v/FAIL r) r (inv/one k r)))
+      (= 0 (load (active))) (let [r (ports/blocking! x write value intr)] (if (= v/FAIL r) r (inv/one k r)))
       (and (.fiber proc) (ports/channel? x))
-      (let [cb (bind/builtin (bind/address (fnptr-of resume)) "resume" raw)
-            req (ports/request cb 0 false)]
-        (set! (.inline req) true)
-        (let [r (ports/submit! x req write value true)]
-          (if (= r v/FAIL) v/FAIL
-            (do (set! (.step proc) k)
-                (if (= r v/ABSENT)
-                    (do (set! (.stack proc) (load (reg/stack))) (set! (.current proc) (load (reg/current)))
-                        (if (or (sched/interrupted?) (and intr (th/check-interrupt!)))
-                            (do (ports/detach! req) (set! (.step proc) 0) (th/interrupted!))
-                            (do (set! (.request proc) (p/cast u64 req)) (set! (.waiting proc) true) (ports/arm! req intr) 0)))
-                    (do (set! (.arg proc) r) 0))))))
+      (let [req (ports/waiting false intr) r (ports/submit! x req write value true)]
+        (if (= r v/FAIL) v/FAIL
+          (do (set! (.step proc) k)
+              (if (!= r v/ABSENT) (set! (.arg proc) r)
+                (do (set! (.stack proc) (load (reg/stack))) (set! (.current proc) (load (reg/current)))
+                    (set! (.request proc) (p/cast u64 req)) (set! (.waiting proc) true)))
+              0)))
       :else
       (let [r (ports/blocking! x write value intr)]
         (if (= v/FAIL r) r (do (set! (.step proc) k) (set! (.arg proc) r) 0))))))
-(defn drive! [(proc (ptr Process))] (-> void)
-  (if (or (sched/interrupted?) (and (.waiting proc) (th/check-interrupt!)))
-    (do (when (!= 0 (.request proc)) (ports/detach! (p/cast (ptr ports/Request) (.request proc))))
-        (set! (.waiting proc) false)
-        (complete! proc (th/interrupted!)))
+(defn request [(proc (ptr Process))] (-> (ptr ports/Request)) (p/cast (ptr ports/Request) (.request proc)))
+; Go on with what the process has waited for, if it is there. The result
+; is whether the process is still running.
+(defn resume! [(proc (ptr Process))] (-> bool)
+  (let [r (request proc)]
+    (cond (ports/finished? r)
+          (do (fib/end-wait! (.fiber r))
+              (set! (.waiting proc) false) (set! (.request proc) 0) (set! (.arg proc) (.result r)) true)
+          (and (not (ports/idle? r false)) (ports/cancel! r))
+          (do (fib/end-wait! (.fiber r))
+              (set! (.waiting proc) false) (set! (.request proc) 0)
+              (complete! proc (ports/give-up! r)) false)
+          :else true)))
+; Run the process until it waits. The result is whether it does.
+(defn drive! [(proc (ptr Process))] (-> bool)
+  (block :done
+    (when (sched/interrupted?) (complete! proc (th/interrupted!)) (return-from :done false))
     (while (not (.waiting proc))
       (let [f (.step proc) a (.arg proc)]
-        (set! (.step proc) 0) (set! (.arg proc) 0) (set! (.request proc) 0)
+        (set! (.step proc) 0) (set! (.arg proc) 0)
         (let [r (inv/one f a)]
-          (when (or (= r v/FAIL) (= 0 (.step proc))) (complete! proc r) (break)))))))
+          (when (or (= r v/FAIL) (= 0 (.step proc))) (complete! proc r) (return-from :done false)))))
+    true))
+; Let the fiber pause for the request. FALSE if there is no need to. Once
+; the request is claimed, it is too late for interrupts.
+(defn pause? [(proc (ptr Process))] (-> bool)
+  (let [r (request proc)]
+    (ports/watch! r)
+    (fib/arm!)
+    (or (ports/idle? r false) (ports/under-way? r) (not (fib/disarm!)))))
 (defn run :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [raw (v/c self) proc (process raw) frame (load (reg/stack)) cur (load (reg/current)) old (load (active))]
-    (set! (.running proc) true) (set! (.fiber-id proc) (fib/current))
-    (store! (reg/stack) (.stack proc)) (store! (reg/current) (.current proc))
-    (store! (active) (if (.cps proc) raw 0))
-    (if (.cps proc) (drive! proc) (complete! proc (inv/zero (.step proc))))
-    (set! (.running proc) false)
-    (store! (active) old) (store! (reg/stack) frame) (store! (reg/current) cur) (if (.waiting proc) v/ABSENT 0)))
+  (let [raw (v/c self) proc (process raw) (mut result) v/ABSENT (mut running) true]
+    (while running
+      (let [frame (load (reg/stack)) cur (load (reg/current)) old (load (active))]
+        (store! (reg/stack) (.stack proc)) (store! (reg/current) (.current proc))
+        (store! (active) (if (.cps proc) raw 0))
+        (let [more (cond (not (.cps proc)) (do (complete! proc (inv/zero (.step proc))) false)
+                         (and (.waiting proc) (not (resume! proc))) false
+                         :else (or (.waiting proc) (drive! proc)))]
+          (store! (active) old) (store! (reg/stack) frame) (store! (reg/current) cur)
+          (cond (not more) (do (set! result 0) (set! running false))
+                (pause? proc) (set! running false)
+                :else (do)))))
+    result))
 (defn spawn! [(f u64) (workload u64) (cps bool) (fiber bool)] (-> u64)
   (let [raw (gc/allocate (sizeof Process) false) proc (process raw)
         out (ports/chan (v/small 1) 0 0)
-        work (bind/builtin (bind/address (fnptr-of run)) "go" raw)]
+        work (bind/parallel (bind/address (fnptr-of run)) "go" raw)]
     (set! (.completion (ports/state out)) (v/two v/BOX 0 0))
     (set! (.out proc) out) (set! (.step proc) f)
     (set! (.cps proc) cps) (set! (.fiber proc) fiber)
     (set! (.current proc) (load (reg/current)))
     (set! (.stack proc) (v/make v/BOX 1 (reg/bindings) 0 0 0))
-    (when cps (set! (.arg proc) (bind/builtin (bind/address (fnptr-of finish)) "go-finish" 0)))
+    (when cps (set! (.arg proc) (bind/parallel (bind/address (fnptr-of finish)) "go-finish" 0)))
     (if (= v/FAIL (if fiber (fib/spawn! 0 work) (dispatch/dispatch! workload work))) v/FAIL out)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [args (slice::new argv n) nm (opname self) x (arg args 0) y (arg args 1) z (arg args 2)]
@@ -119,6 +141,6 @@
   (let [ns (dispatch/ns) backend (col/lookup (sys/environ) (v/intern "JOLT_GO_BACKEND") 0)]
     (reg/define! (reg/declare! ns "*go-backend*") (v/kw (if (= "thread" (v/string backend)) "thread" "fiber"))
       (col/field! (col/map-new) "dynamic" v/TRUE) false)
-    (reg/define! (reg/declare! ns "thread") (bind/builtin (bind/address (fnptr-of op)) "thread" 0) (col/map-new) true)
-    (bind/install! ns "go-spawn thread-spawn fiber-spawn go-monitor __sm-spawn __sm-take __sm-put __sm-take!! __sm-put!!"
-      (bind/address (fnptr-of op)))))
+    (reg/define! (reg/declare! ns "thread") (bind/parallel (bind/address (fnptr-of op)) "thread" 0) (col/map-new) true)
+    (bind/define! ns "go-spawn thread-spawn fiber-spawn go-monitor __sm-spawn __sm-take __sm-put __sm-take!! __sm-put!!"
+      (bind/address (fnptr-of op)) true)))

@@ -1,5 +1,6 @@
 (module clj.numbers)
 (import "clj.types" :as ty)
+(import "clj.tables" :as tab)
 (import "clj.print" :as pr)
 (import "clj.throwable" :as err)
 (import "coil.string" :use [format!])
@@ -13,6 +14,7 @@
 (import "clj.address" :as address)
 (import "clj.charset" :as cs)
 (import "clj.value" :as v)
+(import "clj.entropy" :as entropy)
 (import "clj.text-buffer" :as tb)
 (import "clj.uuid" :as uuid)
 (import "clj.numeric" :as num)
@@ -50,18 +52,42 @@
         (and (v/is? y v/RATIO) (v/is? x v/DECIMAL))
         (let [d (as-decimal y)] (if (= d v/FAIL) d (v/small (num/cmp x d))))
         :else (v/small (num/cmp x y))))
+(defn compare-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (compare (load argv) (load (index argv 1))) (v/arity! n "compare")))
 (defn compare [(x u64) (y u64)] (-> u64)
+  (if (and (v/small? x) (v/small? y))
+    (v/small (cond (= x y) 0 (< (v/number x) (v/number y)) -1 :else 1))
+    (compare-values x y)))
+;;; Keywords or symbols. The same namespace is the same value.
+(defn compare-names [(x u64) (y u64)] (-> u64)
+  (let [c (if (= (v/b x) (v/b y)) 0 (utf/cmp (v/string (v/b x)) (v/string (v/b y))))]
+    (v/small (if (= c 0) (utf/cmp (v/string (v/c x)) (v/string (v/c y))) c))))
+;;; An instance of a library's class has the order registered for it, its
+;;; compareTo method, or the order of the enum.
+(defn compare-tables [(x u64) (y u64)] (-> u64)
+  (let [r (tab/ask tab/COMPARE [x y]) f (if (= r v/ABSENT) (v/object-method x "compareTo") 0)
+        a (tab/enum-entry x) b (tab/enum-entry y)]
+    (cond (!= r v/ABSENT) r (!= f 0) (inv/two f x y)
+          (and (!= a 0) (!= b 0) (= (v/b a) (v/b b))) (v/small (- (v/length a) (v/length b)))
+          (!= a 0) (v/raise! (v/two v/ERROR (v/intern "java.lang.ClassCastException") 0))
+          :else (v/type-error! (v/string (v/join (v/string (v/join "class " (ty/cls-name (ty/of x))))
+                                                 " cannot be cast to class java.lang.Comparable"))))))
+(defn compare-values [(x u64) (y u64)] (-> u64)
   (let [t (v/tag x)]
     (cond
       (= x y) (v/small 0) (= 0 x) (v/small -1) (= 0 y) (v/small 1)
+      (and (= t v/KEY) (v/is? y v/KEY)) (compare-names x y)
+      (and (= t v/STR) (v/is? y v/STR)) (v/small (utf/cmp (v/string x) (v/string y)))
       (and (num/number? x) (num/number? y)) (numeric-compare x y)
       (and (vec/vector? x) (vec/vector? y))
       (block :result
+        (when (v/too-deep?) (return-from :result v/FAIL))
         (when (!= (v/length x) (v/length y)) (return-from :result (v/small (if (< (v/length x) (v/length y)) -1 1))))
         (for [i (range 0 (v/length x))]
           (let [r (compare (vec/nth x i) (vec/nth y i))] (when (!= r (v/small 0)) (return-from :result r))))
         (v/small 0))
-      (!= t (v/tag y)) (v/type-error! "Cannot compare values of different types")
+      (or (tab/table? x) (tab/table? y)) (compare-tables x y)
+      (!= t (v/tag y)) (if (ty/isa? (ty/of x) "java.lang.Comparable") (err/cast-error! y (cond (= t v/VECTOR) "clojure.lang.IPersistentVector" (ty/isa? (ty/of x) "java.lang.Number") "java.lang.Number" :else (ty/cls-name (ty/of x)))) (err/cast-error! x "java.lang.Comparable"))
       (and (or (= t v/OBJECT) (= t v/RECORD)) (!= 0 (v/object-method x "compareTo")))
       (inv/two (v/object-method x "compareTo") x y)
       (= t v/ENUM) (if (= (v/b x) (v/b y)) (v/small (- (v/length x) (v/length y)))
@@ -72,27 +98,36 @@
       (= t v/UUID) (uuid/compare x y)
       (or (= t v/FILE-TIME) (= t v/INSTANT)) (v/small (v/time-compare x y))
       (= t v/STRING-BUILDER)
-      (if (= (v/length x) (v/length y)) (v/small (utf/cmp (v/string (tb/text x)) (v/string (tb/text y))))
+      (if (= (tb/sync? x) (tb/sync? y)) (v/small (utf/cmp (v/string (tb/text x)) (v/string (tb/text y))))
           (v/type-error! "Incompatible builder classes"))
-      (= t v/STR) (v/small (utf/cmp (v/string x) (v/string y)))
-      (or (= t v/KEY) (= t v/SYM))
-      (let [c (utf/cmp (v/string (v/b x)) (v/string (v/b y)))]
-        (v/small (if (= c 0) (utf/cmp (v/string (v/c x)) (v/string (v/c y))) c)))
+      (= t v/SYM) (compare-names x y)
       (= t v/CHAR) (v/small (- (v/code x) (v/code y)))
       (= t v/BOOL) (v/small (if (= x v/TRUE) 1 -1))
-      :else (v/type-error! "Value is not comparable"))))
-(defn comparison :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (opname self) xs (slice::new argv n) x (arg xs 0)]
+      :else (err/cast-error! x "java.lang.Comparable"))))
+(defn comparison-as :inline (Always) [(name String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0)]
     (block :done
-      (when (= name "compare") (return-from :done (if (= n 2) (compare x (get xs 1)) (v/arity! n name))))
+      (when (= n 2)
+        (let [y (get xs 1)]
+          (when (and (v/small? x) (v/small? y))
+            (let [a (p/cast i64 x) b (p/cast i64 y)]
+              (return-from :done
+                (cond (= name "<") (v/boolean (< a b)) (= name ">") (v/boolean (> a b))
+                      (= name "<=") (v/boolean (<= a b)) (= name ">=") (v/boolean (>= a b))
+                      (= name "min") (if (<= a b) x y) (= name "max") (if (>= a b) x y)
+                      :else (v/boolean (= a b))))))))
       (when (= n 0) (return-from :done (v/arity! n name)))
       (let [(mut left) x extremum (or (= name "min") (= name "max"))]
         (for [i (range 1 n)]
           (let [right (get xs i)]
-            (unless (and (num/number? left) (num/number? right)) (return-from :done (v/type-error! "Expected number")))
+            (unless (or (and (v/small? left) (v/small? right)) (and (num/number? left) (num/number? right)))
+              (return-from :done (if (or (= left 0) (= right 0)) (v/error! "java.lang.NullPointerException" "Cannot compare nil")
+                                     (v/type-error! "Expected number"))))
             (when (nan? left) (return-from :done (if extremum left v/FALSE)))
             (when (nan? right) (return-from :done (if extremum right v/FALSE)))
-            (let [comp (numeric-compare left right) c (if (= comp v/FAIL) 0 (v/number comp))]
+            ; Tagged integers have the order of their values.
+            (let [comp (if (and (v/small? left) (v/small? right)) (v/small (cond (= left right) 0 (< (cast i64 left) (cast i64 right)) -1 :else 1))
+                         (numeric-compare left right)) c (if (= comp v/FAIL) 0 (v/number comp))]
               (when (= comp v/FAIL) (return-from :done v/FAIL))
               (if extremum
                 (when (if (= name "min") (>= c 0) (<= c 0)) (set! left right))
@@ -101,11 +136,13 @@
                       (return-from :done v/FALSE))
                     (set! left right))))))
         (if extremum left v/TRUE)))))
+(defn comparison :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (comparison-as (opname self) self n argv))
 ; Guard the resolved overload against a dynamic redefinition. The last
 ; argument to the floating entry is the vector of primitive steps. A
 ; chain starts with boxed division until its first primitive FP operand.
 (defn original? [(target u64) (name String)] (-> bool)
-  (and (v/is? target v/BUILTIN) (= (v/a target) (bind/address (fnptr-of arith)))
+  (and (v/is? target v/BUILTIN) (= (inv/entry target) (bind/address (fnptr-of arith)))
        (= (opname target) name)))
 (defn int-division :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [args (slice::new argv n) d (arg args 1)]
@@ -121,8 +158,19 @@
                     (ar/binary num/DIVIDE num/CHECKED a d)
                     (calculate num/DIVIDE num/CHECKED a d)))
           (when (= a v/FAIL) (return-from :done a)))) a)))
-(defn arith :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [name (opname self) xs (slice::new argv n) x (arg xs 0)
+;;; The sum and the difference of two small integers, and the next and the
+;;; previous one, are what most calls are for. They always fit in 64 bits.
+(defn arith-as :inline (Always) [(name String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [sum (or (= name "+") (= name "+'") (= name "unchecked-add")) step (or (= name "inc") (= name "inc'") (= name "unchecked-inc"))
+        less (or (= name "-") (= name "-'") (= name "unchecked-subtract")) back (or (= name "dec") (= name "dec'") (= name "unchecked-dec"))]
+    (if (and (or sum less) (= n 2) (v/small? (load argv)) (v/small? (load (index argv 1))))
+      (let [a (v/number (load argv)) b (v/number (load (index argv 1)))] (near (if sum (+ a b) (- a b))))
+      (if (and (or step back) (= n 1) (v/small? (load argv))) (near (+ (v/number (load argv)) (if step 1 -1)))
+        (if (and (= n 1) (or sum (= name "*") (= name "*'")) (!= name "unchecked-add") (v/small? (load argv))) (load argv)
+          (arith-slow name self n argv))))))
+(defn near :inline (Always) [(i i64)] (-> u64) (if (= i (>> (<< i 1) 1)) (v/small i) (v/integer i)))
+(defn arith-slow :inline (Never) [(name String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0)
         prim (utf/starts? name "unchecked-") narrow (utf/ends? name "-int")
         promote (utf/ends? name "'")
         op (cond prim (sub name 10 (if narrow (- (len name) 4) (len name)))
@@ -137,6 +185,10 @@
     (block :done
       (when (or (and unary (!= n 1)) (and (>= id num/QUOT) (!= n 2))
                 (and prim (not unary) (!= n 2))) (return-from :done (v/arity! n name)))
+      ; The sum of two small integers always fits.
+      (when (and (= n 2) (not narrow) (<= id num/MINUS) (v/small? x) (v/small? (get xs 1)))
+        (let [a (v/number x) b (v/number (get xs 1))]
+          (return-from :done (v/integer (if (= id num/PLUS) (+ a b) (- a b))))))
       (when (and narrow (>= id num/QUOT) (= n 2) (v/is? (get xs 1) v/LONG) (= 0 (p/cast i32 (v/number (get xs 1)))))
         (return-from :done (num/arithmetic! "/ by zero")))
       (when (= n 0)
@@ -154,6 +206,8 @@
           (set! r (calculate id mode r (get xs i)))
           (when (= r v/FAIL) (return-from :done r)))
         (if (and narrow (v/is? r v/LONG)) (v/small (p/cast i64 (p/cast i32 (v/number r)))) r)))))
+(defn arith :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (arith-as (opname self) self n argv))
 (defn range! [(kind String) (x u64)] (-> u64)
   (let [(mut s) (utf/builder) value (if (v/is? x v/CHAR) (v/small (v/code x)) x)]
     (format! (mut s) "Value out of range for {}: {}" kind (v/string (pr/string value)))
@@ -229,15 +283,16 @@
         (cond (= 0 n) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
               (= n v/FAIL) n :else (num/integer (num/truncated n) false)))
       :else (narrow kind x unchecked prim))))
-(defn scalar :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
+(defn scalar-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0)]
     (cond
       (= op "rand") (if (> n 1) (v/arity! n op)
-                      (let [r (v/floating (/ (cast f64 (arc4random)) 4294967296.0))]
+                      (let [r (v/floating (entropy/real!))]
                         (if (= n 0) r (calculate num/TIMES num/CHECKED r x))))
       (!= n 1) (v/arity! n op)
       (or (= op "exact?") (= op "rational-type?")) (v/boolean (num/exact? x))
-      (= op "zero?") (if (num/number? x) (v/boolean (= 0 (num/cmp x (v/small 0)))) (v/type-error! "Expected number"))
+      (= op "zero?") (cond (num/number? x) (v/boolean (= 0 (num/cmp x (v/small 0))))
+                           (= x 0) (v/error! "java.lang.NullPointerException" "Cannot compare nil") :else (v/type-error! "Expected number"))
       (= op "parse-long")
       (if (v/is? x v/STR)
           (let [r (num/parse-int (v/string x) 10 false)] (if (v/is? r v/LONG) r 0))
@@ -255,8 +310,10 @@
       (or (= op "numerator") (= op "denominator"))
       (if (v/is? x v/RATIO) (if (= op "numerator") (v/a x) (v/b x)) (v/type-error! "Expected ratio"))
       :else (casts op x))))
-(defn bits :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+(defn scalar :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (scalar-as (opname self) self n argv))
+(defn bits-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
       (!= n (if (= op "bit-not") 1 2)) (v/arity! n op)
       (or (not (v/is? x v/LONG)) (and (> n 1) (not (v/is? y v/LONG))))
@@ -272,11 +329,84 @@
                     (= op "bit-flip") (^ a one) (= op "bit-set") (| a one) (= op "bit-clear") (& a (^ one -1))
                     (= op "bit-shift-left") (<< a k) (= op "bit-shift-right") (>> a k)
                     :else (p/cast i64 (>> (p/cast u64 a) (p/cast u64 k))))))))))
+(defn bits :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (bits-as (opname self) self n argv))
+; The entries of compiled code for two operands. Doubles are the usual case.
+(defn pair :inline (Always) [(name String) (x u64) (y u64)] (-> u64)
+  (let [xs [x y]] (arith-as name 0 2 (data xs))))
+; Two doubles, or one and a small integer.
+(defn floats? :inline (Always) [(x u64) (y u64)] (-> bool)
+  (if (v/small? x) (v/is? y v/DOUBLE) (and (v/is? x v/DOUBLE) (or (v/small? y) (v/is? y v/DOUBLE)))))
+(defn float-of :inline (Always) [(x u64)] (-> f64) (if (v/small? x) (cast f64 (v/number x)) (v/as-float x)))
+(defn plus :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (if (floats? x y) (v/floating (+ (float-of x) (float-of y))) (calculate num/PLUS num/CHECKED x y))))
+(defn minus :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (if (floats? x y) (v/floating (- (float-of x) (float-of y))) (calculate num/MINUS num/CHECKED x y))))
+(defn times :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (if (floats? x y) (v/floating (* (float-of x) (float-of y))) (calculate num/TIMES num/CHECKED x y))))
+; Longs of which one at least has an object of its own, like Long/MAX_VALUE.
+(defn longs? :inline (Always) [(x u64) (y u64)] (-> bool) (and (v/is? x v/LONG) (v/is? y v/LONG)))
+(defn ordered :inline (Always) [(name String) (x u64) (y u64)] (-> u64)
+  (let [xs [x y]] (comparison-as name 0 2 (data xs))))
+(defn less :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (longs? x y) (v/boolean (< (v/number x) (v/number y)))
+          (floats? x y) (v/boolean (< (float-of x) (float-of y))) :else (ordered "<" x y))))
+(defn less-equal :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (longs? x y) (v/boolean (<= (v/number x) (v/number y)))
+          (floats? x y) (v/boolean (<= (float-of x) (float-of y))) :else (ordered "<=" x y))))
+(defn greater :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (longs? x y) (v/boolean (> (v/number x) (v/number y)))
+          (floats? x y) (v/boolean (> (float-of x) (float-of y))) :else (ordered ">" x y))))
+(defn greater-equal :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (cond (longs? x y) (v/boolean (>= (v/number x) (v/number y)))
+          (floats? x y) (v/boolean (>= (float-of x) (float-of y))) :else (ordered ">=" x y))))
+(defn combined :inline (Always) [(op i64) (mode i64) (x u64) (y u64)] (-> u64)
+  (if (floats? x y)
+    (let [a (float-of x) b (float-of y)] (v/floating (cond (= op num/PLUS) (+ a b) (= op num/MINUS) (- a b) :else (* a b))))
+    (calculate op mode x y)))
+; The numbers are those of fast/primitive.
+(defn binary :cc (cc/NativeCc::C) [(x u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [y (p/cast u64 other)]
+    (case id
+      5 (calculate num/QUOT num/CHECKED x y) 6 (calculate num/REM num/CHECKED x y) 36 (calculate num/MOD num/CHECKED x y)
+      7 (ordered "max" x y) 8 (ordered "min" x y) 13 (ordered "==" x y)
+      23 (combined num/PLUS num/WRAP x y) 24 (combined num/MINUS num/WRAP x y) 25 (combined num/TIMES num/WRAP x y)
+      33 (combined num/PLUS num/PROMOTE x y) 34 (combined num/MINUS num/PROMOTE x y) 35 (combined num/TIMES num/PROMOTE x y)
+      (panic "unknown arithmetic operation {}" id))))
+;;; What is left of an operation on primitive longs: the exceptions, and the
+;;; only division that overflows. That one wraps, as in Java.
+(defn wide :cc (cc/NativeCc::C) [(a u64) (id i64) (other (ptr u64))] (-> u64)
+  (let [x (v/integer (cast i64 a)) b (p/cast u64 other) y (v/integer (cast i64 b))]
+    (cond (= id 0) (pair "+" x y) (= id 1) (pair "-" x y) (= id 2) (pair "*" x y)
+          (= b 0) (num/arithmetic! "/ by zero")
+          :else x)))
+(bind/each-name install-arithmetic! "clojure.core" arith arith-as "+" "-" "*" "/" "inc" "dec" "+'" "-'" "*'" "inc'" "dec'" "quot" "rem" "mod" "unchecked-inc" "unchecked-dec" "unchecked-add" "unchecked-subtract" "unchecked-multiply" "unchecked-negate" "unchecked-inc-int" "unchecked-dec-int" "unchecked-add-int" "unchecked-subtract-int" "unchecked-multiply-int" "unchecked-negate-int" "unchecked-divide-int" "unchecked-remainder-int")
+(bind/each-name install-comparisons! "clojure.core" comparison comparison-as "==" "<" ">" "<=" ">=" "max" "min")
+(bind/each-name install-bits! "clojure.core" bits bits-as "__bit-and" "__bit-or" "__bit-xor" "__bit-and-not" "bit-not" "bit-test" "bit-clear" "bit-set" "bit-flip" "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right")
+(bind/each-name install-tests! "clojure.core" scalar scalar-as "even?" "odd?" "zero?")
 (defn init! [] (-> void)
   (link/install! link/INT-DIVISION (fnptr-of int-division))
   (link/install! link/FP-DIVISION (fnptr-of fp-division))
-  (bind/core! "+ - * / inc dec +' -' *' inc' dec' quot rem mod unchecked-inc unchecked-dec unchecked-add unchecked-subtract unchecked-multiply unchecked-negate unchecked-inc-int unchecked-dec-int unchecked-add-int unchecked-subtract-int unchecked-multiply-int unchecked-negate-int unchecked-divide-int unchecked-remainder-int" (fnptr-of arith))
-  (bind/core! "== < > <= >= max min compare" (fnptr-of comparison))
-  (bind/core! "even? odd? zero? rationalize rand parse-long parse-double long int byte char short double float bigint biginteger bigdec unchecked-int unchecked-long unchecked-float numerator denominator" (fnptr-of scalar))
-  (bind/core! "__bit-and __bit-or __bit-xor __bit-and-not bit-not bit-test bit-clear bit-set bit-flip bit-shift-left bit-shift-right unsigned-bit-shift-right" (fnptr-of bits))
-  (bind/host! "exact? rational-type?" (fnptr-of scalar)))
+  (link/install! link/PLUS (fnptr-of plus))
+  (link/install! link/MINUS (fnptr-of minus))
+  (link/install! link/TIMES (fnptr-of times))
+  (link/install! link/LESS (fnptr-of less))
+  (link/install! link/LESS-EQUAL (fnptr-of less-equal))
+  (link/install! link/GREATER (fnptr-of greater))
+  (link/install! link/GREATER-EQUAL (fnptr-of greater-equal))
+  (link/install! link/BINARY (fnptr-of binary))
+  (link/install! link/WIDE (fnptr-of wide))
+  (install-arithmetic!)
+  (install-comparisons!)
+  (bind/parallel-core! "compare" (fnptr-of compare-op))
+  (install-tests!)
+  (bind/parallel-core! "rationalize rand parse-long parse-double long int byte char short double float bigint biginteger bigdec unchecked-int unchecked-long unchecked-float numerator denominator" (fnptr-of scalar))
+  (install-bits!)
+  (bind/parallel-host! "exact? rational-type?" (fnptr-of scalar)))

@@ -1,53 +1,157 @@
 ;;; Specialization of effect-free integer functions. We prove that every
 ;;; expression consumes and returns tagged integers (or branches on them),
 ;;; and guard the entry against redefinitions of the core Vars used. The
-;;; worker takes register arguments and never allocates. Zero is not a
+;;; integer worker takes register arguments and never allocates. Zero is not a
 ;;; tagged integer, so it can signal a checked overflow to the outer entry,
 ;;; which reruns the original body with the full numeric tower.
+;;; Pure recursion on records uses the same register calling convention
+;;; with checked field reads and immutable constructors. These workers
+;;; can return nil, so they reserve ABSENT as their bailout value.
 (module clj.fast)
+(import "clj.types" :as ty)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "coil.libc" :as c)
+(import "coil.cc" :as cc)
 (import "clj.collections" :as col)
 (import "clj.vector" :as vec)
 (import "clj.registry" :as reg)
 (import "clj.links" :as link)
+(import "clj.java-string" :as js)
+(import "clj.quick" :as quick)
+(import "clj.enums" :as enums)
+(import "clj.streams" :as io)
+(import "clj.scheduler" :as sched)
+(import "clj.providers" :as prov)
+(import "clj.static-fields" :as fields)
+(import "clj.arrays" :as arr)
+(import "clj.clojure-rt" :as crt)
+(import "clj.utf" :as utf)
 (import "clj.cir" :as e :use [Gen])
 (import "coil.primitive" :as p)
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
 (import "coil.alloc" :use [malloc-allocator])
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as op)
 
-(defn primitive [(i i64)] (-> String)
-  (let [names ["+" "-" "*" "inc" "dec" "quot" "rem" "max" "min"
-               "<" "<=" ">" ">=" "==" "=" "not=" "zero?" "pos?" "neg?" "even?" "odd?"
-               "unchecked-inc" "unchecked-dec" "unchecked-add" "unchecked-subtract" "unchecked-multiply"
-               "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"
-               "mod" "double" "aget" "alength" "/" "aset" "byte" "int" "unchecked-int" "unchecked-long"
-               "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"
-               "nth" "count" "get" "nil?" "some?" "not" "identity" "conj" "assoc" "contains?" "str" "first" "next"
-               "true?" "false?" "boolean?" "identical?"]]
-    (if (< i (len names)) (get names i) "")))
+(def NAMES
+  ["+" "-" "*" "inc" "dec" "quot" "rem" "max" "min"
+   "<" "<=" ">" ">=" "==" "=" "not=" "zero?" "pos?" "neg?" "even?" "odd?"
+   "unchecked-inc" "unchecked-dec" "unchecked-add" "unchecked-subtract" "unchecked-multiply"
+   "bit-shift-right" "bit-and" "bit-or" "bit-xor" "long" "inc'" "dec'" "+'" "-'" "*'"
+   "mod" "double" "aget" "alength" "/" "aset" "byte" "int" "unchecked-int" "unchecked-long"
+   "bit-shift-left" "bit-not" "unsigned-bit-shift-right" "abs" "unchecked-byte"
+   "nth" "count" "get" "nil?" "some?" "not" "identity" "conj" "assoc" "contains?" "str" "first" "next"
+   "true?" "false?" "boolean?" "identical?" "name" "namespace" "reduce" "protocol-dispatch1"
+   "range" "iterate" "take" "map" "filter" "mapcat" "into" "concat" "list" "apply" "conj!"
+   "hash" "meta" "with-meta" "atom" "deref" "swap!" "reset!" "re-find" "seq"
+   "vec" "comp" "transduce" "eduction" "completing" "butlast" "last" "->Eduction"
+   "volatile!" "vreset!" "ensure-reduced" "reduced?" "reduced" "unreduced" "symbol" "peek" "pop"
+   "unchecked-inc-int" "unchecked-dec-int" "unchecked-add-int" "unchecked-subtract-int"
+   "string?" "keyword?" "symbol?" "map?" "set?" "char?" "vector?" "number?" "seq?"
+   "mapv" "filterv" "run!" "remove" "keep" "rest" "key" "val" "compare" "boolean"
+   "make-lazy-seq" "cons" "coll->cells" "byte-array" "assoc!" "persistent!" "transient" "object-array"])
+(defn primitive [(i i64)] (-> String) (if (< i (len NAMES)) (get NAMES i) ""))
+;;; The numbers of some names in the list above.
+(const PEEK 107)
+(const POP 108)
+(const REST 127)
+(const KEY 128)
+(const VAL 129)
+(const COMPARE 130)
+(const BOOLEAN 131)
+(const LAZY-SEQ 132)
+(const CONS 133)
+(const CELLS 134)
+(const OBJECT-ARRAY 139)
+(defn numbers [] (-> (ptr (HashMap String i64))) (p/alloc-static (HashMap String i64)))
+(defn numbered [] (-> (ptr bool)) (p/alloc-static bool))
+;;; The number of a name, or -1. The compiler asks this for most calls, and
+;;; has the runtime lock.
 (defn index-of [(name String)] (-> i64)
-  (block :found
-    (for [i (range 0 (- link/COUNT link/ROOTS))]
-      (let [s (primitive i)]
-        (when (= s "") (return-from :found -1))
-        (when (= s name) (return-from :found i)))) -1))
+  (unless (load (numbered))
+    (let [(mut all) (HashMap::new [String i64] (malloc-allocator))]
+      (for [i (range 0 (len NAMES))] (HashMap::insert! (mut all) (get NAMES i) i))
+      (p/store! (numbers) all))
+    (p/store! (numbered) true))
+  (match (get (load (numbers)) name) (Some [i] i) (None [] -1)))
 (defn seal! [] (-> void)
+  (unless (and (= "peek" (primitive PEEK)) (= "pop" (primitive POP)) (= "rest" (primitive REST)) (= "key" (primitive KEY)) (= "val" (primitive VAL)) (= "compare" (primitive COMPARE)) (= "boolean" (primitive BOOLEAN))
+               (= "make-lazy-seq" (primitive LAZY-SEQ)) (= "cons" (primitive CONS)) (= "coll->cells" (primitive CELLS))
+               (= "object-array" (primitive OBJECT-ARRAY)))
+    (panic "the numbers of the primitives do not match their names"))
   (for [i (range 0 (- link/COUNT link/ROOTS))]
     (let [s (primitive i)]
-      (when (!= s "") (v/put! (load (link/entries)) (+ i link/ROOTS) (reg/core s))))))
+      (when (!= s "")
+        (v/put! (load (link/entries)) (+ i link/ROOTS) (reg/core s))
+        (reg/pin! s))))
+  (reg/pin-from! TESTS)
+  (for [i (range 0 64)] (let [s (tested i)] (unless (= s "") (reg/pin! s))))
+  (reg/audit!))
+;;; Type tests that the compiler can answer from the tag of the operand.
+(const TESTS link/ROOT-LIMIT)
+(defn tested [(i i64)] (-> String)
+  (let [names ["instance-check" "fn?" "ifn?" "coll?" "record?" "sequential?" "associative?" "seqable?" "counted?" "indexed?"
+               "integer?" "int?" "double?" "float?" "decimal?" "ratio?" "delay?" "volatile?" "var?" "class?" "map-entry?"
+               "tagged-literal?" "reader-conditional?" "uuid?" "ident?"]]
+    (if (< i (len names)) (get names i) "")))
+(defn test-of [(name String)] (-> i64)
+  (block :found
+    (for [i (range 0 64)]
+      (let [s (tested i)] (when (= s "") (return-from :found -1)) (when (= s name) (return-from :found (+ TESTS i))))) -1))
+(defn span [(from i64) (to i64)] (-> u64)
+  (let [(mut bits) (: 0 u64)] (for [i (range from (+ to 1))] (set! bits (| bits (<< (: 1 u64) (cast u64 i))))) bits))
+; The tags below 64 for which the answer is yes, or no. It depends on more
+; than the tag for the others, such as instances of user types.
+(defstruct Answers [(yes u64) (no u64)])
+(defn only [(t i64)] (-> Answers) (Answers :yes (span t t) :no (^ (| (span t t) (span v/OBJECT v/OBJECT)) -1)))
+(defn fixed [(a Answers) (t i64)] (-> u64) (if (= 0 (& (.yes a) (span t t))) v/FALSE v/TRUE))
+(defn has [(g (ptr Gen)) (mask u64) (tag u32)] (-> u32)
+  (bin g op/OP-AND (bin g op/OP-LSHR (e/iconst g (p/cast i64 mask)) tag) (e/iconst g 1)))
+(defn answers [(name String)] (-> Answers)
+  (let [objects (span v/OBJECT v/OBJECT) atoms (span v/T-NIL v/SYM) vectors (| (span v/VECTOR v/VECTOR) (span v/ENTRY v/ENTRY))
+        record (span v/RECORD v/RECORD) lists (span v/LIST v/RANGE) maps (span v/MAP v/MAP) sets (span v/SET v/SET)
+        opaque (span v/FN v/DELAY) plain (| atoms (span v/VECTOR v/VECTOR) (span v/LIST v/DELAY))
+        seqs (| lists (span v/ITER v/ITERATE) (span v/TREE-SEQ v/TREE-SEQ) (span v/QUEUE-SEQ v/QUEUE-SEQ)) queue (span v/QUEUE v/QUEUE)]
+    (cond
+      (= name "decimal?") (only v/DECIMAL) (= name "delay?") (only v/DELAY)
+      (= name "var?") (only v/VAR) (= name "class?") (only v/CLASS) (= name "map-entry?") (only v/ENTRY)
+      (= name "record?") (only v/RECORD) (= name "double?") (only v/DOUBLE) (= name "int?") (only v/LONG) (= name "volatile?") (only v/VOLATILE)
+      (= name "tagged-literal?") (only v/TAGGED) (= name "reader-conditional?") (only v/CONDITIONAL) (= name "uuid?") (only v/UUID)
+      (= name "ratio?") (Answers :yes (span v/RATIO v/RATIO) :no (| plain maps sets vectors))
+      (= name "fn?") (Answers :yes (| (span v/FN v/FN) (span v/BUILTIN v/BUILTIN)) :no (| plain maps sets vectors))
+      (= name "ifn?") (Answers :yes (| (span v/KEY v/SET) vectors (span v/FN v/VAR) (span v/BUILTIN v/BUILTIN) (span v/MULTI v/MULTI))
+                               :no (| (span v/T-NIL v/STR) lists (span v/ATOM v/ATOM)))
+      (= name "coll?") (Answers :yes (| vectors maps sets record seqs queue) :no (| atoms opaque))
+      (= name "sequential?") (Answers :yes (| vectors seqs queue) :no (| atoms opaque maps sets record))
+      (= name "associative?") (Answers :yes (| vectors maps record) :no (| atoms opaque sets seqs queue))
+      (= name "seqable?") (Answers :yes (| (span v/T-NIL v/T-NIL) (span v/STR v/STR) vectors maps sets record seqs queue (span v/ARRAY v/ARRAY))
+                                   :no (| (span v/BOOL v/CHAR) (span v/KEY v/SYM) opaque))
+      (= name "counted?") (Answers :yes (| vectors maps sets record queue (span v/LIST v/LIST) (span v/RANGE v/RANGE)) :no (| atoms opaque (span v/CONS v/CONS) (span v/LAZY v/LAZY)))
+      (= name "indexed?") (Answers :yes vectors :no (| atoms opaque maps sets lists))
+      (= name "integer?") (Answers :yes (| (span v/LONG v/LONG) (span v/BIGINT v/BIGINT)) :no (| maps sets vectors (^ plain (span v/LONG v/LONG))))
+      (= name "float?")
+      (Answers :yes (| (span v/DOUBLE v/DOUBLE) (span v/FLOAT v/FLOAT)) :no (| maps sets vectors (^ plain (span v/DOUBLE v/DOUBLE))))
+      (= name "ident?") (Answers :yes (span v/KEY v/SYM) :no (| (span v/T-NIL v/STR) vectors maps sets record seqs opaque))
+      :else (Answers :yes 0 :no 0))))
 (defn fld [(node u64) (key String)] (-> u64) (col/field-of node key))
 (defn nm [(node u64)] (-> u64) (fld node "name"))
 (defn nth [(xs u64) (i i64)] (-> u64) (col/nth xs i 0))
 (defn predicate? [(i i64)] (-> bool) (and (>= i 9) (< i 21)))
 (defn applicable? [(i i64) (n i64)] (-> bool)
-  (cond (or (< i 0) (> i 35)) false
+  (cond (or (< i 0) (> i 36)) false
         (or (= i 1) (= i 34)) (or (= n 1) (= n 2))
         (or (= i 3) (= i 4) (and (>= i 16) (<= i 22)) (and (>= i 30) (<= i 32))) (= n 1)
         :else (= n 2)))
-(defstruct Plan [(name u64) (n i64) (uses u64) (calls i64) (loops i64) (cost i64)])
+(defstruct Plan [(name u64) (n i64) (uses u64) (calls i64) (loops i64) (cost i64) (objects bool) (ctors u64)
+                 (arity u64) (nodes i64) (depth i64) (shared bool) (stop u32)])
+; A worker that polls, or makes objects, is called with its function object.
+(defn pooled? [(plan (ptr Plan))] (-> bool) (or (.objects plan) (.shared plan)))
+(defn constructor-cell [(f u64)] (-> u64)
+  (reg/find-var (v/string (fld f "ns")) (v/string (nm f))))
 (defn valid? [(plan (ptr Plan)) (node u64) (env u64) (argc i64) (pred bool)] (-> bool)
+  (set! (.nodes plan) (+ 1 (.nodes plan)))
   (block :done
     (let [op (fld node "op")]
       (cond
@@ -58,22 +162,35 @@
             (do (when (or pred (= (.name plan) 0) (!= n (.n plan)) (!= (v/string name) (v/string (.name plan)))
                           (!= 0 (col/lookup env name 0))) (return-from :done false))
                 (set! (.calls plan) (+ 1 (.calls plan))))
+            (and (not pred) (= n 1) (= (fld f "op") (v/kw "const")) (v/is? (fld f "val") v/KEY))
+            (set! (.objects plan) true)
+            (and (not pred) (<= n 2) (= (fld f "op") (v/kw "var")) (!= (v/string (fld f "ns")) "clojure.core"))
+            (let [cell (constructor-cell f)]
+              (unless (and (!= 0 cell) (v/is? (v/a cell) v/CLASS) (= 1 (v/length (v/a cell))))
+                (return-from :done false))
+              (when (= 0 (.ctors plan)) (set! (.ctors plan) (v/buffer 2)))
+              (v/append! (.ctors plan) (v/make v/BOX n cell 0 0 0))
+              (set! (.objects plan) true))
             (and (= (fld f "op") (v/kw "var")) (= (v/string (fld f "ns")) "clojure.core"))
             (let [i (index-of (v/string name))]
-              (unless (and (applicable? i n) (= pred (predicate? i))) (return-from :done false))
+              (if (and (= i 54) pred (= n 1))
+                  (set! (.objects plan) true)
+                  (unless (and (applicable? i n) (= pred (predicate? i))) (return-from :done false)))
               (set! (.uses plan) (| (.uses plan) (<< (: 1 u64) (p/cast u64 i))))
               (set! (.cost plan) (+ 1 (.cost plan))))
             :else (return-from :done false))
           (for [i (range 0 n)]
             (unless (valid? plan (nth args i) env -1 false) (return-from :done false))) true)
         pred false
-        (= op (v/kw "const")) (v/small? (fld node "val"))
+        (= op (v/kw "const")) (let [x (fld node "val")]
+          (if (= 0 x) (do (set! (.objects plan) true) true) (v/small? x)))
         (= op (v/kw "local")) (and (= 0 (fld node "dcast")) (!= 0 (col/lookup env (nm node) 0)))
         (= op (v/kw "if"))
         (and (valid? plan (fld node "test") env -1 true)
              (valid? plan (fld node "then") env argc false) (valid? plan (fld node "else") env argc false))
         (or (= op (v/kw "loop")) (= op (v/kw "let")))
         (let [bs (fld node "bindings") (mut scope) env n (col/count bs) loop (= op (v/kw "loop"))]
+          (when (v/truth? (fld node "letrec")) (return-from :done false))
           (for [i (range 0 n)]
             (let [pair (nth bs i)]
               (unless (valid? plan (nth pair 1) scope -1 false) (return-from :done false))
@@ -90,13 +207,18 @@
   (cir/op2! (.f g) op op/T-I64 x y 0 0))
 (defn choose [(g (ptr Gen)) (test u32) (x u32) (y u32)] (-> u32)
   (cir/op3! (.f g) op/OP-SELECT op/T-I64 test x y 0 0))
-(defn guard! [(g (ptr Gen)) (test u32) (slow u32)] (-> void)
-  (let [ok (e/block! g)] (e/branch! g test ok slow) (e/at! g ok)))
+;;; Go on if the test holds. SLOW is for what seldom happens: its code is out of
+;;; the way and the rest gets the registers. only! is for two ways that are as
+;;; good as each other.
+(defn guard! [(g (ptr Gen)) (test u32) (slow u32)] (-> void) (cir/mark-cold! (.f g) slow) (only! g test slow))
+(defn only! [(g (ptr Gen)) (test u32) (no u32)] (-> void)
+  (let [ok (e/block! g)] (e/branch! g test ok no) (e/at! g ok)))
 (defn checked! [(g (ptr Gen)) (op i64) (x u32) (y u32) (slow u32)] (-> u32)
   (let [ov (cond (= op op/OP-ADD) op/OP-ADDO (= op op/OP-SUB) op/OP-SUBO :else op/OP-MULO)
         value (bin g op x y)
         flag (cir/op2! (.f g) ov op/T-I64 x y 64 1)
         ok (e/block! g)]
+    (cir/mark-cold! (.f g) slow)
     (e/branch! g flag slow ok)
     (e/at! g ok) value))
 (defn calculate! [(g (ptr Gen)) (i i64) (a u32) (b u32) (slow u32)] (-> u32)
@@ -110,9 +232,15 @@
       (e/add g (checked! g op/OP-MUL (bin g op/OP-ASHR a one) (e/add g b -1) slow) 1)
       (or (= i 3) (= i 21) (= i 31)) (checked! g op/OP-ADD a (e/iconst g 2) slow)
       (or (= i 4) (= i 22) (= i 32)) (checked! g op/OP-SUB a (e/iconst g 2) slow)
-      (or (= i 5) (= i 6))
+      (or (= i 5) (= i 6) (= i 36))
       (do (guard! g (e/cmp g cir/P-NE b one) slow)
-          (let [q (bin g (if (= i 5) op/OP-SDIV op/OP-SREM) (bin g op/OP-ASHR a one) (bin g op/OP-ASHR b one))]
+          (let [divisor (bin g op/OP-ASHR b one)
+                r (bin g (if (= i 5) op/OP-SDIV op/OP-SREM) (bin g op/OP-ASHR a one) divisor)
+                q (if (!= i 36) r
+                    (let [zero (e/iconst g 0)
+                          adjust (bin g op/OP-AND (e/cmp g cir/P-NE r zero)
+                                   (e/cmp g cir/P-SLT (bin g op/OP-XOR r divisor) zero))]
+                      (bin g op/OP-ADD r (choose g adjust divisor zero))))]
             (e/add g (checked! g op/OP-ADD q q slow) 1)))
       (= i 7) (choose g (e/cmp g cir/P-SGT a b) a b)
       (= i 8) (choose g (e/cmp g cir/P-SLT a b) a b)
@@ -135,24 +263,28 @@
 (defn args [] (-> (ArrayList u32)) (ArrayList::new [u32] (malloc-allocator)))
 (defn bind! [(g (ptr Gen)) (val u32)] (-> u32)
   (let [k (e/local! g)] (e/assign! g k val) k))
-(defn worker-call! [(g (ptr Gen)) (pc u32) (vs (slice u32))] (-> u32)
+; LIMIT is how far down the stack may go. A worker that polls ignores it.
+(defn worker-call! [(g (ptr Gen)) (pc u32) (self u32) (limit u32) (vs (slice u32))] (-> u32)
   (clear! (mut (.args g))) (clear! (mut (.flags g)))
-  (push! (mut (.args g)) pc) (push! (mut (.flags g)) 0)
+  (push! (mut (.args g)) self) (push! (mut (.flags g)) 0)
+  (push! (mut (.args g)) limit) (push! (mut (.flags g)) 0)
   (for [v vs] (push! (mut (.args g)) v) (push! (mut (.flags g)) 0))
   (let [r (cir/call! (.f g) (cir/none) pc (field g args) (field g flags) (field g types) false)]
     (clear! (mut (.flags g))) (for [i (range 0 3)] (push! (mut (.flags g)) 0)) r))
-(defn expr! [(g (ptr Gen)) (node u64) (env u64)] (-> u32)
+(defn missed [(g (ptr Gen)) (objects bool)] (-> u32)
+  (e/lit g (if objects v/ABSENT 0)))
+(defn expr! [(plan (ptr Plan)) (g (ptr Gen)) (node u64) (env u64) (objects bool)] (-> u32)
   (let [kind (fld node "op")]
     (cond
       (= kind (v/kw "const")) (e/lit g (fld node "val"))
       (= kind (v/kw "local")) (e/use! g (p/cast u32 (v/number (col/lookup env (nm node) 0))))
       (= kind (v/kw "if"))
-      (let [test (expr! g (fld node "test") env) yes (e/block! g) no (e/block! g)
+      (let [test (expr! plan g (fld node "test") env objects) yes (e/block! g) no (e/block! g)
             out (e/local! g) (mut exit) (cir/none)]
         (e/branch! g test yes no)
         (for [b [yes no]]
           (e/at! g b)
-          (let [val (expr! g (fld node (if (= b yes) "then" "else")) env)]
+          (let [val (expr! plan g (fld node (if (= b yes) "then" "else")) env objects)]
             (unless (e/done? g)
               (when (= exit (cir/none)) (set! exit (e/block! g)))
               (e/assign! g out val) (e/jump! g exit))))
@@ -161,51 +293,98 @@
       (let [(mut slots) (args) bs (fld node "bindings") (mut scope) env
             old-params (.params g) old-target (.target g)]
         (for [i (range 0 (col/count bs))]
-          (let [pair (nth bs i) k (bind! g (expr! g (nth pair 1) scope))]
+          (let [pair (nth bs i) k (bind! g (expr! plan g (nth pair 1) scope objects))]
             (push! (mut slots) k)
             (set! scope (col/assoc scope (nth pair 0) (v/small (p/cast i64 k))))))
         (when (= kind (v/kw "loop"))
           (let [head (e/block! g)]
             (e/jump! g head) (e/at! g head)
             (set! (.params g) (slice slots)) (set! (.target g) head)))
-        (let [r (expr! g (fld node "body") scope)]
+        (let [r (expr! plan g (fld node "body") scope objects)]
           (set! (.params g) old-params) (set! (.target g) old-target)
           (free! (mut slots)) r))
       :else
       (let [f (fld node "fn") operands (fld node "args") n (col/count operands)]
-        (if (= (fld f "op") (v/kw "var"))
-            (let [a (expr! g (nth operands 0) env) b (if (= n 1) (cir/none) (expr! g (nth operands 1) env))]
-              (calculate! g (index-of (v/string (nm f))) a b (e/error-target! g)))
+        (cond
+            (and objects (or (= (fld f "op") (v/kw "const"))
+                             (and (= (fld f "op") (v/kw "var")) (!= "clojure.core" (v/string (fld f "ns"))))))
+            (let [field (= (fld f "op") (v/kw "const"))
+                  target (e/lit g (if field (fld f "val") (constructor-cell f)))
+                  a (if (> n 0) (expr! plan g (nth operands 0) env true) (e/iconst g 0))
+                  b (if (> n 1) (expr! plan g (nth operands 1) env true) (e/iconst g 0))
+                  val (e/raw-call! g (if field link/RECORD-FIELD link/SMALL-RECORD) target a b)]
+              (guard! g (e/cmp g cir/P-NE val (missed g true)) (e/error-target! g)) val)
+            (= (fld f "op") (v/kw "var"))
+            (let [id (index-of (v/string (nm f)))
+                  a (expr! plan g (nth operands 0) env objects)
+                  b (if (= n 1) (cir/none) (expr! plan g (nth operands 1) env objects))]
+              (if (= id 54) (e/cmp g cir/P-EQ a (e/iconst g 0))
+                (do (when objects
+                      (guard! g (bin g op/OP-AND (e/iconst g 1) (if (= n 1) a (bin g op/OP-AND a b))) (e/error-target! g)))
+                    (calculate! g id a b (e/error-target! g)))))
+            :else
             (let [(mut vs) (args)]
-              (for [i (range 0 n)] (push! (mut vs) (expr! g (nth operands i) env)))
-              (let [r (if (= kind (v/kw "recur"))
-                          (do (for [i (range 0 n)] (e/assign! g (get (.params g) i) (get vs i)))
-                              (e/jump! g (.target g)) (cir/none))
-                          (let [call (worker-call! g (.self g) (slice vs))]
-                            (guard! g (e/cmp g cir/P-NE call (e/iconst g 0)) (e/error-target! g)) call))]
+              (for [i (range 0 n)] (push! (mut vs) (expr! plan g (nth operands i) env objects)))
+              (let [r (cond
+                        (= kind (v/kw "recur"))
+                        (do (for [i (range 0 n)] (e/assign! g (get (.params g) i) (get vs i)))
+                            (when (.shared plan) (e/stopover! g (cir/none) (e/error-target! g)))
+                            (e/jump! g (.target g)) (cir/none))
+                        (> (.depth plan) 0)
+                        (let [ar (.arity plan) params (fld ar "params") (mut scope) (col/map-new)]
+                          (for [i (range 0 n)]
+                            (let [slot (bind! g (get vs i))]
+                              (set! scope (col/assoc scope (nth params i) (v/small (p/cast i64 slot))))))
+                          (set! (.depth plan) (- (.depth plan) 1))
+                          (let [val (expr! plan g (fld ar "body") scope objects)]
+                            (set! (.depth plan) (+ (.depth plan) 1)) val))
+                        :else
+                        (let [self (.self g) call (worker-call! g (if (pooled? plan) (e/ld g self 24) self) self (if (.shared plan) (e/iconst g 0) (.stop plan)) (slice vs))]
+                          (guard! g (e/cmp g cir/P-NE call (missed g objects)) (e/error-target! g)) call))]
                 (free! (mut vs)) r)))))))
-(defn worker! [(label u64) (ar u64)] (-> u64)
-  (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen)) (mut slots) (args)
+(defn worker! [(label u64) (plan (ptr Plan))] (-> u64)
+  (let [ar (.arity plan) objects (.objects plan) (mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen)) (mut slots) (args)
         (mut env) (col/map-new) params (fld ar "params") n (col/count params)]
-    (e/begin-raw! g (p/cast (ptr Gen) 0) (v/join (v/string label) "$integer") (+ n 1))
-    (set! (.optimize g) true)
+    ; Inline at most two levels of small recursive functions. Cap the
+    ; expanded size across all call sites. A recur needs its own jump
+    ; target and simultaneous parameters, so keep those bodies separate.
+    (when (and (= (.loops plan) 0) (> (.calls plan) 0))
+      (let [calls (.calls plan) nodes (.nodes plan)]
+        (set! (.depth plan)
+          (cond (<= (* nodes (+ 1 (* calls (+ calls 1)))) 128) 2
+                (<= (* nodes (+ 1 calls)) 128) 1
+                :else 0))))
+    (e/begin-raw! g (p/cast (ptr Gen) 0) (v/join (v/string label) (if objects (if (.shared plan) "$recursive-polling" "$recursive") (if (.shared plan) "$integer-polling" "$integer"))) (+ n 2))
+    (set! (.optimize g) true) (set! (.stop plan) (cir/arg! (.f g) op/T-I64 false))
     (for [i (range 0 n)]
       (let [k (bind! g (cir/arg! (.f g) op/T-I64 false))]
         (push! (mut slots) k)
         (set! env (col/assoc env (nth params i) (v/small (p/cast i64 k))))))
+    (when (pooled? plan)
+      (set! (.pool g) (e/ld g (e/ld g (.self g) 32) 24))
+      (set! (.rt g) (e/ld g (.pool g) 0)))
+    (when (and (.shared plan) (> (.calls plan) 0)) (e/stopover! g (cir/none) (e/error-target! g)))
+    (when (and (not (.shared plan)) (> (.calls plan) 0))
+      (guard! g (e/cmp g cir/P-SLT (.stop plan) (cir/alloca! (.f g) 8 8)) (e/error-target! g)))
     (let [head (e/block! g)]
       (e/jump! g head) (e/at! g head) (set! (.params g) (slice slots)) (set! (.target g) head)
-      (let [r (expr! g (fld ar "body") env)]
+      (let [r (expr! plan g (fld ar "body") env objects)]
         (unless (e/done? g) (e/ret! g r))))
     (unless (= (cir/none) (.handler g))
-      (e/at! g (.handler g)) (e/ret! g (e/iconst g 0)))
+      (e/at! g (.handler g)) (e/ret! g (missed g objects)))
     (let [f (e/complete! g)]
       (free! (mut slots)) (e/release! g) f)))
-(defn original? [(g (ptr Gen)) (i i64)] (-> u32)
-  (let [vr (reg/declare! "clojure.core" (primitive i)) value (e/ld g (e/lit g vr) 24)
-        root (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))]
-    (bin g op/OP-AND (e/cmp g cir/P-EQ root value)
-         (e/cmp g cir/P-EQ (bin g op/OP-AND (e/ld g (e/lit g vr) 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0)))))
+; A runtime bitmap covers the roots the compiler assumes. The low bit of
+; intact is set while primitive i is in place, and the rest is arbitrary.
+(defn intact [(g (ptr Gen)) (i i64)] (-> u32)
+  (let [word (intact-word g i) k (% i 64)]
+    (if (= k 0) word (bin g op/OP-LSHR word (e/iconst g k)))))
+(defn intact-word [(g (ptr Gen)) (i i64)] (-> u32)
+  (e/ld g (.rt g) (* 8 (cond (< i 128) (+ link/INTACT (/ i 64)) (< i TESTS) link/MORE-INTACT :else link/TESTS-INTACT))))
+(defn original? [(g (ptr Gen)) (i i64)] (-> u32) (bin g op/OP-AND (intact g i) (e/iconst g 1)))
+; A branch can test the bit where it is.
+(defn intact! [(g (ptr Gen)) (i i64) (slow u32)] (-> void)
+  (guard! g (e/cmp g cir/P-NE (bin g op/OP-AND (intact-word g i) (e/iconst g (p/cast i64 (<< (: 1 u64) (p/cast u64 (% i 64)))))) (e/iconst g 0)) slow))
 (defn hint [(pairs u64) (param u64)] (-> u64)
   (block :out
     (for [i (range 0 (col/count pairs))]
@@ -220,23 +399,35 @@
 (defn enter! [(g (ptr Gen)) (name u64) (ar u64)] (-> bool)
   (block :emitted
   (let [params (fld ar "params") n (col/count params)
-        (mut plan) (Plan :name name :n n :uses 0 :loops 0 :cost 0 :calls 0)]
+        (mut plan) (Plan :name name :n n :uses 0 :loops 0 :cost 0 :calls 0 :objects false :ctors 0 :arity ar :nodes 0 :depth 0 :shared false :stop (cir/none))]
     (when (and (<= n 6) (= 0 (fld ar "rest")) (integral? ar))
       (let [(mut scope) (col/map-new)]
         (for [i (range 0 n)] (set! scope (col/assoc scope (nth params i) v/TRUE)))
         (when (and (valid? (mut plan) (fld ar "body") scope n false)
-                   (or (> (.loops plan) 0) (> (.calls plan) 0) (>= (.cost plan) 3)))
-          (let [f (worker! (.name g) ar) slow (e/block! g) (mut vs) (args) (mut tags) (e/iconst g 1)]
+                   (or (not (.objects plan))
+                       (and (> (.calls plan) 0) (= 0 (fld ar "ret-nhint")) (= 0 (col/count (fld ar "nhints")))))
+                   ; The typed kernel handles iterative functions, including
+                   ; their polls while there are several threads.
+                   (or (> (.calls plan) 0) (and (= 0 (.loops plan)) (>= (.cost plan) 3))))
+          (let [objects (.objects plan) f (worker! (.name g) (mut plan))
+                polling (do (set! (.shared plan) true) (worker! (.name g) (mut plan))) slow (e/block! g) (mut vs) (args) (mut tags) (e/iconst g 1)]
             (for [i (range 0 n)]
-              (let [x (e/ld g (.argv g) (* i 8))]
-                (push! (mut vs) x) (set! tags (bin g op/OP-AND tags x))))
+              (let [x (e/param! g i)]
+                (push! (mut vs) x) (unless objects (set! tags (bin g op/OP-AND tags x)))))
             (for [i (range 0 64)]
               (when (!= 0 (& (.uses plan) (<< (: 1 u64) (p/cast u64 i))))
                 (set! tags (bin g op/OP-AND tags (original? g i)))))
-            (when (> (.loops plan) 0) (set! tags (bin g op/OP-AND tags (e/exclusive? g))))
             (guard! g tags slow)
-            (let [val (worker-call! g (e/ld g (e/lit g f) 24) (slice vs))]
-              (guard! g (e/cmp g cir/P-NE val (e/iconst g 0)) slow)
+            ; Workers never call user code. Validate constructors once per tree.
+            (when (!= 0 (.ctors plan))
+              (for [ctor (v/view (.ctors plan))]
+                (let [cell (e/lit g (v/a ctor))]
+                  (guard! g (e/raw-call! g link/PLAIN-CTOR cell (e/iconst g (v/length ctor)) cell) slow))))
+            (let [alone (e/exclusive? g) worker (choose g alone (e/lit g f) (e/lit g polling))
+                  pc (e/ld g worker 24) self (if objects worker (choose g alone pc worker))
+                  limit (e/ld g (e/ld g (e/ld g (.rt g) (* 8 link/SOLE)) 0) 0)
+                  val (worker-call! g pc self (e/add g limit (- 0 sched/PLUNGE)) (slice vs))]
+              (guard! g (e/cmp g cir/P-NE val (missed g objects)) slow)
               (e/ret! g val))
             (free! (mut vs)) (e/at! g slow) (return-from :emitted true)))))
     false)))
@@ -245,41 +436,1638 @@
 ; target and operands have already been evaluated in order. On a guard
 ; failure or overflow only this operation takes the general calling path.
 ; A Var read must observe setDynamic even if the Var looked static
-; when we compiled the file. An unbound cell also needs a wrapper.
+; when we compiled the file. Only a Var that some thread has bound can
+; have another value than its root. An unbound cell also needs a wrapper.
 (defn read! [(g (ptr Gen)) (vr u64)] (-> u32)
   (let [x (e/lit g vr) raw (e/ld g x 24) out (e/local! g)
-        dynamic (bin g op/OP-AND (e/ld g x 8) (e/iconst g reg/DYNAMIC))
-        slow (e/block! g) done (e/block! g)]
+        dynamic (bin g op/OP-AND (e/ld g x 8) (e/iconst g reg/BOUND))
+        slow (e/cold! g) done (e/block! g)]
     (e/assign! g out raw)
-    (e/branch! g (bin g op/OP-OR dynamic (e/cmp g cir/P-EQ raw (e/lit g v/UNBOUND))) slow done)
+    (guard! g (e/cmp g cir/P-EQ dynamic (e/iconst g 0)) slow)
+    (e/branch! g (e/cmp g cir/P-EQ raw (e/lit g v/UNBOUND)) slow done)
     (e/at! g slow)
     (e/assign! g out (e/invoke! g link/READ x [])) (e/jump! g done)
     (e/at! g done) (e/use! g out)))
-(defn dispatch! [(g (ptr Gen)) (i i64) (target u32) (xs (slice u32)) (fallback i64)] (-> u32)
-  (let [n (len xs) simple (or (and (= n 1) (or (and (>= i 54) (<= i 57)) (and (>= i 64) (<= i 66))))
-                                 (and (= n 2) (= i 67)))]
-    (if (not (or simple (applicable? i n)))
-      (e/invoke! g fallback target xs)
+;;; The general path for a specialized operation. A core Var is only read
+;;; when its original root is no longer in place.
+(defstruct Callee [(var u64) (value u32) (slot i64)])
+(defn core-callee [(vr u64) (slot i64)] (-> Callee) (Callee :var vr :value (cir/none) :slot slot))
+(defn fallback! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (e/invoke! g (.slot f) (if (= 0 (.var f)) (.value f) (read! g (.var f))) xs))
+; The same for an operation that only gets here once its root has changed.
+(defn rebound! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (if (= 0 (.var f)) (fallback! g f xs)
+    (do (e/store-args! g xs)
+        (let [r (e/raw-call! g link/CALL-VAR (e/lit g (.var f)) (e/iconst g (len xs)) (.out g))]
+          (e/clear-args! g (len xs)) (e/checked! g r)))))
+; Only dereference word-aligned, non-nil values. Membership in a type
+; with a fixed layout is checked separately from the Var identity guard.
+(defn object-tag! [(g (ptr Gen)) (x u32) (slow u32)] (-> u32)
+  (let [object (e/block! g)]
+    (e/reference! g x object slow) (e/at! g object)
+    (e/ld g x 0)))
+;;; Go on if the tag is one of these, the most likely first.
+(defn any-of! [(g (ptr Gen)) (tag u32) (kinds (slice i64)) (yes u32) (no u32)] (-> void)
+  (for [i (range 0 (len kinds))]
+    (let [last (= i (- (len kinds) 1)) next (if last no (e/block! g))]
+      (e/branch! g (is-tag g tag (get kinds i)) yes next)
+      (unless last (e/at! g next)))))
+(defn guard-any! [(g (ptr Gen)) (tag u32) (kinds (slice i64)) (slow u32)] (-> void)
+  (let [ok (e/block! g)] (any-of! g tag kinds ok slow) (e/at! g ok)))
+(defn is-tag [(g (ptr Gen)) (tag u32) (kind i64)] (-> u32)
+  (e/cmp g cir/P-EQ tag (e/iconst g kind)))
+; Whether this is the tag of an instance of a class. Most aren't records.
+(defn of-class! [(g (ptr Gen)) (tag u32) (yes u32) (no u32)] (-> void)
+  ; One branch, as a block with two ways in costs the quick compiler more.
+  (let [object (e/iconst g v/OBJECT)]
+    (e/branch! g (e/cmp g cir/P-EQ (choose g (is-tag g tag v/RECORD) object tag) object) yes no)))
+; Go on with an entry that a call site or a table has for a class, if it is
+; from the current epoch.
+(defn current! [(g (ptr Gen)) (entry u32) (class u32) (miss u32)] (-> void)
+  (guard! g entry miss)
+  (guard! g (e/cmp g cir/P-EQ (e/ld g entry 24) class) miss)
+  (guard! g (e/cmp g cir/P-EQ (e/ld g entry 40) (e/ld g (.rt g) (* 8 link/EPOCH))) miss))
+; The bits of a value that is a long.
+(defn unlong! [(g (ptr Gen)) (x u32)] (-> u32)
+  (let [one (e/iconst g 1) out (e/local! g) small (e/block! g) large (e/block! g) done (e/block! g)]
+    (e/branch! g (bin g op/OP-AND x one) small large)
+    (e/at! g small) (e/assign! g out (bin g op/OP-ASHR x one)) (e/jump! g done)
+    (e/at! g large) (e/assign! g out (e/ld g x 24)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Keep exact string arguments and in-range tagged integers in registers.
+; Other representations still take the same coercion and exception path.
+(defn long! [(g (ptr Gen)) (x u32) (slow u32)] (-> void)
+  (let [large (e/block! g) yes (e/block! g)]
+    (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) yes large)
+    (e/at! g large) (e/branch! g (is-tag g (object-tag! g x slow) v/LONG) yes slow)
+    (e/at! g yes)))
+(defn coerce! [(g (ptr Gen)) (space String) (t String) (x u32)] (-> u32)
+  (let [target (e/lit g (v/keyword space t))
+        text (or (= t "java.lang.String") (= t "java.lang.CharSequence")) kind (arr/storage-code t)]
+    (if (or text (= t "long") (= t "int") (= t "char") (= t "double") (!= kind 0))
+      (let [slow (e/block! g) done (e/block! g) out (e/local! g)]
+        (cond
+          text (guard! g (is-tag g (object-tag! g x slow) v/STR) slow)
+          (= t "double") (guard! g (is-tag g (object-tag! g x slow) v/DOUBLE) slow)
+          (= t "char") (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4)) slow)
+          ; An array of primitives holds the code of its element type.
+          (!= kind 0)
+          (do (guard! g (is-tag g (object-tag! g x slow) v/ARRAY) slow)
+              (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (cast i64 kind))) slow))
+          :else
+          (do (if (= t "long") (long! g x slow) (guard! g (bin g op/OP-AND x (e/iconst g 1)) slow))
+              (when (= t "int")
+                (guard! g (e/cmp g cir/P-SGE x (e/lit g (v/small -2147483648))) slow)
+                (guard! g (e/cmp g cir/P-SLE x (e/lit g (v/small 2147483647))) slow))))
+        (e/assign! g out x) (e/jump! g done)
+        (e/at! g slow) (e/assign! g out (e/invoke! g (if (= t "double") link/TO-DOUBLE link/COERCE) target [x])) (e/jump! g done)
+        (e/at! g done) (e/use! g out))
+      (e/invoke! g link/COERCE target [x]))))
+;;; deref and meta of an instance of a class call its method. The site
+;;; remembers the method for the latest class, as method! does. The function
+;;; that fills the cell refuses classes that have no such method, and counts.
+(defn site-method! [(g (ptr Gen)) (name String) (x u32) (slow u32)] (-> u32)
+  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) entry (e/ld g cell 32) out (e/local! g)
+        miss (e/block! g) fill (e/block! g) done (e/block! g)]
+    (current! g entry (e/ld g x 24) miss)
+    (e/assign! g out (e/checked! g (e/call-function! g (e/ld g entry 32) [x]))) (e/jump! g done)
+    (e/at! g miss)
+    (e/branch! g (e/cmp g cir/P-SLT (e/ld g cell 8) (e/iconst g link/CHANGES)) fill slow)
+    (e/at! g fill) (e/raw-call! g (link/quick-slot "site" name 1) cell x (e/lit g (v/intern name))) (e/jump! g slow)
+    (e/at! g done) (e/use! g out)))
+;;; Go on if KNOWN holds. Otherwise ask an instance of a class with the
+;;; function of that name for objects, which declines if the class has no such
+;;; method. The one for count takes transients as well.
+(defn known-or-object! [(g (ptr Gen)) (x u32) (tag u32) (name String) (y u32) (z u32) (out u32) (slow u32) (done u32) (known u32)] (-> void)
+  (let [yes (e/block! g) other (e/block! g)]
+    (e/branch! g known yes other)
+    (e/at! g other)
+    (if (= name "count") (guard-any! g tag [v/OBJECT v/TRANSIENT] slow) (guard! g (is-tag g tag v/OBJECT) slow))
+    (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "object" name (if (= name "nth") 2 1)) x y z)))
+    (e/branch! g (e/cmp g cir/P-EQ (e/use! g out) (e/lit g v/ABSENT)) slow done)
+    (e/at! g yes)))
+(defn access! [(g (ptr Gen)) (id i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [zero-arg (e/iconst g 0) a (get xs 0) out (e/local! g) slow (e/block! g) done (e/block! g) core (!= 0 (.var f))]
+    (when core (intact! g id slow))
+    (let [whole (and core (= id 61)) any (if whole (e/block! g) slow) tag (object-tag! g a any)]
+      (cond
+        ; str takes any value.
+        whole
+        (do (e/assign! g out a) (e/branch! g (is-tag g tag v/STR) done any)
+            (e/at! g any) (e/poll! g)
+            (e/assign! g out (e/checked! g (e/raw-call! g link/TO-STRING a zero-arg zero-arg))))
+        (= id 52)
+        (let [text (e/block! g) coll (e/block! g) n (e/ld g a 8)]
+          (e/branch! g (is-tag g tag v/STR) text coll)
+          (e/at! g text)
+          ; The low 31 bits of the cache word hold (point count + 1).
+          ; A cold cache takes the normal path which also populates it.
+          (let [off (bin g op/OP-AND (e/add g n 24) (e/iconst g -8))
+                cache (e/ld g (bin g op/OP-ADD a off) 0)
+                plus (bin g op/OP-AND cache (e/iconst g (cast i64 v/COUNT-MASK)))]
+            (guard! g (e/cmp g cir/P-NE plus (e/iconst g 0)) slow)
+            (e/assign! g out (e/add g (bin g op/OP-ADD plus plus) -1)) (e/jump! g done))
+          (e/at! g coll)
+          (if core
+            (do
+              ; VECTOR, MAP, SET and LIST occupy consecutive tags.
+              (known-or-object! g (get xs 0) tag "count" zero-arg zero-arg out slow done (bin g op/OP-OR
+                (bin g op/OP-AND (e/cmp g cir/P-SGE tag (e/iconst g v/VECTOR))
+                                  (e/cmp g cir/P-SLE tag (e/iconst g v/LIST)))
+                (bin g op/OP-OR (is-tag g tag v/ARRAY) (bin g op/OP-OR (is-tag g tag v/ENTRY) (is-tag g tag v/QUEUE)))))
+              (e/assign! g out (e/add g (bin g op/OP-ADD n n) 1)))
+            (do (guard! g (is-tag g tag v/STRING-BUILDER) slow)
+                (let [len (e/ld g a 40)] (e/assign! g out (e/add g (bin g op/OP-ADD len len) 1))))))
+        (= id 61)
+        (let [other (e/block! g)]
+          (e/assign! g out a) (e/branch! g (is-tag g tag v/STR) done other)
+          (e/at! g other)
+          (guard-any! g tag [v/STRING-BUILDER v/DOUBLE] slow)
+          (e/assign! g out (e/raw-call! g link/TO-STRING a zero-arg zero-arg)))
+        (or (= id PEEK) (= id POP))
+        (let [list (e/block! g) other (e/block! g) m (if (= id PEEK) link/PEEK link/POP)]
+          (e/branch! g (is-tag g tag v/LIST) list other)
+          (e/at! g other) (e/poll! g) (e/assign! g out (e/checked! g (e/raw-call! g m a a a))) (e/jump! g done)
+          (e/at! g list)
+          ; A singleton's pop produces an empty list with the source
+          ; metadata, whereas next returns nil. Keep it on the normal path.
+          (when (= id POP) (guard! g (e/cmp g cir/P-SGT (e/ld g a 8) (e/iconst g 1)) slow))
+          (e/assign! g out (e/ld g a (if (= id PEEK) 24 32))))
+        (or (= id KEY) (= id VAL))
+        (do (guard! g (is-tag g tag v/ENTRY) slow)
+            (e/assign! g out (e/ld g (e/ld g a 24) (if (= id KEY) 0 8))))
+        (= id 87)
+        (let [held (e/block! g) other (e/block! g) object (e/block! g)]
+          (any-of! g tag [v/VOLATILE v/ATOM] held other)
+          (e/at! g other) (of-class! g tag object slow)
+          (e/at! g object) (e/assign! g out (site-method! g "deref" a slow)) (e/jump! g done)
+          (e/at! g held) (e/assign! g out (e/ld g a 24)))
+        (= id 84)
+        (let [held (e/block! g) other (e/block! g) object (e/block! g)]
+          (e/branch! g (bin g op/OP-AND (e/cmp g cir/P-SGE tag (e/iconst g v/SYM))
+                                          (e/cmp g cir/P-SLE tag (e/iconst g v/FN))) held other)
+          (e/at! g other) (of-class! g tag object slow)
+          (e/at! g object) (e/assign! g out (site-method! g "meta" a slow)) (e/jump! g done)
+          (e/at! g held) (e/assign! g out (e/ld g a 16)))
+        :else (do
+          (when (and (= id 68) core)
+            (let [named (e/block! g)]
+              (e/assign! g out a) (e/branch! g (is-tag g tag v/STR) done named) (e/at! g named)))
+          (guard-any! g tag [v/KEY v/SYM] slow)
+          (e/assign! g out (e/ld g a (if (= id 68) 40 32))))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; The steps of a sequence. A list or cons cell is read in place, and the
+; runtime does the rest. seq returns a nonempty sequence as it is.
+(const FIRST 62)
+(const NEXT 63)
+(const SEQ 91)
+; Assign the first element of a nonempty vector whose elements all lie in one
+; array, and the sequence of the others.
+(defn part! [(g (ptr Gen)) (x u32) (first u32) (rest u32) (slow u32)] (-> void)
+  (intact! g SEQ slow) (intact! g FIRST slow) (intact! g NEXT slow)
+  (let [tag (object-tag! g x slow) n (e/ld g x 8) zero (e/iconst g 0)]
+    (guard! g (is-tag g tag v/VECTOR) slow)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) zero) slow)
+    (guard! g (e/cmp g cir/P-ULT (bin g op/OP-SUB n (e/iconst g 1)) (e/iconst g 32)) slow)
+    (e/assign! g first (e/ld g (e/ld g x 24) 0))
+    (e/assign! g rest (e/raw-call! g (link/quick-slot "fresh" "others" 0) x zero x))))
+(defn step? [(i i64)] (-> bool) (or (= i 62) (= i 63) (= i 91) (= i REST)))
+(defn step! [(g (ptr Gen)) (id i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [a (get xs 0) zero (e/iconst g 0) out (e/local! g) slow (e/block! g) done (e/block! g) native (e/block! g) other (e/block! g)]
+    (intact! g id slow)
+    (let [tag (object-tag! g a native) list (e/block! g)]
+      (e/branch! g (is-tag g tag v/LIST) list other)
+      (e/at! g list)
+      (let [n (e/ld g a 8)]
+        (cond (= id 62) (e/assign! g out (e/ld g a 24))
+              (= id 63) (e/assign! g out (choose g (e/cmp g cir/P-SGT n (e/iconst g 1)) (e/ld g a 32) zero))
+              (= id 91) (e/assign! g out (choose g (e/cmp g cir/P-NE n zero) a zero))
+              :else (do (guard! g (e/cmp g cir/P-SGT n (e/iconst g 1)) native) (e/assign! g out (e/ld g a 32)))))
+      (e/jump! g done)
+      (e/at! g other)
+      (cond (= id 91)
+            (do (guard-any! g tag [v/SEQ v/NODE-SEQ v/CONS v/CHUNK] native)
+                (e/assign! g out a))
+            (= id 63) (e/jump! g native)
+            (= id 62)
+            (let [sequence (e/block! g) other (e/block! g) item (e/block! g)]
+              (e/branch! g (is-tag g tag v/SEQ) sequence other)
+              (e/at! g other) (any-of! g tag [v/CONS v/NODE-SEQ v/CHUNK] item native)
+              (e/at! g item) (e/assign! g out (e/ld g a 24)) (e/jump! g done)
+              ; A place in a vector whose items lie next to each other.
+              (e/at! g sequence)
+              (guard! g (e/cmp g cir/P-EQ (e/ld g a 40) zero) native)
+              (let [x (e/ld g a 24)]
+                (guard! g (is-tag g (e/ld g x 0) v/VECTOR) native)
+                (guard! g (e/cmp g cir/P-EQ (bin g op/OP-OR (e/ld g x 32) (e/ld g x 40)) zero) native)
+                (e/assign! g out (e/ld g (bin g op/OP-ADD (e/ld g x 24) (bin g op/OP-SHL (e/ld g a 32) (e/iconst g 3))) 0))))
+            :else
+            (do (guard! g (is-tag g tag v/CONS) native)
+                (let [x (e/ld g a 32)]
+                  ; Nothing after the cell. Its rest is the empty list.
+                  (guard! g (e/cmp g cir/P-NE x zero) native)
+                  (e/assign! g out x))))
+      (unless (= id 63) (e/jump! g done)))
+    (e/at! g native)
+    (e/poll! g)
+    (e/assign! g out
+      (e/checked! g (e/raw-call! g (cond (= id 62) link/FIRST (= id 63) link/NEXT (= id 91) link/SEQUENCE :else link/TAIL) a zero a)))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; A character of an ASCII string. Its cached point count equals its size.
+; Assign the character at index I of a string that has only ASCII, or go to
+; OTHER if that is not known of it, and to OUTSIDE if it has no such index.
+(defn ascii-char! [(g (ptr Gen)) (x u32) (i u32) (out u32) (other u32) (outside u32)] (-> void)
+  (let [n (e/ld g x 8) cache (cached-count! g x n)]
+    (guard! g (e/cmp g cir/P-ULT i n) outside)
+    (guard! g (e/cmp g cir/P-EQ cache (e/add g n 1)) other)
+    (let [c (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD x i) 16 1 false)]
+      (e/assign! g out (e/add g (bin g op/OP-SHL c (e/iconst g 3)) 4)))))
+; The cached point count of a text, plus one. It is 0 if nobody has counted.
+(defn cached-count! [(g (ptr Gen)) (x u32) (n u32)] (-> u32)
+  (bin g op/OP-AND (e/ld g (bin g op/OP-ADD x (bin g op/OP-AND (e/add g n 24) (e/iconst g -8))) 0) (e/iconst g (cast i64 v/COUNT-MASK))))
+; Go on with a text that has only ASCII.
+(defn ascii! [(g (ptr Gen)) (x u32) (slow u32)] (-> void)
+  (let [n (e/ld g x 8) ask (e/block! g) ok (e/block! g)]
+    (e/branch! g (e/cmp g cir/P-EQ (cached-count! g x n) (e/add g n 1)) ok ask)
+    (e/at! g ask) (e/branch! g (e/raw-call! g link/ASCII x x x) ok slow)
+    (e/at! g ok)))
+(defn char-at! [(g (ptr Gen)) (target u32) (xs (slice u32)) (slot i64)] (-> u32)
+  (let [x (get xs 0) at (get xs 1) out (e/local! g) other (e/block! g) slow (e/block! g) done (e/block! g)]
+    (guard! g (bin g op/OP-AND at (e/iconst g 1)) slow)
+    (guard! g (is-tag g (object-tag! g x slow) v/STR) other)
+    (ascii-char! g x (bin g op/OP-ASHR at (e/iconst g 1)) out other slow)
+    (e/jump! g done)
+    (e/at! g other)
+    (let [r (e/raw-call! g link/STRING-METHOD x (e/iconst g js/CHAR-AT) at)]
+      (e/assign! g out r)
+      (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) slow done))
+    (e/at! g slow) (e/assign! g out (e/invoke! g slot target xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Math.min, max and abs of long operands, or -1.
+(defn math-op [(f u64) (casts u64) (n i64)] (-> i64)
+  (let [cls (v/string (fld f "class")) name (v/string (fld f "member"))]
+    (if (or (not (or (= cls "Math") (= cls "java.lang.Math"))) (!= n 2)
+            (and (!= casts 0) (or (!= n (col/count casts))
+            (!= "long" (v/string (nth casts 0))) (!= "long" (v/string (nth casts 1)))))) -1
+      (cond (= name "min") 8 (= name "max") 7 :else -1))))
+(defn static-id [(cls String) (name String) (n i64)] (-> i64)
+  (cond (and (= n 2) (= name "parseInt") (or (= cls "Integer") (= cls "java.lang.Integer"))) 5
+        (!= n 1) 0
+        (and (or (= cls "Long") (= cls "java.lang.Long")) (or (= name "valueOf") (= name "parseLong"))) (if (= name "valueOf") 1 4)
+        (and (or (= cls "Integer") (= cls "java.lang.Integer")) (or (= name "valueOf") (= name "parseInt"))) 2
+        (and (or (= cls "Double") (= cls "java.lang.Double")) (or (= name "valueOf") (= name "parseDouble"))) 3
+        :else 0))
+;;; Call a function of clj.quick, which takes its values in registers, and
+;;; leave the call to the runtime when it declines. Without a function, the
+;;; runtime gets all calls. A function of more than three arguments takes the
+;;; same operands as the runtime instead, and never declines.
+(defn direct! [(g (ptr Gen)) (quick i64) (slot i64) (target u32) (xs (slice u32))] (-> u32)
+  (cond
+    (< quick 0) (e/invoke! g slot target xs)
+    ; More than three values are in memory, and the function does all calls.
+    (> (len xs) 3) (e/checked! g (e/invoke! g quick target xs))
+    :else
+    (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+      (attempt! g quick xs out slow done)
+      (e/at! g slow) (e/assign! g out (e/invoke! g slot target xs)) (e/jump! g done)
+      (e/at! g done) (e/use! g out))))
+(defn attempt! [(g (ptr Gen)) (quick i64) (xs (slice u32)) (out u32) (slow u32) (done u32)] (-> void)
+  (let [zero (e/iconst g 0) n (len xs)]
+    (when (> n 3) (e/store-args! g xs))
+    (let [r (if (> n 3) (e/raw-call! g quick (get xs 0) (e/iconst g n) (.out g))
+              (e/raw-call! g quick (if (> n 0) (get xs 0) zero) (if (> n 1) (get xs 1) zero) (if (> n 2) (get xs 2) zero)))]
+      (when (> n 3) (e/clear-args! g n))
+      (e/checked! g r)
+    (e/assign! g out r)
+      (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) slow done))))
+;;; What compare answers for two small integers, or for the same keyword or
+;;; string. Other values go to SLOW.
+(defn order! [(g (ptr Gen)) (xs (slice u32)) (out u32) (slow u32) (done u32)] (-> void)
+  (let [x (get xs 0) y (get xs 1) same (e/block! g) differ (e/block! g) other (e/block! g) equal (e/block! g)]
+    (e/branch! g (e/cmp g cir/P-EQ x y) same differ)
+    (e/at! g differ)
+    (guard! g (bin g op/OP-AND (e/iconst g 1) (bin g op/OP-AND x y)) slow)
+    (e/assign! g out (choose g (e/cmp g cir/P-SLT x y) (e/lit g (v/small -1)) (e/lit g (v/small 1))))
+    (e/jump! g done)
+    (e/at! g same)
+    (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) equal other)
+    (e/at! g other)
+    (let [tag (object-tag! g x slow)]
+      (guard-any! g tag [v/KEY v/STR] slow))
+    (e/jump! g equal)
+    (e/at! g equal) (e/assign! g out (e/lit g (v/small 0))) (e/jump! g done)))
+(defn compare! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [out (e/local! g) general (e/block! g) slow (e/block! g) done (e/block! g)]
+    (intact! g COMPARE slow)
+    (order! g xs out general done)
+    (e/at! g general)
+    (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "core" "compare" 2) (get xs 0) (get xs 1) (e/iconst g 0))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; with-meta of a literal that is not a constant.
+(defn attach! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g (index-of "with-meta") slow)
+    (attempt! g (link/quick-slot "fresh" "with-meta" 2) xs out slow done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; The bare name of a class of java.lang, or an empty string.
+(defn lang-class [(cls String)] (-> String)
+  (let [bare (ty/bare cls)]
+    (if (or (= (len bare) (len cls)) (and (= (len cls) (+ 10 (len bare))) (utf/starts? cls "java.lang."))) bare "")))
+;;; Fields whose value is a number or a character that never changes.
+(defn constant? [(cls String) (name String)] (-> bool)
+  (let [bare (lang-class cls) integer (or (= bare "Long") (= bare "Integer") (= bare "Short") (= bare "Byte")) real (or (= bare "Double") (= bare "Float"))]
+    (or (and (or integer real (= bare "Character")) (or (= name "MAX_VALUE") (= name "MIN_VALUE") (= name "SIZE") (= name "BYTES")))
+        (and real (or (= name "POSITIVE_INFINITY") (= name "NEGATIVE_INFINITY") (= name "NaN")))
+        (and (= bare "Math") (or (= name "PI") (= name "E"))))))
+;;; Fields of the host that hold one object for good, which an executable
+;;; has to look up when it runs.
+(defn settled? [(cls String) (name String)] (-> bool)
+  (or (and (= cls "java.nio.charset.StandardCharsets")
+           (or (= name "UTF_8") (= name "US_ASCII") (= name "ISO_8859_1") (= name "UTF_16") (= name "UTF_16BE") (= name "UTF_16LE")))
+      (!= 0 (enums/constant cls name))))
+(defn settled! [(g (ptr Gen)) (desc u64)] (-> u32)
+  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) out (e/local! g) first (e/block! g) done (e/block! g)]
+    (e/assign! g out (e/ld g cell 24))
+    (e/branch! g (e/cmp g cir/P-EQ (e/use! g out) (e/lit g v/UNBOUND)) first done)
+    (e/at! g first)
+    (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "static" "field" 0) (e/lit g desc) cell (e/iconst g 0))))
+    (e/jump! g done) (e/at! g done) (e/use! g out)))
+;;; Other fields with the name of a constant. A library can still provide the
+;;; class, or replace its members, so a site asks again in a new epoch.
+(defn final? [(cls String) (name String)] (-> bool)
+  (let [own (fields/cell cls name)]
+    (and (!= name "") (>= (get name 0) 65) (<= (get name 0) 90) (!= "System" (ty/bare cls)) (or (= own 0) (= fields/FINAL (v/length own))))))
+(defn final! [(g (ptr Gen)) (desc u64)] (-> u32)
+  (let [cell (e/lit g (v/one v/BOX 0)) out (e/local! g) ask (e/block! g) done (e/block! g) entry (e/ld g cell 32)]
+    (guard! g entry ask)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g entry 32) (e/ld g (.rt g) (* 8 link/EPOCH))) ask)
+    (e/assign! g out (e/ld g entry 24)) (e/jump! g done)
+    (e/at! g ask)
+    (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "static" "final" 0) (e/lit g desc) cell (e/iconst g 0))))
+    (e/jump! g done) (e/at! g done) (e/use! g out)))
+;;; Whether a library has registered the static members of a class, or declares
+;;; to do so.
+(defn library? [(cls String)] (-> bool) (or (!= 0 (prov/provider-of cls)) (!= 0 (prov/by-name (load (prov/statics)) cls))))
+;;; A call of a static method that a library may have registered. The site
+;;; remembers the function until the next change of a class.
+(defn library! [(g (ptr Gen)) (desc u32) (xs (slice u32))] (-> u32)
+  (e/store-args! g xs)
+  (let [cell (e/lit g (v/one v/BOX 0)) n (e/iconst g (len xs)) out (e/local! g) entry (e/ld g cell 32)
+        miss (e/block! g) done (e/block! g)]
+    (guard! g entry miss)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g entry 32) (e/ld g (.rt g) (* 8 link/EPOCH))) miss)
+    (e/poll! g)
+    (let [f (e/ld g entry 24)] (e/assign! g out (e/call! g (e/ld g f 24) f n (.out g)))) (e/jump! g done)
+    (e/at! g miss)
+    (e/raw-call! g (link/quick-slot "static" "site" 0) desc cell n)
+    (e/assign! g out (e/raw-call! g link/STATIC desc n (.out g))) (e/jump! g done)
+    (e/at! g done)
+    (let [r (e/use! g out)] (e/clear-args! g (len xs)) (e/checked! g r))))
+;;; The whole name of a class that the namespace may have imported.
+(defn class-name [(cls String)] (-> String)
+  (let [known (if (= cls "") 0 (ty/resolve (reg/active) cls))] (if (= known 0) cls (ty/cls-name known))))
+(defn static-slot [(short String) (name String) (n i64)] (-> i64)
+  (let [cls (class-name short) bare (if (= cls "java.util.Arrays") "Arrays" (lang-class cls))]
+    (if (= cls "") -1 (link/quick-slot (if (= bare "") cls bare) name n))))
+(defn new-slot [(cls String) (n i64)] (-> i64)
+  (let [bare (cond (= cls "clojure.lang.MapEntry") "MapEntry" (= cls "java.util.ArrayList") "ArrayList"
+                   (= cls "java.math.BigInteger") "BigInteger" :else (lang-class cls))]
+    ; These two names need their packages.
+    (if (or (= bare "") (and (= (len cls) (len bare)) (or (= bare "MapEntry") (= bare "ArrayList")))) -1
+      (link/quick-slot "new" bare n))))
+;;; The constructor of a user type is remembered like a method: the cell
+;;; has an entry with a function that makes instances.
+(defn new! [(g (ptr Gen)) (cls u64) (known u64) (xs (slice u32))] (-> u32)
+  (let [target (e/lit g cls) quick (new-slot (v/string cls) (len xs))]
+    (if (or (>= quick 0) (and (!= known 0) (= 0 (v/d known)))) (direct! g quick link/NEW target xs)
+      (do
+        (e/store-args! g xs)
+        (let [n (e/iconst g (len xs)) cell (e/lit g (v/one v/BOX v/UNBOUND)) out (e/local! g)
+              slow (e/block! g) miss (e/block! g) done (e/block! g) entry (e/ld g cell 32)]
+          (guard! g (e/cmp g cir/P-NE entry (e/iconst g 0)) miss)
+          (guard! g (e/cmp g cir/P-EQ (e/ld g entry 40) (e/ld g (.rt g) (* 8 link/EPOCH))) miss)
+          (let [f (e/ld g entry 32)]
+            (e/assign! g out (e/call! g (e/ld g f 24) f n (.out g))) (e/jump! g done))
+          (e/at! g miss) (e/raw-call! g link/SITE cell n target) (e/jump! g slow)
+          (e/at! g slow) (e/assign! g out (e/raw-call! g link/NEW target n (.out g))) (e/jump! g done)
+          (e/at! g done)
+          (let [r (e/use! g out)] (e/clear-args! g (len xs)) (e/checked! g r)))))))
+;;; The primitive that a static method of clojure.lang.Numbers or RT is the
+;;; same as for N arguments, if the primitive has an inline form, or -1. A
+;;; call that leaves that form is done as a static call.
+(defn clojure-op [(cls String) (name String) (n i64)] (-> i64)
+  (let [core (cond (= cls "clojure.lang.Numbers") (if (and (= n 1) (= name "unchecked_minus")) "" (crt/core-name true name))
+                   (= cls "clojure.lang.RT") (crt/core-name false name) :else "")
+        i (if (= core "") -1 (index-of core))]
+    (if (inline? i n) i -1)))
+;;; A call of a static method without arguments, like (System/nanoTime). It
+;;; can also be a field in parentheses.
+(defn static-member! [(g (ptr Gen)) (cls u64) (name u64)] (-> u32)
+  (direct! g (static-slot (v/string cls) (v/string name) 0) link/STATIC
+    (e/lit g (vec/from [cls name (v/text "") (v/small 0)])) []))
+(defn static! [(g (ptr Gen)) (f u64) (casts u64) (xs (slice u32))] (-> u32)
+  (let [cls (v/string (fld f "class")) name (v/string (fld f "member")) i (math-op f casts (len xs))
+        desc (e/lit g (vec/from [(fld f "class") (fld f "member") (fld f "entry") (v/small (static-id cls name (len xs)))]))]
+    (if (< i 0)
+      (let [op (clojure-op cls name (len xs))]
+        (cond
+          (>= op 0) (dispatch! g op (Callee :var 0 :value desc :slot link/STATIC) xs false)
+          (and (= name "compare") (= 2 (len xs)) (or (= (lang-class cls) "Long") (= (lang-class cls) "Integer")))
+          (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+            (order! g xs out slow done)
+            (e/at! g slow) (e/assign! g out (e/invoke! g link/STATIC desc xs)) (e/jump! g done)
+            (e/at! g done) (e/use! g out))
+          :else
+          (let [quick (static-slot cls name (len xs))]
+            (if (and (< quick 0) (library? cls)) (library! g desc xs) (direct! g quick link/STATIC desc xs)))))
+      (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+        (guard! g (bin g op/OP-AND (e/iconst g 1) (bin g op/OP-AND (get xs 0) (get xs 1))) slow)
+        (e/assign! g out (calculate! g i (get xs 0) (get xs 1) slow)) (e/jump! g done)
+        (e/at! g slow) (e/assign! g out (e/invoke! g link/STATIC desc xs)) (e/jump! g done)
+        (e/at! g done) (e/use! g out)))))
+;;; The tests of Character for an ASCII character. The answers for the 128 of
+;;; them are the bits of two words, in the order of the characters.
+(defn ascii-test [(cls String) (name String) (n i64)] (-> u64)
+  (let [slot (if (and (= n 1) (= "Character" (lang-class cls)) (utf/starts? name "is")) (static-slot cls name 1) -1)
+        (mut low) (: 0 u64) (mut high) (: 0 u64) (mut plain) (>= slot 0)]
+    (when plain
+      (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) (v/at (load (link/entries)) slot))) none (p/cast (ptr u64) 0)]
+        (for [i (range 0 128)]
+          (let [r (f (v/character i) 0 none) bit (<< (: 1 u64) (cast u64 (& i 63)))]
+            (cond (= r v/TRUE) (if (< i 64) (set! low (| low bit)) (set! high (| high bit)))
+                  (!= r v/FALSE) (set! plain false) :else (do))))))
+    (if plain (v/make v/BOX 0 low high 0 0) 0)))
+(defn ascii-test! [(g (ptr Gen)) (test u64) (x u32) (yes u32) (no u32) (slow u32)] (-> void)
+  (let [zero (e/iconst g 0) code (bin g op/OP-LSHR x (e/iconst g 3)) below (e/cmp g cir/P-ULT x (e/iconst g 512))
+        low (e/iconst g (p/cast i64 (v/a test))) high (p/cast i64 (v/b test))
+        word (if (= high 0) low (choose g below low (e/iconst g high)))
+        bit (bin g op/OP-AND (bin g op/OP-LSHR word (bin g op/OP-AND code (e/iconst g 63))) (e/iconst g 1))]
+    (guard! g (bin g op/OP-AND (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4))
+                               (e/cmp g cir/P-ULT x (e/iconst g 1024))) slow)
+    (e/branch! g (e/cmp g cir/P-NE (if (= high 0) (bin g op/OP-AND bit below) bit) zero) yes no)))
+; Append an ASCII character to a compact builder with room for it, or to
+; the buffer of an open StringWriter. The sign bit of the capacity marks a
+; wide buffer. A synchronized buffer needs no lock with a single thread.
+(defn append-char! [(g (ptr Gen)) (b u32) (x u32) (done u32)] (-> void)
+  (let [other (e/block! g)]
+    (guard! g (bin g op/OP-AND (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4))
+                               (e/cmp g cir/P-ULT x (e/iconst g 1024))) other)
+    (let [tag (object-tag! g b other) zero (e/iconst g 0) buffer (e/local! g) shared (e/local! g)
+          builder (e/block! g) outer (e/block! g) sync (e/block! g) ready (e/block! g)]
+      (e/assign! g buffer b) (e/assign! g shared (e/ld g b 8))
+      (e/branch! g (is-tag g tag v/STRING-BUILDER) builder outer)
+      (e/at! g outer)
+      (guard! g (is-tag g tag v/WRITER) other)
+      (guard! g (e/cmp g cir/P-EQ zero (bin g op/OP-OR (e/ld g b 8) (e/ld g b 40))) other)
+      (guard! g (e/cmp g cir/P-EQ (e/ld g (e/ld g (.rt g) (* 8 link/ROUTED)) 0) zero) other)
+      (let [inner (e/ld g b 24)] (e/assign! g buffer inner) (e/assign! g shared (e/ld g inner 8)))
+      (e/jump! g builder)
+      (e/at! g builder)
+      (e/branch! g (e/cmp g cir/P-EQ (e/use! g shared) zero) ready sync)
+      (e/at! g sync) (e/branch! g (e/exclusive? g) ready other)
+      (e/at! g ready)
+    ; The capacity is negative in a buffer of wide characters.
+    (let [b (e/use! g buffer) n (e/ld g b 40) text (e/ld g b 24)]
+      (guard! g (e/cmp g cir/P-SLT n (e/ld g text 0)) other)
+      (cir/store-mem! (.f g) (e/add g (bin g op/OP-ADD text n) 8) (bin g op/OP-LSHR x (e/iconst g 3)) 0 1)
+      (e/st! g b 40 (e/add g n 1)) (e/st! g b 48 (e/iconst g 0))))
+    (e/jump! g done) (e/at! g other)))
+;;; The methods of ArrayList and its Iterator that loops call, in place. They
+;;; do what the quick functions of clj.lists do. Every other receiver, and a
+;;; list that needs more, goes to OTHER before anything has changed.
+(const HAS-NEXT 1)
+(const NEXT-ITEM 2)
+(const ADD-ITEM 3)
+(const LIST-SIZE 4)
+(const ITERATE 5)
+(defn list-method [(name String) (n i64)] (-> i64)
+  (cond (and (= n 1) (= name "hasNext")) HAS-NEXT (and (= n 1) (= name "next")) NEXT-ITEM
+        (and (= n 2) (= name "add")) ADD-ITEM (and (= n 1) (= name "size")) LIST-SIZE (and (= n 1) (= name "iterator")) ITERATE :else 0))
+; The state of an instance of exactly this class.
+(defn state-of! [(g (ptr Gen)) (x u32) (class i64) (other u32)] (-> u32)
+  (guard! g (is-tag g (object-tag! g x other) v/OBJECT) other)
+  (guard! g (e/cmp g cir/P-EQ (e/ld g x 24) (e/ld g (e/ld g (.rt g) (* 8 class)) 0)) other)
+  (e/ld g x 48))
+; The lock of a list is only for other threads. Code that waits, and the
+; runtime when it calls compiled code, let go of such locks, so that no fiber
+; of the only thread has one while compiled code runs. Without a safepoint
+; no other thread can arrive.
+(defn unlocked! [(g (ptr Gen)) (other u32)] (-> void) (guard! g (e/exclusive? g) other))
+; The buffer of the list that an iterator goes through. See lists/front.
+(defn iterated! [(g (ptr Gen)) (state u32) (other u32)] (-> u32)
+  (let [buffer (e/ld g state 16)] (guard! g buffer other) buffer))
+; No lock is needed to read the two positions.
+(defn has-next! [(g (ptr Gen)) (x u32) (yes u32) (no u32) (other u32)] (-> void)
+  (let [state (state-of! g x link/ITERATOR-CLASS other) size (e/ld g (iterated! g state other) 8) i (e/ld g state 8) end (e/block! g)]
+    (e/branch! g (e/cmp g cir/P-SLT i size) yes end)
+    (e/at! g end) (e/branch! g (e/cmp g cir/P-EQ i size) no other)))
+(defn list-method! [(g (ptr Gen)) (kind i64) (xs (slice u32)) (out u32) (done u32) (other u32)] (-> void)
+  (let [x (get xs 0) zero (e/iconst g 0)]
+    (cond
+      (= kind HAS-NEXT)
+      (let [yes (e/block! g) no (e/block! g)]
+        (has-next! g x yes no other)
+        (e/at! g yes) (e/assign! g out (e/lit g v/TRUE)) (e/jump! g done)
+        (e/at! g no) (e/assign! g out (e/lit g v/FALSE)))
+      (= kind NEXT-ITEM)
+      (let [state (state-of! g x link/ITERATOR-CLASS other) buffer (iterated! g state other) i (e/ld g state 8)]
+        (guard! g (e/cmp g cir/P-EQ (e/ld g state 32) (e/ld g buffer 40)) other)
+        (guard! g (e/cmp g cir/P-ULT i (e/ld g buffer 8)) other)
+        (unlocked! g other)
+        (e/assign! g out (e/ld g (bin g op/OP-ADD (e/ld g buffer 24) (bin g op/OP-SHL i (e/iconst g 3))) 0))
+        ; Neither word is a reference, so they need no barrier.
+        (e/st! g state 8 (e/add g i 1)) (e/st! g state 40 (e/add g (bin g op/OP-ADD i i) 1)))
+      :else
+      (let [state (state-of! g x link/LIST-CLASS other)]
+        (guard! g (e/cmp g cir/P-EQ (bin g op/OP-OR (e/ld g state 8) (e/ld g state 32)) zero) other)
+        (let [buffer (e/ld g state 24) size (e/ld g buffer 8)]
+          (cond
+            (= kind LIST-SIZE) (e/assign! g out (e/add g (bin g op/OP-ADD size size) 1))
+            (= kind ITERATE)
+            (let [it (e/raw-call! g link/ITERATE x buffer buffer)]
+              (guard! g (e/cmp g cir/P-NE it (e/lit g v/ABSENT)) other) (e/assign! g out it))
+            :else
+            (let [items (e/ld g buffer 24)]
+              (guard! g (e/cmp g cir/P-SLT size (e/ld g buffer 32)) other)
+              (guard! g items other)
+              (guard! g (e/cmp g cir/P-SLT (e/add g size 1) (bin g op/OP-LSHR (e/ld g items -8) (e/iconst g 8))) other)
+              (unlocked! g other)
+              (e/raw-call! g link/STORE items size (get xs 1))
+              (e/st! g buffer 8 (e/add g size 1)) (e/st! g buffer 40 (e/add g (e/ld g buffer 40) 1))
+              (e/assign! g out (e/lit g v/TRUE)))))))
+    (e/jump! g done)))
+;;; hasNext and next of the iterators of seqs and vectors. Code for any other
+;;; receiver goes on from here.
+(defn iterator-method! [(g (ptr Gen)) (kind i64) (x u32) (out u32) (done u32)] (-> void)
+  (let [slow (e/block! g)]
+    (attempt! g (link/quick-slot "fresh" (if (= kind HAS-NEXT) "more" "next-item") 0) [x] out slow done)
+    (e/at! g slow)))
+;;; The methods of byte streams that loops call, in place. They do what the
+;;; quick functions of clj.quick do for a stream in memory or with a buffer,
+;;; if it has the byte or the room for it. A stream whose guard somebody has,
+;;; or that another thread could use meanwhile, goes to OTHER like every other
+;;; receiver, and nothing has changed by then.
+(const READ-BYTE 1)
+(const UNREAD-BYTE 2)
+(const WRITE-BYTE 3)
+(const READ-RANGE 4)
+(defn stream-method [(name String) (n i64)] (-> i64)
+  (cond (= name "read") (cond (= n 1) READ-BYTE (= n 4) READ-RANGE :else 0)
+        (and (= n 2) (= name "unread")) UNREAD-BYTE (and (= n 2) (= name "write")) WRITE-BYTE :else 0))
+(defn load-byte! [(g (ptr Gen)) (at u32)] (-> u32) (cir/load-mem! (.f g) op/T-I64 at 0 1 false))
+(defn store-byte! [(g (ptr Gen)) (at u32) (x u32)] (-> void) (cir/store-mem! (.f g) at x 0 1) (do))
+; The state of a stream with this tag that needs no guard until the next
+; safepoint.
+(defn stream-state! [(g (ptr Gen)) (x u32) (tag i64) (other u32)] (-> u32)
+  (guard! g (is-tag g (object-tag! g x other) tag) other)
+  (let [state (e/ld g x 32)]
+    (guard! g (e/exclusive? g) other)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g (e/ld g state (io/GUARD-AT)) (sched/HOLDER-AT)) (e/iconst g 0)) other)
+    state))
+; Assign the next byte of a stream that has one at hand, or go to EMPTY.
+(defn take-byte! [(g (ptr Gen)) (state u32) (out u32) (done u32) (empty u32) (other u32)] (-> void)
+  (let [bytes (e/ld g state (io/BYTES-AT)) pos (e/ld g state (io/POS-AT))]
+    (guard! g bytes other)
+    (guard! g (e/cmp g cir/P-SLT pos (e/ld g state (io/LIMIT-AT))) empty)
+    (e/assign! g out (load-byte! g (bin g op/OP-ADD (e/ld g bytes 24) pos)))
+    (e/st! g state (io/POS-AT) (e/add g pos 1))
+    (e/jump! g done)))
+; The same for the bits of a long. A stream that nothing was pushed back to
+; has the next byte of the stream below it, which shares its guard.
+(defn next-byte! [(g (ptr Gen)) (x u32) (out u32) (done u32) (other u32)] (-> void)
+  (let [below (e/block! g)]
+    (take-byte! g (stream-state! g x v/BYTE-IN other) out done below other)
+    (e/at! g below)
+    (guard! g (e/cmp g cir/P-EQ (e/ld g x 8) (e/iconst g io/PUSHBACK)) other)
+    (let [source (e/ld g x 40)]
+      (guard! g (is-tag g (object-tag! g source other) v/BYTE-IN) other)
+      (take-byte! g (e/ld g source 32) out done other other))))
+(defn stream-method! [(g (ptr Gen)) (kind i64) (xs (slice u32)) (out u32) (done u32) (other u32)] (-> void)
+  (let [x (get xs 0) one (e/iconst g 1)]
+    (cond
+      (= kind READ-BYTE)
+      (let [byte (e/local! g) got (e/block! g)]
+        (next-byte! g x byte got other)
+        (e/at! g got)
+        (let [n (e/use! g byte)] (e/assign! g out (e/add g (bin g op/OP-ADD n n) 1))) (e/jump! g done))
+      (= kind UNREAD-BYTE)
+      (do
+        (guard! g (bin g op/OP-AND (get xs 1) one) other)
+        (let [state (stream-state! g x v/BYTE-IN other)]
+          (guard! g (e/cmp g cir/P-EQ (e/ld g x 8) (e/iconst g io/PUSHBACK)) other)
+          (let [bytes (e/ld g state (io/BYTES-AT)) pos (e/ld g state (io/POS-AT))]
+            (guard! g bytes other)
+            (guard! g (e/cmp g cir/P-SGT pos (e/iconst g 0)) other)
+            (let [i (e/add g pos -1)]
+              (store-byte! g (bin g op/OP-ADD (e/ld g bytes 24) i) (bin g op/OP-ASHR (get xs 1) one))
+              (e/st! g state (io/POS-AT) i))
+            (e/assign! g out (e/iconst g 0)) (e/jump! g done))))
+      (= kind WRITE-BYTE)
+      (do
+        (guard! g (bin g op/OP-AND (get xs 1) one) other)
+        (let [state (stream-state! g x v/BYTE-OUT other)]
+          (guard! g (e/cmp g cir/P-EQ (e/ld g x 8) (e/iconst g io/MEMORY)) other)
+          (let [buf (e/ld g state (io/BUF-AT)) size (e/ld g buf 8)]
+            (guard! g (e/cmp g cir/P-SLT size (e/ld g buf 32)) other)
+            (store-byte! g (bin g op/OP-ADD (e/ld g buf 24) size) (bin g op/OP-ASHR (get xs 1) one))
+            (e/st! g buf 8 (e/add g size 1))
+            (e/st! g state (io/WRITTEN-AT) (e/add g (e/ld g state (io/WRITTEN-AT)) 1))
+            (e/assign! g out (e/iconst g 0)) (e/jump! g done))))
+      :else
+      (let [off (get xs 2) n (get xs 3)]
+        ; Both are ints of 0 or more, so that they fit in one register.
+        (guard! g (bin g op/OP-AND (bin g op/OP-AND off n) one) other)
+        (guard! g (e/cmp g cir/P-ULT (bin g op/OP-OR off n) (e/iconst g 4294967296)) other)
+        (guard! g (is-tag g (object-tag! g x other) v/BYTE-IN) other)
+        (let [span (bin g op/OP-OR (bin g op/OP-SHL (bin g op/OP-LSHR off one) (e/iconst g 32)) (bin g op/OP-LSHR n one))
+              r (e/checked! g (e/raw-call! g (link/quick-slot "fresh" "read" 2) x (get xs 1) span))]
+          (e/assign! g out r)
+          (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) other done))))))
+; (.read x) as the bits of a long.
+(defn read-long! [(g (ptr Gen)) (method u64) (xs (slice u32)) (slot i64) (shape i64)] (-> u32)
+  (let [out (e/local! g) done (e/block! g) other (e/block! g)]
+    (next-byte! g (get xs 0) out done other)
+    (e/at! g other) (e/assign! g out (unlong! g (coerce! g "param" "long" (class-member! g method xs slot shape)))) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn member! [(g (ptr Gen)) (method u64) (xs (slice u32)) (slot i64) (shape i64)] (-> u32)
+  (let [name (v/string method) kind (list-method name (len xs)) stream (stream-method name (len xs))]
+    (cond (!= stream 0)
+      (let [out (e/local! g) done (e/block! g) other (e/block! g)]
+        (stream-method! g stream xs out done other)
+        (e/at! g other) (e/assign! g out (class-member! g method xs slot shape)) (e/jump! g done)
+        (e/at! g done) (e/use! g out))
+      (= kind 0) (class-member! g method xs slot shape)
+      :else
+      (let [out (e/local! g) done (e/block! g) other (e/block! g)]
+        (list-method! g kind xs out done other)
+        (e/at! g other)
+        (when (or (= kind HAS-NEXT) (= kind NEXT-ITEM)) (iterator-method! g kind (get xs 0) out done))
+        (e/assign! g out (class-member! g method xs slot shape)) (e/jump! g done)
+        (e/at! g done) (e/use! g out)))))
+(defn class-member! [(g (ptr Gen)) (method u64) (xs (slice u32)) (slot i64) (shape i64)] (-> u32)
+  (let [name (v/string method) n (len xs) id (cond (= name "getName") 68 (= name "getNamespace") 69 (= name "length") 52 :else -1)
+        text (js/method-id name (- n 1)) quick (link/quick-slot "" name (- n 1))
+        part (and (= n 3) (= name "substring")) append (and (= n 2) (= name "append"))]
+    (cond (and (= n 1) (>= id 0)) (access! g id (Callee :var 0 :value (e/lit g method) :slot slot) xs)
+          (and (= n 2) (= name "charAt")) (char-at! g (e/lit g method) xs slot)
+          (or (>= text 0) (>= quick 0) part append)
+          (let [b (get xs 0) out (e/local! g) slow (e/block! g) done (e/block! g)]
+            (when (and (= name "compareTo") (= n 2))
+              (let [rest (e/block! g)] (order! g xs out rest done) (e/at! g rest)))
+            ; An instance of a class goes through the cache of the site.
+            (when (quick/shared? name)
+              (let [object (e/block! g) other (e/block! g) tag (object-tag! g b other)]
+                (of-class! g tag object other)
+                (e/at! g object) (e/assign! g out (method! g method xs slot true)) (e/jump! g done)
+                (e/at! g other)))
+            (when (and (= name "valAt") (> n 1))
+              (let [rest (e/block! g)]
+                (scan! g b (get xs 1) (if (= n 3) (get xs 2) (e/iconst g 0)) out rest done) (e/at! g rest)))
+            (cond
+              (>= quick 0) (attempt! g quick xs out slow done)
+              :else
+              (do
+                (when append (e/assign! g out b) (append-char! g b (get xs 1) done))
+                (let [r (cond part (e/checked! g (e/raw-call! g link/STRING-PART b (get xs 1) (get xs 2)))
+                              (>= text 0) (e/raw-call! g link/STRING-METHOD b (e/iconst g text)
+                                            (if (= 2 n) (get xs 1) (e/iconst g 0)))
+                              :else (e/raw-call! g link/APPEND-TEXT b (get xs 1) (get xs 1)))]
+                  (e/assign! g out r)
+                  (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) slow done))))
+            (e/at! g slow) (e/assign! g out (e/invoke! g slot (e/lit g method) xs)) (e/jump! g done)
+            (e/at! g done) (e/use! g out))
+          :else
+          (let [place (if (< shape 0) -1 (field-place g shape method))]
+            (if (>= place 0) (known-field! g method (get xs 0) slot shape place) (method! g method xs slot false))))))
+(defn nth! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [a (get xs 0) index (get xs 1) out (e/local! g) slow (e/block! g) done (e/block! g)
+        zero (e/iconst g 0) some (e/block! g) none (e/block! g)]
+    (guard! g (bin g op/OP-AND (e/iconst g 1) (bin g op/OP-AND index (intact g 51))) slow)
+    ; Programs destructure nil when there is no value. The index must
+    ; still be an int.
+    (e/assign! g out (if (= 3 (len xs)) (get xs 2) zero))
+    (e/branch! g a some none)
+    (e/at! g none)
+    (e/branch! g (e/cmp g cir/P-ULT (bin g op/OP-ADD index (e/iconst g 4294967296)) (e/iconst g 8589934592)) done slow)
+    (e/at! g some)
+    (let [tag (object-tag! g a slow) i (bin g op/OP-ASHR index (e/iconst g 1)) items (e/block! g) other (e/block! g)]
+      (any-of! g tag [v/VECTOR v/ENTRY] items other)
+      (e/at! g other)
+      (known-or-object! g a tag "nth" index (if (= 3 (len xs)) (get xs 2) (e/lit g v/ABSENT)) out slow done (is-tag g tag v/STR))
+      (ascii-char! g a i out slow slow) (e/jump! g done)
+      (e/at! g items)
+      (guard! g (bin g op/OP-AND (e/cmp g cir/P-ULT i (e/ld g a 8)) (e/cmp g cir/P-ULT i (e/iconst g 2147483648))) slow)
+      (let [flat (e/block! g) whole (e/block! g) part (e/block! g) tree (e/block! g) items (bin g op/OP-ADD (e/ld g a 24) (bin g op/OP-SHL i (e/iconst g 3)))]
+        (e/branch! g (e/cmp g cir/P-EQ zero (e/ld g a 32)) flat tree)
+        (e/at! g flat)
+        (let [view (e/ld g a 40)]
+          (e/branch! g (e/cmp g cir/P-EQ zero view) whole part)
+          (e/at! g whole) (e/assign! g out (e/ld g items 0)) (e/jump! g done)
+          ; A part of such a vector starts at an offset.
+          (e/at! g part)
+          (e/assign! g out (e/ld g (bin g op/OP-ADD items (bin g op/OP-SHL (e/ld g view 8) (e/iconst g 3))) 0))
+          (e/jump! g done))
+        (e/at! g tree) (e/assign! g out (e/raw-call! g link/VECTOR-AT a i a)) (e/jump! g done)))
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; The value of a key in a small map, which is at most eight comparisons if the
+; key is a keyword. Anything else goes to SLOW.
+(defn scan! [(g (ptr Gen)) (x u32) (key u32) (default u32) (out u32) (slow u32) (done u32)] (-> void)
+  (guard! g (is-tag g (object-tag! g x slow) v/MAP) slow)
+  (guard! g (e/cmp g cir/P-EQ (bin g op/OP-OR (e/ld g x 32) (e/ld g x 40)) (e/iconst g 0)) slow)
+  (guard! g (is-tag g (object-tag! g key slow) v/KEY) slow)
+  (let [at (e/local! g) end (bin g op/OP-ADD (e/ld g x 24) (bin g op/OP-SHL (e/ld g x 8) (e/iconst g 4)))
+        turn (e/block! g) look (e/block! g) hit (e/block! g) next (e/block! g)]
+    (e/assign! g out default) (e/assign! g at (e/ld g x 24)) (e/jump! g turn)
+    (e/at! g turn)
+    (e/branch! g (e/cmp g cir/P-EQ (e/use! g at) end) done look)
+    (e/at! g look)
+    (e/branch! g (e/cmp g cir/P-EQ (e/ld g (e/use! g at) 0) key) hit next)
+    (e/at! g next)
+    (e/assign! g at (bin g op/OP-ADD (e/use! g at) (e/iconst g 16))) (e/jump! g turn)
+    (e/at! g hit)
+    (e/assign! g out (e/ld g (e/use! g at) 8)) (e/jump! g done)))
+; The value of a keyword in a map or record. The place of the field in the
+; first record class seen here is read inline, and so is the latest place of
+; the key in a small map.
+(defn field! [(g (ptr Gen)) (key u32) (x u32) (default u32) (link i64)] (-> u32)
+  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) out (e/local! g)
+        general (e/block! g) first (e/block! g) done (e/block! g) record (e/block! g) other (e/block! g)
+        tag (object-tag! g x general)]
+    (e/branch! g (is-tag g tag v/RECORD) record other)
+    (e/at! g other)
+    (guard! g (is-tag g tag v/MAP) general)
+    (guard! g (e/cmp g cir/P-EQ (bin g op/OP-OR (e/ld g x 32) (e/ld g x 40)) (e/iconst g 0)) general)
+    (let [place (e/ld g cell 8) pair (bin g op/OP-ADD (e/ld g x 24) place) hit (e/block! g) near (e/block! g) search (e/block! g)]
+      (only! g (e/cmp g cir/P-ULT place (bin g op/OP-SHL (e/ld g x 8) (e/iconst g 4))) search)
+      (e/branch! g (e/cmp g cir/P-EQ (e/ld g pair 0) key) hit search)
+      (e/at! g hit) (e/assign! g out (e/ld g pair 8)) (e/jump! g done)
+      (e/at! g search)
+      (let [val (e/raw-call! g link/MAP-FIELD cell x key)]
+        (e/assign! g out val)
+        (e/branch! g (e/cmp g cir/P-EQ val (e/lit g v/ABSENT)) near done)
+        (e/at! g near) (e/assign! g out default) (e/jump! g done)))
+    (e/at! g record)
+    (let [entry (e/ld g cell 24)]
+      (guard! g (e/cmp g cir/P-NE entry (e/lit g v/UNBOUND)) first)
+      (guard! g (e/cmp g cir/P-EQ (e/ld g entry 24) (e/ld g x 24)) general)
+      (e/assign! g out (e/ld g (bin g op/OP-ADD x (e/ld g entry 8)) 0)) (e/jump! g done))
+    (e/at! g first) (e/raw-call! g link/CACHE-FIELD cell x key) (e/jump! g general)
+    (e/at! g general)
+    (let [other (e/block! g)]
+      ; Options are often nil.
+      (e/assign! g out default) (e/branch! g x other done)
+      (e/at! g other) (e/assign! g out (e/checked! g (e/raw-call! g link key x default))) (e/jump! g done))
+    (e/at! g done) (e/use! g out)))
+; get and contains? share keyword invocation's calling convention.
+; Only use the absent sentinel for built-in collections. A custom
+; contains implementation can have different semantics from valAt.
+(defn lookup! [(g (ptr Gen)) (id i64) (f Callee) (xs (slice u32)) (named bool)] (-> u32)
+  (let [x (get xs 0) k (get xs 1) out (e/local! g) slow (e/block! g) done (e/block! g)
+        zero (e/iconst g 0)]
+    (intact! g id slow)
+    (if (= id 53)
+      (let [own (= (len xs) 3) default (if own (get xs 2) zero) link (if own link/LOOKUP-OR link/LOOKUP)]
+        (e/assign! g out (if named (field! g k x default link) (e/checked! g (e/raw-call! g link k x default)))))
+      (let [tag (object-tag! g x slow) indexed (e/block! g) keyed (e/block! g)]
+        (any-of! g tag [v/VECTOR v/ENTRY] indexed keyed)
+        (e/at! g indexed)
+        (guard! g (bin g op/OP-AND k (e/iconst g 1)) slow)
+        ; contains? on a vector uses Number.intValue, including the
+        ; low 32 bits of a tagged long outside the signed int range.
+        (let [i (bin g op/OP-ASHR (bin g op/OP-SHL k (e/iconst g 31)) (e/iconst g 32))]
+          (e/assign! g out (choose g (e/cmp g cir/P-ULT i (e/ld g x 8)) (e/lit g v/TRUE) (e/lit g v/FALSE))))
+        (e/jump! g done)
+        (e/at! g keyed)
+        (guard-any! g tag [v/MAP v/SET v/RECORD] slow)
+        (let [absent (e/lit g v/ABSENT) val (e/checked! g (e/raw-call! g link/LOOKUP k x absent))]
+          (e/assign! g out (choose g (e/cmp g cir/P-NE val absent) (e/lit g v/TRUE) (e/lit g v/FALSE))))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+;;; A constant map from characters, or from small integers, to integers below
+;;; 127 that are near each other, with such a default. This is how a case form
+;;; with many of them finds its clause. The answer is the length of the table,
+;;; with the first key in a, a string of the values in b, and in c whether the
+;;; keys are characters. Null stands for any other map.
+(const TABLE 1024)
+(defn index-table [(m u64) (default u64)] (-> u64)
+  (block :done
+    (unless (and (v/is? m v/MAP) (> (v/length m) 0) (v/small? default)) (return-from :done 0))
+    (let [ps (col/pairs m) n (v/length m) text (v/is? (v/at ps 0) v/CHAR) (mut low) (code-of (v/at ps 0)) (mut high) (code-of (v/at ps 0))]
+      (for [i (range 0 n)]
+        (let [k (v/at ps (* 2 i)) x (v/at ps (+ 1 (* 2 i)))]
+          (unless (and (if text (v/is? k v/CHAR) (v/small? k)) (v/small? x) (>= (v/number x) 0) (< (v/number x) 127)) (return-from :done 0))
+          (set! low (min low (code-of k))) (set! high (max high (code-of k)))))
+      (unless (and (>= (v/number default) 0) (< (v/number default) 127) (> low -1073741824) (< high 1073741824) (< (- high low) TABLE))
+        (return-from :done 0))
+      (let [size (+ 1 (- high low)) bytes (gc/allocate size true)]
+        (c/memset (p/cast (ptr i8) bytes) (cast i32 (v/number default)) (cast isize size))
+        (for [i (range 0 n)]
+          (c/memset (p/cast (ptr i8) (+ bytes (cast u64 (- (code-of (v/at ps (* 2 i))) low)))) (cast i32 (v/number (v/at ps (+ 1 (* 2 i))))) 1))
+        (v/make v/BOX size (v/small low) (v/text (cast String (slice::new (p/cast (ptr u8) bytes) size))) (if text 1 0) 0)))))
+(defn code-of [(k u64)] (-> i64) (cond (v/is? k v/CHAR) (cast i64 (v/code k)) (v/small? k) (v/number k) :else 0))
+(defn index-of! [(g (ptr Gen)) (f Callee) (xs (slice u32)) (table u64)] (-> u32)
+  (let [k (get xs 1) default (get xs 2) out (e/local! g) slow (e/block! g) done (e/block! g) on (e/block! g) text (= 1 (v/c table))]
+    (intact! g 53 slow)
+    (guard! g (if text (e/cmp g cir/P-EQ (bin g op/OP-AND k (e/iconst g 7)) (e/iconst g 4)) (bin g op/OP-AND k (e/iconst g 1))) slow)
+    (let [i (e/add g (bin g op/OP-ASHR k (e/iconst g (if text 3 1))) (- 0 (v/number (v/a table))))]
+      (e/assign! g out default)
+      (e/branch! g (e/cmp g cir/P-ULT i (e/iconst g (v/length table))) on done)
+      (e/at! g on)
+      (let [x (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD (e/lit g (v/b table)) i) 16 1 false)]
+        (e/assign! g out (e/add g (bin g op/OP-SHL x (e/iconst g 1)) 1))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn modify! [(g (ptr Gen)) (id i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [slow (e/block! g) done (e/block! g) out (e/local! g)]
+    (intact! g id slow)
+    (e/poll! g)
+    (let [m (get xs 0)
+          r (if (= id 58) (e/raw-call! g link/CONJ m (get xs 1) m) (e/raw-call! g link/ASSOC m (get xs 1) (get xs 2)))]
+      (e/assign! g out (e/checked! g r)) (e/jump! g done))
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+;;; What nested calls of assoc make, with the pairs of the innermost first.
+;;; The runtime copies a record or a small map once for all of them.
+(defn assoc-pairs! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [slow (e/block! g) done (e/block! g) out (e/local! g) n (len xs)]
+    (intact! g 59 slow)
+    (e/poll! g)
+    (attempt! g (link/quick-slot "assoc" "pairs" 5) xs out slow done)
+    (e/at! g slow)
+    (let [(mut r) (get xs 0)]
+      (for [i (range 0 (/ n 2))] (set! r (modify! g 59 f [r (get xs (+ 1 (* 2 i))) (get xs (+ 2 (* 2 i)))])))
+      (e/assign! g out r))
+    (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn identity-test? [(i i64) (n i64)] (-> bool)
+  (or (and (= n 1) (or (and (>= i 54) (<= i 56)) (and (>= i 64) (<= i 66)) (= i BOOLEAN)))
+      (and (= n 2) (= i 67))))
+(defn identity-test! [(g (ptr Gen)) (i i64) (a u32) (b u32)] (-> u32)
+  (cond (= i 54) (e/cmp g cir/P-EQ a (e/iconst g 0))
+        (= i 55) (e/cmp g cir/P-NE a (e/iconst g 0))
+        (= i 56) (e/cmp g cir/P-EQ (e/test g a) (e/iconst g 0))
+        (= i BOOLEAN) (e/test g a)
+        (= i 64) (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
+        (= i 65) (e/cmp g cir/P-EQ a (e/lit g v/FALSE))
+        (= i 66) (bin g op/OP-OR (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
+                                  (e/cmp g cir/P-EQ a (e/lit g v/FALSE)))
+        :else (e/cmp g cir/P-EQ a b)))
+; Integer arithmetic that wraps to 32 bits. A result outside the range
+; takes the general path.
+(defn narrow? [(i i64) (n i64)] (-> bool)
+  (or (and (= n 1) (or (= i 109) (= i 110))) (and (= n 2) (or (= i 111) (= i 112)))))
+(defn narrow! [(g (ptr Gen)) (i i64) (a u32) (b u32) (slow u32)] (-> u32)
+  (let [r (cond (= i 109) (e/add g a 2) (= i 110) (e/add g a -2)
+                (= i 111) (bin g op/OP-ADD a (e/add g b -1)) :else (bin g op/OP-SUB a (e/add g b -1)))]
+    (guard! g (e/cmp g cir/P-ULE (e/add g r 4294967296) (e/lit g (v/integer 4294967295))) slow)
+    r))
+;;; unchecked-int and unchecked-long of a small integer keep the low bits,
+;;; with their sign.
+(defn unchecked? [(i i64) (n i64)] (-> bool) (and (= n 1) (or (= i 44) (= i 45))))
+(defn unchecked! [(g (ptr Gen)) (i i64) (a u32)] (-> u32) (if (= i 45) a (truncate! g a 32)))
+; Type predicates answered from the tag of the operand.
+(defn kind-test? [(i i64) (n i64)] (-> bool) (and (= n 1) (or (= i 103) (and (>= i 113) (<= i 121)))))
+(defn kind-branch! [(g (ptr Gen)) (i i64) (x u32) (yes u32) (no u32) (slow u32)] (-> void)
+  (let [object (e/block! g) plain (e/block! g)]
+    (intact! g i slow)
+    (e/reference! g x object plain)
+    (e/at! g plain)
+    (cond (= i 118) (e/branch! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4)) yes no)
+          (= i 120) (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) yes no)
+          :else (e/jump! g no))
+    (e/at! g object)
+    (let [tag (e/ld g x 0)
+          kind (cond (= i 113) v/STR (= i 114) v/KEY (= i 115) v/SYM (= i 116) v/MAP (= i 117) v/SET
+                     (= i 103) v/REDUCED (= i 118) v/CHAR (= i 119) v/VECTOR (= i 120) v/DOUBLE :else v/LIST)
+          other (e/block! g)]
+      ; LIST through RANGE are the usual sequences.
+      (e/branch! g (if (= i 121) (e/cmp g cir/P-ULE (e/add g tag (- v/LIST)) (e/iconst g (- v/RANGE v/LIST))) (is-tag g tag kind)) yes other)
+      (e/at! g other)
+      (when (= i 116) (only! g (e/cmp g cir/P-NE tag (e/iconst g v/RECORD)) yes))
+      (when (= i 119) (only! g (e/cmp g cir/P-NE tag (e/iconst g v/ENTRY)) yes))
+      (cond
+        ; A user type can implement the interface of a map or a set.
+        (or (= i 116) (= i 117)) (e/branch! g (is-tag g tag v/OBJECT) slow no)
+        (<= i 118) (e/jump! g no)
+        ; The others have tags from that of instances on.
+        (= i 121) (e/branch! g (e/cmp g cir/P-ULT tag (e/iconst g v/OBJECT)) no slow)
+        ; User types and less common representations take the general path.
+        ; STR through SET are consecutive tags and cover most other values.
+        :else (e/branch! g (e/cmp g cir/P-ULE (e/add g tag (- v/STR)) (e/iconst g (- (if (= i 119) v/LAZY v/SET) v/STR))) no slow)))))
+(defn kind-test! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) slow (e/block! g)]
+    (kind-branch! g i (get xs 0) yes no slow)
+    (outcome! g yes no slow f xs)))
+; Two-argument equality. Identical words are equal, and two different
+; immediate values never are. Everything else is compared in the runtime.
+;;; With a literal keyword or text on one side, x is the other operand. Only
+;;; an object with a method of its own can say that it equals one.
+(const ANY 0)
+(const KEYWORD 1)
+(const TEXT 2)
+(defn equal-branch! [(g (ptr Gen)) (a u32) (b u32) (kind i64) (x u32) (text u64) (yes u32) (no u32)] (-> void)
+  (let [differ (e/block! g) call (e/block! g) object (e/block! g) second (e/block! g) seven (e/iconst g 7) zero (e/iconst g 0)]
+    (e/branch! g (e/cmp g cir/P-EQ a b) yes differ)
+    (e/at! g differ)
+    (cond
+      (= kind ANY)
+      (do (e/branch! g (bin g op/OP-AND a seven) second call)
+          (e/at! g second) (e/branch! g (bin g op/OP-AND b seven) no call))
+      :else
+      (let [tag (object-tag! g x no)]
+        (when (= kind TEXT)
+          (let [is-text (e/block! g)]
+            (e/branch! g (is-tag g tag v/STR) is-text object)
+            (e/at! g is-text) (text-same! g x text yes no)
+            (e/at! g object)))
+        (e/branch! g (is-tag g tag v/OBJECT) call no)))
+    (e/at! g call)
+    (e/branch! g (e/cmp g cir/P-EQ (e/checked! g (e/raw-call! g link/EQUAL a b zero)) (e/lit g v/TRUE)) yes no)))
+(defn equality! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32)) (kind i64) (x u32) (text u64)] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) slow (e/block! g)]
+    (intact! g i slow)
+    (equal-branch! g (get xs 0) (get xs 1) kind x text yes no)
+    (if (= i 14) (outcome! g yes no slow f xs) (outcome! g no yes slow f xs))))
+;;; Short literal texts are compared as words in place. The bytes of a text
+;;; follow its size, and fill whole words of its block.
+(const SHORT-TEXT 16)
+(defn short-text? [(x u64)] (-> bool) (and (v/is? x v/STR) (<= (v/length x) SHORT-TEXT)))
+; Up to eight bytes of a text from a place, as the low bytes of a word.
+(defn word-of [(x u64) (at i64)] (-> i64)
+  (let [s (v/string x) (mut w) (: 0 u64)]
+    (for [i (range 0 (min 8 (- (len s) at)))] (set! w (| w (<< (cast u64 (get s (+ at i))) (cast u64 (* 8 i))))))
+    (p/cast i64 w)))
+(defn mask-of [(n i64)] (-> i64) (if (>= n 8) -1 (- (<< 1 (* 8 n)) 1)))
+(defn first-bytes! [(g (ptr Gen)) (x u32) (at i64) (n i64)] (-> u32)
+  (let [w (e/ld g x (+ 16 at))] (if (>= n 8) w (bin g op/OP-AND w (e/iconst g (mask-of n))))))
+; Where to go when x, which is a text, has the same characters, and when not.
+(defn text-same! [(g (ptr Gen)) (x u32) (text u64) (yes u32) (no u32)] (-> void)
+  (let [n (v/length text)]
+    (only! g (e/cmp g cir/P-EQ (e/ld g x 8) (e/iconst g n)) no)
+    (for [i (range 0 (/ (+ n 7) 8))]
+      (only! g (e/cmp g cir/P-EQ (first-bytes! g x (* 8 i) (- n (* 8 i))) (e/iconst g (word-of text (* 8 i)))) no))
+    (e/jump! g yes)))
+; The methods of String that ask about a literal text of a few bytes.
+(defn text-method? [(name String) (text u64)] (-> bool)
+  (and (v/is? text v/STR) (> (v/length text) 0)
+       (or (and (= name "equals") (short-text? text))
+           (and (or (= name "startsWith") (= name "endsWith")) (<= (v/length text) 8))
+           (and (= name "indexOf") (= 1 (v/length text))))))
+(defn text-method! [(g (ptr Gen)) (method u64) (xs (slice u32)) (slot i64) (text u64)] (-> u32)
+  (let [x (get xs 0) name (v/string method) n (v/length text) out (e/local! g) other (e/block! g) yes (e/block! g) no (e/block! g) done (e/block! g)]
+    (guard! g (is-tag g (object-tag! g x other) v/STR) other)
+    (cond
+      (= name "equals") (text-same! g x text yes no)
+      (= name "indexOf")
+      (let [r (e/raw-call! g (link/quick-slot "text" "indexOf" 1) x (e/iconst g (word-of text 0)) x)]
+        (e/assign! g out r) (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) other done))
+      :else
+      (let [size (e/ld g x 8)]
+        (only! g (e/cmp g cir/P-SGE size (e/iconst g n)) no)
+        (e/branch! g (e/cmp g cir/P-EQ (e/iconst g (word-of text 0))
+                       (if (= name "startsWith") (first-bytes! g x 0 n)
+                         ; The word that ends with the text starts in the block.
+                         (let [w (e/ld g (bin g op/OP-ADD x size) 8)]
+                           (if (= n 8) w (bin g op/OP-LSHR w (e/iconst g (- 64 (* 8 n))))))))
+          yes no)))
+    (e/at! g yes) (e/assign! g out (e/lit g v/TRUE)) (e/jump! g done)
+    (e/at! g no) (e/assign! g out (e/lit g v/FALSE)) (e/jump! g done)
+    (e/at! g other) (e/assign! g out (member! g method xs slot -1)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; The value in a Reduced, or else the operand.
+(defn unreduced! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g 105 slow)
+    (e/assign! g out x)
+    (only! g (is-tag g (object-tag! g x done) v/REDUCED) done)
+    (e/assign! g out (e/ld g x 24)) (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; A tagged integer with its value cut to so many bits.
+(defn truncate! [(g (ptr Gen)) (x u32) (bits i64)] (-> u32)
+  (let [k (e/iconst g (- 63 bits))] (bin g op/OP-ASHR (bin g op/OP-SHL x k) k)))
+(defn low-byte! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g 50 slow) (guard! g (bin g op/OP-AND x (e/iconst g 1)) slow)
+    (e/assign! g out (truncate! g x 8)) (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn vreset! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) val (get xs 1) out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g 101 slow)
+    (guard! g (is-tag g (object-tag! g x slow) v/VOLATILE) slow)
+    (e/raw-call! g link/VRESET x (e/iconst g 0) val)
+    (e/assign! g out val) (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; The parts of lazy-seq and cons. Only a tail of an uncommon kind can run
+; other code, and so can the value of a lazy sequence that is no sequence.
+; And arrays for a few objects.
+(defn cell? [(i i64) (n i64)] (-> bool) (or (and (= n 1) (or (= i LAZY-SEQ) (= i CELLS) (= i OBJECT-ARRAY))) (and (= n 2) (= i CONS))))
+(defn cell! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) zero (e/iconst g 0) out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g i slow)
+    (cond (= i LAZY-SEQ) (e/assign! g out (e/raw-call! g (link/quick-slot "core" "make-lazy-seq" 1) x zero x))
+          (= i OBJECT-ARRAY)
+          (do (guard! g (bin g op/OP-AND (bin g op/OP-AND x (e/iconst g 1)) (e/cmp g cir/P-ULE x (e/lit g (v/small v/SHORT-COPY)))) slow)
+              (e/assign! g out (e/raw-call! g (link/quick-slot "core" "object-array" 1) x zero x)))
+          (= i CONS)
+          (do (e/poll! g) (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "core" "cons" 2) x (get xs 1) x))))
+          :else
+          (let [there (e/block! g) other (e/block! g)
+                known (| (span v/LIST v/RANGE) (span v/VECTOR v/SET) (span v/STR v/STR) (span v/CHUNK v/ITERATE))]
+            (e/assign! g out x)
+            (e/branch! g x there done)
+            (e/at! g there)
+            (let [tag (object-tag! g x other)]
+              (guard! g (e/cmp g cir/P-ULT tag (e/iconst g 64)) other)
+              (e/branch! g (has g known tag) done other))
+            (e/at! g other) (e/poll! g)
+            (e/assign! g out (e/checked! g (e/raw-call! g (link/quick-slot "core" "cells" 1) x zero x)))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Arithmetic for operands other than small integers, or none.
+(defn general! [(g (ptr Gen)) (i i64) (a u32) (b u32)] (-> u32)
+  (let [one (e/iconst g 3) unary (= b (cir/none))
+        slot (cond (or (= i 0) (= i 3)) link/PLUS (and (= i 1) unary) -1 (or (= i 1) (= i 4)) link/MINUS (= i 2) link/TIMES
+                   (= i 9) link/LESS (= i 10) link/LESS-EQUAL (= i 11) link/GREATER (= i 12) link/GREATER-EQUAL
+                   (or (= i 21) (= i 22) (= i 31) (= i 32)) link/BINARY
+                   (and (not unary) (or (and (>= i 5) (<= i 8)) (= i 13) (and (>= i 23) (<= i 25)) (and (>= i 33) (<= i 36)))) link/BINARY
+                   :else -1)
+        id (cond (or (= i 21) (= i 22) (= i 31) (= i 32)) (+ i 2) :else i)]
+    (if (< slot 0) (cir/none)
+      (e/raw-call! g slot a (e/iconst g id) (if unary one b)))))
+(defn accessor? [(i i64)] (-> bool)
+  (or (= i 52) (= i 61) (= i 68) (= i 69) (= i 84) (= i 87) (= i 107) (= i 108) (= i KEY) (= i VAL)))
+;;; Functions that clj.quick has for values in registers, as "core.NAME/N".
+(defn native-form? [(i i64) (n i64)] (-> bool)
+  (let [s (primitive i)]
+    (cond (= n 1) (or (= s "byte-array") (= s "persistent!") (= s "transient")) (= n 2) (= s "conj!") (= n 3) (= s "assoc!") :else false)))
+(defn native! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [out (e/local! g) slow (e/block! g) done (e/block! g)]
+    (intact! g i slow)
+    (attempt! g (link/quick-slot "core" (primitive i) (len xs)) xs out slow done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Whether dispatch! has an inline form for a primitive and an arity.
+(defn inline? [(i i64) (n i64)] (-> bool)
+  (cond (< i 0) false
+        (or (native-form? i n) (cell? i n)) true
+        (= n 1) (or (= i 105) (accessor? i) (step? i) (kind-test? i 1) (= i 57) (= i 39) (identity-test? i 1) (applicable? i 1) (narrow? i 1) (= i 50) (unchecked? i 1))
+        (= n 2) (or (= i 101) (= i COMPARE) (= i 58) (= i 51) (= i 53) (= i 60) (= i 38) (identity-test? i 2) (applicable? i 2) (narrow? i 2))
+        (= n 3) (or (= i 59) (= i 51) (= i 53) (= i 41) (chained? i))
+        :else (and (> n 3) (chained? i))))
+; Operations that go from pair to pair when they have more operands.
+(defn chained? [(i i64)] (-> bool) (or (combines? i) (and (>= i 9) (<= i 14))))
+(defn combines? [(i i64)] (-> bool) (or (and (>= i 0) (<= i 2)) (= i 7) (= i 8) (and (>= i 33) (<= i 35))))
+(defn chain! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32))] (-> u32)
+  (let [out (e/local! g) changed (e/block! g) done (e/block! g) n (len xs)]
+    (intact! g i changed)
+    (if (combines? i)
+      (let [(mut r) (get xs 0)]
+        (for [k (range 1 n)] (set! r (dispatch! g i f [r (get xs k)] false)))
+        (e/assign! g out r) (e/jump! g done))
+      ; A comparison that fails ends it.
+      (do (for [k (range 1 n)]
+            (e/assign! g out (dispatch! g i f [(get xs (- k 1)) (get xs k)] false))
+            (when (< k (- n 1)) (only! g (e/cmp g cir/P-NE (e/use! g out) (e/lit g v/FALSE)) done)))
+          (e/jump! g done)))
+    (e/at! g changed) (e/assign! g out (rebound! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Store a small integer in a long array, or any value in an Object[]. The
+; function does the rest, with a check of the type of the element.
+(defn store! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) val (get xs 2) out (e/local! g) slow (e/block! g) done (e/block! g) longs (e/block! g) boxed (e/block! g)]
+    (guard! g (bin g op/OP-AND (e/iconst g 1) (bin g op/OP-AND (get xs 1) (intact g 41))) slow)
+    (guard! g (is-tag g (object-tag! g x slow) v/ARRAY) slow)
+    (let [i (bin g op/OP-ASHR (get xs 1) (e/iconst g 1))]
+      (guard! g (e/cmp g cir/P-ULT i (e/ld g x 8)) slow)
+      (e/branch! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (cast i64 v/A-LONG))) longs boxed)
+      (e/at! g boxed)
+      (guard! g (e/cmp g cir/P-EQ (e/ld g x 32) (e/ld g (.rt g) (* 8 link/OBJECTS-NAME))) slow)
+      ; Only a pointer needs the write barrier.
+      (let [word (e/block! g) ref (e/block! g)]
+        (e/reference! g val ref word)
+        (e/at! g word)
+        (e/st! g (bin g op/OP-ADD (e/ld g x 24) (bin g op/OP-SHL i (e/iconst g 3))) 0 val) (e/assign! g out val) (e/jump! g done)
+        (e/at! g ref) (e/raw-call! g link/STORE (e/ld g x 24) i val) (e/assign! g out val) (e/jump! g done))
+      (e/at! g longs)
+      (guard! g (bin g op/OP-AND val (e/iconst g 1)) slow)
+      (cir/store-mem! (.f g) (bin g op/OP-ADD (e/ld g x 24) (bin g op/OP-SHL i (e/iconst g 3)))
+                      (bin g op/OP-ASHR val (e/iconst g 1)) 0 8))
+    (e/assign! g out val) (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Read an element or the length of an array. Characters, longs and
+; references are read in place, and the other packed kinds in the runtime.
+(defn array! [(g (ptr Gen)) (f Callee) (xs (slice u32))] (-> u32)
+  (let [x (get xs 0) out (e/local! g) slow (e/block! g) done (e/block! g) read (= 2 (len xs))]
+    (guard! g (if read (bin g op/OP-AND (e/iconst g 1) (bin g op/OP-AND (get xs 1) (intact g 38))) (original? g 39)) slow)
+    (guard! g (is-tag g (object-tag! g x slow) v/ARRAY) slow)
+    (let [n (e/ld g x 8)]
+      (if (not read) (e/assign! g out (e/add g (bin g op/OP-ADD n n) 1))
+        (let [i (bin g op/OP-ASHR (get xs 1) (e/iconst g 1)) kind (e/ld g x 40) ptr (e/ld g x 24)
+              boxed (e/block! g) packed (e/block! g) chars (e/block! g) rest (e/block! g) longs (e/block! g) other (e/block! g)]
+          (guard! g (e/cmp g cir/P-ULT i n) slow)
+          (e/branch! g (e/cmp g cir/P-EQ kind (e/iconst g 0)) boxed packed)
+          (e/at! g boxed)
+          (e/assign! g out (e/ld g (bin g op/OP-ADD ptr (bin g op/OP-SHL i (e/iconst g 3))) 0)) (e/jump! g done)
+          (e/at! g packed)
+          (e/branch! g (e/cmp g cir/P-EQ kind (e/iconst g (cast i64 v/A-CHAR))) chars rest)
+          (e/at! g rest)
+          (e/branch! g (e/cmp g cir/P-EQ kind (e/iconst g (cast i64 v/A-LONG))) longs other)
+          (e/at! g longs)
+          (let [n (e/ld g (bin g op/OP-ADD ptr (bin g op/OP-SHL i (e/iconst g 3))) 0)]
+            (e/assign! g out (e/add g (checked! g op/OP-ADD n n other) 1)))
+          (e/jump! g done)
+          (e/at! g chars)
+          (let [unit (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD ptr (bin g op/OP-SHL i (e/iconst g 1))) 0 2 false)]
+            (e/assign! g out (e/add g (bin g op/OP-SHL unit (e/iconst g 3)) 4)))
+          (e/jump! g done)
+          (e/at! g other) (e/assign! g out (e/raw-call! g link/ELEMENT x i x)))))
+    (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+;;; Whether primitive i is in place and its operands are tagged integers, which
+;;; have the low bit set.
+(defn tagged! [(g (ptr Gen)) (i i64) (a u32) (b u32)] (-> u32)
+  (let [bits (bin g op/OP-AND (intact g i) a)]
+    (bin g op/OP-AND (if (= b (cir/none)) bits (bin g op/OP-AND bits b)) (e/iconst g 1))))
+;;; A comparison as a condition: go to YES or NO without a boolean.
+(defn comparison? [(i i64) (n i64)] (-> bool) (and (predicate? i) (!= i 14) (!= i 15) (applicable? i n)))
+(defn compare-branch! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32)) (yes u32) (no u32)] (-> void)
+  (let [slow (e/block! g) same (e/block! g) changed (e/block! g) a (get xs 0) b (if (= 2 (len xs)) (get xs 1) (cir/none))]
+    (guard! g (tagged! g i a b) slow)
+    (e/branch! g (calculate! g i a b slow) yes no)
+    (e/at! g slow)
+    (e/branch! g (original? g i) same changed)
+    (e/at! g same)
+    (let [r (general! g i a b)]
+      (if (= r (cir/none)) (e/jump! g changed) (e/truth! g (e/checked! g r) yes no))
+      (e/at! g changed)
+      (e/truth! g (if (= r (cir/none)) (fallback! g f xs) (rebound! g f xs)) yes no))))
+(defn dispatch! [(g (ptr Gen)) (i i64) (f Callee) (xs (slice u32)) (named bool)] (-> u32)
+  (let [n (len xs) simple (or (and (= n 1) (= i 57)) (identity-test? i n))]
+    (cond (native-form? i n) (native! g i f xs)
+          (and (> n 2) (chained? i)) (chain! g i f xs)
+          (and (= n 1) (accessor? i)) (access! g i f xs)
+          (and (= n 1) (step? i)) (step! g i f xs)
+          (kind-test? i n) (kind-test! g i f xs)
+          (and (= i 105) (= n 1)) (unreduced! g f xs)
+          (and (= i 101) (= n 2)) (vreset! g f xs)
+          (cell? i n) (cell! g i f xs)
+          (and (= i COMPARE) (= n 2)) (compare! g f xs)
+          (and (= i 50) (= n 1)) (low-byte! g f xs)
+          (and (= n 2) (or (= i 14) (= i 15))) (equality! g i f xs ANY (get xs 0) 0)
+          (or (and (= i 39) (= n 1)) (and (= i 38) (= n 2))) (array! g f xs)
+          (and (= i 41) (= n 3)) (store! g f xs)
+          (or (and (= i 58) (= n 2)) (and (= i 59) (= n 3))) (modify! g i f xs)
+          (and (= i 51) (or (= n 2) (= n 3))) (nth! g f xs)
+          (or (and (= i 53) (or (= n 2) (= n 3))) (and (= i 60) (= n 2))) (lookup! g i f xs named)
+          :else
       (let [slow (e/block! g) exit (e/block! g) out (e/local! g)
             a (get xs 0) b (if (= n 2) (get xs 1) (cir/none))
-            root (e/ld g (.rt g) (* 8 (+ link/ROOTS i)))
-            (mut ok) (bin g op/OP-AND (e/cmp g cir/P-EQ root target) (e/cmp g cir/P-NE target (e/iconst g 0)))]
-        (unless simple
-          (set! ok (bin g op/OP-AND ok a))
-          (when (= n 2) (set! ok (bin g op/OP-AND ok b))))
+            ok (if simple (original? g i) (tagged! g i a b))]
         (guard! g ok slow)
-        (let [r (cond (= i 54) (e/cmp g cir/P-EQ a (e/iconst g 0))
-                      (= i 55) (e/cmp g cir/P-NE a (e/iconst g 0))
-                      (= i 56) (e/cmp g cir/P-EQ (e/test g a) (e/iconst g 0))
-                      (= i 57) a
-                      (= i 64) (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
-                      (= i 65) (e/cmp g cir/P-EQ a (e/lit g v/FALSE))
-                      (= i 66) (bin g op/OP-OR (e/cmp g cir/P-EQ a (e/lit g v/TRUE))
-                                                (e/cmp g cir/P-EQ a (e/lit g v/FALSE)))
-                      (= i 67) (e/cmp g cir/P-EQ a b)
+        (let [r (cond (= i 57) a
+                      simple (identity-test! g i a b)
+                      (narrow? i n) (narrow! g i a b slow)
+                      (unchecked? i n) (unchecked! g i a)
                       :else (calculate! g i a b slow))]
           (e/assign! g out (if (or (predicate? i) (and simple (!= i 57)))
                                (choose g r (e/lit g v/TRUE) (e/lit g v/FALSE)) r)))
         (e/jump! g exit)
-        (e/at! g slow) (e/assign! g out (e/invoke! g fallback target xs)) (e/jump! g exit)
+        (e/at! g slow)
+        (cond
+          simple (e/assign! g out (rebound! g f xs))
+          ; A call with hints for longs has its own checks.
+          (!= (.slot f) link/CALL) (e/assign! g out (fallback! g f xs))
+          :else
+          (let [same (e/block! g) changed (e/block! g)]
+            (e/branch! g (original? g i) same changed)
+            (e/at! g same)
+            (let [r (general! g i a b)]
+              (if (= r (cir/none)) (e/jump! g changed)
+                (do (e/assign! g out (e/checked! g r)) (e/jump! g exit)))
+              (e/at! g changed)
+              (e/assign! g out (if (= r (cir/none)) (fallback! g f xs) (rebound! g f xs))))))
+        (e/jump! g exit)
         (e/at! g exit) (e/use! g out)))))
+; The fields of a deftype, from its own methods. The receiver was found
+; through its class, so its layout is known here. A record with one or
+; two fields stores them in the header.
+(defn slot-op [(name String)] (-> i64)
+  (cond (= name "__deftype-slot") 0 (= name "__deftype-mutable-slot") 1 (= name "__deftype-slot-set!") 2 :else -1))
+(defn slot-read! [(g (ptr Gen)) (x u32) (i i64) (n i64) (mutable bool)] (-> u32)
+  (if (or mutable (> n 2)) (e/ld g x (+ 56 (* 8 i)))
+    (let [record (is-tag g (e/ld g x 0) v/RECORD)]
+      (e/ld g (bin g op/OP-ADD x (choose g record (e/iconst g (+ 40 (* 8 i))) (e/iconst g (+ 56 (* 8 i))))) 0))))
+(defn slot-write! [(g (ptr Gen)) (x u32) (i i64) (val u32) (f Callee) (key u64) (n i64)] (-> u32)
+  (let [out (e/local! g) ref (e/block! g) converts (e/block! g) quick (e/block! g) done (e/block! g)]
+    ; Few classes have a field that converts what is stored in it.
+    (guard! g (e/cmp g cir/P-EQ (e/ld g x 32) (e/iconst g 0)) converts)
+    ; Only a pointer needs the write barrier.
+    (e/reference! g val ref quick)
+    (e/at! g quick) (e/st! g x (+ 56 (* 8 i)) val) (e/assign! g out val) (e/jump! g done)
+    (e/at! g ref) (e/assign! g out (e/raw-call! g link/SET-SLOT x (e/iconst g i) val)) (e/jump! g done)
+    (e/at! g converts)
+    (e/assign! g out (fallback! g f [x (e/lit g key) (e/lit g (v/small i)) (e/lit g (v/small n)) val])) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+; Conversions leave most operands unchanged. A character and the integer
+; with its code differ by a shift.
+(const OBJECTS "[Ljava.lang.Object;")
+(defn cast! [(g (ptr Gen)) (what u64) (x u32)] (-> u32)
+  (let [full (v/string (if (v/is? what v/KEY) (v/c what) what)) space (if (v/is? what v/KEY) (v/string (v/b what)) "")
+        n (len full) start (if (utf/starts? full "jolt-") 5 0)
+        name (sub full start (if (and (> start 0) (utf/ends? full "-cast")) (- n 5) n))
+        int (or (= name "int") (= name "unchecked-int")) long (or (= name "long") (= name "unchecked-long"))
+        char (or (= name "char") (= name "unchecked-char")) free (utf/starts? name "unchecked-")
+        width (cond (utf/ends? name "byte") 8 (utf/ends? name "short") 16 :else 0)
+        kind (if (= space "") (arr/storage-code (arr/hint full)) 0)
+        objects (and (= space "") (or (= full OBJECTS) (= (arr/hint full) OBJECTS)))
+        target (e/lit g what)]
+    (cond
+      (or (= space "param") (= space "result")) (if (= space "param") (coerce! g space name x) (e/invoke! g link/COERCE target [x]))
+      (not (or int long char (= name "byte") (= name "short") (= name "double") (= name "boolean") objects (!= kind 0))) (e/invoke! g link/COERCE target [x])
+      (= name "boolean") (choose g (e/test g x) (e/lit g v/TRUE) (e/lit g v/FALSE))
+      :else
+      (let [out (e/local! g) slow (e/block! g) done (e/block! g) one (e/iconst g 1)]
+        (e/assign! g out x)
+        (cond
+          (= name "double") (guard! g (is-tag g (object-tag! g x slow) v/DOUBLE) slow)
+          (!= width 0)
+          (do (guard! g (bin g op/OP-AND x one) slow) (guard! g (e/cmp g cir/P-EQ x (truncate! g x width)) slow))
+          ; Arrays of another class have to pass the test of the runtime.
+          objects
+          (let [there (e/block! g)]
+            (e/branch! g (e/cmp g cir/P-EQ x (e/iconst g 0)) done there)
+            (e/at! g there)
+            (guard! g (is-tag g (object-tag! g x slow) v/ARRAY) slow)
+            (guard! g (e/cmp g cir/P-EQ (e/ld g x 32) (e/ld g (.rt g) (* 8 link/OBJECTS-NAME))) slow))
+          (!= kind 0)
+          (let [there (e/block! g)]
+            (e/branch! g (e/cmp g cir/P-EQ x (e/iconst g 0)) done there)
+            (e/at! g there)
+            (guard! g (is-tag g (object-tag! g x slow) v/ARRAY) slow)
+            (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (cast i64 kind))) slow))
+          char
+          (let [number (e/block! g)]
+            (e/branch! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4)) done number)
+            (e/at! g number)
+            (guard! g (bin g op/OP-AND x one) slow)
+            (guard! g (e/cmp g cir/P-ULE x (e/lit g (v/small 65535))) slow)
+            (e/assign! g out (bin g op/OP-SHL x (e/iconst g 2))))
+          :else
+          (let [number (e/block! g) other (e/block! g)]
+            (e/branch! g (bin g op/OP-AND x one) number other)
+            (e/at! g other)
+            (when long
+              (let [rest (e/block! g)]
+                (e/branch! g (is-tag g (object-tag! g x rest) v/LONG) done rest) (e/at! g rest)))
+            (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4)) slow)
+            (e/assign! g out (bin g op/OP-ASHR x (e/iconst g 2))) (e/jump! g done)
+            (e/at! g number)
+            (when (and int free) (e/assign! g out (truncate! g x 32)))
+            (when (and int (not free))
+              (guard! g (e/cmp g cir/P-SGE x (e/lit g (v/small -2147483648))) slow)
+              (guard! g (e/cmp g cir/P-SLE x (e/lit g (v/small 2147483647))) slow))))
+        (e/jump! g done)
+        (e/at! g slow)
+        (e/assign! g out (e/invoke! g (cond long link/TO-LONG (= name "double") link/TO-DOUBLE :else link/COERCE) target [x]))
+        (e/jump! g done)
+        (e/at! g done) (e/use! g out)))))
+; The last class seen at a call site and the function it implements the
+; method with, in an immutable entry. The cell is empty in an image, and
+; tells whether the arguments may need a conversion. A method table change
+; starts a new epoch.
+; Arguments go to the outgoing area before any other call, which would
+; otherwise keep copies of them in this frame.
+; A call without arguments can read a field, which needs no call. Only
+; the other paths store the instance there. KNOWN says that the receiver is
+; an instance of a class already.
+;;; The value of KEY in a map, at the place where the site found it last, or
+;;; go to OTHER. A function only counts if the name had a dash.
+(defn map-part! [(g (ptr Gen)) (x u32) (key u64) (dash bool) (out u32) (done u32) (other u32)] (-> void)
+  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) miss (e/block! g) place (e/ld g cell 8) k (e/lit g key)]
+    ; A library can give maps methods, which makes a new epoch.
+    (guard! g (e/cmp g cir/P-EQ (e/ld g cell 32) (e/ld g (.rt g) (* 8 link/EPOCH))) miss)
+    (guard! g (e/cmp g cir/P-EQ (bin g op/OP-OR (e/ld g x 32) (e/ld g x 40)) (e/iconst g 0)) miss)
+    (guard! g (e/cmp g cir/P-ULT place (bin g op/OP-SHL (e/ld g x 8) (e/iconst g 4))) miss)
+    (let [pair (bin g op/OP-ADD (e/ld g x 24) place)]
+      (guard! g (e/cmp g cir/P-EQ (e/ld g pair 0) k) miss)
+      (let [val (e/ld g pair 8)]
+        (e/assign! g out val)
+        (unless dash
+          (let [tag (object-tag! g val done)]
+            (guard! g (e/cmp g cir/P-NE tag (e/iconst g v/FN)) other)
+            (guard! g (e/cmp g cir/P-NE tag (e/iconst g v/BUILTIN)) other)))
+        (e/jump! g done)))
+    (e/at! g miss)
+    (let [r (e/raw-call! g (link/quick-slot "map" (if dash "dash-part" "part") 1) x k cell)]
+      (e/assign! g out r)
+      (e/branch! g (e/cmp g cir/P-EQ r (e/lit g v/ABSENT)) other done))))
+(defn method! [(g (ptr Gen)) (method u64) (xs (slice u32)) (slot i64) (known bool)] (-> u32)
+  ; A receiver alone is stored late, on the ways to the slow paths.
+  (let [alone (= 1 (len xs)) few (< (len xs) e/REGISTERS)]
+  (unless alone (e/store-args! g xs))
+  (let [x (get xs 0) n (e/iconst g (len xs)) out (e/local! g)
+        slow (e/block! g) miss (e/block! g) called (e/block! g) returned (e/block! g) done (e/block! g)]
+    (when alone (e/waiting! g slow miss xs))
+    (unless known
+      (let [object (e/block! g)] (of-class! g (object-tag! g x slow) object slow) (e/at! g object)))
+    (let [cell (e/lit g (v/one v/BOX (if (= slot link/REFLECT-MEMBER) v/TRUE v/UNBOUND))) entry (e/ld g cell 32)]
+      (current! g entry (e/ld g x 24) miss)
+      ; The value of a field. See field-code in clj.interop.
+      (when alone
+        (let [code (bin g op/OP-LSHR (e/ld g entry 8) (e/iconst g 1)) field (e/block! g) method (e/block! g)]
+          (e/branch! g code field method)
+          (e/at! g field)
+          (e/assign! g out (e/ld g (bin g op/OP-ADD x code) 0))
+          (e/jump! g done)
+          (e/at! g method)))
+      (e/stored! g)
+      (let [f (e/ld g entry 32)]
+        (if few (do (e/assign! g out (if alone (e/call-function! g f xs) (e/call-stored! g f xs))) (e/jump! g returned))
+          (do (e/poll! g)
+              (e/assign! g out (e/call! g (e/ld g f 24) f n (.out g))) (e/jump! g called))))
+      (e/at! g miss)
+      (e/raw-call! g link/CACHE-MEMBER cell (e/ld g (.out g) 0) (e/lit g method)) (e/jump! g slow))
+    (e/at! g slow)
+    ; The value of a keyword of a map, read as a field.
+    (let [part (if alone (quick/part-key (v/string method)) 0)]
+      (when (!= part 0)
+        (let [other (e/block! g) x (e/ld g (.out g) 0)]
+          (guard! g (is-tag g (object-tag! g x other) v/MAP) other)
+          (map-part! g x part (utf/starts? (v/string method) "-") out called other)
+          (e/at! g other))))
+    (e/assign! g out (e/raw-call! g slot (e/lit g method) n (.out g))) (e/jump! g called)
+    (e/at! g called) (e/clear-args! g (len xs)) (e/jump! g returned)
+    (e/at! g returned) (e/checked! g (e/use! g out)) (e/jump! g done)
+    (e/at! g done) (e/use! g out))))
+;;; Reads of fields of one local share an entry, which has the places of all
+;;; of these fields, for each of two classes. The first read compares the class
+;;; and keeps the places. The next ones only take their own, as an instance
+;;; does not change its class.
+(const FIELDS 4)
+(defn field-place [(g (ptr Gen)) (shape i64) (name u64)] (-> i64)
+  (let [pool (.constants g) (mut cell) (.cell (get (.shapes g) shape))]
+    ; The first constant is the table of the runtime.
+    (when (= 0 cell)
+      (set! cell (v/length pool))
+      (v/append! pool (v/one v/BOX v/UNBOUND)) (v/append! pool (vec/empty))
+      (e/set-shape! g shape cell false))
+    (let [names (v/item pool (+ cell 1)) n (v/length names) (mut i) 0]
+      (while (and (< i n) (!= name (vec/nth names i))) (set! i (+ i 1)))
+      (cond (< i n) i (< n FIELDS) (do (v/put! (v/a pool) (+ cell 1) (vec/conj names name)) n) :else -1))))
+(defn known-field! [(g (ptr Gen)) (method u64) (x u32) (slot i64) (shape i64) (place i64)] (-> u32)
+  (let [s (get (.shapes g) shape) out (e/local! g) offset (e/local! g) full (e/block! g) object (e/block! g) read (e/block! g)
+        slow (e/block! g) miss (e/block! g) done (e/block! g)]
+    (if (.used s)
+      (let [at (place-of g (e/use! g (.offsets s)) place)] (e/assign! g offset at) (e/branch! g at read full))
+      (do (e/set-shape! g shape (.cell s) true)
+          (e/jump! g full)))
+    (e/at! g full)
+    (of-class! g (object-tag! g x slow) object slow)
+    (e/at! g object)
+    ; A local of a loop over a tree is an inner node at first and then a leaf.
+    (let [cell (e/constant g (.cell s)) class (e/ld g x 24) all (e/local! g) known (e/block! g)]
+      (for [way (range 0 2)]
+        (let [entry (e/ld g cell (+ 32 (* 8 way))) next (if (= way 0) (e/block! g) miss)]
+          (current! g entry class next)
+          (e/assign! g all (e/ld g entry 32)) (e/jump! g known)
+          (when (= way 0) (e/at! g next))))
+      (e/at! g known)
+      (let [places (e/use! g all) at (place-of g places place)]
+        (e/assign! g (.offsets s) places) (e/assign! g offset at) (e/branch! g at read slow))
+      (e/at! g miss) (e/raw-call! g link/CACHE-FIELDS cell x (e/constant g (+ (.cell s) 1))) (e/jump! g slow))
+    (e/at! g read) (e/assign! g out (e/ld g (bin g op/OP-ADD x (e/use! g offset)) 0)) (e/jump! g done)
+    (e/at! g slow)
+    (let [r (e/invoke! g slot (e/lit g method) [x])] (e/assign! g out r)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn place-of [(g (ptr Gen)) (all u32) (i i64)] (-> u32)
+  (let [x (if (= i 0) all (bin g op/OP-LSHR all (e/iconst g (* 16 i))))]
+    (if (= i (- FIELDS 1)) x (bin g op/OP-AND x (e/iconst g 65535)))))
+;;; Methods are cached by the receiver's class for each protocol function.
+;;; The lookup in the table of types/cached-method is inline for nil, small
+;;; integers and tags whose values all have the same method, and for
+;;; instances, whose class is the key. The method of an instance of a reify
+;;; form is at the same place in the table of each one.
+(defn tag-slot [(g (ptr Gen)) (tag u32)] (-> u32) (bin g op/OP-SHL (e/add g tag ty/WAYS) (e/iconst g 3)))
+; The offset in a table of entries for a class, as types/way has it.
+(defn place! [(g (ptr Gen)) (key u32) (shift i64) (width i64)] (-> u32)
+  (bin g op/OP-SHL (bin g op/OP-LSHR (bin g op/OP-MUL key (e/iconst g (p/cast i64 ty/MIX))) (e/iconst g shift)) (e/iconst g width)))
+; The current entry for a key, in one of its two ways.
+(defn method-entry! [(g (ptr Gen)) (table u32) (key u32) (slow u32)] (-> u32)
+  (let [out (e/local! g) way (place! g key ty/WAY-SHIFT 4) second (e/block! g) hit (e/block! g)]
+    (for [i (range 0 2)]
+      (let [entry (e/ld g (bin g op/OP-ADD table (if (= i 0) way (e/add g way 8))) 0)]
+        (current! g entry key (if (= i 0) second slow))
+        (e/assign! g out entry) (e/jump! g hit)
+        (when (= i 0) (e/at! g second))))
+    (e/at! g hit) (e/use! g out)))
+(defn protocol! [(g (ptr Gen)) (names u64) (xs (slice u32))] (-> u32)
+  (e/store-args! g xs)
+  (let [x (get xs 0) cell (e/lit g (v/one v/BOX v/UNBOUND)) f (e/local! g) slow (e/block! g) ready (e/block! g)
+        table (e/ld g cell 24) zero (e/iconst g 0) at (e/local! g) found (e/block! g) uniform (e/block! g)
+        there (e/block! g) other (e/block! g) object (e/block! g) plain (e/block! g) class (e/block! g) own (e/block! g)]
+    (guard! g (e/cmp g cir/P-NE table (e/lit g v/UNBOUND)) slow)
+    (e/assign! g at (tag-slot g x))
+    (e/branch! g x there uniform)
+    (e/at! g there)
+    (e/branch! g (bin g op/OP-AND x (e/iconst g 7)) other object)
+    (e/at! g other)
+    (guard! g (bin g op/OP-AND x (e/iconst g 1)) slow)
+    (e/assign! g at (tag-slot g (e/iconst g v/LONG))) (e/jump! g uniform)
+    (e/at! g object)
+    (let [tag (e/ld g x 0)]
+      (e/assign! g at (tag-slot g tag))
+      (e/branch! g (is-tag g tag v/RECORD) class plain)
+      (e/at! g plain)
+      (e/branch! g (is-tag g tag v/OBJECT) found uniform)
+      (e/at! g found)
+      (e/branch! g (e/ld g x 40) own class))
+    (e/at! g own)
+    (let [methods (e/ld g x 40) layout (e/ld g methods 48)]
+      (guard! g layout slow)
+      (let [entry (method-entry! g table (e/add g (e/ld g x 24) ty/OWN) slow) n (e/ld g entry 8)]
+        (guard! g n slow)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g entry 48) layout) slow)
+        (e/assign! g f (e/ld g (bin g op/OP-ADD (e/ld g methods 24) (bin g op/OP-SHL n (e/iconst g 3))) 0)) (e/jump! g ready)))
+    (e/at! g uniform)
+    (let [entry (e/ld g (bin g op/OP-ADD table (e/use! g at)) 0)]
+      (guard! g (e/cmp g cir/P-NE entry zero) slow)
+      (guard! g (e/cmp g cir/P-EQ (e/ld g entry 40) (e/ld g (.rt g) (* 8 link/EPOCH))) slow)
+      (e/assign! g f (e/ld g entry 32)) (e/jump! g ready))
+    (e/at! g class)
+    (let [entry (method-entry! g table (e/ld g x 24) slow)] (e/assign! g f (e/ld g entry 32)) (e/jump! g ready))
+    (e/at! g slow)
+    (e/assign! g f (e/raw-call! g link/PROTOCOL cell x (e/lit g names))) (e/jump! g ready)
+    (e/at! g ready)
+    (e/checked! g (e/call-stored! g (e/use! g f) xs))))
+;;; A call of a protocol function that a Var held when the call was compiled.
+;;; While it still does, the site remembers the methods for two classes of
+;;; instances and enters them without the function, as a call on the JVM does
+;;; with an instance of the interface. An object with methods of its own has
+;;; them in the fifth word, and goes through the function. For all other
+;;; values the site has a small table by tag, like the one of the function.
+;;; The first tag that takes a place keeps it.
+;;; The entry for a class or layout, which is one of the two that a site has.
+;;; Receivers are often of two classes in turn, as with readers in readers.
+(defn either! [(g (ptr Gen)) (cell u32) (key u32) (miss u32)] (-> u32)
+  (let [out (e/local! g) second (e/block! g) hit (e/block! g)]
+    (for [i (range 0 2)]
+      (let [entry (e/ld g cell (if (= i 0) 32 40))]
+        (current! g entry key (if (= i 0) second miss))
+        (e/assign! g out entry) (e/jump! g hit)
+        (when (= i 0) (e/at! g second))))
+    (e/at! g hit) (e/use! g out)))
+; A literal of the code, read where it is needed. After a right guess for the
+; function none of what the site remembers is.
+(defn nth-lit [(g (ptr Gen)) (i i64)] (-> u32) (e/ld g (.pool g) (* 8 i)))
+(defn protocol-site! [(g (ptr Gen)) (names u64) (xs (slice u32)) (general u32)] (-> u32)
+  (let [x (get xs 0) at (v/length (.constants g)) start (cir/cur-block (.f g)) from (cir/block-count (.f g)) sites (len (.sites g))
+        zero (e/iconst g 0)
+        miss (e/block! g) fill (e/block! g) hit (e/block! g) plain (e/block! g) other (e/block! g)
+        there (e/block! g) object (e/block! g) number (e/block! g) uniform (e/block! g) class (e/block! g) vacant (e/block! g)
+        own (e/block! g) kind (e/local! g) f (e/local! g)]
+    (v/append! (.constants g) (v/one v/BOX v/UNBOUND))
+    (e/assign! g kind zero)
+    (e/branch! g x there uniform)
+    (e/at! g there) (e/branch! g (bin g op/OP-AND x (e/iconst g 7)) number object)
+    (e/at! g number) (guard! g (bin g op/OP-AND x (e/iconst g 1)) general)
+    (e/assign! g kind (e/iconst g v/LONG)) (e/jump! g uniform)
+    (e/at! g object)
+    (let [tag (e/ld g x 0)]
+      (e/assign! g kind tag)
+      (e/branch! g (is-tag g tag v/RECORD) plain other)
+      (e/at! g other)
+      (e/branch! g (is-tag g tag v/OBJECT) class uniform))
+    (e/at! g class) (e/branch! g (e/ld g x 40) own plain)
+    ; The layout stands for the class. The method is in the table of the object.
+    (e/at! g own)
+    (let [methods (e/ld g x 40) layout (e/ld g methods 48)]
+      (guard! g layout general)
+      (let [entry (either! g (nth-lit g at) layout miss)]
+        (let [method (e/ld g (bin g op/OP-ADD (e/ld g methods 24) (bin g op/OP-SHL (e/ld g entry 8) (e/iconst g 3))) 0)]
+          (e/assign! g f method)
+          (guard! g (is-tag g (object-tag! g method general) v/FN) general)
+          (e/branch! g (e/unhurried? g) hit general))))
+    (e/at! g uniform)
+    (let [table (e/ld g (nth-lit g at) 24) t (e/use! g kind)]
+      (guard! g (e/cmp g cir/P-NE table (e/lit g v/UNBOUND)) vacant)
+      (let [entry (e/ld g (bin g op/OP-ADD table (bin g op/OP-SHL (bin g op/OP-AND t (e/iconst g (- ty/SITE-TAGS 1))) (e/iconst g 3))) 0)]
+        (guard! g entry vacant)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g entry 40) (e/ld g (.rt g) (* 8 link/EPOCH))) vacant)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g entry 8) t) general)
+        (e/assign! g f (e/ld g entry 32))
+        (e/branch! g (e/unhurried? g) hit general)))
+    (e/at! g vacant) (e/raw-call! g link/PROTOCOL-SITE (nth-lit g at) x (e/lit g names)) (e/jump! g general)
+    (e/at! g plain)
+    (let [entry (either! g (nth-lit g at) (e/ld g x 24) miss)]
+      (e/assign! g f (e/ld g entry 32))
+      (e/branch! g (e/unhurried? g) hit general))
+    (e/at! g miss)
+    (e/branch! g (e/cmp g cir/P-SLT (e/ld g (nth-lit g at) 8) (e/iconst g link/CHANGES)) fill general)
+    (e/at! g fill) (e/raw-call! g link/PROTOCOL-SITE (nth-lit g at) x (e/lit g names)) (e/jump! g general)
+    (e/at! g hit)
+    (let [r (e/call-known! g (e/use! g f) xs)]
+      (when (> (len (.sites g)) sites)
+        (let [site (e/last-site g)]
+          (set! (.first site) (.term (cir/blk (.f g) start))) (set! (.cell site) at)
+          (set! (.from site) from) (set! (.to site) (cir/block-count (.f g)))))
+      (e/checked! g r))))
+;;; The function for a protocol that can be extended by metadata.
+(defn meta-method! [(g (ptr Gen)) (names u64) (x u32)] (-> u32)
+  (e/checked! g (e/raw-call! g link/DISPATCH-META (e/lit g (v/one v/BOX v/UNBOUND)) x (e/lit g names))))
+;;; The value of a test that goes to the first two blocks. The function gives
+;;; it in the last one.
+(defn outcome! [(g (ptr Gen)) (yes u32) (no u32) (slow u32) (f Callee) (xs (slice u32))] (-> u32)
+  (let [out (e/local! g) done (e/block! g)]
+    (e/at! g yes) (e/assign! g out (e/lit g v/TRUE)) (e/jump! g done)
+    (e/at! g no) (e/assign! g out (e/lit g v/FALSE)) (e/jump! g done)
+    (e/at! g slow) (e/assign! g out (fallback! g f xs)) (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+;;; A class test reads the results which the site has collected for the type.
+;;; See types/instance-site. A literal type is always the same one. It goes to
+;;; one of two blocks, or to the last one if somebody has changed instance?.
+(defn instance-branch! [(g (ptr Gen)) (type u32) (literal bool) (x u32) (yes u32) (no u32) (changed u32)] (-> void)
+  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) zero (e/iconst g 0) true-bits (e/iconst g (p/cast i64 v/TRUE))
+        slow (e/block! g) there (e/block! g) object (e/block! g) other (e/block! g)
+        known (e/block! g) class (e/block! g) tag (e/local! g) some (e/block! g) same (e/block! g) marked (e/block! g) kind (e/block! g) sure (e/block! g)]
+    (intact! g TESTS changed)
+    (e/branch! g x there no)
+    (e/at! g there)
+    (let [state (e/ld g cell 24)]
+      (guard! g (e/cmp g cir/P-NE state (e/lit g v/UNBOUND)) slow)
+      (guard! g (e/cmp g cir/P-EQ (e/ld g state 40) (e/ld g (.rt g) (* 8 link/EPOCH))) slow)
+      (unless literal (guard! g (e/cmp g cir/P-EQ (e/ld g state 24) type) slow))
+      (e/branch! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) zero) object other)
+      (e/at! g other)
+      (let [small (e/block! g) large (e/block! g)]
+        (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) small large)
+        (e/at! g small)
+        (e/assign! g tag (e/iconst g v/LONG)) (e/jump! g known)
+        ; Besides characters, true and false there are only internal values.
+        (e/at! g large)
+        (let [char (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4))]
+          (guard! g (choose g char (e/iconst g 1) (e/cmp g cir/P-ULE x true-bits)) slow)
+          (e/assign! g tag (choose g char (e/iconst g v/CHAR) (e/iconst g v/BOOL))) (e/jump! g known)))
+      (e/at! g object)
+      (e/assign! g tag (e/ld g x 0)) (e/jump! g known)
+      (e/at! g known)
+      (let [r (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD (e/ld g state 32) (e/use! g tag)) 0 1 false)]
+        (e/branch! g r same class)
+        (e/at! g same)
+        (e/branch! g (e/cmp g cir/P-EQ r true-bits) yes no))
+      (e/at! g class)
+      (of-class! g (e/use! g tag) some kind)
+      ; The result for a vector, set or map with nothing in its field c.
+      (e/at! g kind)
+      (let [r (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD (e/ld g state 32) (e/use! g tag)) ty/TAGS 1 false)]
+        (guard! g (e/cmp g cir/P-SGT r (e/iconst g 1)) slow)
+        (e/branch! g (e/ld g x 40) slow sure)
+        (e/at! g sure)
+        (e/branch! g (e/cmp g cir/P-EQ r true-bits) yes no))
+      (e/at! g some)
+      (let [key (e/ld g x 24)
+            word (bin g op/OP-SUB (e/ld g (bin g op/OP-ADD (e/ld g state 48) (place! g key ty/CLASS-SHIFT 3)) 0) key)]
+        (e/branch! g word marked no)
+        (e/at! g marked)
+        (e/branch! g (e/cmp g cir/P-EQ word (e/iconst g 8)) yes slow)))
+    (e/at! g slow)
+    (e/branch! g (e/cmp g cir/P-EQ (e/checked! g (e/raw-call! g link/INSTANCE-SITE cell x type)) true-bits) yes no)))
+(defn instance! [(g (ptr Gen)) (f Callee) (type u32) (literal bool) (x u32)] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) changed (e/block! g)]
+    (instance-branch! g type literal x yes no changed)
+    (outcome! g yes no changed f [type x])))
+;;; A test of the tag, for the predicates of TESTS. The function has to tell
+;;; in the last block, which is also there for values of a user type.
+(defn tag-branch! [(g (ptr Gen)) (i i64) (x u32) (yes u32) (no u32) (slow u32)] (-> void)
+  (let [a (answers (tested (- i TESTS))) there (e/block! g) object (e/block! g) other (e/block! g) unsure (e/block! g)]
+    (intact! g i slow)
+    (e/branch! g x there (if (= v/TRUE (fixed a v/T-NIL)) yes no))
+    (e/at! g there)
+    (e/branch! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 0)) object other)
+    (e/at! g other)
+    (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) (if (= v/TRUE (fixed a v/LONG)) yes no) slow)
+    (e/at! g object)
+    (let [tag (e/ld g x 0)]
+      (guard! g (e/cmp g cir/P-ULT tag (e/iconst g 64)) slow)
+      (e/branch! g (has g (.yes a) tag) yes unsure)
+      (e/at! g unsure)
+      (e/branch! g (has g (.no a) tag) no slow))))
+(defn tag-test! [(g (ptr Gen)) (i i64) (f Callee) (x u32)] (-> u32)
+  (let [yes (e/block! g) no (e/block! g) slow (e/block! g)]
+    (tag-branch! g i x yes no slow)
+    (outcome! g yes no slow f [x])))

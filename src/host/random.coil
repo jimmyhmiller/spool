@@ -2,6 +2,7 @@
 ;;; with an odd stride per stream. SecureRandom reads the OS CSPRNG.
 (module clj.random)
 (import "clj.value" :as v)
+(import "clj.entropy" :as entropy)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.objects" :as obj)
 (import "clj.numeric" :as num)
@@ -9,6 +10,8 @@
 (import "clj.arrays" :as ar)
 (import "clj.host-math" :as jm)
 (import "clj.unbox" :as ub)
+(import "clj.threads" :as th)
+(import "clj.heap" :as gc)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.math" :as math)
@@ -16,8 +19,6 @@
 (const SPLIT 1)
 (const SECURE 2)
 (defn seed [(x u64)] (-> u64) (& 0xffffffffffff (^ 0x5deece66d x)))
-(defn random-word [] (-> u64)
-  (| (<< (p/cast u64 (nums/arc4random)) 32) (p/cast u64 (nums/arc4random))))
 (defn bits! [(s u64) (n u64)] (-> u64)
   (let [x (& 0xffffffffffff (p/iadd 11 (p/imul 0x5deece66d (v/a s))))]
     (v/put-a! s x) (>> x (- 48 n))))
@@ -40,10 +41,10 @@
 (defn next32! [(s u64)] (-> u64)
   (cond (= (v/length s) LCG) (bits! s 32)
         (= (v/length s) SPLIT) (mix32 (step! s))
-        :else (p/cast u64 (nums/arc4random))))
+        :else (>> (entropy/word!) 32)))
 (defn next64! [(s u64)] (-> u64)
   (cond (= (v/length s) SPLIT) (mix64 (step! s))
-        (= (v/length s) SECURE) (random-word)
+        (= (v/length s) SECURE) (entropy/word!)
         :else (let [hi (bits! s 32) lo (p/cast i64 (p/cast i32 (bits! s 32)))]
                 (p/iadd (<< hi 32) (p/cast u64 lo)))))
 (defn next-real! [(s u64) (fl bool)] (-> f64)
@@ -103,8 +104,18 @@
 (defn limit [(x u64) (wide bool)] (-> i64)
   (if wide (v/number (nums/casts "unchecked-long" x)) (num/int-value x)))
 (defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (draw-with! (v/d (load argv)) (opname f) (slice::new argv n)))
+;;; There is one ThreadLocalRandom, which uses the generator of the thread
+;;; that calls it. It starts with a seed from the operating system.
+(defn shared [] (-> (ptr u64)) (p/alloc-static u64))
+(defn local-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [t (th/self)]
+    (when (= 0 (.random t)) (set! (.random t) (v/make v/BOX SPLIT (entropy/word!) STRIDE 0 0)))
+    (if (= (opname f) "setSeed") (obj/unsupported!) (draw-with! (.random t) (opname f) (slice::new argv n)))))
+(const STRIDE (: 0x9e3779b97f4a7c15 u64))
+(defn draw-with! [(s u64) (op String) (args (slice u64))] (-> u64)
   (block :done
-    (let [s (v/d (load argv)) op (opname f) args (slice::new argv n) a (arg args 1) b (arg args 2)]
+    (let [n (len args) a (arg args 1) b (arg args 2)]
       (cond
         (= op "nextBytes") (if (= n 2) (bytes! s a) (v/arity! (- n 1) op))
         (= op "split") (if (= n 1) (create SPLIT (next64! s) (gamma (step! s))) (v/arity! (- n 1) op))
@@ -127,21 +138,26 @@
               (bounded! s w (if (= n 2) 0 (limit a w)) (limit (if (= n 2) a b) w) (= n 2))))))))
 (defn create [(kind i64) (initial u64) (step u64)] (-> u64)
   (let [s (v/make v/BOX kind initial step 0 0) entry (bind/address (fnptr-of op))]
-    (cond (= kind SPLIT) (obj/make "java.util.SplittableRandom" s "split nextLong nextInt nextDouble nextBoolean nextFloat nextBytes" entry)
-          (= kind SECURE) (obj/make "java.security.SecureRandom" s "nextInt nextLong nextDouble nextFloat nextBytes nextBoolean generateSeed nextGaussian" entry)
-          :else (obj/make "java.util.Random" s "setSeed nextInt nextLong nextDouble nextFloat nextBytes nextBoolean nextGaussian" entry))))
+    (cond (= kind SPLIT) (obj/owned "java.util.SplittableRandom" s "split nextLong nextInt nextDouble nextBoolean nextFloat nextBytes" entry)
+          (= kind SECURE) (obj/parallel "java.security.SecureRandom" s "nextInt nextLong nextDouble nextFloat nextBytes nextBoolean generateSeed nextGaussian" entry)
+          :else (obj/owned "java.util.Random" s "setSeed nextInt nextLong nextDouble nextFloat nextBytes nextBoolean nextGaussian" entry))))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (cond (= cl "SecureRandom") (create SECURE 0 0)
         (or (= cl "Random") (= cl "SplittableRandom"))
-        (let [x (if (= 0 (len xs)) (v/integer (p/cast i64 (random-word))) (ub/integer (arg xs 0) false))]
+        (let [x (if (= 0 (len xs)) (v/integer (p/cast i64 (entropy/word!))) (ub/integer (arg xs 0) false))]
           (cond (= x v/FAIL) v/FAIL (> (len xs) 1) (v/arity! (len xs) cl)
                 (= cl "Random") (create LCG (seed (p/cast u64 (v/number x))) 0)
-                :else (create SPLIT (p/cast u64 (v/number x)) 0x9e3779b97f4a7c15)))
+                :else (create SPLIT (p/cast u64 (v/number x)) STRIDE)))
         :else v/ABSENT))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (if (and (= cl "SecureRandom") (or (= nm "getInstanceStrong") (= nm "getInstance")))
-    (create SECURE 0 0) v/ABSENT))
+    (create SECURE 0 0)
+    (if (and (= cl "ThreadLocalRandom") (= nm "current")) (load (shared)) v/ABSENT)))
 (defn init! [] (-> void)
+  (obj/parents! "java.util.concurrent.ThreadLocalRandom" "java.util.Random java.io.Serializable java.util.random.RandomGenerator")
+  (gc/root! (shared))
+  (store! (shared) (obj/parallel "java.util.concurrent.ThreadLocalRandom" 0
+                     "setSeed nextInt nextLong nextDouble nextFloat nextBytes nextBoolean nextGaussian" (bind/address (fnptr-of local-op))))
   (obj/parents! "java.security.SecureRandom" "java.util.Random")
   (obj/parents! "java.util.Random" "java.io.Serializable java.util.random.RandomGenerator")
   (obj/parents! "java.util.SplittableRandom" "java.util.random.RandomGenerator$SplittableGenerator java.util.random.RandomGenerator"))

@@ -1,0 +1,103 @@
+;;; Finished CIR in a few bytes. The records of CIR are wide, but most of their
+;;; words are zero or near the same word of the record before. What is kept is
+;;; that difference: for each eight words a byte that says which of them differ,
+;;; and then those differences, seven bits to a byte, the sign lowest. This is
+;;; about an eighth of the records.
+(module clj.pack)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "native.cir" :as cir)
+
+;;; One traversal goes both ways. Packing goes to BUFFER, whose storage is DATA.
+(defstruct Stream [(packing bool) (data (ptr u8)) (at i64) (buffer (ptr (ArrayList u8)))])
+(defn writer [(buffer (ptr (ArrayList u8)))] (-> Stream) (Stream :packing true :data (.data buffer) :at 0 :buffer buffer))
+(defn reader [(data (ptr u8))] (-> Stream) (Stream :packing false :data data :at 0 :buffer (p/cast (ptr (ArrayList u8)) 0)))
+(defn room! [(s (ptr Stream)) (n i64)] (-> void)
+  (let [b (.buffer s) least (+ (.at s) n)]
+    (when (> least (len (load b))) (extend-zeroed! b least) (set! (.data s) (.data b)))))
+(defn number! :inline (Always) [(data (ptr u8)) (at i64) (x u32)] (-> i64)
+  (if (< x 128) (do (store! (index data at) (p/cast u8 x)) (+ at 1))
+    (let [(mut rest) x (mut at) at]
+      (while (>= rest 128)
+        (store! (index data at) (p/cast u8 (| 128 (& rest 127)))) (set! rest (>> rest 7)) (set! at (+ at 1)))
+      (store! (index data at) (p/cast u8 rest)) (+ at 1))))
+(defn next-number! :inline (Always) [(s (ptr Stream))] (-> u32)
+  (let [(mut x) (: 0 u32) (mut shift) (: 0 u32) (mut at) (.at s) data (.data s) (mut b) (load (index data at))]
+    (while (>= b 128)
+      (set! x (| x (<< (& (p/cast u32 b) 127) shift))) (set! shift (+ shift 7)) (set! at (+ at 1)) (set! b (load (index data at))))
+    (set! (.at s) (+ at 1))
+    (| x (<< (p/cast u32 b) shift))))
+;;; N words, each against the one STRIDE before it, which is zero for the first.
+(defn pack-words! [(s (ptr Stream)) (xs (ptr u32)) (n i64) (stride i64)] (-> void)
+  (room! s (+ 48 (* 6 n)))
+  (let [data (.data s) (mut at) (.at s) (mut i) 0]
+    (while (< i n)
+      (let [end (if (< (+ i 8) n) (+ i 8) n) place at (mut which) (: 0 u32) (mut bit) (: 1 u32)]
+        (set! at (+ at 1))
+        (while (< i end)
+          (let [x (load (index xs i)) old (if (< i stride) (: 0 u32) (load (index xs (- i stride))))]
+            (when (!= x old)
+              (let [d (p/cast i32 (p/isub x old))]
+                (set! which (| which bit))
+                (set! at (number! data at (p/cast u32 (p/ixor (p/ishl d 1) (>> d 31))))))))
+          (set! bit (p/ishl bit 1)) (set! i (+ i 1)))
+        (store! (index data place) (p/cast u8 which))))
+    (set! (.at s) at)))
+(defn unpack-words! [(s (ptr Stream)) (xs (ptr u32)) (n i64) (stride i64)] (-> void)
+  (let [(mut i) 0]
+    (while (< i n)
+      (let [end (if (< (+ i 8) n) (+ i 8) n) (mut which) (load (index (.data s) (.at s)))]
+        (set! (.at s) (+ (.at s) 1))
+        (while (< i end)
+          (let [old (if (< i stride) (: 0 u32) (load (index xs (- i stride))))]
+            (store! (index xs i)
+              (if (= 0 (& which 1)) old
+                (let [z (next-number! s)] (p/iadd old (p/ixor (>> z 1) (p/isub (: 0 u32) (& z 1))))))))
+          (set! which (>> which 1)) (set! i (+ i 1)))))))
+(defn size! [(s (ptr Stream)) (n i64)] (-> i64)
+  (if (.packing s) (do (room! s 8) (set! (.at s) (number! (.data s) (.at s) (p/cast u32 n))) n) (p/cast i64 (next-number! s))))
+(defn list! [T] [(s (ptr Stream)) (xs (mut (ArrayList T)))] (-> void)
+  (let [n (size! s (len xs)) stride (/ (sizeof T) 4)]
+    (unless (.packing s) (extend-zeroed! (mut xs) n))
+    (if (.packing s) (pack-words! s (p/cast (ptr u32) (.data xs)) (* n stride) stride)
+      (unpack-words! s (p/cast (ptr u32) (.data xs)) (* n stride) stride))))
+; Items of one byte.
+(defn bytes! [T] [(s (ptr Stream)) (xs (mut (ArrayList T)))] (-> void)
+  (let [n (size! s (len xs))]
+    (if (.packing s) (room! s n) (extend-zeroed! (mut xs) n))
+    (let [a (p/cast (ptr u8) (.data xs)) b (p/index (.data s) (.at s))]
+      (for [i (range 0 n)] (if (.packing s) (store! (index b i) (load (index a i))) (store! (index a i) (load (index b i))))))
+    (set! (.at s) (+ (.at s) n))))
+;;; Every list of a function that still means something after finish!.
+(defn lists! [(s (ptr Stream)) (f (ptr cir/Func))] (-> void)
+  (list! s (mut (.values f))) (list! s (mut (.operands f))) (list! s (mut (.argflags f))) (list! s (mut (.insts f)))
+  (list! s (mut (.blocks f))) (list! s (mut (.edges f))) (list! s (mut (.args f))) (bytes! s (mut (.arg-sret f)))
+  (list! s (mut (.arg-flags f))) (list! s (mut (.allocas f))) (list! s (mut (.phis f))) (list! s (mut (.case-values f)))
+  (list! s (mut (.fwd f))) (bytes! s (mut (.bytes f))) (list! s (mut (.code-fixes f))) (list! s (mut (.locs f)))
+  (list! s (mut (.mark-insts f))))
+;;; The rest of the record itself. The name is text that its symbol keeps.
+(defstruct Head [(name String) (trace-pc i64) (needs-low u64) (needs-high u64) (cur-loc u64) (cur u32) (undef-i64 u32) (pending-marks u32)
+                 (has-calls bool) (has-tail-calls bool) (has-dynamic-alloca bool) (frame-escapes bool) (returns-twice bool)
+                 (no-routines bool) (no-lzcnt bool) (no-updates bool)])
+(defn head [(f (ptr cir/Func))] (-> Head)
+  (Head :name (.name f) :trace-pc (.trace-pc f) :needs-low (.needs-low f) :needs-high (.needs-high f) :cur-loc (.cur-loc f)
+        :cur (.cur f) :undef-i64 (.undef-i64 f) :pending-marks (.pending-marks f) :has-calls (.has-calls f)
+        :has-tail-calls (.has-tail-calls f) :has-dynamic-alloca (.has-dynamic-alloca f) :frame-escapes (.frame-escapes f)
+        :returns-twice (.returns-twice f) :no-routines (.no-routines f) :no-lzcnt (.no-lzcnt f) :no-updates (.no-updates f)))
+;;; A part that the library gets and that is not here would be lost without a
+;;; word, so the size of its record is checked when the program starts.
+(const FUNC-SIZE 1064)
+(defn check! [] (-> void)
+  (unless (= FUNC-SIZE (sizeof cir/Func)) (panic "clj.pack does not know the layout of cir/Func: it has {} bytes" (sizeof cir/Func))))
+;;; Both ways for F with a list of numbers besides.
+(defn pack! [(f (ptr cir/Func)) (extra (mut (ArrayList u32))) (buffer (ptr (ArrayList u8)))] (-> i64)
+  (let [(mut s) (writer buffer)] (list! (mut s) (mut extra)) (lists! (mut s) f) (.at s)))
+;;; F is new, as Func::new makes it.
+(defn unpack! [(data (ptr u8)) (h Head) (f (ptr cir/Func)) (extra (mut (ArrayList u32)))] (-> void)
+  (let [(mut s) (reader data)]
+    (list! (mut s) (mut extra)) (lists! (mut s) f)
+    (set! (.name f) (.name h)) (set! (.trace-pc f) (.trace-pc h)) (set! (.needs-low f) (.needs-low h)) (set! (.needs-high f) (.needs-high h))
+    (set! (.cur-loc f) (.cur-loc h)) (set! (.cur f) (.cur h)) (set! (.undef-i64 f) (.undef-i64 h)) (set! (.pending-marks f) (.pending-marks h))
+    (set! (.has-calls f) (.has-calls h)) (set! (.has-tail-calls f) (.has-tail-calls h)) (set! (.has-dynamic-alloca f) (.has-dynamic-alloca h))
+    (set! (.frame-escapes f) (.frame-escapes h)) (set! (.returns-twice f) (.returns-twice h)) (set! (.no-routines f) (.no-routines h))
+    (set! (.no-lzcnt f) (.no-lzcnt h)) (set! (.no-updates f) (.no-updates h))))

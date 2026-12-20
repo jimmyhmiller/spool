@@ -2,9 +2,12 @@
 ;;; and the program see the very same Vars, namespace aliases and form objects.
 (module clj.forms)
 (import "clj.calendar" :as cal)
+(import "clj.static-fields" :as fields)
 
 (import "clj.value" :as v)
 (import "clj.registry" :as reg)
+(import "clj.image" :as im)
+(import "clj.heap" :as gc)
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.collections" :as col)
 (import "clj.vector" :as vec)
@@ -12,14 +15,15 @@
 (import "clj.types" :as ty)
 (import "clj.print" :as pr)
 (import "clj.utf" :as utf)
+(import "clj.strings" :as strings)
 (import "clj.numeric" :as num)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
 (import "coil.string" :use [format!])
 
 (defn serial [] (-> (ptr i64)) (p/alloc-static i64))
-(defn unique [] (-> i64)
-  (let [i (+ 1 (load (serial)))] (store! (serial) i) i))
+(defn unique [] (-> i64) (+ 1 (atomic/add (serial) 1)))
 (defn generated [(start String) (end String)] (-> u64)
   (let [(mut sb) (utf/builder)]
     (format! (mut sb) "{}{}{}" start (unique) end)
@@ -67,15 +71,48 @@
                     (= tag 0) out :else (v/with-meta out (col/field! (col/map-new) "tag" tag))))
             (utf/ends? s ".") (col/cons (v/symbol "" "new") (col/cons (v/symbol "" (sub s 0 (- n 1))) (col/next form)))
             :else form))))
+; Clojure gives the metadata of a reify form, except for its position, to
+; each instance. The map is an expression like any other.
+(defn with-instance-meta [(vr u64) (md u64) (result u64)] (-> u64)
+  (if (not (and (v/is? md v/MAP) (col/seq? result) (= "reify" (v/string (v/c vr))) (!= 0 (v/b vr)) (= "clojure.core" (reg/ns-name (v/b vr))))) result
+    (let [(mut own) md]
+      (for [k ["line" "column" "end-line" "end-column" "file" "rettag"]] (set! own (col/dissoc own (v/kw k))))
+      (if (= 0 (v/length own)) result
+        (col/list-of [(core-symbol "with-meta") result own])))))
+;;; The factory functions that deftype and defrecord define get the metadata
+;;; that Clojure gives them: their arguments and a docstring.
+(defn with-factory-meta [(vr u64) (form u64) (result u64)] (-> u64)
+  (block :done
+    (let [nm (v/string (v/c vr)) type (= nm "deftype") args (col/next form)]
+      (unless (and (or type (= nm "defrecord")) (!= 0 args) (col/seq? result) (!= 0 (v/b vr)) (= "clojure.core" (reg/ns-name (v/b vr)))) (return-from :done result))
+      (let [tname (col/first args) fields (col/first (col/next args))]
+        (unless (and (v/is? tname v/SYM) (v/is? fields v/VECTOR)) (return-from :done result))
+        (let [factory (v/string (v/join (if type "->" "map->") (v/string tname))) class (v/string (ty/local-name (v/string (strings/munge (reg/active))) (v/string tname)))
+              doc (if type (v/join "Positional factory function for class " (v/string (v/join class ".")))
+                    (v/join "Factory function for class " (v/string (v/join class ", taking a map of keywords to field values."))))
+              params (if type fields (vec/from [(v/symbol "" "m")]))
+              own (col/from-pairs [(v/kw "arglists") (col/list-of [(v/symbol "" "quote") (col/list-of [params])]) (v/kw "doc") doc] false)
+              items (col/collect result)]
+          (when (= items v/FAIL) (return-from :done result))
+          (for [i (range 0 (v/length items))]
+            (let [item (v/item items i) name (if (and (col/seq? item) (!= 0 (col/next item))) (col/first (col/next item)) 0)]
+              (when (and (v/is? name v/SYM) (= factory (v/string name)) (v/is? (col/first item) v/SYM) (= "def" (v/string (col/first item))))
+                (v/put! (v/a items) i (col/cons (col/first item) (col/cons (v/with-meta name (merge (v/meta name) own)) (col/next (col/next item)))))
+                (return-from :done (v/with-meta (col/list-of (v/view items)) (v/meta result))))))
+          result)))))
 (defn step [(here String) (form u64) (env u64) (public bool)] (-> u64)
   (block :done
     (unless (col/seq? form) (return-from :done form))
-    (let [sym (col/first form) vr (reg/resolve here sym)]
+    ; The head can be the Var of a macro itself.
+    (let [sym (col/first form) vr (if (v/is? sym v/VAR) sym (reg/resolve here sym))]
       (when (= sym v/FAIL) (return-from :done v/FAIL))
       ; A defmacro at top level has a dedicated analyzer arm. Keep
       ; macroexpand-1 available to callers asking for its expansion.
       (when (and (not public) (v/is? sym v/SYM) (= (v/string sym) "defmacro"))
         (return-from :done form))
+      ; A macro that is called def, as that of clojure.spec.alpha, does not
+      ; replace the special form.
+      (when (fields/special? sym) (return-from :done form))
       (unless (macro? vr) (return-from :done (if public (interop here form sym) form)))
       (when (and (!= 0 (& (v/length vr) reg/PRIVATE)) (!= here (reg/ns-name (v/b vr))))
         (let [id (v/join "var: #'" (v/string (v/d vr)))]
@@ -85,7 +122,8 @@
         (v/append! args arg)
         (v/append! args (if (= 0 env) (col/map-new) env))
         (when (= v/FAIL (col/append-all! args (col/next form))) (return-from :done v/FAIL))
-        (let [result (inv/apply (reg/read-var vr) (v/view args)) pos (position form)]
+        (let [expansion (inv/apply (reg/read-var vr) (v/view args)) pos (position form)
+              result (if (= expansion v/FAIL) expansion (with-factory-meta vr form (with-instance-meta vr md expansion)))]
           (if (and (not public) (!= pos 0) (col/seq? result) (= 0 (position result)))
               (v/with-meta result (merge pos (v/meta result))) result))))))
 (defn expand-one [(here String) (form u64) (env u64)] (-> u64) (step here form env false))
@@ -124,6 +162,14 @@
                 (cond (= s v/FAIL) s (= k 0) info (= k (v/kw "long")) (col/field! info "jvm-long-ret" v/TRUE)
                       :else (col/field! info "num-ret" k)))
               :else info)))))
+;;; The value of a Var with :const metadata is part of the code that refers to
+;;; it, as with the JVM compiler: later changes of the Var don't reach that
+;;; code. This is whether the form at hand has such references. A Var without
+;;; a value yet is an ordinary one.
+(defn constants [] (-> (ptr bool)) (p/alloc-thread-local bool false))
+(defn constant? [(vr u64)] (-> bool)
+  (let [m (v/meta vr)]
+    (and (!= 0 m) (v/truth? (col/field-of m "const")) (!= v/UNBOUND (reg/value vr)))))
 (defn resolve-global [(here String) (sym u64)] (-> u64)
   (let [found (reg/resolve here sym) vr (if (ty/class-cell? found) (v/a found) found)
         nm (v/c sym) name (v/string nm)]
@@ -131,6 +177,7 @@
       (v/is? vr v/VAR)
       (let [ns (v/a (v/b vr)) s (v/string ns)
             m (col/from-pairs [(v/kw "kind") (v/kw "var") (v/kw "ns") (v/a ns) (v/kw "name") (v/c (v/c vr))] false)]
+        (when (constant? vr) (store! (constants) true))
         (return-hint vr (if (and (!= s here) (!= 0 (& (v/length vr) reg/PRIVATE))) (col/field! m "private" v/TRUE) m)))
       (or (v/is? vr v/CLASS) (class-name? name))
       (let [cls (if (v/is? vr v/CLASS) vr (ty/resolve here name))]
@@ -139,9 +186,9 @@
 (defn names [(here String)] (-> u64)
   (let [buf (v/buffer 1024)]
     (for [ns [(reg/ensure-ns here) (reg/ensure-ns "clojure.core")]]
-      (let [tab (v/b ns)]
-        (for [i (range 0 (p/cast i64 (v/b tab)))]
-          (let [k (v/item tab (* i 2))] (when (!= k 0) (v/append! buf k))))))
+      (let [tab (v/rows-of (v/b ns))]
+        (for [i (range 0 (v/rows tab))]
+          (let [k (v/item tab (* i 2))] (when (and (!= k 0) (!= 0 (v/item tab (+ 1 (* i 2))))) (v/append! buf k))))))
     (col/list-of (v/view buf))))
 (defn syntax :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0)]
@@ -212,6 +259,24 @@
       (let [vr (reg/owner x)]
         (if (= vr 0) 0 (col/from-pairs [(v/kw "kind") (v/kw "var") (v/kw "ns") (v/a (v/a (v/b vr)))
                                          (v/kw "name") (v/c (v/c vr))] false))) 0))
+;;; The key of the protocol that a Var holds, or nil.
+(defn protocol-key [(vr u64)] (-> u64)
+  (let [val (if (v/is? vr v/VAR) (reg/value vr) 0)]
+    (if (and (v/is? val v/MAP) (= (col/lookup val (v/keyword "jolt" "type") 0) (v/keyword "jolt" "protocol")))
+      (v/a (col/field-of val "name")) 0)))
+;;; A protocol by the name of its interface, my_ns.P, or the simple name with
+;;; which the namespace has imported that.
+(defn interface-key [(name String)] (-> u64)
+  (block :found
+    (let [cl (ty/resolve (reg/active) name) full (if (= cl 0) name (ty/cls-name cl)) short (ty/bare full)
+          size (- (- (len full) (len short)) 1)]
+      (when (<= size 0) (return-from :found 0))
+      (let [(mut ns) (utf/builder)]
+        (for [c (sub full 0 size)] (push! (mut ns) (if (= c 95) 45 c)))
+        (for [space [(as-str ns) (sub full 0 size)]]
+          (when (!= 0 (v/lookup (load (reg/namespaces)) space))
+            (let [key (protocol-key (reg/find-var space short))] (when (!= key 0) (return-from :found key)))))
+        0))))
 (defn contract :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) s (v/string x)]
     (cond
@@ -225,9 +290,8 @@
       (let [cl (ty/resolve (reg/active) s)] (if (= 0 cl) 0 (v/a cl)))
       (= op "embed-plan") (embed x)
       (= op "protocol-key-of")
-      (let [vr (reg/resolve (reg/active) x) val (if (v/is? vr v/VAR) (reg/value vr) 0)]
-        (if (and (v/is? val v/MAP) (= (col/lookup val (v/keyword "jolt" "type") 0) (v/keyword "jolt" "protocol")))
-          (v/a (col/field-of val "name")) 0))
+      (let [key (protocol-key (reg/resolve (reg/active) x))]
+        (if (or (!= key 0) (not (v/is? x v/SYM)) (!= 0 (v/b x))) key (interface-key s)))
       (= op "record-ctor-key")
       (let [cl (ty/resolve s (v/string y))]
         (if (or (= cl 0) (= 0 (v/d cl))) 0
@@ -256,8 +320,136 @@
 (defn init! [] (-> void)
   (reg/dynamic! "*allow-unresolved-vars*" v/FALSE)
   (let [vr (reg/root! "jolt.host" "*invoke-rewrite*" 0)] (v/set-length! vr reg/DYNAMIC))
-  (bind/core! "gensym macroexpand macroexpand-1 __macroexpand-env __sq1 __sqcat __sqvec __sqset __sqmap" (fnptr-of syntax))
-  (bind/host! "form-sym? form-sym-name form-sym-ns form-sym-meta form-coll-meta form-list? form-vec? form-map? form-set? form-char? form-char-code form-literal? form-keyword? form-regex? form-regex-source form-tagged? form-tag-name form-inst? form-inst-value? form-inst-source form-inst-value-source form-uuid? form-uuid-value? form-uuid-source form-uuid-value-source form-ns-value? form-ns-value-name form-var-value? form-var-value-ns form-var-value-name form-class-value? form-class-value-name form-float-value? form-float-value-double form-bigdec? form-bigdec-value? form-bigdec-source form-bigdec-value-source form-elements form-vec-items form-set-items form-map-pairs form-position form-line form-special? form-macro? form-expand-1 form-syntax-quote-expand" (fnptr-of form-op))
-  (bind/host! "emit-line-base name-frame-next! resolve-class-hint embed-plan protocol-key-of record-ctor-key ctx-for-ns compile-ns resolve-global resolvable-names host-intern! namespace-for ns-shaped-name? host-class-name? invoke-rewriter unchecked-math? allow-unresolved-vars? late-bind? late-bound-namespace? record-type? protocol-method-var? var-dynamic? var-root-callable? identity-hash" (fnptr-of contract)))
+  (bind/parallel-core! "gensym" (fnptr-of syntax))
+  (bind/parallel-core! "macroexpand macroexpand-1 __macroexpand-env __sq1 __sqcat __sqvec __sqset __sqmap" (fnptr-of syntax))
+  (bind/parallel-host! "form-sym? form-sym-name form-sym-ns form-sym-meta form-coll-meta form-list? form-vec? form-map? form-set? form-char? form-char-code form-literal? form-keyword? form-regex? form-regex-source form-tagged? form-tag-name form-inst? form-inst-value? form-inst-source form-inst-value-source form-uuid? form-uuid-value? form-uuid-source form-uuid-value-source form-ns-value? form-ns-value-name form-var-value? form-var-value-ns form-var-value-name form-class-value? form-class-value-name form-float-value? form-float-value-double form-bigdec? form-bigdec-value? form-bigdec-source form-bigdec-value-source form-elements form-vec-items form-set-items form-map-pairs form-position form-line form-special? form-macro? form-expand-1 form-syntax-quote-expand" (fnptr-of form-op))
+  (bind/parallel-host! "emit-line-base name-frame-next! resolve-class-hint embed-plan protocol-key-of record-ctor-key ctx-for-ns compile-ns resolve-global resolvable-names host-intern! namespace-for ns-shaped-name? host-class-name? invoke-rewriter unchecked-math? allow-unresolved-vars? late-bind? late-bound-namespace? record-type? protocol-method-var? var-dynamic? var-root-callable? identity-hash" (fnptr-of contract)))
+; Whether a form referred to a Var with :const metadata is asked right after
+; its analysis. Macros that evaluate other forms must not change the answer.
 (defn analyze [(form u64)] (-> u64)
-  (inv/two (reg/value (reg/find-var "jolt.analyzer" "analyze")) (v/a (v/a (load (reg/current)))) form))
+  (let [outer (load (constants))]
+    (store! (constants) false)
+    (let [ir (inv/two (reg/value (reg/find-var "jolt.analyzer" "analyze")) (v/a (v/a (load (reg/current)))) form)
+          tree (if (and (load (constants)) (!= ir v/FAIL)) (settle ir) ir)]
+      (store! (constants) outer) tree)))
+;;; Values that an executable can hold as they are, which a sorted collection
+;;; with its comparator is not. The JVM refuses to compile
+;;; a file with a constant of another kind. Here the code reads the Var.
+(defn data? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (cond (or (= t v/T-NIL) (= t v/BOOL) (= t v/LONG) (= t v/DOUBLE) (= t v/CHAR) (= t v/STR) (= t v/KEY)
+              (= t v/FLOAT) (= t v/BIGINT) (= t v/RATIO) (= t v/DECIMAL)) true
+          (= t v/SYM) (data? (v/meta x))
+          (or (= t v/VECTOR) (= t v/LIST) (and (col/dict? x) (= 0 (v/c x))))
+          (block :done
+            (unless (data? (v/meta x)) (return-from :done false))
+            (let [(mut s) (col/seq x)]
+              (while (and (!= s 0) (!= s v/FAIL))
+                (unless (data? (col/first-of s)) (return-from :done false))
+                (set! s (col/next-of s)))
+              (= s 0)))
+          (= t v/ENTRY) (and (data? (vec/nth x 0)) (data? (vec/nth x 1)))
+          :else false)))
+(defn scalar? [(x u64)] (-> bool)
+  (let [t (v/tag x)] (and (data? x) (!= t v/SYM) (!= t v/VECTOR) (!= t v/LIST) (not (col/dict? x)))))
+(defn constant-node [(node u64)] (-> u64)
+  (let [vr (reg/find-var (v/string (col/field-of node "ns")) (v/string (col/field-of node "name")))]
+    (if (or (= vr 0) (not (constant? vr))) node
+      (let [x (reg/value vr)]
+        (cond (scalar? x) (col/from-pairs [(v/kw "op") (v/kw "const") (v/kw "val") x] false)
+              (or (= 0 (load (im/active))) (data? x)) (col/from-pairs [(v/kw "op") (v/kw "quote") (v/kw "form") x] false)
+              :else node)))))
+; Put the values of constant Vars in their places. Literals, quoted forms and
+; metadata are data of the program, not nodes.
+(defn settle [(x u64)] (-> u64)
+  (cond (v/is? x v/MAP)
+        (let [op (col/field-of x "op")]
+          (cond (or (= op (v/kw "const")) (= op (v/kw "quote"))) x
+                (= op (v/kw "var")) (constant-node x)
+                :else
+                (let [ps (col/pairs x) (mut out) x]
+                  (for [i (range 0 (v/length x))]
+                    (let [k (v/at ps (* 2 i)) old (v/at ps (+ 1 (* 2 i))) new (if (= k (v/kw "meta")) old (settle old))]
+                      (when (!= old new) (set! out (col/assoc out k new)))))
+                  out)))
+        (v/is? x v/VECTOR)
+        (let [n (v/length x) buf (v/buffer n) (mut same) true]
+          (for [i (range 0 n)]
+            (let [old (vec/nth x i) new (settle old)]
+              (when (!= old new) (set! same false)) (v/append! buf new)))
+          (if same x (v/with-meta (vec/from-buffer buf) (v/meta x))))
+        :else x))
+;;; A call of a function whose Var has :inline metadata, as definline makes it,
+;;; is compiled as what that function answers for the forms of the arguments,
+;;; like a call of a macro. A local with the name hides the function, and
+;;; :inline-arities can limit the numbers of arguments. The compiler has forms
+;;; of its own for the functions of clojure.core.
+(defn ordinary-list [] (-> (ptr u64)) (p/alloc-static u64))
+(defn analyzer [(name String)] (-> u64) (reg/value (reg/find-var "jolt.analyzer" name)))
+; The function that expands this call, or 0.
+(defn inliner [(here String) (form u64) (env u64)] (-> u64)
+  (block :done
+    (unless (col/seq? form) (return-from :done 0))
+    (let [sym (col/first form)]
+      (unless (v/is? sym v/SYM) (return-from :done 0))
+      (let [vr (reg/resolve here sym)]
+        (unless (and (v/is? vr v/VAR) (!= 0 (v/meta vr))) (return-from :done 0))
+        (let [f (col/field-of (v/meta vr) "inline") arities (col/field-of (v/meta vr) "inline-arities") ns (reg/ns-name (v/b vr))]
+          ; The analyzer reports a private function of another namespace.
+          (when (or (not (v/truth? f)) (= ns "clojure.core") (macro? vr) (fields/special? sym)
+                    (and (!= 0 (& (v/length vr) reg/PRIVATE)) (!= ns here))) (return-from :done 0))
+          (when (= 0 (v/b sym))
+            (let [hidden (inv/two (analyzer "local?") env (v/c sym))]
+              (when (= hidden v/FAIL) (return-from :done hidden))
+              (when (v/truth? hidden) (return-from :done 0))))
+          (when (!= 0 arities)
+            (let [args (col/next form) n (if (= args 0) 0 (v/length (col/collect args))) takes (inv/one arities (v/small n))]
+              (when (= takes v/FAIL) (return-from :done takes))
+              (unless (v/truth? takes) (return-from :done 0))))
+          f)))))
+;;; The analyzer tells where calls are, but not uses of the host.
+(defn placed [(form u64) (node u64)] (-> u64)
+  (let [op (if (v/is? node v/MAP) (col/field-of node "op") 0)]
+    (if (or (not (or (= op (v/kw "host-call")) (= op (v/kw "host-static")) (= op (v/kw "host-new")) (= op (v/kw "throw"))))
+            (!= 0 (col/field-of node "pos"))) node
+      (let [pos (position form)] (if (= pos 0) node (col/field! node "pos" pos))))))
+;;; A macro can be called by its Var: (#'when x y), as a form that a program
+;;; makes. The analyzer wants a name for what it reports.
+(defn var-call [(ctx u64) (form u64) (env u64)] (-> u64)
+  (let [box (reg/read-var (reg/find-var "jolt.analyzer" "*positioned-form-box*")) known (and (!= box 0) (!= 0 (position form)))
+        before (if known (inv/one (reg/core "deref") box) 0)]
+    (when known (inv/two (reg/core "reset!") box form))
+    (let [node (inv/apply (analyzer "analyze-macro-call") [ctx (reg/var-symbol (col/first form)) form env])]
+      (when (and known (!= node v/FAIL)) (inv/two (reg/core "reset!") box before))
+      node)))
+(defn analyze-list :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [xs (slice::new argv n) ctx (arg xs 0) form (arg xs 1) env (arg xs 2)
+          head (if (col/seq? form) (col/first form) 0)
+          f (if (and (v/is? head v/VAR) (macro? head)) (return-from :done (var-call ctx form env)) (inliner (v/string ctx) form env))]
+      (when (= f v/FAIL) (return-from :done f))
+      (when (= f 0) (return-from :done (placed form (inv/invoke (load (ordinary-list)) n argv))))
+      (let [args (v/buffer 4)]
+        (when (= v/FAIL (col/append-all! args (col/next form))) (return-from :done v/FAIL))
+        (let [out (inv/apply f (v/view args)) pos (position form) tag (col/field-of (v/meta form) "tag")]
+          (when (= out v/FAIL) (return-from :done out))
+          (let [(mut result) out]
+            (when (col/seq? out)
+              (when (and (!= pos 0) (= 0 (position out))) (set! result (v/with-meta result (merge pos (v/meta result)))))
+              (when (!= tag 0) (set! result (v/with-meta result (merge (v/meta result) (col/field! (col/map-new) "tag" tag))))))
+            (inv/apply (analyzer "analyze") [ctx result env])))))))
+;;; Macros can put a function itself into the form they return, as the JVM's
+;;; compiler allows. Code in memory refers to the object. The image writer
+;;; takes a function without captured values, and reports any other.
+(defn live-value [] (-> (ptr u64)) (p/alloc-static u64))
+(defn embedded-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) form (arg xs 1)]
+    (if (or (v/is? form v/FN) (v/is? form v/BUILTIN))
+      (inv/apply (analyzer "analyze") [(arg xs 0) (col/cons (v/symbol "" "quote") (col/cons form 0)) (arg xs 2)])
+      (inv/invoke (load (live-value)) n argv))))
+(defn install-inline! [] (-> void)
+  (gc/root! (live-value)) (store! (live-value) (analyzer "embedded-value"))
+  (bind/define! "jolt.analyzer" "embedded-value" (bind/address (fnptr-of embedded-value)) true)
+  (gc/root! (ordinary-list))
+  (store! (ordinary-list) (analyzer "analyze-list"))
+  (bind/define! "jolt.analyzer" "analyze-list" (bind/address (fnptr-of analyze-list)) true))

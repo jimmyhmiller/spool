@@ -3,23 +3,79 @@
 (module clj.invoke)
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+;;; A builtin that is not registered as parallel has this entry. Its actual
+;;; entry is in the word after the object. The lock is dropped again for as long as the
+;;; builtin calls back into compiled code.
+(defn guarded :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [took (sched/take!) r (execute (v/at self 7) self (slice::new argv n))]
+    (sched/drop! took) r))
+;;; The entry of a method that only needs its own object. The function in
+;;; the second word after the builtin finds the state which the object
+;;; shares with its views and iterators, and that has the lock.
+(defn owned :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [find (p/cast (fnptr (cc/NativeCc::C) [u64] u64) (p/cast (ptr i8) (v/at self 8)))
+        token (sched/enter-object! (find (load argv))) r (execute (v/at self 7) self (slice::new argv n))]
+    (sched/leave-object! token) r))
+; The entry that a builtin shares with the others of its kind. One with an
+; entry of its own has it in the same place. See bind/specialize!.
+(defn entry [(f u64)] (-> u64) (if (> (gc/words-in f) 7) (v/at f 7) (v/a f)))
+(defn release! :inline (Never) [(f u64) (args (slice u64))] (-> u64)
+  (let [word (sched/suspend!) held (sched/mine?)]
+    (when held (sched/unlock!))
+    (let [r (execute (v/a f) f args)] (when held (sched/lock!)) (sched/recover! word) r)))
+;;; The part of a parallel builtin that needs the lock after all.
+(defn locked [(f (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64)) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [took (sched/take!) r (f self n argv)] (sched/drop! took) r))
 (defn fallback [] (-> (ptr u64)) (p/alloc-static u64))
 (defn execute [(address u64) (self u64) (args (slice u64))] (-> u64)
   (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) address))]
     (f self (len args) (data args))))
-(defn apply [(self u64) (args (slice u64))] (-> u64)
+(defn apply :inline (Always) [(self u64) (args (slice u64))] (-> u64)
   (cond
     (= self v/FAIL) v/FAIL
-    (v/is? self v/FN) (execute (v/a self) self args)
-    (v/is? self v/BUILTIN) (execute (v/a self) self args)
+    (and (v/ptr? self) (or (= v/FN (.tag (v/obj self))) (= v/BUILTIN (.tag (v/obj self)))))
+    (if (and (sched/bound?) (= v/FN (.tag (v/obj self)))) (release! self args)
+      (execute (v/a self) self args))
     :else (execute (load (fallback)) self args)))
 (defn invoke :cc (cc/NativeCc::C) [(self u64) (n i64) (args (ptr u64))] (-> u64)
+  (cond (sched/crowded?) (invoke-crowded self n args)
+        (and (v/ptr? self) (= v/FN (.tag (v/obj self))) (not (sched/bound?)))
+        (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) (v/a self)))] (f self n args))
+        :else (apply self (slice::new args n))))
+(defn invoke-crowded :inline (Never) [(self u64) (n i64) (args (ptr u64))] (-> u64)
   (sched/poll!)
-  (if (and (sched/multiple?) (sched/interrupted?)) (v/raise! (sched/take-interrupt!))
-      (apply self (slice::new args n))))
-(defn zero [(f u64)] (-> u64) (apply f []))
-(defn one [(f u64) (x u64)] (-> u64) (apply f [x]))
-(defn two [(f u64) (x u64) (y u64)] (-> u64) (apply f [x y]))
-(defn three [(f u64) (x u64) (y u64) (z u64)] (-> u64) (apply f [x y z]))
+  (if (sched/interrupted?) (v/interrupted!) (apply self (slice::new args n))))
+;;; The entry of a function for N arguments in registers. See cir/begin!.
+(defn entry-of :inline (Always) [(f u64) (n i64)] (-> (ptr i8)) (p/cast (ptr i8) (v/a (v/at (v/a (v/b f)) (+ 1 n)))))
+(defn enter0 :inline (Always) [(f u64)] (-> u64)
+  (let [pc (p/cast (fnptr (cc/NativeCc::C) [u64] u64) (entry-of f 0))] (pc f)))
+(defn enter1 :inline (Always) [(f u64) (x u64)] (-> u64)
+  (let [pc (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (entry-of f 1))] (pc f x)))
+(defn enter2 :inline (Always) [(f u64) (x u64) (y u64)] (-> u64)
+  (let [pc (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] u64) (entry-of f 2))] (pc f x y)))
+(defn enter3 :inline (Always) [(f u64) (x u64) (y u64) (z u64)] (-> u64)
+  (let [pc (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64] u64) (entry-of f 3))] (pc f x y z)))
+(defn enter4 :inline (Always) [(f u64) (x u64) (y u64) (z u64) (w u64)] (-> u64)
+  (let [pc (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 u64] u64) (entry-of f 4))] (pc f x y z w)))
+(defn direct? :inline (Always) [(f u64)] (-> bool) (and (v/ptr? f) (= v/FN (.tag (v/obj f))) (not (sched/bound?))))
+(defn invoke-place [] (-> Code) (let [i (v/method-number "invoke")] `(p/cast i64 ~i)))
+; The function for the method invoke of an object or a record, or 0 if it has
+; none or another kind of method. Who enters it must not have a lock.
+(defn invoke-method :inline (Always) [(f u64)] (-> u64)
+  (let [own (if (v/is? f v/OBJECT) (v/c f) 0)
+        m (if (or (= own 0) (= 0 (v/d own))) (v/object-method f "invoke")
+            ; Its own methods, in the layout that it shares with others.
+            (let [place (v/at (v/d own) (invoke-place))] (if (= place 0) (v/object-method f "invoke") (v/at (v/a own) (p/cast i64 place)))))]
+    (if (v/is? m v/FN) m 0)))
+(defn free-method :inline (Always) [(f u64)] (-> u64) (if (and (or (v/is? f v/OBJECT) (v/is? f v/RECORD)) (not (sched/bound?))) (invoke-method f) 0))
+(defn one-odd :inline (Never) [(f u64) (x u64)] (-> u64)
+  (let [m (free-method f)] (if (= m 0) (apply f [x]) (enter2 m f x))))
+(defn two-odd :inline (Never) [(f u64) (x u64) (y u64)] (-> u64)
+  (let [m (free-method f)] (if (= m 0) (apply f [x y]) (enter3 m f x y))))
+(defn zero [(f u64)] (-> u64) (if (direct? f) (enter0 f) (apply f [])))
+(defn one [(f u64) (x u64)] (-> u64) (if (direct? f) (enter1 f x) (one-odd f x)))
+(defn two [(f u64) (x u64) (y u64)] (-> u64) (if (direct? f) (enter2 f x y) (two-odd f x y)))
+(defn three [(f u64) (x u64) (y u64) (z u64)] (-> u64) (if (direct? f) (enter3 f x y z) (apply f [x y z])))

@@ -1,0 +1,59 @@
+;;; The methods of Clojure's own collections under the names of their Java
+;;; interfaces, as far as interop doesn't have them for all collections.
+(module clj.persistent)
+(import "clj.value" :as v)
+(import "clj.bind" :use [arg])
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.core" :as core)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+
+(defn found [(x u64) (k u64)] (-> u64) (col/get-key x k v/ABSENT))
+(defn contains [(x u64) (k u64)] (-> u64)
+  (let [r (found x k)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT)))))
+(defn entry-at [(x u64) (k u64)] (-> u64)
+  (let [r (found x k)] (cond (= r v/FAIL) r (= r v/ABSENT) 0 :else (vec/entry k r))))
+;;; A core function with the collection in front of the arguments.
+(defn core-call [(name String) (x u64) (args (slice u64))] (-> u64)
+  (let [f (reg/core name)]
+    (cond (= 0 (len args)) (inv/one f x) (= 1 (len args)) (inv/two f x (get args 0))
+          :else (inv/three f x (get args 0) (get args 1)))))
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [t (v/tag x) n (len args) k (arg args 0)]
+    (cond
+      (= t v/TRANSIENT) (transient-member x nm args)
+      (and (= nm "isEmpty") (= n 0) (or (= t v/MAP) (= t v/RECORD) (= t v/SET) (and (!= t v/OBJECT) (col/sequential? x))))
+      (let [s (col/seq x)] (if (= s v/FAIL) s (v/boolean (= s 0))))
+      (and (= nm "asTransient") (= n 0) (or (= t v/MAP) (= t v/SET) (= t v/VECTOR))) (core-call "transient" x args)
+      (and (= nm "assocEx") (= n 2) (= t v/MAP))
+      (let [old (found x k)]
+        (cond (= old v/FAIL) old (= old v/ABSENT) (core/assoc-one x k (get args 1))
+              :else (v/error! "java.lang.RuntimeException" "Key already present")))
+      (not (vec/vector? x)) v/ABSENT
+      (and (or (= nm "assoc") (= nm "assocN")) (= n 2)) (core/assoc-one x k (get args 1))
+      (and (= nm "valAt") (or (= n 1) (= n 2))) (col/get-key x k (arg args 1))
+      (and (= nm "containsKey") (= n 1)) (contains x k)
+      (and (= nm "entryAt") (= n 1)) (entry-at x k)
+      (and (= nm "length") (= n 0)) (v/small (v/length x))
+      :else v/ABSENT)))
+;;; ITransientMap, ITransientVector and ITransientSet. Each class only has
+;;; the methods of its interfaces.
+(defn transient-member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [of (v/a x) vector (vec/vector? of) set (v/is? of v/SET) n (len args)]
+    (cond
+      (and (= nm "count") (= n 0)) (core-call "count" x args)
+      (and (= nm "persistent") (= n 0)) (core-call "persistent!" x args)
+      (and (= nm "conj") (= n 1)) (core-call "conj!" x args)
+      (and set (or (= nm "get") (= nm "contains")) (= n 1))
+      (if (= nm "get") (core-call "get" x args) (core-call "contains?" x args))
+      (and set (= nm "disjoin") (= n 1)) (core-call "disj!" x args)
+      set v/ABSENT
+      (and (or (= nm "assoc") (and vector (= nm "assocN"))) (= n 2)) (core-call "assoc!" x args)
+      (and (= nm "valAt") (or (= n 1) (= n 2))) (core-call "get" x args)
+      (and (= nm "containsKey") (= n 1)) (core-call "contains?" x args)
+      (and (= nm "entryAt") (= n 1)) (core-call "find" x args)
+      (and vector (= nm "nth") (or (= n 1) (= n 2))) (core-call "nth" x args)
+      (and vector (= nm "pop") (= n 0)) (core-call "pop!" x args)
+      (and (not vector) (= nm "without") (= n 1)) (core-call "dissoc!" x args)
+      :else v/ABSENT)))

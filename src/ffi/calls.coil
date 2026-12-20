@@ -6,6 +6,7 @@
 (import "clj.ffi-memory" :as mem)
 (import "clj.ffi-layout" :as lay)
 (import "clj.ffi-library" :as lib)
+(import "clj.ffi-deferred" :as later)
 (import "clj.scheduler" :as sched)
 (import "clj.heap" :as gc)
 (import "clj.value" :as v)
@@ -113,9 +114,11 @@
           (set! args (vec/conj args t))))
       (let [hit (col/lookup (.cache f) args 0)]
         (if (!= 0 hit) (v/a hit)
-          (let [r (prepare! args (col/field-of spec "rettype") n)]
+          (let [took (sched/take!) r (prepare! args (col/field-of spec "rettype") n)]
             (when (!= v/FAIL r)
-              (set! (.cache f) (col/assoc (.cache f) args (v/one v/BOX r)))) r))))))
+              (let [more (col/assoc (.cache f) args (v/one v/BOX r))]
+                (gc/fence!) (set! (.cache f) more)))
+            (sched/drop! took) r))))))
 (defn invoke-native :cc (cc/NativeCc::C) [(raw u64)] (-> i64)
   (let [call (p/cast (ptr Call) raw) e (__error)]
     (store! e (.errno call))
@@ -128,10 +131,17 @@
               :else (mem/address p))
         (!= 0 (.address f)) (.address f)
         :else
-        (let [addr (lib/resolve (.symbol f) true)]
-          (if (= 0 addr)
-              (v/error! "java.lang.UnsatisfiedLinkError" (v/string (v/join "No foreign entry for " (v/string (.symbol f)))))
-              (do (set! (.address f) addr) addr)))))
+        (let [addr (find-entry (.symbol f))
+              addr (if (and (= 0 addr) (later/any?)) (do (later/open-all!) (find-entry (.symbol f))) addr)]
+          (if (= 0 addr) (no-entry! (.symbol f)) (do (set! (.address f) addr) addr)))))
+(defn find-entry [(name u64)] (-> u64)
+  (let [took (sched/take!) addr (lib/resolve name true)] (sched/drop! took) addr))
+(defn no-entry! [(name u64)] (-> u64)
+  (let [(mut msg) (utf/builder) why (later/failures)]
+    (format! (mut msg) "No foreign entry for {}" (v/string name))
+    (when (!= 0 why)
+      (format! (mut msg) " — a dependency's native library that may define it did not load: {}" (v/string why)))
+    (v/error! "java.lang.UnsatisfiedLinkError" (v/string (v/finish! (mut msg))))))
 (defn struct-pointer [(x u64)] (-> u64)
   (cond (or (= 0 x) (and (mem/intptr? x) (= 0 (mem/address x)))) (mem/null!)
         (not (mem/intptr? x)) (mem/invalid! "Expected a struct pointer" "pointer" x)
@@ -186,10 +196,8 @@
         (cond (= r v/FAIL) r (or (= ret mem/VOID) (= ret mem/STRUCT)) 0
               :else (do (when (= ret mem/STRING) (set! (.keep f) r)) (mem/write! out ret r)))))))
 (defn callback :cc (cc/NativeCc::C) [(cif (ptr Cif)) (out u64) (args u64) (raw u64)] (-> void)
-  (let [outside (= 0 (load (sched/local))) errno (load (__error))]
-    (sched/check! (sched/pthread_mutex_lock (sched/mutex)))
+  (let [errno (load (__error)) outside (sched/come-back!)]
     (when outside
-      (sched/initialize! (sched/register! 0))
       (let [t (th/create 0 (v/text "foreign-callback") (load (th/main-group)) false false)]
         (set! (.owner (sched/current)) t) (set! (.daemon (th/state t)) true) (set! (.status (th/state t)) th/RUNNING)
         (store! (reg/current) (reg/ensure-ns "user"))))
@@ -213,7 +221,7 @@
       (set! (.low t) low)
       (if outside
           (do (set! (.status (th/self)) th/TERMINATED) (sched/leave!))
-          (sched/check! (sched/pthread_mutex_unlock (sched/mutex)))))
+          (sched/go-back!)))
     (store! (__error) errno)))
 (defn callable! [(f (ptr Function))] (-> u64)
   (let [(mut code) (: 0 u64) closure (ffi_closure_alloc 40 (mut code))]
@@ -259,7 +267,7 @@
       (cond (and is-callback (.blocking f) (= mem/STRING (mem/kind ret)))
             (v/illegal! "jolt.ffi: a :collect-safe callback cannot return :string")
             is-callback (callable! f)
-            :else (bind/builtin (bind/address (fnptr-of invoke-fn))
+            :else (bind/parallel (bind/address (fnptr-of invoke-fn))
                      (if (.pointer f) "pointer-fn" (v/string (.symbol f))) raw)))))
 ;;; Probe the stack argument boundary in the ABI used by this executable.
 ;;; The first eight integer arguments consume x0 through x7.

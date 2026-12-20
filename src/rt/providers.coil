@@ -1,0 +1,254 @@
+;;; The static members and constructors that libraries register for Java
+;;; classes, and the libraries that declare to provide a class: such a
+;;; library is loaded when something first refers to one of its classes.
+;;;
+;;; A class has the same members under its full and its simple name. Its
+;;; entry has the full name in the b word, or nil if nobody has told it yet.
+(module clj.providers)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.natives" :as native)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.refs" :as refs)
+(import "clj.print" :as pr)
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.scheduler" :as sched)
+(import "clj.bind" :as bind)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.os" :as os)
+(import "coil.string" :use [format!])
+
+;;; The names of the namespaces that this thread is loading, innermost first.
+(defn loading [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
+;;; What loads a namespace. The argument is its name, and the result is
+;;; ABSENT if there is no such file.
+(defn loader [] (-> (ptr u64)) (p/alloc-static u64))
+
+;;; Tables from a class name to its table of members, and to a cell with its
+;;; constructor.
+;;; A member is in the a word of a cell, so that it can be nil.
+(defn statics [] (-> (ptr u64)) (p/alloc-static u64))
+(defn constructors [] (-> (ptr u64)) (p/alloc-static u64))
+;;; Which module or cell has the member of a call site. A registration makes
+;;; a new table. Who looked a member up before that writes to the old one.
+(const SITES 512)
+(defn sites [] (-> (ptr u64)) (p/alloc-static u64))
+(defn forget! [] (-> void) (gc/publish! (sites) (v/slots SITES)) (ty/changed!))
+(defn by-name [(table u64) (name String)] (-> u64)
+  (if (= 0 (v/length table)) 0
+    (let [r (v/lookup table name)]
+      (if (!= r 0) r
+        ; The simple name can belong to a class of another package.
+        (let [short (v/lookup table (ty/bare name))] (if (and (!= short 0) (= 0 (v/b short))) short 0))))))
+; File an entry under the name of its class, and the simple one if it is free.
+(defn file! [(table u64) (name String) (x u64)] (-> void)
+  (let [short (ty/bare name) other (v/lookup table short)]
+    (when (!= short name) (v/put-b! x (v/intern name)) (v/add! table (v/intern name) x) (ty/named name) (do))
+    (when (or (= other 0) (= short name) (= 0 (v/b other)) (= (v/string (v/b other)) name))
+      (v/add! table (v/intern short) x) (do))))
+(defn static-cell [(name String) (member String)] (-> u64)
+  (let [members (by-name (load (statics)) name)] (if (= members 0) 0 (v/lookup members member))))
+(defn constructor [(name String)] (-> u64) (by-name (load (constructors)) name))
+
+;;; A provider has the name of the namespace that installs its classes, the
+;;; coordinate of the library or nil, a delay that loads it, and the
+;;; registrations of others that wait for this. Its n word is 1 from the
+;;; moment when they need not wait any more.
+(defn claims [] (-> (ptr u64)) (p/alloc-static u64))
+(defn installers [] (-> (ptr u64)) (p/alloc-static u64))
+;;; The provider that has registered a class, by each spelling of its name.
+(defn owned [] (-> (ptr u64)) (p/alloc-static u64))
+(defn warned [] (-> (ptr u64)) (p/alloc-static u64))
+;;; A claim can begin with "*." for a class in any copy of a package, as
+;;; tools make them to have a library of their own.
+(defn copied [] (-> (ptr u64)) (p/alloc-static u64))
+(defn provider-of [(name String)] (-> u64)
+  (let [pr (v/lookup (load (claims)) name)]
+    (if (!= pr 0) pr
+      (block :found
+        (for [e (v/view (load (copied)))] (when (utf/ends? name (v/string (v/a e))) (return-from :found (v/b e))))
+        0))))
+(defn core? [(pr u64)] (-> bool) (= 0 (v/b pr)))
+(defn load-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [pr (v/c self) r (inv/one (load (loader)) (v/a pr)) error (if (= r v/FAIL) (v/take-error!) 0)
+        done (settle! pr)]
+    (cond (= r v/FAIL) (v/raise! error) (= done v/FAIL) v/FAIL :else r)))
+; Whether the user wants to know about libraries that don't fit, with
+; JOLT_WARNINGS. The error stream belongs to the program otherwise.
+(defn warnings? [] (-> bool)
+  (match (os/get-env (gc/byte-allocator) "JOLT_WARNINGS")
+    (Ok [value] (match value (Some [s] (let [s (v/string (utf/unicode-case s false c""))] (not (or (= s "") (= s "0") (= s "false") (= s "off"))))) (None [] false)))
+    (Err [_] false)))
+;;; Declare the classes that a library provides. The ones that the runtime
+;;; implements are not the library's, which can be from before the runtime had
+;;; them. The rest of its claim stands.
+(defn provide! [(installer String) (coordinate u64) (classes u64)] (-> void)
+  (let [took (sched/take!) name (v/intern installer)
+        pr (v/make v/BOX 0 name coordinate 0 (v/buffer 2)) (mut kept) false]
+    (v/put-c! pr (v/one v/DELAY (bind/parallel (bind/address (fnptr-of load-op)) "load" pr)))
+    (for [c (v/view classes)]
+      (let [full (v/string c) short (ty/bare full)]
+        (when (utf/starts? full "*.")
+          (v/append! (load (copied)) (v/two v/BOX (v/text (sub full 1 (len full))) pr)) (do))
+        (if (if (= full short) (native/short? short) (native/native? full)) (overtaken! installer coordinate full)
+          (do (v/add! (load (claims)) (v/intern full) pr)
+              (unless (native/short? short) (v/add! (load (claims)) (v/intern short) pr) (do))
+              (set! kept true)))))
+    (when kept (v/add! (load (installers)) name pr) (do))
+    (ty/changed!)
+    (sched/drop! took)))
+(defn overtaken! [(installer String) (coordinate u64) (name String)] (-> void)
+  (when (warnings?)
+    (eprintln "warning: {} claims {}, which this runtime provides; the runtime's class answers and the claim is dropped. Upgrade {}"
+      installer name (if (= 0 coordinate) "the library" (v/string (pr/string coordinate))))))
+; The provider whose own namespaces this thread is loading, or nil.
+(defn current [] (-> u64)
+  (block :found
+    (let [(mut s) (load (loading))]
+      (while (!= s 0)
+        (let [pr (v/lookup (load (installers)) (v/string (col/first s)))]
+          (when (!= pr 0) (return-from :found pr)))
+        (set! s (col/next s))))
+    0))
+;;; The providers of libraries, and the names that one of them claims.
+(defn declared [] (-> u64)
+  (let [out (v/buffer 4)]
+    (for [pr (v/view (reg/each (load (installers))))] (when (not (core? pr)) (v/append! out pr) (do))) out))
+(defn classes-of [(pr u64)] (-> u64)
+  (let [out (v/buffer 8) rows (v/rows-of (load (claims)))]
+    (for [i (range 0 (v/rows rows))]
+      (when (and (!= 0 (v/item rows (* 2 i))) (= pr (v/item rows (+ 1 (* 2 i)))))
+        (v/append! out (v/item rows (* 2 i))) (do))) out))
+(defn installer? [(name String)] (-> bool) (!= 0 (v/lookup (load (installers)) name)))
+(defn loaded? [(name u64)] (-> bool)
+  (!= 0 (col/get-key (refs/read-ref (reg/core "*loaded-libs*")) (v/symbol "" (v/string name)) 0)))
+(defn settled? [(pr u64)] (-> bool) (or (= 1 (v/phase pr)) (loaded? (v/a pr))))
+; Carry out the registrations that were held for this provider.
+(defn settle! [(pr u64)] (-> u64)
+  (block :done
+    (let [took (sched/take!) held (v/d pr)]
+      (v/enter-phase! pr 1) (v/put-d! pr (v/buffer 1))
+      (sched/drop! took)
+      (for [f (v/view held)] (when (= v/FAIL (inv/zero f)) (return-from :done v/FAIL))))
+    0))
+;;; Make sure that the provider of a class has had its chance to register
+;;; it. TRUE if it makes sense to look for the class again.
+(defn install! [(name String)] (-> u64)
+  (let [pr (provider-of name)]
+    (cond (or (= pr 0) (= pr (current)) (= 3 (v/phase (v/c pr)))) v/FALSE
+          (= v/FAIL (col/delay! (v/c pr))) v/FAIL
+          :else v/TRUE)))
+; Whether nobody has loaded the provider of this class yet.
+(defn pending? [(name String)] (-> bool)
+  (let [pr (provider-of name)] (and (!= pr 0) (< (v/phase (v/c pr)) 2))))
+; Find something that is registered for a class. If it is not there, load
+; the provider of the class and look again.
+(defn find-static [(name String) (member String)] (-> u64)
+  (let [r (static-cell name member)]
+    (if (or (!= r 0) (not (pending? name))) r
+      (if (= v/FAIL (install! name)) v/FAIL (static-cell name member)))))
+(defn find-constructor [(name String)] (-> u64)
+  (let [r (constructor name)]
+    (if (or (!= r 0) (not (pending? name))) r
+      (if (= v/FAIL (install! name)) v/FAIL (constructor name)))))
+
+(defn call-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (v/c self)]
+    (if (= 0 (v/length x)) (register-statics! (v/string (v/a x)) (v/b x)) (register-constructor! (v/string (v/a x)) (v/b x)))))
+; A library registers something for a class that another one declares to
+; provide. What the provider implements stays. Before it is loaded, the
+; registration waits for it. The result says whether to go on.
+(defn held? [(name String) (value u64) (kind i64)] (-> bool)
+  (let [pr (provider-of name)]
+    (if (or (= pr 0) (= pr (current)) (settled? pr)) false
+      (let [took (sched/take!) wait (not (settled? pr))]
+        (when wait (v/append! (v/d pr) (bind/parallel (bind/address (fnptr-of call-op)) "register" (v/make v/BOX kind (v/text name) value 0 0))))
+        (sched/drop! took) wait))))
+(defn other-owner [(name String)] (-> u64)
+  (let [pr (v/lookup (load (owned)) name)] (if (or (= pr 0) (= pr (current))) 0 pr)))
+(defn warn-drop! [(name String) (member String) (owner u64)] (-> void)
+  (when (and (warnings?) (= 0 (v/lookup (load (warned)) name)))
+    (let [took (sched/take!)] (v/add! (load (warned)) (v/intern name) v/TRUE) (sched/drop! took))
+    (eprintln "warning: dropping a registration for {}{}{}: {} declares that class (:jolt/provides) and implements it"
+              name (if (= member "") "" "/") member (v/string (if (= 0 (v/b owner)) (v/a owner) (pr/string (v/b owner)))))))
+(defn own! [(name String)] (-> void)
+  (let [pr (current)]
+    (when (and (!= pr 0) (not (core? pr)) (= pr (provider-of name)))
+      (v/add! (load (owned)) (v/intern name) pr) (v/add! (load (owned)) (v/intern (ty/bare name)) pr) (do))))
+; The compiler emits code for these methods.
+(defn direct? [(name String) (member String)] (-> bool)
+  (let [cl (ty/bare name)]
+    (or (and (or (= cl "Long") (= cl "Integer") (= cl "Double"))
+             (or (= member "valueOf") (= member "parseLong") (= member "parseInt") (= member "parseDouble")))
+        (and (= cl "Math") (or (= member "min") (= member "max"))))))
+(defn register-statics! [(name String) (members u64)] (-> u64)
+  (block :done
+    (when (held? name members 0) (return-from :done 0))
+    (let [names (v/buffer 8) (mut s) (col/seq members)]
+      (while (!= s 0)
+        (when (= s v/FAIL) (return-from :done v/FAIL))
+        (let [pair (col/first-of s) key (col/nth pair 0 0)]
+          (unless (v/is? key v/STR) (return-from :done (v/illegal! "The name of a static member must be a string")))
+          (when (direct? name (v/string key))
+            (return-from :done (v/illegal! (v/string (v/join (v/string (v/qualified name (v/string key)))
+                                                             " cannot be replaced: the compiler emits code for it")))))
+          (v/append! names pair))
+        (set! s (col/next-of s)))
+      (let [took (sched/take!) old (by-name (load (statics)) name)
+            table (if (= old 0) (v/table) old) owner (other-owner name)]
+        (for [pair (v/view names)]
+          (let [key (v/string (col/nth pair 0 0))]
+            (if (and (!= owner 0) (!= 0 (v/lookup table key))) (warn-drop! name key owner)
+              (do (v/add! table (v/intern key) (v/one v/BOX (col/nth pair 1 0))) (do)))))
+        (file! (load (statics)) name table)
+        (own! name) (forget!)
+        (sched/drop! took)))
+    0))
+(defn register-constructor! [(name String) (f u64)] (-> u64)
+  (block :done
+    (when (held? name f 1) (return-from :done 0))
+    (let [took (sched/take!) owner (other-owner name) old (constructor name)]
+      (if (and (!= owner 0) (!= 0 old)) (warn-drop! name "" owner)
+        (do (file! (load (constructors)) name (v/make v/BOX 0 f (if (= old 0) 0 (v/b old)) 0 0)) (own! name) (forget!)))
+      (sched/drop! took))
+    0))
+
+; A registered member that is a function is a method.
+(defn method? [(x u64)] (-> bool) (or (v/is? x v/FN) (v/is? x v/BUILTIN)))
+(defn call [(cell u64) (name String) (member String) (xs (slice u64))] (-> u64)
+  (let [x (v/a cell)]
+    (cond (method? x) (inv/apply x xs)
+          (= 0 (len xs)) x
+          :else (v/illegal! (v/string (v/join (v/string (v/qualified name member)) " is a static field; it takes no arguments"))))))
+; Why there is no such class or member.
+(defn missing! [(name String) (what String)] (-> u64)
+  (let [pr (provider-of name) (mut b) (utf/builder)]
+    (cond (and (!= pr 0) (= 3 (v/phase (v/c pr))))
+          (let [e (v/b (v/c pr))]
+            (format! (mut b) "{} is provided by the {} library, which is on the source roots but failed to load ({}: {}). This is not a missing dependency."
+              name (if (core? pr) "standard" (v/string (pr/string (v/b pr)))) (v/string (v/a pr))
+              (if (and (v/is? e v/ERROR) (!= 0 (v/b e))) (v/string (pr/string (v/b e))) (pr/text e))))
+          (and (!= pr 0) (= pr (current)))
+          (format! (mut b) "{} is not installed yet: this code runs in {}, which provides it, before it has registered it."
+            name (v/string (v/a pr)))
+          ; The class is there, but not this member.
+          (or (!= 0 (by-name (load (statics)) name)) (!= 0 (constructor name))) (format! (mut b) "{}" what)
+          :else
+          (format! (mut b) "{}: neither this runtime nor a dependency provides it. A library supplies a Java class by declaring :jolt/provides in its deps.edn." what))
+    (let [msg (v/finish! (mut b))]
+      (bind/record-gap! msg)
+      (v/error! "java.lang.UnsupportedOperationException" (v/string msg)))))
+(defn core! [(installer String) (classes String)] (-> void)
+  (let [names (v/buffer 16)]
+    (for [c (split classes " ")] (v/append! names (v/intern c)))
+    (provide! installer 0 names)))
+(defn init! [] (-> void)
+  (gc/root! (loader)) (gc/root! (statics)) (gc/root! (constructors)) (gc/root! (sites))
+  (gc/root! (copied)) (store! (copied) (v/buffer 2)) (gc/root! (claims)) (gc/root! (installers)) (gc/root! (owned)) (gc/root! (warned))
+  (store! (statics) (v/table)) (store! (constructors) (v/table)) (store! (sites) (v/slots SITES))
+  (store! (claims) (v/table)) (store! (installers) (v/table)) (store! (owned) (v/table)) (store! (warned) (v/table)))

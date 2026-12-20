@@ -6,6 +6,7 @@
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
 (import "clj.types" :as ty)
+(import "clj.print" :as pr)
 (import "coil.string" :use [format!])
 (import "coil.cc" :as cc)
 (defn key [(s String)] (-> u64) (v/keyword "clojure.error" s))
@@ -16,6 +17,64 @@
 (defn coordinate [(pos u64) (nm String)] (-> i64)
   (let [x (col/field-of pos nm)]
     (if (v/is? x v/LONG) (v/number x) 1)))
+;;; How the compiler of Clojure reports an error: a CompilerException that says
+;;; where it is, with the complaint itself as its cause. DATA has the phase and
+;;; the place.
+(defn report! [(data u64) (cause u64)] (-> u64)
+  (let [phase (v/string (v/c (col/get-key data (key "phase") 0))) symbol (col/get-key data (key "symbol") 0)
+        file (col/get-key data (key "source") 0) line (col/get-key data (key "line") 0) column (col/get-key data (key "column") 0)
+        (mut out) (utf/builder)]
+    (format! (mut out) "Syntax error {} " (cond (= phase "read-source") "reading source"
+                                                (or (= phase "compile-syntax-check") (= phase "compilation")) "compiling"
+                                                :else "macroexpanding"))
+    (when (!= 0 symbol) (format! (mut out) "{} " (v/string (pr/string symbol))))
+    (push-str! (mut out) "at (")
+    (when (and (v/is? file v/STR) (!= (v/string file) "NO_SOURCE_PATH")) (format! (mut out) "{}:" (v/string file)))
+    (format! (mut out) "{}:{})." (if (v/is? line v/LONG) (v/number line) 0) (if (v/is? column v/LONG) (v/number column) 0))
+    (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.Compiler$CompilerException") (v/finish! (mut out)) data cause))))
+; Only what Clojure says. The analyzer keeps notes of its own.
+(defn position! [(data u64)] (-> u64)
+  (let [(mut out) (col/map-new)]
+    (for [nm ["phase" "line" "column" "source" "symbol"]]
+      (let [x (col/get-key data (key nm) 0)] (when (!= x 0) (set! out (col/assoc out (key nm) x)))))
+    (for [nm ["line" "column"]]
+      (when (= 0 (col/get-key out (key nm) 0))
+        (let [x (reg/value (load (if (= nm "line") (reg/line) (reg/column))))]
+          (set! out (col/assoc out (key nm) (if (v/is? x v/LONG) x (v/small 0)))))))
+    out))
+; The special form that a complaint is about.
+(const SUBJECTS ["invalid-if" "if" "invalid-def" "def" "invalid-recur" "recur" "invalid-throw" "throw" "invalid-set" "set!"
+                 "unresolved-var" "var" "invalid-binding" "let*"])
+(defn subject [(kind String)] (-> u64)
+  (block :found
+    (for [i (range 0 (/ (len SUBJECTS) 2))]
+      (when (= kind (get SUBJECTS (* 2 i))) (return-from :found (v/symbol "" (get SUBJECTS (+ 1 (* 2 i)))))))
+    0))
+;;; What the analyzer raises has all of this in one exception. Its own
+;;; complaint becomes the cause, unless it has one already.
+(defn analysis! [] (-> u64)
+  (let [e (load (v/pending)) old (if (and (v/is? e v/ERROR) (v/is? (v/c e) v/MAP)) (v/c e) 0)]
+    (if (or (= old 0) (!= (col/get-key old (v/keyword "jolt.error" "type") 0) (v/kw "analysis-error"))) v/FAIL
+      (let [kind (v/string (v/c (col/get-key old (v/keyword "jolt.error" "kind") 0))) (mut data) (position! old)
+            class (cond (or (= kind "invalid-recur") (= kind "invalid-binding")) "java.lang.IllegalArgumentException"
+                        (= kind "private-var") "java.lang.IllegalStateException" :else "java.lang.RuntimeException")
+            cause (if (!= 0 (v/d e)) (v/d e)
+                    (v/make v/ERROR 0 (v/intern class) (v/b e) 0 0))
+            of (if (= kind "private-var") (v/symbol "" (v/string (col/get-key old (v/keyword "jolt.error" "symbol") (v/intern "")))) (subject kind))]
+        (when (and (!= of 0) (= 0 (col/get-key data (key "symbol") 0))) (set! data (col/assoc data (key "symbol") of)))
+        (when (= 0 (v/d e)) (set! (.meta (v/obj cause)) (.meta (v/obj e))))
+        (report! data cause)))))
+;;; What the back end refused, as a text.
+(defn refused! [] (-> u64)
+  (let [cause (v/take-error!)]
+    (report! (position! (col/from-pairs [(key "phase") (v/kw "compile-syntax-check")] false)) cause)))
+;;; An error of the reader at a line and column of a source. Where the text
+;;; just ends is the beginning of a line after it.
+(defn reading! [(file u64) (at i64) (col i64) (ended bool)] (-> u64)
+  (let [cause (v/take-error!) end (and ended (> col 1) (v/is? cause v/ERROR) (v/is? (v/b cause) v/STR) (utf/starts? (v/string (v/b cause)) "EOF while reading"))
+        line (if end (+ at 1) at) column (if end 1 col) (mut data) (col/from-pairs [(key "phase") (v/kw "read-source") (key "line") (v/small line) (key "column") (v/small column)] false)]
+    (when (v/is? file v/STR) (set! data (col/assoc data (key "source") file)))
+    (report! data cause)))
 (defn wrap! [(pos u64) (phase String) (symbol u64) (file u64)] (-> u64)
   (let [cause (load (v/pending))]
     (if (or (= 0 cause) (compiler-error? cause)) v/FAIL

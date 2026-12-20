@@ -1,0 +1,187 @@
+;;; StampedLock. The state word has the same layout as in the JDK: the low
+;;; seven bits count readers, the next one is the writer, and the rest is a
+;;; version, which every release of the write side changes. Stamps are such
+;;; words. Readers beyond what seven bits can count are counted on the side.
+;;; Nobody owns a mode, so there is no reentrancy and any thread can unlock.
+(module clj.stamped-lock)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.waiters" :as w)
+(import "clj.objects" :as obj)
+(import "clj.types" :as ty)
+(import "clj.unbox" :as ub)
+(import "clj.utf" :as utf)
+(import "clj.hash" :as h)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(const WRITER 128)
+(const READERS 127)
+(const FULL 126)
+(const HELD 255)
+(const VERSION -128)
+(const ORIGIN 256)
+(defstruct Stamped [(bits i64) (extra i64) (queue u64) (read u64) (write u64) (both u64)])
+(defn state [(x u64)] (-> (ptr Stamped)) (p/cast (ptr Stamped) (v/d x)))
+(defn cell [(l (ptr Stamped))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.bits l))))
+(defn illegal! [] (-> u64) (th/exception! "java.lang.IllegalMonitorStateException"))
+(defn put! [(l (ptr Stamped)) (bits i64)] (-> i64) (atomic/store (cell l) bits) bits)
+(defn wake! [(l (ptr Stamped))] (-> void) (w/wake-head! (.queue l)))
+(defn readers [(l (ptr Stamped))] (-> i64) (+ (& READERS (.bits l)) (.extra l)))
+(defn free? [(l (ptr Stamped)) (read bool)] (-> bool) (= 0 (& (.bits l) (if read WRITER HELD))))
+;;; The functions that change the state return the new stamp. These four
+;;; expect that the change is possible.
+(defn add-reader! [(l (ptr Stamped))] (-> i64)
+  (if (< (& READERS (.bits l)) FULL) (put! l (+ 1 (.bits l)))
+    (do (set! (.extra l) (+ 1 (.extra l))) (.bits l))))
+(defn drop-reader! [(l (ptr Stamped))] (-> i64)
+  (if (> (.extra l) 0) (set! (.extra l) (- (.extra l) 1)) (do (put! l (- (.bits l) 1)) (do)))
+  (when (= 0 (& READERS (.bits l))) (wake! l))
+  (.bits l))
+(defn add-writer! [(l (ptr Stamped))] (-> i64) (put! l (+ (.bits l) WRITER)))
+(defn drop-writer! [(l (ptr Stamped))] (-> i64)
+  (let [next (p/iadd (.bits l) WRITER)]
+    (put! l (if (= 0 next) ORIGIN next)) (wake! l) (.bits l)))
+;;; Both sides queue in order, and consecutive readers get in together. The
+;;; try methods first ignore the queue. The result is 0 after a timeout.
+(defn acquire! [(l (ptr Stamped)) (read bool) (until i64) (interruptible bool)] (-> u64)
+  (block :done
+    (when (< until 0) (return-from :done v/FAIL))
+    (let [q (.queue l) (mut node) (: 0 u64)]
+      (while true
+        (when (and interruptible (th/check-interrupt!))
+          (when (!= node 0) (w/remove! q node) (w/wake-head! q))
+          (return-from :done (th/interrupted!)))
+        (when (and (free? l read) (or (= node (v/a q)) (and (= node 0) (!= until sched/FOREVER))))
+          (let [stamp (if read (add-reader! l) (add-writer! l))]
+            (when (!= node 0) (w/remove! q node))
+            (when read (w/wake-head! q))
+            (return-from :done (v/integer stamp))))
+        (when (or (= until 0) (sched/expired? until))
+          (when (!= node 0) (w/remove! q node) (w/wake-head! q))
+          (return-from :done (v/small 0)))
+        (when (= node 0) (set! node (w/add! q 0)))
+        (if interruptible (th/await! node until) (th/await-through! node until))))
+    0))
+(defn same? [(l (ptr Stamped)) (stamp i64)] (-> bool) (= (& VERSION stamp) (& VERSION (.bits l))))
+(defn unlock-write! [(l (ptr Stamped)) (stamp i64)] (-> u64)
+  (if (or (= 0 (& WRITER stamp)) (!= stamp (.bits l))) (illegal!) (do (drop-writer! l) 0)))
+(defn unlock-read! [(l (ptr Stamped)) (stamp i64)] (-> u64)
+  (if (or (= 0 (& READERS stamp)) (not (same? l stamp)) (= 0 (& READERS (.bits l)))) (illegal!)
+    (do (drop-reader! l) 0)))
+;;; Trade one mode for another if that is possible at once, or return 0.
+(defn to-write! [(l (ptr Stamped)) (stamp i64)] (-> i64)
+  (let [mine (& HELD stamp) held (& HELD (.bits l))]
+    (cond (not (same? l stamp)) 0
+          (= held 0) (if (= mine 0) (add-writer! l) 0)
+          (= held WRITER) (if (= mine held) stamp 0)
+          (and (= held 1) (!= mine 0)) (put! l (+ (- (.bits l) 1) WRITER))
+          :else 0)))
+(defn to-read! [(l (ptr Stamped)) (stamp i64)] (-> i64)
+  (let [mine (& HELD stamp)]
+    (cond (not (same? l stamp)) 0
+          (>= mine WRITER) (if (!= stamp (.bits l)) 0 (do (drop-writer! l) (add-reader! l)))
+          (= mine 0) (add-reader! l)
+          (= 0 (& HELD (.bits l))) 0
+          :else stamp)))
+(defn to-optimistic! [(l (ptr Stamped)) (stamp i64)] (-> i64)
+  (let [mine (& HELD stamp)]
+    (cond (not (same? l stamp)) 0
+          (>= mine WRITER) (if (!= stamp (.bits l)) 0 (drop-writer! l))
+          (= mine 0) stamp
+          (= 0 (& HELD (.bits l))) 0
+          :else (& VERSION (drop-reader! l)))))
+(defn text [(x u64) (l (ptr Stamped))] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}@{:x}" (ty/cls-name (v/a x)) (h/identity x))
+    (cond (= 0 (& HELD (.bits l))) (push-str! (mut b) "[Unlocked]")
+          (!= 0 (& WRITER (.bits l))) (push-str! (mut b) "[Write-locked]")
+          :else (format! (mut b) "[Read-locks:{}]" (readers l)))
+    (v/finish! (mut b))))
+;;; Optimistic readers take no lock at all. Their reads have to happen
+;;; before the state is looked at again.
+; dmb ishld; ret
+(defn settle-reads! :cc (cc/NativeCc::C) [] (-> void)
+  (p/machine-code (Aarch64) 0xbf 0x39 0x03 0xd5 0xc0 0x03 0x5f 0xd6))
+(defn glance :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! (- n 1) "tryOptimisticRead")
+    (let [bits (atomic/read (cell (state (load argv))))]
+      (if (= 0 (& WRITER bits)) (v/integer (& VERSION bits)) (v/small 0)))))
+(defn validate :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! (- n 1) "validate")
+    (let [stamp (ub/integer (load (index argv 1)) false)]
+      (settle-reads!)
+      (if (= stamp v/FAIL) stamp
+        (v/boolean (= (& VERSION (v/number stamp)) (& VERSION (atomic/read (cell (state (load argv)))))))))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) l (state x) nm (opname self)]
+    (cond (= nm "writeLock") (acquire! l false sched/FOREVER false)
+          (= nm "readLock") (acquire! l true sched/FOREVER false)
+          (= nm "writeLockInterruptibly") (acquire! l false sched/FOREVER true)
+          (= nm "readLockInterruptibly") (acquire! l true sched/FOREVER true)
+          (or (= nm "tryWriteLock") (= nm "tryReadLock"))
+          (cond (= n 1) (acquire! l (= nm "tryReadLock") 0 false)
+                (= n 3) (acquire! l (= nm "tryReadLock") (th/timeout (arg xs 1) (arg xs 2)) true)
+                :else (v/arity! (- n 1) nm))
+          (= nm "isWriteLocked") (v/boolean (!= 0 (& WRITER (.bits l))))
+          (= nm "isReadLocked") (v/boolean (!= 0 (& READERS (.bits l))))
+          (= nm "getReadLockCount") (v/small (readers l))
+          (= nm "tryUnlockWrite") (if (= 0 (& WRITER (.bits l))) v/FALSE (do (drop-writer! l) v/TRUE))
+          (= nm "tryUnlockRead") (if (= 0 (& READERS (.bits l))) v/FALSE (do (drop-reader! l) v/TRUE))
+          (= nm "asReadLock") (.read l) (= nm "asWriteLock") (.write l) (= nm "asReadWriteLock") (.both l)
+          (= nm "toString") (text x l)
+          :else
+          (let [k (if (= n 2) (ub/integer (arg xs 1) false) (v/arity! (- n 1) nm)) stamp (if (= k v/FAIL) 0 (v/number k))]
+            (cond (= k v/FAIL) k
+                  (= nm "unlockWrite") (unlock-write! l stamp)
+                  (= nm "unlockRead") (unlock-read! l stamp)
+                  (= nm "unlock") (if (!= 0 (& WRITER stamp)) (unlock-write! l stamp) (unlock-read! l stamp))
+                  (= nm "tryConvertToWriteLock") (v/integer (to-write! l stamp))
+                  (= nm "tryConvertToReadLock") (v/integer (to-read! l stamp))
+                  :else (v/integer (to-optimistic! l stamp)))))))
+;;; The views are Locks, which have no stamps.
+(defn view-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) l (state x) read (= x (.read l)) nm (opname self)]
+    (cond (= nm "readLock") (.read l) (= nm "writeLock") (.write l)
+          (= nm "newCondition") (obj/unsupported!)
+          (= nm "unlock") (cond (= 0 (& (if read READERS WRITER) (.bits l))) (illegal!)
+                                read (do (drop-reader! l) 0) :else (do (drop-writer! l) 0))
+          (= nm "tryLock")
+          (let [r (acquire! l read (if (= n 1) 0 (th/timeout (arg xs 1) (arg xs 2))) (!= n 1))]
+            (if (= r v/FAIL) r (v/boolean (!= r (v/small 0)))))
+          :else (if (= v/FAIL (acquire! l read sched/FOREVER (= nm "lockInterruptibly"))) v/FAIL 0))))
+(defn construct [(name String) (args (slice u64))] (-> u64)
+  (cond (!= name "StampedLock") v/ABSENT
+        (!= 0 (len args)) (v/arity! (len args) name)
+        :else
+        (let [raw (gc/allocate (sizeof Stamped) false) l (p/cast (ptr Stamped) raw) view (bind/address (fnptr-of view-op))
+              x (obj/owned "java.util.concurrent.locks.StampedLock" raw
+                  "writeLock readLock writeLockInterruptibly readLockInterruptibly tryWriteLock tryReadLock unlockWrite unlockRead unlock tryConvertToWriteLock tryConvertToReadLock tryConvertToOptimisticRead tryUnlockWrite tryUnlockRead isWriteLocked isReadLocked getReadLockCount asReadLock asWriteLock asReadWriteLock toString"
+                  (bind/address (fnptr-of method)))]
+          (set! (.bits l) ORIGIN) (set! (.queue l) (w/queue))
+          (set! (.read l) (obj/owned "java.util.concurrent.locks.StampedLock$ReadLockView" raw "lock unlock lockInterruptibly tryLock newCondition" view))
+          (set! (.write l) (obj/owned "java.util.concurrent.locks.StampedLock$WriteLockView" raw "lock unlock lockInterruptibly tryLock newCondition" view))
+          (set! (.both l) (obj/owned "java.util.concurrent.locks.StampedLock$ReadWriteLockView" raw "readLock writeLock" view))
+          (when (= 0 (v/lookup (v/b (v/a x)) "validate"))
+            (obj/extend! (v/a x) "tryOptimisticRead" (bind/address (fnptr-of glance)) obj/NOTHING)
+            (obj/extend! (v/a x) "validate" (bind/address (fnptr-of validate)) obj/NOTHING))
+          x)))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (if (or (!= cl "StampedLock") (!= 1 (len args))) v/ABSENT
+    (let [k (ub/integer (arg args 0) false) stamp (if (= k v/FAIL) 0 (v/number k))]
+      (cond (= k v/FAIL) k
+            (= nm "isWriteLockStamp") (v/boolean (= WRITER (& HELD stamp)))
+            (= nm "isReadLockStamp") (v/boolean (!= 0 (& READERS stamp)))
+            (= nm "isLockStamp") (v/boolean (!= 0 (& HELD stamp)))
+            (= nm "isOptimisticReadStamp") (v/boolean (and (!= stamp 0) (= 0 (& HELD stamp))))
+            :else v/ABSENT))))
+(defn init! [] (-> void)
+  (obj/parents! "java.util.concurrent.locks.StampedLock" "java.io.Serializable")
+  (obj/parents! "java.util.concurrent.locks.StampedLock$ReadLockView" "java.util.concurrent.locks.Lock")
+  (obj/parents! "java.util.concurrent.locks.StampedLock$WriteLockView" "java.util.concurrent.locks.Lock")
+  (obj/parents! "java.util.concurrent.locks.StampedLock$ReadWriteLockView" "java.util.concurrent.locks.ReadWriteLock"))

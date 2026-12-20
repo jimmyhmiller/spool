@@ -1,6 +1,7 @@
 ;;; JDK content-types.properties extension table, imported from Jolt's
 ;;; java/nio-file.ss. Additional mime.types entries belong to the user.
 (module clj.mime)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.paths" :as path)
@@ -26,7 +27,7 @@
                       (cond (utf/starts? token "type=") (set! kind (down (sub token 5 (len token))))
                             (= kind 0) (set! kind (down token))
                             :else (let [exts (if (utf/starts? token "exts=") (sub token 5 (len token)) token)]
-                                    (for [ext (split exts ",")] (v/add! db (down ext) kind))))))))))
+                                    (for [ext (split exts ",")] (v/fill! db (down ext) kind))))))))))
 (defn load-user! [(db u64) (home String)] (-> void)
   (let [name (path/join home ".mime.types")]
     (when (path/regular? name)
@@ -121,15 +122,21 @@
   (parse! db "video/webm webm")
   (parse! db "video/x-sgi-movie movie mv")
   (do))
+; Other threads see a complete table or none.
+(defn publish! [(cell (ptr u64)) (db u64)] (-> void)
+  (let [took (sched/take!)]
+    (when (= 0 (load cell)) (gc/root! cell) (gc/publish! cell db))
+    (sched/drop! took)))
 (defn lookup [(path String) (user bool)] (-> u64)
   (block :found
     (when (= 0 (load (types)))
-      (gc/root! (types)) (store! (types) (v/table)) (base! (load (types))))
+      (let [db (v/table)] (base! db) (publish! (types) db)))
     (when (and user (= 0 (load (custom))))
-      (gc/root! (custom)) (store! (custom) (v/table))
-      (match (os/get-env (gc/byte-allocator) "HOME")
-        (Ok [home] (match home (Some [s] (load-user! (load (custom)) s)) (None [] (do))))
-        (Err [_] (do))))
+      (let [db (v/table)]
+        (match (os/get-env (gc/byte-allocator) "HOME")
+          (Ok [home] (match home (Some [s] (load-user! db s)) (None [] (do))))
+          (Err [_] (do)))
+        (publish! (custom) db)))
     (let [raw (path/basename path) (mut end) (len raw) (mut last) 0]
       (unless user
         (for [i (range 1 (len raw))] (when (= 35 (get raw i)) (set! end i))))

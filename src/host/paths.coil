@@ -1,6 +1,8 @@
 ;;; Filesystem paths and Darwin operations. A File is a pathname, not an
 ;;; open descriptor. Construction normalizes separators, never dot segments.
 (module clj.paths)
+(import "clj.scheduler" :as sched)
+(import "clj.throwable" :as err)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -108,14 +110,37 @@
 (defn dir? [(s u64)] (-> bool) (= 16384 (file-kind s true)))
 (defn regular? [(s u64)] (-> bool) (= 32768 (file-kind s true)))
 (defn exists? [(s u64)] (-> bool) (!= 0 (file-kind s true)))
-(defn nio-error! [(name u64)] (-> u64)
-  (let [err (os/errno) msg (v/string name)]
-    (cond (= err 2) (v/error! "java.nio.file.NoSuchFileException" msg)
-          (= err 13) (v/error! "java.nio.file.AccessDeniedException" msg)
-          (= err 17) (v/error! "java.nio.file.FileAlreadyExistsException" msg)
-          (= err 66) (v/error! "java.nio.file.DirectoryNotEmptyException" msg)
-          :else (v/error! "java.nio.file.FileSystemException"
-                  (v/string (v/join (v/string (v/join msg ": ")) (os/errno-message err)))))))
+;;; A Path in an archive has its file system in the second word. See
+;;; clj.archive-files. These functions take the Path, not its name, and work
+;;; for both.
+(defn system [(x u64)] (-> u64) (if (v/is? x v/PATH) (v/b x) 0))
+(defn like [(x u64) (name u64)] (-> u64) (v/two v/PATH name (system x)))
+(defn key [(x u64)] (-> u64) (normalize (v/string (v/join "/" (text x)))))
+(defn node [(x u64)] (-> u64) (v/lookup (v/b (system x)) (v/string (key x))))
+(defn state-of [(x u64) (follow bool) (out (ptr Stat))] (-> bool)
+  (if (= 0 (system x)) (attribute (raw x) follow out)
+    (let [at (node x)]
+      (when (!= at 0)
+        (store! out (p/zeroed Stat))
+        (set! (.mode out) (if (= 0 (v/b at)) (: 33060 u16) (: 16749 u16)))
+        (set! (.size out) (v/length at)))
+      (!= at 0))))
+(defn kind-of [(x u64) (follow bool)] (-> i64)
+  (if (= 0 (system x)) (file-kind (raw x) follow)
+    (let [at (node x)] (cond (= at 0) 0 (= 0 (v/b at)) 32768 :else 16384))))
+(defn missing! [(x u64)] (-> u64)
+  (if (= 0 (system x)) (nio-error! (raw x)) (file-error! "NoSuchFileException" (raw x))))
+(defn file-error! [(class String) (name u64)] (-> u64)
+  (v/raise! (err/file-exception (v/string (v/join "java.nio.file." class)) name 0 0)))
+(defn nio-error! [(name u64)] (-> u64) (nio-errors! name 0))
+; The exception for the last error of the system, with one or two files.
+(defn nio-errors! [(name u64) (other u64)] (-> u64)
+  (let [code (os/errno)
+        class (cond (= code 2) "java.nio.file.NoSuchFileException" (= code 13) "java.nio.file.AccessDeniedException"
+                    (= code 17) "java.nio.file.FileAlreadyExistsException"
+                    (= code 66) "java.nio.file.DirectoryNotEmptyException" :else "java.nio.file.FileSystemException")]
+    (v/raise! (err/file-exception class name other
+                (if (= class "java.nio.file.FileSystemException") (v/text (os/errno-message code)) 0)))))
 (defn mkdir! [(name u64) (parents bool)] (-> bool)
   (block :done
     (when (or (= 0 name) (has-nul? (v/string name)) (exists? name)) (return-from :done false))
@@ -126,8 +151,19 @@
 (defn remove! [(name u64)] (-> bool)
   (and (!= name 0) (not (has-nul? (v/string name)))
        (= 0 (if (= 16384 (file-kind name false)) (c/rmdir (ptr-of name)) (c/unlink (ptr-of name))))))
+;;; Opening a named pipe waits for the other end. The result is below 0 if
+;;; it fails, with the error number negated.
+(defstruct Opening [(path (ptr i8)) (flags i32) (error i64)])
+(defn perform-open :cc (cc/NativeCc::C) [(data u64)] (-> i64)
+  (let [q (p/cast (ptr Opening) data) fd (c/open (.path q) (.flags q) (: 438 i32))]
+    (when (< fd 0) (set! (.error q) (os/errno)))
+    (cast i64 fd)))
+(defn open! [(name u64) (flags i32)] (-> i32)
+  (let [(mut q) (Opening :path (ptr-of name) :flags flags :error 0)
+        fd (sched/block! (fnptr-of perform-open) (p/cast u64 (p/cast (ptr Opening) (mut q))))]
+    (if (< fd 0) (p/cast i32 (- 0 (.error q))) (p/cast i32 fd))))
 (defn delete-later! [(x u64)] (-> u64)
-  (v/append! (load (exit-queue)) x) 0)
+  (let [took (sched/take!)] (v/append! (load (exit-queue)) x) (sched/drop! took) 0))
 (defn on-exit :cc (cc/NativeCc::C) [] (-> void)
   (let [q (load (exit-queue))]
     (when (!= 0 q)
@@ -157,6 +193,11 @@
           (create k (v/string name)))))))
 (defn listing [(x u64) (files bool) (filter u64)] (-> u64)
   (block :done
+    (when (!= 0 (system x))
+      (let [at (node x) names (if (= at 0) 0 (v/b at)) out (v/buffer 8)]
+        (when (= names 0) (return-from :done 0))
+        (for [name (v/view names)] (v/append! out (like x (join (text x) (v/string name)))))
+        (return-from :done (v/make v/ARRAY (v/length out) (v/a out) (v/intern "[Ljava.nio.file.Path;") 0 0))))
     (match (fs/Directory::list (gc/byte-allocator) (text x))
       (Err [_] 0)
       (Ok [names]

@@ -6,6 +6,7 @@
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.code" :as code)
+(import "clj.tier" :as tier)
 (import "clj.links" :as link)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
@@ -19,12 +20,14 @@
 
 (defstruct Backend [(arena (ptr code/Arena)) (work (ptr machine/Work)) (ta asm/Asm)
                     (count i64) (optimized i64) (failed u64) (fresh machine/Compiled) (functions (ArrayList (ptr cir/Func)))])
-(defn trace [] (-> (ptr bool)) (p/alloc-static bool))
+(defn trace [] (-> (ptr bool)) (tier/trace))
 (defn backend [] (-> (ptr Backend)) (p/alloc-static Backend))
 (defn init! [] (-> void)
   (let [b (backend)]
     (set! (.arena b) (code/arena-new))
     (set! (.ta b) (asm/Asm::new))
+    ; Places of instructions must not change the code.
+    (set! (.optimize-debug (.ta b)) true)
     (set! (.work b) (machine/work-create))
     (set! (.fresh b) (machine/compiled-none))
     (set! (.functions b) (ArrayList::new [(ptr cir/Func)] (malloc-allocator)))))
@@ -32,15 +35,59 @@
   (let [b (backend)]
     (when (= (.failed b) 0)
       (set! (.failed b) (v/join what name)))))
-(defstruct Binding [(name u64) (local u32) (free i64) (boxed bool)])
+;;; The value of a local is an ordinary value, or the bits of a primitive long,
+;;; or an ordinary value that is known to be a long.
+(const TAGGED 0)
+(const RAW 1)
+(const KNOWN 2)
+; SOURCE is the expression that names the function of clojure.core which the
+; local holds, if that is all its initializer does.
+(defstruct Binding [(name u64) (local u32) (free i64) (boxed bool) (form i64) (source u64)])
+; Where the fields of the instance that a local holds are, once a read of one
+; has found its class. OFFSETS is a variable: 16 bits for the place of each
+; field that the code reads, in the order of their names, or 0 while nothing
+; is known. It starts again whenever the local gets a value. CELL is the place
+; of the cache among the constants, or 0, and the vector of names follows.
+(defstruct Shape [(slot u32) (offsets u32) (cell i64) (used bool)])
 (defstruct CaptureRead [(slot i64) (block u32) (clear u32)])
 (defstruct Gen
   [(f (ptr cir/Func)) (parent (ptr Gen)) (name u64)
-   (self u32) (argc u32) (argv u32) (pool u32) (rt u32) (out u32) (capacity i64)
+   (self u32) (self-slot u32) (argc u32) (argv u32) (pool u32) (rt u32) (out u32) (capacity i64)
+   ; Where a function that is copied into its caller gives up. See lower/total!.
+   (bail u32)
+   ; The functions that were copied into this one, for stack traces: their
+   ; names, files and lines, and in N the place of the call. Instructions have
+   ; the place 1, or 2 and more for an index here. And the size of the copies.
+   (copies u64) (place i64) (copied i64)
+   ; The parameters of a register entry, which has no argument array.
+   (direct bool) (given (array u32 4))
+   ; Blocks that need arguments in memory, which each jump there stores.
+   (slow u32) (miss u32) (waiting (slice u32))
    (optimize bool) (specialized bool) (handler u32) (target u32) (params (slice u32))
    (once bool) (reads (ArrayList CaptureRead))
+   ; Whether the code counts its runs, to be compiled again when it is hot,
+   ; with what it counts and where. See clj.tier.
+   (counting bool) (tally u64) (counts (ArrayList u32))
+   (shapes (ArrayList Shape))
+   ; The calls of such code through register entries.
+   (sites (ArrayList tier/Site))
    (constants u64) (locals (ArrayList Binding)) (captures (ArrayList Binding))
    (args (ArrayList u32)) (flags (ArrayList u32)) (types (ArrayList u8))])
+(defn local-index [(g (ptr Gen)) (name u64)] (-> i64)
+  (block :found
+    (let [(mut i) (len (.locals g)) text (v/string name)]
+      (while (> i 0)
+        (set! i (- i 1))
+        (when (= text (v/string (.name (get (.locals g) i)))) (return-from :found i)))
+      -1)))
+; Whether a slot of a local holds the bits of a long.
+(defn raw-slot? [(g (ptr Gen)) (slot u32)] (-> bool)
+  (block :found
+    (let [(mut i) (len (.locals g))]
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [b (get (.locals g) i)] (when (and (= slot (.local b)) (< (.free b) 0)) (return-from :found (= RAW (.form b))))))
+      false)))
 (defn begin-raw! [(g (ptr Gen)) (parent (ptr Gen)) (name u64) (arity i64)] (-> void)
   (let [b (backend) a (malloc-allocator)
         f (match (pop! (mut (.functions b)))
@@ -50,15 +97,23 @@
     (set! (.parent g) parent)
     (set! (.name g) name)
     (set! (.optimize g) false)
+    (set! (.direct g) false)
+    (set! (.slow g) (cir/none)) (set! (.miss g) (cir/none))
     (set! (.once g) false)
     (set! (.reads g) (ArrayList::new [CaptureRead] a))
+    (set! (.counting g) false) (set! (.tally g) 0) (set! (.counts g) (ArrayList::new [u32] a)) (set! (.sites g) (ArrayList::new [tier/Site] a))
     (set! (.handler g) (cir/none))
+    (set! (.bail g) (cir/none))
+    (set! (.copies g) 0) (set! (.copied g) 0) (place! g 1)
+    (set! (.self-slot g) (cir/none))
     (set! (.target g) (cir/none))
     (set! (.constants g) (v/buffer 8))
     (when (!= (p/cast u64 parent) 0) (v/set-meta! (.constants g) (v/meta (.constants parent))))
     (v/append! (.constants g) (load (link/entries)))
+    (for [i (range 0 link/BRIDGES)] (v/append! (.constants g) (link/bridge i)))
     (set! (.locals g) (ArrayList::new [Binding] a))
     (set! (.captures g) (ArrayList::new [Binding] a))
+    (set! (.shapes g) (ArrayList::new [Shape] a))
     (set! (.args g) (ArrayList::new [u32] a))
     (set! (.flags g) (ArrayList::new [u32] a))
     (set! (.types g) (ArrayList::new [u8] a))
@@ -67,10 +122,56 @@
     (cir/set-block! f (cir/new-block! f))
     (set! (.out g) (cir/none))
     (set! (.self g) (cir/arg! f op/T-I64 false))))
+(defn place! [(g (ptr Gen)) (i i64)] (-> void) (set! (.place g) i) (cir/set-loc! (.f g) (cast u64 i)))
+; The instructions that follow are for a line of the current function.
+(defn line! [(g (ptr Gen)) (line i64)] (-> void)
+  (place! g (frames/narrow (frames/number (frames/widen (.place g))) line)))
+; The source file of the current function.
+(defn file-of [(g (ptr Gen))] (-> u64)
+  (let [i (frames/number (frames/widen (.place g))) where (if (> i 1) 0 (v/meta (.constants g)))]
+    (cond (> i 1) (v/c (v/item (.copies g) (- i 2))) (= where 0) 0 :else (v/a where))))
+; The instructions that follow belong to another function, until the place is
+; set back.
+(defn enter-copy! [(g (ptr Gen)) (template u64)] (-> void)
+  (let [where (v/meta (v/b template))]
+    (when (= 0 (.copies g)) (set! (.copies g) (v/buffer 4)))
+    (v/append! (.copies g) (v/make v/BOX (frames/widen (.place g)) 0 (v/d template) (if (= 0 where) 0 (v/a where)) (if (= 0 where) 0 (v/b where))))
+    (when (>= (v/length (.copies g)) (<< 1 frames/BITS)) (panic "too many functions copied into one"))
+    (place! g (+ 1 (v/length (.copies g))))))
+;;; A function is entered in two ways. Word 24 takes the function and an array
+;;; of any number of arguments. Besides, a function has an entry for each number
+;;; of arguments below REGISTERS, which takes them in registers. The templates
+;;; of these entries follow the import table in the pool of the function and
+;;; share that pool. The body of a fixed arity is in its entry, and word 24
+;;; only finds it. Numbers of arguments without an entry have a bridge there
+;;; that makes an array for word 24. So a call needs no look at the arities.
+(const REGISTERS link/BRIDGES)
+(defn entry-slot [(n i64)] (-> i64) (+ 1 n))
+(defn begin-entry! [(g (ptr Gen)) (owner (ptr Gen)) (arity i64)] (-> void)
+  (begin-raw! g (.parent owner) (.name owner) 3)
+  (let [f (.f g)]
+    (set! (.constants g) (.constants owner))
+    (set! (.optimize g) (.optimize owner))
+    (set! (.counting g) (.counting owner))
+    (set! (.once g) (.once owner))
+    (set! (.direct g) true)
+    (for [x (.captures owner)] (push! (mut (.captures g)) x))
+    (for [i (range 0 arity)] (set! (index (mut (.given g)) i) (cir/arg! f op/T-I64 false)))
+    (set! (.argc g) (iconst g 0)) (set! (.argv g) (.argc g))
+    (set! (.pool g) (ld g (ld g (.self g) 32) 24))
+    (set! (.rt g) (ld g (.pool g) 0))
+    (set! (.out g) (cir/alloca! f 8 8))
+    (set! (.capacity g) 1)))
+; The captures that an entry found belong to the function.
+(defn end-entry! [(g (ptr Gen)) (owner (ptr Gen)) (arity i64) (template u64)] (-> void)
+  (for [i (range (len (.captures owner)) (len (.captures g)))] (push! (mut (.captures owner)) (get (.captures g) i)))
+  (when (!= template v/FAIL) (v/put! (v/a (.constants owner)) (entry-slot arity) template))
+  (release! g))
+(defn param! [(g (ptr Gen)) (i i64)] (-> u32)
+  (if (.direct g) (get (.given g) i) (ld g (.argv g) (* 8 i))))
 (defn begin! [(g (ptr Gen)) (parent (ptr Gen)) (name u64)] (-> void)
   (begin-raw! g parent name 3)
   (let [f (.f g)]
-
     (set! (.argc g) (cir/arg! f op/T-I64 false))
     (set! (.argv g) (cir/arg! f op/T-I64 false))
     (set! (.pool g) (ld g (ld g (.self g) 32) 24))
@@ -81,7 +182,9 @@
   (push! (mut (.functions (backend))) (.f g))
   (free! (mut (.locals g)))
   (free! (mut (.captures g)))
+  (free! (mut (.shapes g)))
   (free! (mut (.reads g)))
+  (free! (mut (.counts g))) (free! (mut (.sites g)))
   (free! (mut (.args g)))
   (free! (mut (.flags g)))
   (free! (mut (.types g))))
@@ -131,24 +234,32 @@
           (unless (= (.out g) (cir/none)) (cir/resize-alloca! f (.out g) (* 8 (.capacity g))))
           (cir/finish! f)
           (when (> (len (.reads g)) 0) (last-uses! g))
-          ; Reserve the optimizing backend for specialized procedures.
-          ; Most initializers benefit more from the direct backend's latency.
+          (when (!= 0 (.tally g)) (tier/keep! f (mut (.counts g)) (mut (.sites g)) (.tally g) (.pool g) (.rt g) true (= 0 (len (.reads g)))))
+          ; Top-level initialization runs once. Spend the optimizing
+          ; backend's register allocation time on reusable procedures.
           (let [out (if (.optimize g)
                      (let [(mut settings) (.settings (.work b))]
                        (set! (.near settings) 0)
                        (set! (.optimized b) (+ 1 (.optimized b)))
                        (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (field b ta)
-                                            0 2 -1 false (field b fresh))
+                                            0 2 -1 true (field b fresh))
                        (field b fresh))
-                     (do (machine/compile-quick! (.work b) f (field b ta) false)
+                     (do (machine/compile-quick! (.work b) f (field b ta) true)
                          (field (.work b) out)))]
             (when (!= (len (.reloc-at out)) 0)
               (panic "non-PIC output for {}" (v/string (.name g))))
-            (when (load (trace))
-              (eprintln "{} {} {} bytes" (if (.optimize g) "optimized" "direct") (v/string (.name g)) (len (.code out))))
             (set! (.count b) (+ 1 (.count b)))
-            (let [pc (code/place! (.arena b) (.code out) 0)]
-              (frames/register! (v/make v/FN (len (.code out)) pc (.constants g) 0 (.name g)))))))))
+            (let [pc (code/place! (.arena b) (.code out) 0) f (frames/register! (v/make v/FN (len (.code out)) pc (.constants g) 0 (.name g)))]
+              (when (load (trace))
+                (eprintln "{} {} {} bytes at {:x}" (if (.optimize g) "optimized" "direct") (v/string (.name g)) (len (.code out)) pc))
+              (when (or (!= 0 (.copies g)) (> (len (.rows out)) 2))
+                (let [rows (v/buffer (len (.rows out)))]
+                  (for [i (range 0 (/ (len (.rows out)) 2))]
+                    (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
+                    (v/append! rows (v/small (frames/widen (cast i64 (get (.rows out) (+ 1 (* 2 i))))))))
+                  (frames/copies! f rows (if (= 0 (.copies g)) (v/buffer 0) (.copies g)) 0)))
+              (when (!= 0 (.tally g)) (tier/attach! (.tally g) f))
+              f))))))
 (defn iconst [(g (ptr Gen)) (i i64)] (-> u32) (cir/iconst! (.f g) i))
 (defn lit [(g (ptr Gen)) (x u64)] (-> u32)
   (if (v/ptr? x)
@@ -171,14 +282,50 @@
 (defn block! [(g (ptr Gen))] (-> u32) (cir/new-block! (.f g)))
 (defn at! [(g (ptr Gen)) (b u32)] (-> void) (cir/set-block! (.f g) b) (do))
 (defn jump! [(g (ptr Gen)) (b u32)] (-> void) (cir/br! (.f g) b) (do))
+;;; Arguments that only the ways out to SLOW and MISS need in memory. What is
+;;; read in a block with several ways in has a place in the frame as long as the
+;;; function runs, if the quick compiler makes it. So each branch to one of them
+;;; stores the arguments on its own way.
+(defn waiting! [(g (ptr Gen)) (slow u32) (miss u32) (vals (slice u32))] (-> void)
+  (set! (.slow g) slow) (set! (.miss g) miss) (set! (.waiting g) vals))
+(defn stored! [(g (ptr Gen))] (-> void) (set! (.slow g) (cir/none)) (set! (.miss g) (cir/none)))
+(defn way! [(g (ptr Gen)) (b u32)] (-> u32)
+  (if (or (= b (cir/none)) (and (!= b (.slow g)) (!= b (.miss g)))) b (cold! g)))
 (defn branch! [(g (ptr Gen)) (c u32) (yes u32) (no u32)] (-> void)
-  (cir/condbr! (.f g) c yes no) (do))
+  (let [a (way! g yes) b (way! g no)]
+    (cir/condbr! (.f g) c a b)
+    (when (!= a yes) (at! g a) (store-args! g (.waiting g)) (jump! g yes))
+    (when (!= b no) (at! g b) (store-args! g (.waiting g)) (jump! g no))))
+; A block that is seldom reached. Its code is out of the way, and what it
+; needs does not take registers from the rest.
+(defn cold! [(g (ptr Gen))] (-> u32)
+  (let [b (block! g)] (cir/mark-cold! (.f g) b) b))
+; Go to NO with nil and false, else to YES.
+(defn truth! [(g (ptr Gen)) (x u32) (yes u32) (no u32)] (-> void)
+  (let [some (block! g)]
+    (branch! g x some no)
+    (at! g some) (branch! g (cmp g cir/P-NE x (lit g v/FALSE)) yes no)))
 (defn ret! [(g (ptr Gen)) (val u32)] (-> void) (cir/ret1! (.f g) val) (do))
 (defn done? [(g (ptr Gen))] (-> bool) (cir/terminated? (.f g)))
 (defn local! [(g (ptr Gen))] (-> u32) (cir/new-var! (.f g) op/T-I64))
 (defn assign! [(g (ptr Gen)) (var u32) (val u32)] (-> void)
   (cir/def-var! (.f g) var val) (do))
 (defn use! [(g (ptr Gen)) (var u32)] (-> u32) (cir/use-var! (.f g) var))
+(defn shape! [(g (ptr Gen)) (slot u32)] (-> void)
+  (let [offsets (local! g)]
+    (assign! g offsets (iconst g 0))
+    (push! (mut (.shapes g)) (Shape :slot slot :offsets offsets :cell 0 :used false)) (do)))
+(defn constant [(g (ptr Gen)) (i i64)] (-> u32) (ld g (.pool g) (* i 8)))
+(defn shape-of [(g (ptr Gen)) (slot u32)] (-> i64)
+  (let [(mut i) (- (len (.shapes g)) 1)]
+    (while (and (>= i 0) (!= slot (.slot (get (.shapes g) i)))) (set! i (- i 1))) i))
+(defn set-shape! [(g (ptr Gen)) (i i64) (cell i64) (used bool)] (-> void)
+  (let [s (get (.shapes g) i)]
+    (store! (index (data (slice (.shapes g))) i) (Shape :slot (.slot s) :offsets (.offsets s) :cell cell :used used))))
+; Give a local of a loop its next value.
+(defn rebind! [(g (ptr Gen)) (slot u32) (val u32)] (-> void)
+  (assign! g slot val)
+  (let [i (shape-of g slot)] (when (>= i 0) (assign! g (.offsets (get (.shapes g) i)) (iconst g 0)))))
 (defn call! [(g (ptr Gen)) (target u32) (x u32) (n u32) (args u32)] (-> u32)
   (do
     (clear! (mut (.args g)))
@@ -188,30 +335,167 @@
     (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)))
 (defn raw-call! [(g (ptr Gen)) (slot i64) (x u32) (n u32) (args u32)] (-> u32)
   (call! g (ld g (.rt g) (* 8 slot)) x n args))
+; A function of the runtime that takes its arguments in registers and cannot
+; throw. Calls have flags for each argument.
+(defn direct-call! [(g (ptr Gen)) (slot i64) (x u32) (vals (slice u32))] (-> u32)
+  (let [target (ld g (.rt g) (* 8 slot))]
+    (clear! (mut (.args g))) (push! (mut (.args g)) x)
+    (for [val vals] (push! (mut (.args g)) val))
+    (while (< (len (.flags g)) (len (.args g))) (push! (mut (.flags g)) 0))
+    (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)))
 (defn exclusive? [(g (ptr Gen))] (-> u32)
   (cmp g cir/P-EQ (ld g (ld g (.rt g) (* link/THREADS 8)) 0) (iconst g 1)))
+(defn last-site [(g (ptr Gen))] (-> (ptr tier/Site)) (elem (mut (.sites g)) (- (len (.sites g)) 1)))
+;;; Enter a function through the entry for this number of arguments.
+(defn enter! [(g (ptr Gen)) (pool u32) (x u32) (vals (slice u32)) (tail bool)] (-> u32)
+  (let [template (ld g pool (* 8 (entry-slot (len vals)))) pc (ld g template 24) noted (and (.counting g) (not tail) (!= pool (.pool g)))]
+    (when noted
+      (push! (mut (.sites g))
+        (tier/Site :call (cir/none) :store (cir/store-mem! (.f g) (.pool g) template (* 8 (v/length (.constants g))) 8)
+                   :slot (v/length (.constants g)) :entry (entry-slot (len vals)) :first (cir/none) :cell -1 :from 0 :to 0 :var -1 :of 0))
+      (v/append! (.constants g) 0))
+    (clear! (mut (.args g))) (clear! (mut (.flags g)))
+    (push! (mut (.args g)) x) (push! (mut (.flags g)) 0)
+    (for [v vals] (push! (mut (.args g)) v) (push! (mut (.flags g)) 0))
+    (let [r (cir/call! (.f g) (cir/none) pc (field g args) (field g flags) (field g types) tail)]
+      (when noted (set! (.call (last-site g)) r))
+      (clear! (mut (.flags g))) (for [i (range 0 3)] (push! (mut (.flags g)) 0)) r)))
+(defn pool-of [(g (ptr Gen)) (x u32)] (-> u32) (ld g (ld g x 32) 24))
+; No other thread or fiber is waiting to run.
+(defn unhurried? [(g (ptr Gen))] (-> u32)
+  (cmp g cir/P-EQ (ld g (ld g (.rt g) (* link/CROWD 8)) 0) (iconst g 1)))
 (defn poll! [(g (ptr Gen))] (-> void)
-  (let [skip (block! g) check (block! g)]
-    (branch! g (exclusive? g) skip check)
+  (let [skip (block! g) check (cold! g)]
+    (branch! g (unhurried? g) skip check)
     (at! g check)
     (checked! g (raw-call! g link/POLL (.self g) (.argc g) (.argv g)))
     (jump! g skip) (at! g skip)))
+;;; Count a run of the code from here, if it is code that counts.
+(defn count! [(g (ptr Gen))] (-> void)
+  (when (.counting g)
+    (when (= 0 (.tally g)) (set! (.tally g) (tier/cell! (.constants g))))
+    (let [f (.f g) at (* 8 (v/length (.tally g))) cold (cold! g) on (block! g)
+          left (add g (ld g (.pool g) at) -2) out (cmp g cir/P-SLT left (iconst g 0)) b (cir/cur-block f)]
+      (push! (mut (.counts g)) (cir/store-mem! f (.pool g) left at 8))
+      (branch! g out cold on)
+      (push! (mut (.counts g)) (.term (cir/blk f b)))
+      (at! g cold) (raw-call! g link/HOT (ld g (.pool g) (+ 8 at)) (iconst g 0) (.self g)) (jump! g on)
+      (at! g on))))
+;;; The poll of a specialized loop. Nothing has been published yet when it
+;;; is asked to stop, so the general code starts over. The optional counter
+;;; limits calls where somebody always wants a poll, as under fibers.
+(const STRIDE 256)
+(defn stopover! [(g (ptr Gen)) (counter u32) (slow u32)] (-> void)
+  (let [on (block! g) check (cold! g)]
+    (branch! g (unhurried? g) on check)
+    (at! g check)
+    (when (!= counter (cir/none))
+      (let [due (block! g) left (add g (use! g counter) -1)]
+        (assign! g counter left)
+        (branch! g left on due) (at! g due)
+        (assign! g counter (iconst g STRIDE))))
+    (let [nil (iconst g 0)]
+      (branch! g (cmp g cir/P-NE (raw-call! g link/REST-STOP nil nil nil) nil) on slow))
+    (at! g on)))
 (defn error-target! [(g (ptr Gen))] (-> u32)
-  (when (= (.handler g) (cir/none)) (set! (.handler g) (block! g)))
+  (when (= (.handler g) (cir/none)) (set! (.handler g) (cold! g)))
   (.handler g))
 (defn checked! [(g (ptr Gen)) (val u32)] (-> u32)
   (let [after (block! g)]
     (branch! g (cmp g cir/P-EQ val (lit g v/FAIL)) (error-target! g) after)
     (at! g after) val))
-(defn invoke! [(g (ptr Gen)) (kind i64) (x u32) (vals (slice u32))] (-> u32)
+;;; Go to YES with a word that is the address of an object, else to NO. Tests
+;;; that are branches of their own need no register for their results.
+(defn reference! [(g (ptr Gen)) (x u32) (yes u32) (no u32)] (-> void)
+  (let [some (block! g)]
+    (branch! g x some no)
+    (at! g some) (branch! g (cir/op2! (.f g) op/OP-AND op/T-I64 x (iconst g 7) 0 0) no yes)))
+; The outgoing argument area lives for the entire caller frame.
+; A subsequent shorter call would otherwise leave trailing arguments
+; as conservative roots, even across explicit garbage collections.
+(defn clear-args! [(g (ptr Gen)) (n i64)] (-> void)
+  (when (> n 0)
+    (let [nil (iconst g 0)]
+      (for [i (range 0 n)] (st! g (.out g) (* i 8) nil)))))
+(defn store-args! [(g (ptr Gen)) (vals (slice u32))] (-> void)
   (when (> (len vals) (.capacity g)) (set! (.capacity g) (len vals)))
-  (for [i (range 0 (len vals))] (st! g (.out g) (* i 8) (get vals i)))
-  (let [r (if (and (= kind link/CALL) (= x (.self g)))
-            (do (poll! g)
-                (call! g (ld g x 24) x (iconst g (len vals)) (.out g)))
-            (raw-call! g kind x (iconst g (len vals)) (.out g)))]
-    (if (or (= kind link/CALL) (= kind link/LOOKUP) (= kind link/LITERAL) (= kind link/DEFINE) (= kind link/MACRO)
-            (= kind link/MAP) (= kind link/SET) (= kind link/SET-VAR)
+  (for [i (range 0 (len vals))] (st! g (.out g) (* i 8) (get vals i))))
+; The arguments are already stored. Enter a function directly unless a poll is due.
+; The runtime handles the other callable values and the handoff.
+; An object of another kind has an entry point of its own there.
+(defn call-value! [(g (ptr Gen)) (x u32) (n u32)] (-> u32)
+  (let [out (local! g) aligned (block! g) other (block! g) tagged (block! g) direct (block! g)
+        slow (block! g) done (block! g) odd (block! g)]
+    (reference! g x aligned slow)
+    (at! g aligned)
+    (let [tag (ld g x 0)]
+      (branch! g (cmp g cir/P-EQ tag (iconst g v/FN)) tagged other)
+      (at! g other) (branch! g (cmp g cir/P-EQ tag (iconst g v/BUILTIN)) tagged odd))
+    (at! g tagged) (branch! g (unhurried? g) direct slow)
+    (at! g direct) (assign! g out (call! g (ld g x 24) x n (.out g))) (jump! g done)
+    (at! g odd) (assign! g out (raw-call! g link/CALL-OTHER x n (.out g))) (jump! g done)
+    (at! g slow) (assign! g out (raw-call! g link/CALL x n (.out g))) (jump! g done)
+    (at! g done) (use! g out)))
+;;; Call a value with its arguments in registers. There are no branches: a
+;;; stand-in of the runtime takes the place of what is not a function, by its
+;;; tag, and of functions as well while a poll is due. Its entries do those calls. Each block with
+;;; several ways in would put the function, the arguments and the result in
+;;; places of their own in the frame, where they outlive their use.
+(defn choose [(g (ptr Gen)) (test u32) (x u32) (y u32)] (-> u32)
+  (cir/op3! (.f g) op/OP-SELECT op/T-I64 test x y 0 0))
+(defn object-or! [(g (ptr Gen)) (x u32) (other u32)] (-> u32)
+  (choose g (cmp g cir/P-EQ x (iconst g 0)) other
+    (choose g (cir/op2! (.f g) op/OP-AND op/T-I64 x (iconst g 7) 0 0) other x)))
+(defn call-function! [(g (ptr Gen)) (x u32) (vals (slice u32))] (-> u32)
+  (let [sites (len (.sites g)) other (ld g (.rt g) (* 8 link/STAND-IN))
+        object (object-or! g x other)
+        tag (ld g object 0)
+        kind (ld g (cir/op2! (.f g) op/OP-ADD op/T-I64 (.rt g) (cir/op2! (.f g) op/OP-SHL op/T-I64 tag (iconst g 3) 0 0) 0 0) (* 8 link/STAND-INS))
+        f (choose g (cmp g cir/P-EQ kind (iconst g 0)) object kind)]
+    (let [r (enter! g (pool-of g f) x vals false)]
+      (when (> (len (.sites g)) sites) (set! (.first (last-site g)) other))
+      r)))
+;;; Call what probably is an object with this tag whose word 24 takes an array
+;;; of arguments, such as a native function. The runtime has the same calling
+;;; convention and takes its place otherwise, so this has no branches either.
+(defn call-array! [(g (ptr Gen)) (kind i64) (x u32) (vals (slice u32))] (-> u32)
+  (store-args! g vals)
+  (let [general (ld g (.rt g) (* 8 link/CALL))
+        object (object-or! g x (ld g (.rt g) (* 8 link/STAND-IN)))
+        same (choose g (cmp g cir/P-EQ (ld g object 0) (iconst g kind)) (ld g object 24) general)
+        r (call! g (choose g (unhurried? g) same general) x (iconst g (len vals)) (.out g))]
+    (clear-args! g (len vals)) r))
+;;; Call with arguments that are stored already. The quick compiler keeps what
+;;; is read again after another call, or in a block with several ways in, as
+;;; long as the function runs. So such arguments wait in the outgoing area,
+;;; which the call clears.
+(defn call-stored! [(g (ptr Gen)) (x u32) (vals (slice u32))] (-> u32)
+  (if (< (len vals) REGISTERS)
+    (let [(mut again) (ArrayList::new [u32] (malloc-allocator))]
+      (for [i (range 0 (len vals))] (push! (mut again) (ld g (.out g) (* 8 i))))
+      (clear-args! g (len vals))
+      (let [r (call-function! g x (slice again))] (free! (mut again)) r))
+    (let [r (call-value! g x (iconst g (len vals)))] (clear-args! g (len vals)) r)))
+;;; Call what is known to be a function when no poll is due.
+(defn call-known! [(g (ptr Gen)) (f u32) (vals (slice u32))] (-> u32)
+  (if (< (len vals) REGISTERS) (enter! g (pool-of g f) f vals false)
+    (do (store-args! g vals)
+        (let [r (call! g (ld g f 24) f (iconst g (len vals)) (.out g))] (clear-args! g (len vals)) r))))
+(defn invoke! [(g (ptr Gen)) (kind i64) (x u32) (vals (slice u32))] (-> u32)
+  (if (and (= kind link/CALL) (< (len vals) REGISTERS))
+    (checked! g (if (= x (.self g)) (do (poll! g) (enter! g (.pool g) x vals false)) (call-function! g x vals)))
+    (invoke-array! g kind x vals)))
+(defn invoke-array! [(g (ptr Gen)) (kind i64) (x u32) (vals (slice u32))] (-> u32)
+  (store-args! g vals)
+  (let [r (cond (and (= kind link/CALL) (= x (.self g)))
+                (do (poll! g)
+                    (call! g (ld g x 24) x (iconst g (len vals)) (.out g)))
+                (= kind link/CALL) (call-value! g x (iconst g (len vals)))
+                :else (raw-call! g kind x (iconst g (len vals)) (.out g)))]
+    (clear-args! g (len vals))
+    (if (or (= kind link/CALL) (= kind link/CONSTRUCTOR) (= kind link/LITERAL) (= kind link/DEFINE) (= kind link/MACRO)
+            (= kind link/MAP) (= kind link/SET) (= kind link/SET-VAR) (= kind link/NEW)
             (= kind link/INT-DIVISION) (= kind link/FP-DIVISION)
-            (= kind link/HOST) (= kind link/MEMBER) (= kind link/REFLECT-MEMBER) (= kind link/COERCE) (= kind link/ONCE))
+            (= kind link/HOST) (= kind link/STATIC) (= kind link/MEMBER) (= kind link/REFLECT-MEMBER) (= kind link/COERCE) (= kind link/TO-LONG) (= kind link/TO-DOUBLE)
+            (= kind link/ONCE))
         (checked! g r) r)))

@@ -1,0 +1,120 @@
+;;; java.util.Locale is a class of a library, like jolt-lang/time. What the
+;;; runtime does for a locale comes from ICU: the case of letters, the symbols
+;;; of numbers, and the names in dates.
+(module clj.locale)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.tables" :as tab)
+(import "clj.types" :as ty)
+(import "clj.collections" :as col)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind)
+(import "coil.math" :use [max])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(extern uloc_forLanguageTag :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i32) (ptr i32)] (-> i32))
+(extern uloc_countAvailable :cc (cc/NativeCc::C) [] (-> i32))
+(extern uloc_getAvailable :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
+(extern unum_open :cc (cc/NativeCc::C) [i32 (ptr u16) i32 (ptr i8) (ptr i8) (ptr i32)] (-> (ptr i8)))
+(extern unum_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern unum_getAttribute :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern unum_getSymbol :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr u16) i32 (ptr i32)] (-> i32))
+
+(const SLOTS 16)
+;;; What is known about recent locales: the fields of the instance, the result,
+;;; the epoch in which its methods were asked, and the methods.
+(defn known [] (-> (ptr u64)) (p/alloc-static u64))
+;;; The number symbols that a library has registered, by language tag.
+(defn symbols [] (-> (ptr u64)) (p/alloc-static u64))
+(defn forget! [] (-> void) (gc/publish! (known) (v/slots SLOTS)))
+(defn init! [] (-> void) (gc/root! (known)) (gc/root! (symbols)) (forget!))
+(defn locale? [(x u64)] (-> bool) (and (tab/table? x) (= "java.util.Locale" (ty/cls-name (ty/of x)))))
+(defn c-text [(s u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string s))))
+; The first character of a symbol, as DecimalFormatSymbols has only one.
+(defn symbol-of [(h (ptr i8)) (index i32)] (-> u64)
+  (let [(mut buf) (p/zeroed (array u16 16)) (mut status) (: 0 i32)
+        n (unum_getSymbol h index (p/cast (ptr u16) (mut buf)) 16 (mut status))]
+    (if (or (> status 0) (<= n 0)) v/FAIL (utf/decode (p/cast (ptr u16) (mut buf)) 1))))
+;;; A locale for the runtime: the name that ICU has for it, the separators of
+;;; numbers, the zero digit and the length of a group, or 0 without groups.
+;;; What a library registered for the tag of the locale is used before ICU.
+(defn describe [(name u64) (tag u64)] (-> u64)
+  (let [given (if (= 0 (load (symbols))) 0 (v/lookup (load (symbols)) (v/string tag)))
+        (mut status) (: 0 i32) h (unum_open 1 (p/cast (ptr u16) 0) 0 (if (= "" (v/string name)) c"root" (c-text name)) (p/cast (ptr i8) 0) (mut status))]
+    (if (> status 0) (v/illegal! (v/string (v/join "No number format for the locale " (v/string name))))
+      (let [own (if (= given 0) 0 (col/field-of given "decimal-sep")) point (if (= own 0) (symbol-of h 0) own)
+            own (if (= given 0) 0 (col/field-of given "grouping-sep")) sep (if (= own 0) (symbol-of h 1) own) zero (symbol-of h 4)
+            size (if (= 0 (unum_getAttribute h 1)) 0 (p/cast i64 (unum_getAttribute h 10)))]
+        (unum_close h)
+        (if (or (= point v/FAIL) (= sep v/FAIL) (= zero v/FAIL))
+          (v/illegal! (v/string (v/join "No number symbols for the locale " (v/string name))))
+          (v/make v/BOX (max size 0) name sep point (v/small (v/code (utf/point-at (v/string zero) 0 0)))))))))
+(defn read [(x u64)] (-> u64)
+  (let [f (ty/method x "toLanguageTag") tag (if (= f 0) 0 (inv/one f x))]
+    (cond (= tag v/FAIL) tag
+          (v/is? tag v/STR) (tagged tag)
+          :else (bind/unimplemented! "The instance of java.util.Locale lacks the method " "toLanguageTag"))))
+(defn c-string [(s (ptr i8))] (-> String) (let [(mut n) 0] (while (!= 0 (load (p/cast (ptr i8) (+ (p/cast i64 s) n)))) (set! n (+ n 1))) (cast String (slice::new (p/cast (ptr u8) s) n))))
+(defn available? [(name String)] (-> bool)
+  (block :done
+    (for [i (range 0 (p/cast i64 (uloc_countAvailable)))]
+      (when (= name (c-string (uloc_getAvailable (p/cast i32 i)))) (return-from :done true))) false))
+;;; The locale with data for a locale: itself, or without the last parts of its
+;;; name, as ResourceBundle.Control does. The one without a name is ROOT.
+(defn nearest [(name String)] (-> String)
+  (let [(mut s) name chinese (cond (or (= name "zh_TW") (= name "zh_HK") (= name "zh_MO")) "zh_Hant" (or (= name "zh_CN") (= name "zh_SG")) "zh_Hans" :else "")]
+    (if (and (!= chinese "") (available? (v/string (v/join chinese (sub name 2 (len name))))))
+      (v/string (v/join chinese (sub name 2 (len name))))
+      (do (while (and (!= s "") (not (available? s)))
+            (let [(mut i) (- (len s) 1)] (while (and (> i 0) (!= (get s i) 95)) (set! i (- i 1))) (set! s (sub s 0 i))))
+          s))))
+(defn tagged [(tag u64)] (-> u64)
+  (let [(mut status) (: 0 i32) (mut used) (: 0 i32) buf (p/cast (ptr i8) (gc/bytes! 256))
+        n (uloc_forLanguageTag (c-text tag) buf 256 (mut used) (mut status))]
+    (if (> status 0) (v/illegal! (v/string (v/join "Invalid locale: " (v/string tag))))
+      (let [s (cast String (slice::new (p/cast (ptr u8) buf) (p/cast i64 n))) at (utf/search s "@" 0 false)]
+        (if (and (>= at 0) (or (>= (utf/search s "numbers=" at false) 0) (>= (utf/search s "calendar=" at false) 0) (>= (utf/search s "rg=" at false) 0)))
+          (bind/unimplemented! "The extensions of a locale are not implemented: " (v/string tag))
+          (describe (v/text (nearest (if (< at 0) s (sub s 0 at)))) tag))))))
+(defn root? [(loc u64)] (-> bool) (and (!= loc 0) (= "" (v/string (v/a loc)))))
+(defn of [(x u64)] (-> u64)
+  (if (not (tab/table? x)) (wrong! x)
+    ; A result goes to the table that was there before it was computed.
+    (let [cache (gc/acquire (known)) key (v/b x) now (ty/epoch)
+          i (p/cast i64 (& (^ (>> key 4) (>> key 9)) (: 15 u64))) e (v/at cache i)]
+      (cond (and (!= e 0) (= key (v/a e)) (= (v/c x) (v/d e)) (= now (v/c e))) (v/b e)
+            (not (locale? x)) (wrong! x)
+            :else (let [r (read x)]
+                    (unless (= r v/FAIL) (v/put! cache i (v/make v/BOX 0 key r now (v/c x)))) r)))))
+(defn wrong! [(x u64)] (-> u64)
+  (if (= x 0) (v/error! "java.lang.NullPointerException" "locale")
+    (v/type-error! (v/string (v/join (v/string (v/join "class " (ty/cls-name (ty/of x)))) " cannot be cast to class java.util.Locale")))))
+(defn icu-name [(loc u64)] (-> u64) (v/a loc))
+(defn language? [(loc u64) (name String)] (-> bool)
+  (let [s (v/string (v/a loc)) n (len name)] (and (utf/starts? s name) (or (= (len s) n) (= 95 (get s n)) (= 64 (get s n))))))
+; Java has rules of their own for the letters of these languages only.
+(defn change-case [(s String) (upper bool) (loc u64)] (-> u64)
+  (cond (or (= loc 0) (= "" (v/string (v/a loc)))) (utf/change-case s upper)
+        (language? loc "tr") (utf/unicode-case s upper c"tr")
+        (language? loc "az") (utf/unicode-case s upper c"az")
+        (language? loc "lt") (utf/unicode-case s upper c"lt")
+        :else (utf/change-case s upper)))
+;;; The digits of a number with a point, or of one before an exponent, as the
+;;; locale writes them.
+(defn number [(s String) (grouped bool) (loc u64)] (-> u64)
+  (let [(mut b) (utf/builder) (mut dot) 0 size (if grouped (v/length loc) 0) zero (v/number (v/d loc))]
+    (while (and (< dot (len s)) (>= (get s dot) 48) (<= (get s dot) 57)) (set! dot (+ dot 1)))
+    (for [i (range 0 (len s))]
+      (let [c (get s i)]
+        (when (and (> size 0) (> i 0) (< i dot) (= 0 (% (- dot i) size))) (push-str! (mut b) (v/string (v/b loc))))
+        (cond (and (>= c 48) (<= c 57)) (utf/write! (mut b) (+ zero (- (p/cast i64 c) 48)))
+              (= c 46) (push-str! (mut b) (v/string (v/c loc)))
+              :else (push! (mut b) c))))
+    (v/finish! (mut b))))
+;;; The locale for dates. Java has the Gregorian calendar for all but Thailand.
+(defn thai? [(loc u64)] (-> bool) (= "th_TH" (v/string (v/a loc))))
+(defn dated [(loc u64)] (-> u64)
+  (v/join (v/string (v/a loc)) (if (thai? loc) "@calendar=buddhist" "@calendar=gregorian")))
+; The locales with the abbreviations of time zones that the runtime has.
+(defn american? [(loc u64)] (-> bool) (let [s (v/string (v/a loc))] (or (= s "en") (= s "en_US") (= s "en_CA"))))

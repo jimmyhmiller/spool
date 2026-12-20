@@ -1,45 +1,125 @@
-;;; A persistent radix-32 tree. A node contains exactly its occupied prefix.
-;;; The tree height is in bits (0 for vectors up to 32). Appends never mutate
-;;; an existing path. The fourth field is reserved for the hash cache.
+;;; A persistent radix-32 tree. Small vectors are flat. Larger vectors
+;;; hold the final 1..32 elements beside the header, so 31 out of 32
+;;; appends can share the entire trie. Only full leaves enter the trie.
+;;; The fourth field is reserved for the hash cache.
 (module clj.vector)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
 (import "coil.primitive" :as p)
-(import "coil.math" :use [min])
+(import "coil.math" :use [min max])
 
 (defn shift-for [(n i64)] (-> i64)
-  (let [(mut s) 0] (while (> n (<< 32 s)) (set! s (+ s 5))) s))
+  (let [(mut s) 5] (while (> n (<< 32 s)) (set! s (+ s 5))) s))
 (defn construct [(ptr (ptr u64)) (n i64) (s i64)] (-> u64)
   (if (= 0 s)
       (v/duplicate (p/cast u64 ptr) n n)
-      (let [width (<< 1 s) k (/ (+ n (- width 1)) width) node (v/slots k)]
+      (let [width (<< 1 s) k (>> (+ n (- width 1)) s) node (v/slots k)]
         (for [i (range 0 k)]
           (let [off (* width i)]
             (v/put! node i (construct (index ptr off) (min (- n off) width) (- s 5)))))
         node)))
 (defn from [(xs (slice u64))] (-> u64)
-  (let [n (len xs) shift (shift-for n)]
-    (if (= n 0) (empty) (v/make v/VECTOR n (construct (data xs) n shift) (p/cast u64 shift) 0 0))))
+  (let [n (len xs)]
+    (cond (= n 0) (empty)
+          (<= n 32) (let [x (v/flat-space! v/VECTOR n 0)]
+                        (v/block-copy! (v/a x) 0 (p/cast u64 (data xs)) 0 n) x)
+          :else (let [base (v/tail-start n) shift (shift-for base) root (construct (data xs) base shift)
+                      x (v/tail-space! n root (p/cast u64 shift) 0)]
+                  (v/block-copy! (v/vector-tail x) 0 (p/cast u64 (data xs)) base (- n base)) x))))
 (defn from-buffer [(buf u64)] (-> u64) (from (v/view buf)))
 (defn empty [] (-> u64) (v/singleton v/VECTOR))
 (defn entry [(key u64) (val u64)] (-> u64)
-  (let [arr (v/slots 2)] (v/put! arr 0 key) (v/put! arr 1 val) (v/make v/ENTRY 2 arr 0 0 0)))
+  (v/flat-of v/ENTRY 2 key val 0))
 (defn vector? [(x u64)] (-> bool) (or (v/is? x v/VECTOR) (v/is? x v/ENTRY)))
-;;; The c field of a view points to a flattened [offset, owning vector].
-;;; The other two fields still give direct access to the shared trie.
+;;; Views keep one [offset, owner] descriptor regardless of slicing depth.
+;;; A radix shift is always a multiple of five. A shift of one marks a
+;;; view backed by an AVL tree of immutable vector slices. This lets into
+;;; join slices at arbitrary offsets without moving every element to a
+;;; new radix position. Ordinary PersistentVectors stay radix trees.
+(const SEGMENTS (: 1 u64))
 (defn offset [(x u64)] (-> i64) (if (= 0 (v/c x)) 0 (v/length (v/c x))))
 (defn owner [(x u64)] (-> u64) (if (= 0 (v/c x)) x (v/a (v/c x))))
 (defn view [(x u64) (start i64) (n i64)] (-> u64)
   (if (= n 0) (empty)
-    (v/make v/VECTOR n (v/a x) (v/b x) (v/make v/BOX (+ start (offset x)) (owner x) 0 0 0) 0)))
+    (v/window! n (v/a x) (v/b x) (+ start (offset x)) (owner x))))
+(defn segment-view [(root u64) (start i64) (n i64)] (-> u64)
+  (if (v/is? root v/BOX)
+    (v/make v/VECTOR n root SEGMENTS (v/make v/BOX start root 0 0 0) 0)
+    (view root start n)))
+; Internal nodes carry the total length and height. Leaves are ordinary
+; vectors or radix views. Joining descends only the taller spine.
+(defn height [(x u64)] (-> i64)
+  (if (v/is? x v/BOX) (cast i64 (v/c x)) 0))
+(defn node [(a u64) (b u64)] (-> u64)
+  (v/make v/BOX (+ (v/length a) (v/length b)) a b (cast u64 (+ 1 (max (height a) (height b)))) 0))
+(defn balance [(a u64) (b u64)] (-> u64)
+  (let [d (- (height a) (height b))]
+    (cond
+      (> d 1)
+      (let [l (v/a a) r (v/b a)]
+        (if (>= (height l) (height r)) (node l (node r b))
+            (node (node l (v/a r)) (node (v/b r) b))))
+      (< d -1)
+      (let [l (v/a b) r (v/b b)]
+        (if (>= (height r) (height l)) (node (node a l) r)
+            (node (node a (v/a l)) (node (v/b l) r))))
+      :else (node a b))))
+(defn join [(a u64) (b u64)] (-> u64)
+  (let [ha (height a) hb (height b)]
+    (cond (> ha (+ hb 1)) (balance (v/a a) (join (v/b a) b))
+          (> hb (+ ha 1)) (balance (join a (v/a b)) (v/b b))
+          ; Adjacent slices of the same owner can become a single leaf.
+          (and (= ha 0) (= hb 0) (= (owner a) (owner b)) (= (+ (offset a) (v/length a)) (offset b)))
+          (view (owner a) (offset a) (+ (v/length a) (v/length b)))
+          :else (node a b))))
+; Trim only at join time. A subvec itself is always constant time.
+(defn section [(root u64) (start i64) (n i64)] (-> u64)
+  (cond (= n (v/length root)) root
+        (not (v/is? root v/BOX)) (view root start n)
+        :else (let [a (v/a root) b (v/b root) gap (- (v/length a) start)]
+                (cond (<= gap 0) (section b (- 0 gap) n)
+                      (>= gap n) (section a start n)
+                      :else (join (section a start gap) (section b 0 (- n gap)))))))
+(defn parts [(x u64)] (-> u64)
+  (if (= SEGMENTS (v/b x)) (section (v/a x) (offset x) (v/length x)) x))
+(defn edit-segment [(root u64) (i i64) (val u64)] (-> u64)
+  (if (v/is? root v/BOX)
+    (let [a (v/a root) b (v/b root) n (v/length a)]
+      (if (< i n) (node (edit-segment a i val) b)
+          (node a (edit-segment b (- i n) val))))
+    (assoc root i val)))
+; Return the node at a given level of the path to an absolute index.
+(defn branch :inline (Always) [(x u64) (i i64) (level i64)] (-> u64)
+  (let [(mut node) (v/a x) (mut shift) (p/cast i64 (v/b x))]
+    (cond (= shift 0) node
+          (and (= level 0) (>= i (v/tail-start (v/length (owner x))))) (v/vector-tail (owner x))
+          :else
+          (do (while (> shift level)
+                (set! node (v/at node (& 31 (>> i shift))))
+                (set! shift (- shift 5))) node))))
+; Return the contiguous run beginning at a valid relative index. Clip
+; to the innermost leaf and the outer view, even when both are partial.
+(defn radix-span :inline (Always) [(x u64) (idx i64) (limit i64)] (-> (slice u64))
+  (let [i (+ (offset x) idx) at (& i 31)]
+    (slice::new (index (v/raw (branch x i 0)) at) (min limit (- 32 at)))))
+(defn segment-span [(x u64) (idx i64)] (-> (slice u64))
+  (let [(mut t) (v/a x) (mut i) (+ (offset x) idx)]
+    (while (v/is? t v/BOX)
+      (let [left (v/a t) n (v/length left)]
+        (if (< i n) (set! t left)
+            (do (set! t (v/b t)) (set! i (- i n))))))
+    (radix-span t i (min (- (v/length t) i) (- (v/length x) idx)))))
+(defn span :inline (Always) [(x u64) (idx i64)] (-> (slice u64))
+  (if (= SEGMENTS (v/b x)) (segment-span x idx) (radix-span x idx (- (v/length x) idx))))
 (defn nth [(x u64) (idx i64)] (-> u64)
-  (let [i (+ (offset x) idx) (mut s) (p/cast i64 (v/b x)) (mut n) (v/a x)]
-    (while (> s 0) (set! n (v/at n (& 31 (>> i s)))) (set! s (- s 5)))
-    (v/at n (& 31 i))))
+  (cond (= 0 (| (v/b x) (v/c x))) (v/at (v/a x) idx)
+    (= SEGMENTS (v/b x)) (get (segment-span x idx) 0)
+    :else (let [i (+ (offset x) idx)] (v/at (branch x i 0) (& 31 i)))))
 (defn get-or [(x u64) (i i64) (d u64)] (-> u64)
   (if (and (>= i 0) (< i (v/length x))) (nth x i) d))
 (defn write-path [(node u64) (n i64) (s i64) (i i64) (val u64)] (-> u64)
   (let [width (<< 1 s)
-        count (/ (+ n (- width 1)) width)
+        count (>> (+ n (- width 1)) s)
         ix (>> i s) old (< ix count)
         dest (v/duplicate node count (if old count (+ count 1)))]
     (v/put! dest ix
@@ -47,19 +127,78 @@
           (let [off (* ix width)]
             (write-path (if old (v/at node ix) 0) (min width (- n off)) (- s 5) (- i off) val))))
     dest))
+; Copy a promoted leaf out of the old header. An interior pointer here
+; would keep the entire history of old roots and metadata reachable.
+(defn promote [(x u64) (val u64)] (-> u64)
+  (let [n (v/length x) shift (shift-for n)
+        leaf (v/duplicate (if (= n 32) (v/a x) (v/vector-tail x)) 32 32)
+        count (- (>> n 5) 1)
+        root (if (and (> n 32) (> shift (cast i64 (v/b x))))
+               (let [r (v/slots 1)] (v/put! r 0 (v/a x)) r) (v/a x))
+        path (write-path root count (- shift 5) count leaf)
+        out (v/tail-space! (+ n 1) path (cast u64 shift) (v/meta x))]
+    (v/put! (v/vector-tail out) 0 val) out))
 (defn assoc [(x u64) (i i64) (val u64)] (-> u64)
   (let [n (v/length x)]
     (cond (or (< i 0) (> i n)) (v/error! "java.lang.IndexOutOfBoundsException" "vector index")
           (!= 0 (v/c x))
-          (let [off (offset x) updated (assoc (owner x) (+ i off) val)]
-            (v/set-meta! (view updated off (if (= n i) (+ n 1) n)) (v/meta x)))
-          :else (let [len (if (= i n) (+ n 1) n) s (shift-for len)
-              root (if (> s (p/cast i64 (v/b x)))
-                        (let [r (v/slots 1)] (v/put! r 0 (v/a x)) r) (v/a x))]
-          (v/set-meta!
-            (v/make v/VECTOR len (write-path root n s i val) (p/cast u64 s) 0 0)
-            (v/meta x))))))
-(defn conj [(x u64) (val u64)] (-> u64) (assoc x (v/length x) val))
+          (let [off (offset x) updated (edit-segment (owner x) (+ i off) val)]
+            (v/set-meta! (segment-view updated off (if (= n i) (+ n 1) n)) (v/meta x)))
+          (and (<= n 32) (< i 32))
+          (let [out (v/flat-space! v/VECTOR (if (= i n) (+ n 1) n) (v/meta x))]
+            (v/block-copy! (v/a out) 0 (v/a x) 0 n)
+            (v/put! (v/a out) i val) out)
+          (and (= i n) (= 0 (& n 31))) (promote x val)
+          :else
+          (let [base (v/tail-start n) root (if (< i base)
+                  (write-path (v/a x) base (p/cast i64 (v/b x)) i val) (v/a x))
+                out (v/tail-space! (if (= i n) (+ n 1) n) root (v/b x) (v/meta x))]
+            (v/block-copy! (v/vector-tail out) 0 (v/vector-tail x) 0 (- n base))
+            (when (>= i base) (v/put! (v/vector-tail out) (- i base) val)) out))))
+;;; Replace several elements of a short vector with one copy. The answer is 0
+;;; when that is not what the pairs ask for.
+(defn assoc-pairs [(x u64) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [n (v/length x)]
+      (unless (and (<= n 32) (= 0 (v/c x))) (return-from :done 0))
+      (for [i (range 0 (/ (len xs) 2))]
+        (let [k (get xs (* 2 i))]
+          (unless (and (v/small? k) (>= (v/number k) 0) (< (v/number k) n)) (return-from :done 0))))
+      (let [out (v/flat-space! v/VECTOR n (v/meta x)) to (v/raw (v/a out))]
+        (v/block-copy! (v/a out) 0 (v/a x) 0 n)
+        (for [i (range 0 (/ (len xs) 2))] (store! (index to (v/number (get xs (* 2 i)))) (get xs (+ 1 (* 2 i)))))
+        out))))
+;;; Nodes that belong to a transient have its token in one more word after
+;;; their elements. No other node can end with it.
+(defn owned [(node u64) (token u64)] (-> u64)
+  (let [n (gc/words-in node)]
+    (if (= token (v/at node (- n 1))) node
+      (let [k (min n 32) copy (gc/overwrite! (* 8 (+ k 1)))]
+        (v/block-copy! copy 0 node 0 k) (v/put! copy k token) copy))))
+;;; Replace an element in place, of a vector with a private header.
+(defn edit! [(x u64) (i i64) (val u64) (token u64)] (-> void)
+  (let [n (v/length x) (mut shift) (p/cast i64 (v/b x))]
+    (cond (<= n 32) (v/put! (v/a x) i val)
+          (>= i (v/tail-start n)) (v/put! (v/vector-tail x) (- i (v/tail-start n)) val)
+          :else
+          (let [(mut node) (owned (v/a x) token)]
+            (when (!= node (v/a x)) (v/put-a! x node))
+            (while (> shift 0)
+              (let [at (& 31 (>> i shift)) old (v/at node at) child (owned old token)]
+                (when (!= child old) (v/put! node at child))
+                (set! node child) (set! shift (- shift 5))))
+            (v/put! node (& 31 i) val)))))
+;;; If the last leaf has room and the heap has a place ready, this takes no
+;;; call.
+(defn conj [(x u64) (val u64)] (-> u64)
+  (let [n (v/length x) used (- n (v/tail-start n))
+        out (if (or (= n 0) (= used 32) (!= 0 (v/c x))) 0 (gc/ready! (+ (sizeof v/Obj) (* 8 (+ used 1)))))]
+    (if (= out 0) (assoc x n val)
+      (let [items (v/vector-tail out) flat (< n 32)]
+        (store! (v/obj out) (v/Obj :tag v/VECTOR :n (+ n 1) :meta (v/meta x) :a (if flat items (v/a x)) :b (if flat 0 (v/b x)) :c 0 :d 0))
+        (v/copy-words! items (if flat (v/a x) (v/vector-tail x)) used)
+        (store! (index (v/raw items) used) val)
+        out))))
 (defn shrink [(node u64) (n i64) (shift i64)] (-> u64)
   (let [ix (>> (- n 1) shift) dest (v/duplicate node (+ ix 1) (+ ix 1))]
     (when (> shift 0)
@@ -70,34 +209,35 @@
     (cond (< n 0) (v/error! "java.lang.IllegalStateException" "Can't pop empty vector")
           (= n 0) (if (= 0 (v/meta x)) (empty) (v/with-meta (empty) (v/meta x)))
           (!= 0 (v/c x)) (v/set-meta! (view x 0 n) (v/meta x))
-          :else (let [s (shift-for n)
-              r (cond (= n 0) 0 (< s (p/cast i64 (v/b x))) (v/at (v/a x) 0)
-                      :else (shrink (v/a x) n s))]
-          (v/set-meta! (v/make v/VECTOR n r (p/cast u64 s) 0 0) (v/meta x))))))
-
-; Return the node at a given level of the path to an absolute index.
-(defn branch [(v u64) (i i64) (level i64)] (-> u64)
-  (let [(mut p) (v/a v) (mut shift) (p/cast i64 (v/b v))]
-    (while (> shift level)
-      (set! p (v/at p (& 31 (>> i shift))))
-      (set! shift (- shift 5))) p))
+          (<= n 32)
+          (let [out (v/flat-space! v/VECTOR n (v/meta x))]
+            (v/block-copy! (v/a out) 0 (branch x 0 0) 0 n) out)
+          :else
+          (let [base (v/tail-start n) shift (shift-for base)
+                root (cond (!= 0 (& n 31)) (v/a x)
+                           (< shift (cast i64 (v/b x))) (v/at (v/a x) 0)
+                           :else (shrink (v/a x) (>> base 5) (- shift 5)))
+                out (v/tail-space! n root (cast u64 shift) (v/meta x))]
+            (v/block-copy! (v/vector-tail out) 0 (branch x base 0) 0 (- n base)) out))))
 (defn copy-leaves! [(src u64) (start i64) (out u64) (to i64) (n i64)] (-> void)
-  (let [(mut i) (+ start (offset src)) (mut pos) to end (+ i n)]
+  (let [(mut i) start (mut pos) to end (+ i n)]
     (while (< i end)
-      (let [at (& i 31) k (min (- end i) (- 32 at)) leaf (branch src i 0)]
-        (v/block-copy! out pos leaf at k)
+      (let [xs (span src i) k (min (- end i) (len xs))]
+        (v/block-copy! out pos (p/cast u64 (data xs)) 0 k)
         (set! i (+ i k)) (set! pos (+ pos k))))))
 ; Build the concatenation directly in radix order. Reuse each aligned
 ; source subtree, copying at most two source spans in an unaligned leaf.
+; The elements beside the header of a flat vector are not a node.
 ; No intermediate vector or path per appended element is allocated.
 (defn joined [(left u64) (right u64) (start i64) (n i64) (shift i64)] (-> u64)
   (block :done
     (let [split (v/length left) gap (- split start) first (< start split)
           x (if first left right) base (+ (offset x) (if first start (- start split)))
-          span (<< 32 shift)]
-      (when (and (or (not first) (>= gap n)) (= 0 (& base (- span 1)))
-                 (>= (p/cast i64 (v/b x)) shift)
-                 (or (= n span) (= (+ base n) (v/length (owner x)))))
+          span (<< 32 shift) size (v/length (owner x))
+          stored (if (= 0 (v/b x)) size (v/tail-start size))]
+      (when (and (!= (v/b x) SEGMENTS) (!= 0 (v/b x)) (or (not first) (>= gap n)) (= 0 (& base (- span 1)))
+                 (>= (p/cast i64 (v/b x)) shift) (<= (+ base n) stored)
+                 (or (= n span) (= (+ base n) stored)))
         (return-from :done (branch x base shift)))
       (if (= shift 0)
         (let [out (v/slots n) prefix (if first (min gap n) 0)]
@@ -109,10 +249,19 @@
               (v/put! out j (joined left right (+ start off) (min width (- n off)) (- shift 5)))))
           out)))))
 (defn into [(left u64) (right u64)] (-> u64)
-  (if (= 0 (v/length right)) left
-    (let [n (+ (v/length left) (v/length right)) shift (shift-for n)
-          root (joined left right 0 n shift)
-          out (v/make v/VECTOR n root (p/cast u64 shift) 0 0)]
+  (cond (= 0 (v/length right)) left
+        (= 1 (v/length right)) (conj left (nth right 0))
+        (and (!= 0 (v/c left)) (> (+ (v/length left) (v/length right)) 32))
+        (let [root (join (parts left) (parts right))]
+          (v/set-meta! (segment-view root 0 (v/length root)) (v/meta left)))
+        :else
+    (let [n (+ (v/length left) (v/length right)) base (v/tail-start n) shift (shift-for base)
+          root (if (= base 0) 0 (joined left right 0 base shift))
+          out (if (= base 0) (v/flat-space! v/VECTOR n 0) (v/tail-space! n root (cast u64 shift) 0))
+          prefix (if (> (v/length left) base) (- (v/length left) base) 0)
+          data (v/vector-tail out)]
+      (when (> prefix 0) (copy-leaves! left base data 0 prefix))
+      (copy-leaves! right (- (+ base prefix) (v/length left)) data prefix (- (- n base) prefix))
       (v/set-meta! (if (= 0 (v/c left)) out (view out 0 n)) (v/meta left)))))
 
 ; A checked, allocation-free reduction for ordinary integer leaves. If
@@ -121,16 +270,13 @@
 ; original +, so none of the successful additions can have side effects.
 (defn small-sum [(x u64) (init u64) (pos (ptr i64))] (-> u64)
   (block :done
-    (let [start (offset x) (mut i) (+ start (load pos)) stop (+ start (v/length x))
-          (mut total) (v/number init)]
-      (while (< i stop)
-        (let [leaf (branch x i 0) last (min stop (+ (- i (& i 31)) 32))]
-          (while (< i last)
-            (let [v (v/at leaf (& i 31))]
-              (unless (v/small? v)
-                (store! pos (- i start)) (return-from :done (v/small total)))
-              (let [sum (+ total (v/number v))]
-                (when (or (< sum -4611686018427387904) (> sum 4611686018427387903))
-                  (store! pos (- i start)) (return-from :done (v/small total)))
-                (set! total sum) (set! i (+ i 1)))))))
+    (let [(mut i) (load pos) (mut total) (v/number init)]
+      (while (< i (v/length x))
+        (for [v (span x i)]
+          (unless (v/small? v)
+            (store! pos i) (return-from :done (v/small total)))
+          (let [sum (+ total (v/number v))]
+            (when (or (< sum -4611686018427387904) (> sum 4611686018427387903))
+              (store! pos i) (return-from :done (v/small total)))
+            (set! total sum) (set! i (+ i 1)))))
       (store! pos (v/length x)) (v/small total))))

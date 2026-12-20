@@ -1,5 +1,7 @@
 ;;; Buffers share storage, never cursor state. The offset is in bytes for
 ;;; byte-backed views, in elements for arrays and live CharSequences.
+;;; A method has the lock of its own buffer's state, and can read the one
+;;; of another buffer only once, because other threads may move it.
 (module clj.nio-buffer)
 (import "coil.libc" :as c)
 (import "clj.value" :as v)
@@ -35,7 +37,7 @@
 (defn of? [(x u64) (k i64)] (-> bool) (and (buffer? x) (= (.kind (state x)) k)))
 (defn byte? [(x u64)] (-> bool) (of? x BYTE))
 (defn char? [(x u64)] (-> bool) (of? x CHAR))
-(defn remaining [(x u64)] (-> i64) (- (.limit (state x)) (.pos (state x))))
+(defn remaining [(x u64)] (-> i64) (max 0 (- (.limit (state x)) (.pos (state x)))))
 (defn advance! [(x u64) (n i64)] (-> void) (let [s (state x)] (set! (.pos s) (+ (.pos s) n))))
 (defn width [(k i64)] (-> i64)
   (cond (= k BYTE) 1 (or (= k SHORT) (= k CHAR)) 2 (or (= k INT) (= k FLOAT)) 4 :else 8))
@@ -77,12 +79,16 @@
 (defn order-big [] (-> (ptr u64)) (p/alloc-static u64))
 (defn order-little [] (-> (ptr u64)) (p/alloc-static u64))
 (defn order [(little bool)] (-> u64) (if little (load (order-little)) (load (order-big))))
+; The class of each combination of kind and flags, once it was needed.
+(defn layouts [] (-> (ptr u64)) (p/alloc-static u64))
+(defn layout [(s (ptr Buffer))] (-> i64)
+  (+ (* 32 (.kind s)) (+ (if (.bytes s) 1 0) (+ (if (.direct s) 2 0) (+ (if (.ro s) 4 0) (+ (if (.le s) 8 0) (if (.chars s) 16 0)))))))
 (defn order-name :cc (cc/NativeCc::C) [(f u64) (n i64) (a (ptr u64))] (-> u64) (v/d (load a)))
 (defn init! [] (-> void)
-  (gc/root! (order-big)) (gc/root! (order-little))
+  (gc/root! (order-big)) (gc/root! (order-little)) (gc/root! (layouts)) (store! (layouts) (v/slots 256))
   (let [op (bind/address (fnptr-of order-name))]
-    (store! (order-big) (obj/make "java.nio.ByteOrder" (v/intern "BIG_ENDIAN") "toString" op))
-    (store! (order-little) (obj/make "java.nio.ByteOrder" (v/intern "LITTLE_ENDIAN") "toString" op)))
+    (store! (order-big) (obj/parallel "java.nio.ByteOrder" (v/intern "BIG_ENDIAN") "toString" op))
+    (store! (order-little) (obj/parallel "java.nio.ByteOrder" (v/intern "LITTLE_ENDIAN") "toString" op)))
   (obj/parents! "java.nio.InvalidMarkException" "java.lang.IllegalStateException")
   (obj/parents! "java.nio.ReadOnlyBufferException" "java.lang.UnsupportedOperationException"))
 (defn create [(storage u64) (base i64) (cap i64) (pos i64) (lim i64) (mark i64) (k i64)
@@ -91,20 +97,27 @@
     (set! (.storage s) storage) (set! (.base s) base) (set! (.capacity s) cap)
     (set! (.pos s) pos) (set! (.limit s) lim) (set! (.mark s) mark) (set! (.kind s) k)
     (set! (.bytes s) bytes) (set! (.direct s) direct) (set! (.ro s) ro) (set! (.le s) le) (set! (.chars s) chars)
-    (let [class (class-name s) name (v/string class) cl (ty/named name) fn (bind/address (fnptr-of method))]
+    (v/make v/OBJECT v/JBUFFER (class-of s) (col/map-new) 0 ptr)))
+(defn class-of [(s (ptr Buffer))] (-> u64)
+  (let [i (layout s) old (v/at (load (layouts)) i)]
+    (if (!= 0 old) old (let [cl (prepare-class! s)] (v/put! (load (layouts)) i cl) cl))))
+; All methods appear at once, since other threads can use the class already.
+(defn prepare-class! [(s (ptr Buffer))] (-> u64)
+  (let [class (class-name s) name (v/string class) cl (ty/named name) k (.kind s) (mut names) (utf/builder)]
       (when (= 0 (v/length (v/b cl)))
         (obj/parents! name "java.nio.Buffer java.lang.Comparable")
         (obj/parents! name (v/string (v/join "java.nio." (buffer-name k))))
-        (obj/methods! cl "get put remaining hasRemaining position limit capacity clear rewind flip compact mark reset slice duplicate asReadOnlyBuffer hasArray array arrayOffset isDirect isReadOnly order equals equiv hashCode compareTo mismatch toString" fn)
+        (push-str! (mut names) "get put remaining hasRemaining position limit capacity clear rewind flip compact mark reset slice duplicate asReadOnlyBuffer hasArray array arrayOffset isDirect isReadOnly order equals equiv hashCode compareTo mismatch toString")
         (when (= k CHAR)
           (obj/parents! name "java.lang.CharSequence java.lang.Appendable java.lang.Readable")
-          (obj/methods! cl "length isEmpty charAt subSequence append read" fn))
-        (when (and direct (= k BYTE))
+          (push-str! (mut names) " length isEmpty charAt subSequence append read"))
+        (when (and (.direct s) (= k BYTE))
           (obj/parents! name "java.nio.MappedByteBuffer")
-          (obj/methods! cl "load isLoaded force" fn))
+          (push-str! (mut names) " load isLoaded force"))
         (when (= k BYTE)
-          (obj/methods! cl "getShort putShort getChar putChar getInt putInt getLong putLong getFloat putFloat getDouble putDouble asShortBuffer asCharBuffer asIntBuffer asLongBuffer asFloatBuffer asDoubleBuffer alignmentOffset alignedSlice" fn)))
-      (v/make v/OBJECT v/JBUFFER cl (col/map-new) 0 ptr))))
+          (push-str! (mut names) " getShort putShort getChar putChar getInt putInt getLong putLong getFloat putFloat getDouble putDouble asShortBuffer asCharBuffer asIntBuffer asLongBuffer asFloatBuffer asDoubleBuffer alignmentOffset alignedSlice"))
+        (obj/extend! cl (as-str names) (bind/address (fnptr-of method)) (bind/finder (fnptr-of obj/payload))))
+      cl))
 (defn size-of [(x u64)] (-> i64)
   (cond (v/is? x v/STR) (utf/units (v/string x)) (v/is? x v/ARRAY) (v/length x)
         (col/character-seq? x) (col/char-length x) :else -1))
@@ -271,10 +284,10 @@
     (let [s (state x) k (.kind s) n (remaining x)
           eq (or (= op "equals") (= op "equiv")) mismatch (= op "mismatch")]
       (unless (of? y k) (return-from :done (if eq v/FALSE (bad-type!))))
-      (let [t (state y) m (remaining y) common (min n m)]
+      (let [t (state y) start (.pos t) m (max 0 (- (.limit t) start)) common (min n m)]
         (when (and eq (!= n m)) (return-from :done v/FALSE))
         (for [i (range 0 common)]
-          (let [a (read-at s (+ (.pos s) i) k) b (read-at t (+ (.pos t) i) k)]
+          (let [a (read-at s (+ (.pos s) i) k) b (read-at t (+ start i) k)]
             (when (or (= a v/FAIL) (= b v/FAIL)) (return-from :done v/FAIL))
             (let [d (cmp k a b)]
               (unless (= 0 d) (return-from :done (cond eq v/FALSE mismatch (v/small i) :else (v/small d)))))))

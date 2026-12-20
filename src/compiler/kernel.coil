@@ -5,10 +5,13 @@
 (module clj.kernel)
 (import "clj.value" :as v)
 (import "clj.collections" :as col)
+(import "clj.vector" :as vec)
 (import "clj.registry" :as reg)
 (import "clj.links" :as link)
 (import "clj.cir" :as e :use [Gen])
 (import "clj.fast" :as fast :use [fld nm nth bin choose guard!])
+(import "clj.scalar" :as sc)
+(import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as op)
@@ -23,14 +26,40 @@
 (const CHAR 7)
 (const VECTOR 8)
 (const ARRAY 9)
+(const RECORD 18)
+(const NAMED 19)
+; Interned fields may be Unicode. A missing namespace is nil. Neither
+; fact is compatible with TEXT's non-nil ASCII representation.
+(const NAME-PART 20)
+(const DICT 21)
+(const EDIT 22)
+; The unmodified, tagged Clojure value. Identity and truth tests can
+; consume a heterogeneous input without guessing a numeric representation.
+(const TAGGED 23)
 (const FLOOR-DIV link/ROOT-LIMIT)
 (const MATH (+ 1 FLOOR-DIV))
 
 ; Typed expressions are scratch records. Local references point directly
 ; at their binding, keeping shadowing and simultaneous recur assignments
 ; independent of the order in which the operands are emitted.
-(defstruct Plan [(params u64) (globals u64) (hoists u64) (self-recur bool) (uses u64) (reads bool) (writes bool)
-                 (recur bool) (flex bool) (prefer-int bool) (inferred-fp bool) (mode i64) (cost i64) (depth i64) (slow u32) (exit u32) (out u32) (region bool)])
+(defstruct Plan [(params u64) (globals u64) (hoists u64) (record u64) (methods u64) (layouts u64)
+                 (builder u64) (builder-loop u64) (collection i64)
+                 (loop u64) (vars u64) (skips u64) (missed bool) (resumes u64)
+                 (shared bool) (countdown u32)
+                 (self-recur bool) (uses u64) (extra u64) (scalars bool) (reads bool) (writes bool)
+                 (recur bool) (flex bool) (prefer-int bool) (inferred-fp bool) (mode i64) (cost i64) (depth i64) (slow u32) (exit u32) (out u32) (region bool)
+                 ; What a region uses of the values that its function has
+                 ; captured: their names and their variables.
+                 (gen (ptr Gen)) (names u64) (captured u64)
+                 ; Whether a collection of an unknown kind that is read by
+                 ; index is taken for a text, and whether there is one.
+                 (texts bool) (indexed bool)])
+;;; The value of a captured local in this function, set by clj.lower. The
+;;; answer is none if a region can't use it, or only whether it can, without
+;;; code for it.
+(defstruct Reader [(read (fnptr (cc/NativeCc::C) [(ptr Gen) u64 bool] u32))])
+(defn reader [] (-> (ptr Reader)) (p/alloc-static Reader))
+(defn captured [(g (ptr Gen)) (name u64) (emit bool)] (-> u32) (let [f (.read (reader))] (f g name emit)))
 (defn make [(t i64) (op u64) (b u64) (c u64)] (-> u64) (v/make v/BOX t op b c 0))
 (defn kind [(x u64)] (-> i64) (if (= x 0) -1 (v/length x)))
 (defn numeric? [(t i64)] (-> bool) (or (= t INT) (= t FP)))
@@ -39,13 +68,17 @@
         (= h (v/kw "objects")) ARRAY (= h (v/kw "bytes")) (+ ARRAY 1)
         (= h (v/kw "shorts")) (+ ARRAY 2) (= h (v/kw "ints")) (+ ARRAY 3)
         (= h (v/kw "longs")) (+ ARRAY 4) (= h (v/kw "doubles")) (+ ARRAY 6)
+        (= h (v/kw "chars")) (+ ARRAY 7)
         :else -1))
 (defn demand! [(x u64) (t i64)] (-> bool)
   (when (= UNKNOWN (kind x)) (v/set-length! x t))
   (= (kind x) t))
+(defn require! [(p (ptr Plan)) (i i64)] (-> void)
+  (if (< i 64) (set! (.uses p) (| (.uses p) (<< (: 1 u64) (cast u64 i))))
+    (set! (.extra p) (| (.extra p) (<< (: 1 u64) (cast u64 (- i 64)))))))
 (defn constant [(x u64)] (-> u64)
   (let [k (cond (v/small? x) INT (v/is? x v/DOUBLE) FP (= 0 x) NIL
-                (or (= x v/TRUE) (= x v/FALSE)) PRED :else -1)]
+                (or (= x v/TRUE) (= x v/FALSE)) PRED (v/is? x v/CHAR) CHAR :else -1)]
     (if (= k -1) 0 (make k (v/kw "const") x 0))))
 (defn global! [(p (ptr Plan)) (node u64)] (-> u64)
   (let [vr (reg/find-var (v/string (fld node "ns")) (v/string (nm node)))]
@@ -71,27 +104,41 @@
 (defn array! [(p (ptr Plan)) (i i64) (args u64)] (-> i64)
   (block :out
     (let [a (v/item args 0)]
+      (when (and (= i 41) (.region p) (= RECORD (kind (v/item args 2))))
+        (unless (and (demand! a ARRAY) (demand! (v/item args 1) INT)) (return-from :out -1))
+        (set! (.writes p) true)
+        (return-from :out RECORD))
       (when (= UNKNOWN (kind a))
         (set! (.flex p) true)
         (v/set-length! a (+ ARRAY (.mode p))))
-      (when (< (kind a) ARRAY) (return-from :out -1))
+      (when (or (< (kind a) ARRAY) (>= (kind a) RECORD)) (return-from :out -1))
       (when (= i 39) (return-from :out INT))
       (unless (demand! (v/item args 1) INT) (return-from :out -1))
-      (let [t (if (= (kind a) (+ ARRAY 6)) FP INT)]
+      (let [t (cond (= (kind a) (+ ARRAY 6)) FP (= (kind a) (+ ARRAY 7)) CHAR :else INT)]
         (if (= i 38) (set! (.reads p) true)
             (do
               (when (or (not (or (= (kind a) ARRAY) (= (kind a) (+ ARRAY 4)) (= t FP) (= (kind a) (+ ARRAY 1))))
                         (not (demand! (v/item args 2) t))) (return-from :out -1))
               (set! (.writes p) true)))
         t))))
+; What is in a vector or text, which nothing may have told apart yet.
+(defn indexed! [(p (ptr Plan)) (x u64)] (-> i64)
+  (when (= UNKNOWN (kind x)) (set! (.indexed p) true))
+  (cond (= TEXT (kind x)) CHAR (demand! x (if (.texts p) TEXT VECTOR)) (if (.texts p) CHAR INT) :else -1))
 (defn result! [(p (ptr Plan)) (i i64) (args u64)] (-> i64)
   (block :out
     (let [n (v/length args)]
       (when (and (= i 52) (= n 1))
-        (return-from :out (if (demand! (v/item args 0) VECTOR) INT -1)))
+        (return-from :out (if (= -1 (indexed! p (v/item args 0))) -1 INT)))
+      (when (fast/narrow? i n)
+        (for [a (v/view args)] (unless (demand! a INT) (return-from :out -1)))
+        (return-from :out INT))
+      (when (and (or (= i 14) (= i 15)) (= n 2) (or (= CHAR (kind (v/item args 0))) (= CHAR (kind (v/item args 1)))))
+        (return-from :out (if (and (demand! (v/item args 0) CHAR) (demand! (v/item args 1) CHAR)) PRED -1)))
       (when (and (or (= i 51) (= i 53)) (or (= 2 n) (= 3 n)))
-        (return-from :out (if (and (demand! (v/item args 0) VECTOR) (demand! (v/item args 1) INT)
-                                   (or (= 2 n) (demand! (v/item args 2) INT))) INT -1)))
+        (let [item (indexed! p (v/item args 0)) ok (demand! (v/item args 1) INT)]
+          (return-from :out (cond (not ok) -1 (= item CHAR) (if (= 2 n) CHAR -1)
+                                  (or (= 2 n) (demand! (v/item args 2) INT)) item :else -1))))
       (unless (or (>= i MATH) (fast/applicable? i n) (and (or (= i 0) (= i 1) (= i 2)) (> n 2))
                   (and (= n 1) (or (and (>= i 42) (<= i 45)) (= i 50) (= i 37) (= i 39) (= i 47) (= i 49)))
                   (and (= n 2) (or (= i 36) (= i 38) (= i 40) (= i 46) (= i 48) (= i FLOOR-DIV)))
@@ -142,6 +189,7 @@
                 (when (= 0 args) (return-from :out 0))
                 (for [j (range 0 n)]
                   (let [name (nth names j) a (v/item args j) declared (param-kind (fast/hint nh name))]
+                    (when (= (kind a) sc/VIRTUAL) (return-from :out 0))
                     (when (and (!= UNKNOWN declared) (not (demand! a declared))) (return-from :out 0))
                     (when (= UNKNOWN (kind a)) (v/set-length! a INT))
                     (let [local (make (kind a) (v/kw "local") a 0)]
@@ -159,20 +207,242 @@
       (unless (or (= (v/a x) (v/kw "const"))
                   (and (= (v/a x) (v/kw "local")) (= 0 (v/b x))))
         (return-from :done false))) true))
-(defn call! [(p (ptr Plan)) (node u64) (env u64)] (-> u64)
+; A record constructor in a loop still creates a fresh object, including
+; all the ordinary field conversions. Guard its Var and layout at entry.
+; This lets a later projection load the declared slot directly. Only
+; forward boxed fields unchanged, literal values, or exact tagged longs.
+(defn constructor! [(p (ptr Plan)) (cell u64) (xs u64) (env u64)] (-> u64)
+  (block :out
+    (let [cl (v/a cell) n (col/count xs)]
+      (unless (and (= 0 (& (v/length cell) reg/DYNAMIC)) (= 1 (v/length cl))
+                   (!= 0 (v/d cl)) (= (v/length (v/d cl)) n)) (return-from :out 0))
+      (let [args (operands! p xs env)]
+        (when (= 0 args) (return-from :out 0))
+        (for [arg (v/view args)]
+          (cond (= (v/a arg) (v/kw "field")) (v/set-length! arg TAGGED)
+                (or (= (v/a arg) (v/kw "const")) (= (kind arg) RECORD)) (do)
+                (not (demand! arg INT)) (return-from :out 0)
+                :else (do)))
+        (when (= 0 (.layouts p)) (set! (.layouts p) (col/map-new)))
+        (set! (.layouts p) (col/assoc (.layouts p) cell cl))
+        (v/set-meta! (make RECORD (v/kw "constructor") cell args) cl)))))
+; A record operand denotes a single guarded layout. Neither an extension
+; map nor a user implementation of ILookup can override a declared field.
+(defn field! [(p (ptr Plan)) (receiver u64) (key u64) (env u64) (get bool)] (-> u64)
+  (block :out
+    (unless (v/is? key v/KEY) (return-from :out 0))
+    (let [obj (plan! p receiver env 0)
+          cl (if (.region p) (if (= RECORD (kind obj)) (v/meta obj) 0) (.record p))
+          i (if (= 0 cl) -1 (col/field-index cl key -1))]
+      (when (or (< i 0) (!= (kind obj) RECORD)) (return-from :out 0))
+      (when get (set! (.uses p) (| (.uses p) (<< (: 1 u64) 53))))
+      (let [tags (v/b (v/meta (v/d cl))) tag (if (= 0 tags) "" (v/string (nth tags i)))]
+        (v/make v/BOX (cond (= tag "double") FP (= tag "long") INT
+                            (or (= tag "java.lang.String") (= tag "String")) TEXT :else UNKNOWN)
+                (v/kw "field") obj (v/small i) (v/small (v/length (v/d cl))))))))
+; Inline only a directly implemented unary protocol with a non-capturing
+; body. Extensions and metadata dispatch stay on the normal path.
+(defn protocol! [(p (ptr Plan)) (args u64) (env u64)] (-> u64)
+  (block :out
+    (when (or (>= (.depth p) 4) (!= 3 (col/count args))) (return-from :out 0))
+    (let [cl (.record p) proto (nth args 0) method (nth args 1) pn (fld proto "val") name (fld method "val")
+          obj (plan! p (nth args 2) env 0)]
+      (unless (and (= (kind obj) RECORD) (= (fld proto "op") (v/kw "const"))
+                   (= (fld method "op") (v/kw "const")) (v/is? pn v/STR) (v/is? name v/STR)
+                   (!= 0 (v/lookup (v/c cl) (v/string pn)))) (return-from :out 0))
+      (let [f (v/lookup (v/b cl) (v/string name))]
+        (unless (v/is? f v/FN) (return-from :out 0))
+        (let [pos (v/meta (v/b f))]
+          (when (or (= pos 0) (= 0 (v/c pos))) (return-from :out 0))
+          (for [i (range 0 (col/count (v/d pos)))]
+            (let [ar (nth (v/d pos) i) names (fld ar "params")]
+              (when (and (= 1 (col/count names)) (= 0 (fld ar "rest")) (= 0 (fld ar "nhints"))
+                         (= 0 (fld ar "ret-nhint")))
+                (v/append! (.methods p) (vec/from [pn name (v/c pos)]))
+                (set! (.depth p) (+ 1 (.depth p)))
+                (let [r (plan! p (fld ar "body") (col/assoc (col/map-new) (nth names 0) obj) 0)]
+                  (set! (.depth p) (- (.depth p) 1))
+                  (return-from :out r)))))))
+      0)))
+;;; A private atom is a mutable lexical slot. Only a fresh, one-argument
+;;; constructor in a let binding can introduce one. No validator, watch
+;;; or identity observation can occur on the specialized path.
+(defn update-cell! [(p (ptr Plan)) (xs u64) (env u64) (swap bool)] (-> u64)
+  (block :out
+    (let [n (col/count xs) x (plan! p (nth xs 0) env 0)]
+      (unless (and (sc/is? x "cell") (if swap (or (= n 2) (= n 3)) (= n 2))) (return-from :out 0))
+      (let [value (if swap
+              (let [id (sc/core-id (nth xs 1)) args (v/buffer 2)]
+                (unless (and (fast/applicable? id (- n 1)) (not (fast/predicate? id))) (return-from :out 0))
+                (v/append! args (v/b x))
+                (when (= n 3)
+                  (let [y (plan! p (nth xs 2) env 0)]
+                    (unless (and (sc/atomic? y) (demand! y INT)) (return-from :out 0))
+                    (v/append! args y)))
+                (require! p id)
+                (make INT (v/small id) args 0))
+              (plan! p (nth xs 1) env 0))]
+        (unless (demand! value INT) (return-from :out 0))
+        (make INT (v/kw "update-cell") (v/b x) value)))))
+(defn scalar-call! [(p (ptr Plan)) (id i64) (xs u64) (env u64)] (-> u64)
+  (block :out
+    (let [n (col/count xs)]
+      (when (or (= id (fast/index-of "swap!")) (= id (fast/index-of "reset!")))
+        (return-from :out (update-cell! p xs env (= id (fast/index-of "swap!")))))
+      (let [args (operands! p xs env)]
+        (when (= args 0) (return-from :out 0))
+        (when (and (= id (fast/index-of "deref")) (= n 1) (sc/is? (v/item args 0) "cell"))
+          (return-from :out (make INT (v/kw "read-cell") (v/b (v/item args 0)) 0)))
+        (when (and (= id 61) (or (= n 1) (= n 2)))
+          (let [prefix (if (= n 2) (v/item args 0) 0) value (v/item args (- n 1))]
+            (when (and (or (= n 1) (and (sc/is? prefix "literal") (v/is? (v/b prefix) v/STR)))
+                       (demand! value INT))
+              (return-from :out (sc/make "decimal" value (if (= n 1) 0 (v/b prefix)))))))
+        (sc/apply id args (constant 0) INT)))))
+; Both symbols and keywords carry immutable name and namespace strings.
+; An unqualified name has a nil namespace, whose Clojure count is zero.
+(defn named-count! [(p (ptr Plan)) (arg u64) (env u64)] (-> u64)
+  (let [op (fld arg "op") xs (fld arg "args") host (= op (v/kw "host-call"))
+        method (v/string (fld arg "method"))
+        id (cond (and host (= 0 (col/count xs)))
+                 (cond (= method "getName") 68 (= method "getNamespace") 69 :else -1)
+                 (and (= op (v/kw "invoke")) (= 1 (col/count xs))) (sc/core-id (fld arg "fn"))
+                 :else -1)]
+    (if (or (= id 68) (= id 69))
+      (let [x (plan! p (if host (fld arg "target") (nth xs 0)) env 0)]
+        (if (demand! x NAMED)
+          (do (unless host (require! p id)) (require! p 52)
+              (set! (.cost p) (+ (.cost p) 2))
+              (make INT (v/kw "named-count") x (v/small (if (= id 68) 40 32))))
+          0))
+      0)))
+; A truth test can consume a dictionary lookup without boxing the
+; predicate. Restrict both operands to locals and the key to keywords.
+; A sorted comparator or an arbitrary key's equality could run user
+; code, making a guard failure unsafe to replay.
+(defn lookup-test! [(p (ptr Plan)) (node u64) (env u64)] (-> u64)
+  (block :out
+    (when (!= (fld node "op") (v/kw "invoke")) (return-from :out 0))
+    (let [f (fld node "fn") id (sc/core-id f) xs (fld node "args") n (col/count xs)
+          core (and (= n 2) (or (= id 53) (= id 60)))]
+      (unless (or core (and (= n 1) (= (fld f "op") (v/kw "local")))) (return-from :out 0))
+      (let [a (if core (nth xs 0) f) b (nth xs (- n 1))]
+        (unless (and (= (fld a "op") (v/kw "local")) (= (fld b "op") (v/kw "local")))
+          (return-from :out 0))
+        (let [x (plan! p a env 0) y (plan! p b env 0) reverse (and (not core) (= (kind x) NAMED))
+              key (if reverse x y) dict (if reverse y x)]
+          (unless (and (= NAMED (kind key)) (demand! dict DICT)) (return-from :out 0))
+          (when core (require! p id))
+          (make PRED (v/kw (if (= id 60) "present" "lookup-test")) dict key))))))
+; A fresh collection in the final loop slot has a unique owner if all
+; references are reads, a return from this loop, or the receiver of an
+; update in the final recur operand. That operand runs last, so even
+; simultaneous assignments see the previous version. A guard miss can
+; abandon the entire private transient without publishing any changes.
+(defn empty-kind [(node u64)] (-> i64)
+  (let [tag (fld node "op")]
+    (cond (and (= tag (v/kw "map")) (= 0 (col/count (fld node "pairs")))) v/MAP
+          (and (= tag (v/kw "set")) (= 0 (col/count (fld node "items")))) v/SET
+          (and (= tag (v/kw "vector")) (= 0 (col/count (fld node "items")))) v/VECTOR
+          :else 0)))
+(defn edit-call! [(p (ptr Plan)) (id i64) (xs u64) (env u64) (tail u64)] (-> u64)
+  (block :out
+    (let [n (col/count xs) builder (.builder p) get (= id 53)]
+      (when (and (= id 52) (= n 1))
+        (require! p id)
+        (return-from :out (make INT (v/kw "edit-count") builder (v/small (.collection p)))))
+      (unless (or (and get (or (= n 2) (= n 3)))
+                  (and (= tail builder)
+                    (if (= (.collection p) v/MAP) (and (= id 59) (= n 3)) (and (= id 58) (= n 2)))))
+        (return-from :out 0))
+      (let [key (plan! p (nth xs 1) env 0) val (if (= n 3) (plan! p (nth xs 2) env 0) 0)]
+        (unless (and (!= 0 key) (demand! key INT) (or (= n 2) (and (!= 0 val) (demand! val INT))))
+          (return-from :out 0))
+        (require! p id)
+        (v/make v/BOX (if get INT EDIT) (v/kw (if get "edit-get" "edit-put")) builder key val)))))
+(defn identity-test! [(p (ptr Plan)) (id i64) (xs u64) (env u64)] (-> u64)
+  (block :done
+    (let [n (col/count xs) args (v/buffer n)]
+      (for [i (range 0 n)]
+        (let [arg (nth xs i) op (fld arg "op") val (fld arg "val")]
+          (cond
+            (and (= op (v/kw "const")) (or (= val 0) (= val v/TRUE) (= val v/FALSE) (v/is? val v/KEY)))
+            (v/append! args (make TAGGED (v/kw "tagged") val 0))
+            (and (= op (v/kw "local")) (= 0 (fld arg "dcast")))
+            (let [x (col/lookup env (nm arg) 0)]
+              (unless (demand! x TAGGED) (return-from :done 0))
+              (v/append! args x))
+            :else (return-from :done 0))))
+      (require! p id)
+      (set! (.cost p) (+ 1 (.cost p)))
+      (make PRED (v/small id) args 0))))
+(defn call! [(p (ptr Plan)) (node u64) (env u64) (tail u64)] (-> u64)
   (block :out
     (let [f (fld node "fn") op (fld f "op") xs (fld node "args") n (col/count xs)
           core (and (= op (v/kw "var")) (= "clojure.core" (v/string (fld f "ns"))))
           id (cond core (fast/index-of (v/string (nm f)))
                   (= op (v/kw "host-static")) (math-id f (fld node "arg-casts") n)
                   :else -1)]
-      (when (and (= op (v/kw "var")) (not core)) (return-from :out (inline! p f xs env)))
+      (when (and (!= 0 (.builder p)) (> n 0) core (= (fld (nth xs 0) "op") (v/kw "local"))
+                 (= 0 (fld (nth xs 0) "dcast")) (= (.builder p) (col/lookup env (nm (nth xs 0)) 0)))
+        (return-from :out (edit-call! p id xs env tail)))
+      (when (or (!= 0 (.record p)) (!= 0 (.layouts p)))
+        (when (and (= op (v/kw "const")) (= n 1))
+          (return-from :out (field! p (nth xs 0) (fld f "val") env false)))
+        (when (and (= id 53) (= n 2) (= (fld (nth xs 1) "op") (v/kw "const")))
+          (return-from :out (field! p (nth xs 0) (fld (nth xs 1) "val") env true)))
+        (when (and (!= 0 (.record p)) (= id 71)) (return-from :out (protocol! p xs env))))
+      (when (and (.scalars p) (= op (v/kw "const")) (v/is? (fld f "val") v/KEY) (= n 1))
+        (return-from :out (sc/project (plan! p (nth xs 0) env 0) (fld f "val") (constant 0))))
+      (when (and (= op (v/kw "var")) (not core))
+        (when (.region p)
+          (let [cell (fast/constructor-cell f)]
+            (when (and (!= cell 0) (v/is? (v/a cell) v/CLASS))
+              (return-from :out (constructor! p cell xs env)))))
+        (return-from :out (inline! p f xs env)))
       (when (< id 0) (return-from :out 0))
+      ; A plan notes the operations that it uses in two words of bits.
+      (when (and core (< id 128) (fast/identity-test? id n)) (return-from :out (identity-test! p id xs env)))
+      ;; ASCII case conversion preserves length. Only elide the converted
+      ;; value if count consumes it directly and no Locale was supplied.
+      (when (and (= id 52) (= n 1))
+        (let [arg (nth xs 0) method (v/string (fld arg "method")) named (named-count! p arg env)]
+          (when (!= named 0) (return-from :out named))
+          (when (and (= (fld arg "op") (v/kw "host-call")) (= 0 (col/count (fld arg "args")))
+                     (or (= method "toUpperCase") (= method "toLowerCase")))
+            (let [x (plan! p (fld arg "target") env 0)]
+              (unless (demand! x TEXT) (return-from :out 0))
+              (set! (.uses p) (| (.uses p) (<< (: 1 u64) 52)))
+              (return-from :out (make INT (v/kw "length") x 0))))))
+      (when (and (.scalars p) core (or (and (>= id 58) (<= id 61))
+                                     (and (> id 83) (< id 128) (!= id (fast/index-of "symbol")))))
+        (require! p id)
+        (return-from :out (scalar-call! p id xs env)))
       (let [args (operands! p xs env)]
         (when (= args 0) (return-from :out 0))
+        (when (and core (= n 1) (or (= id 68) (= id 69)) (demand! (v/item args 0) NAMED))
+          (require! p id)
+          (set! (.cost p) (+ (.cost p) 1))
+          (return-from :out (make NAME-PART (v/kw "name-part") (v/item args 0) (v/small (if (= id 68) 40 32)))))
+        (when (and core (= id (fast/index-of "symbol")) (or (= n 1) (= n 2))
+                   (= NAME-PART (kind (v/item args 0))) (or (= n 1) (= NAME-PART (kind (v/item args 1)))))
+          (require! p id)
+          (set! (.cost p) (+ (.cost p) 2))
+          (return-from :out (make NAMED (v/kw "symbol") (if (= n 2) (v/item args 0) 0) (v/item args (- n 1)))))
+        (when (and core (= id 83) (= n 1))
+          (require! p id)
+          (when (= NAMED (kind (v/item args 0)))
+            (return-from :out (make INT (v/kw "hash-named") (v/item args 0) 0)))
+          (when (.scalars p) (return-from :out (sc/apply id args (constant 0) INT))))
+        (when (and core (= id 14) (= n 2) (= NAMED (kind (v/item args 0))) (= NAMED (kind (v/item args 1))))
+          (require! p id)
+          (return-from :out (make PRED (v/kw "same-name") (v/item args 0) (v/item args 1))))
+        (when (and (.scalars p) core (>= id 51) (<= id 53) (> n 0) (= (kind (v/item args 0)) sc/VIRTUAL))
+          (require! p id)
+          (return-from :out (sc/apply id args (constant 0) INT)))
         (let [t (result! p id args)]
           (when (< t 0) (return-from :out 0))
-          (when core (set! (.uses p) (| (.uses p) (<< (: 1 u64) (p/cast u64 id)))))
+          (when core (require! p id))
           (set! (.cost p) (+ (.cost p) 1))
           (let [expr (make t (v/small id) args 0)]
             ; A speculative miss bails out, so even a zero-trip loop
@@ -197,15 +467,66 @@
             (and (= op "charAt") (= 1 (col/count args)))
             (let [i (plan! p (nth args 0) env 0)]
               (if (demand! i INT) (make CHAR (v/kw "char-at") x i) 0))
+            (and (= op "indexOf") (= 1 (col/count args)))
+            (let [a (nth args 0) text (fld a "val")]
+              (if (and (= (fld a "op") (v/kw "const")) (v/is? text v/STR) (= 1 (v/length text)))
+                (make INT (v/kw "index-byte") x (v/small (cast i64 (get (v/string text) 0)))) 0))
             :else 0))))
+(defn aggregate! [(p (ptr Plan)) (node u64) (env u64)] (-> u64)
+  (block :out
+    (let [op (fld node "op") map (= op (v/kw "map"))
+          xs (fld node (if map "pairs" "items")) n (col/count xs) values (v/buffer n)]
+      (for [i (range 0 n)]
+        (let [item (nth xs i) x (plan! p (if map (nth item 1) item) env 0)]
+          (when (= x 0) (return-from :out 0))
+          (v/append! values x)))
+      (sc/aggregate op xs values))))
+;;; An arm of the region's own loop that the kernel can't express leaves
+;;; for the general loop, which repeats the iteration with the current
+;;; values. A failed attempt has already changed the plan. So only note the
+;;; innermost such arm, and have the region planned again without it.
+(defn exit? [(x u64)] (-> bool) (and (!= x 0) (= (v/a x) (v/kw "exit"))))
+(defn leave! [(p (ptr Plan)) (node u64) (tail u64)] (-> void)
+  (when (and (!= 0 (.skips p)) (not (.missed p)) (!= 0 tail) (= tail (.vars p)) (= 0 (.depth p))
+             (< (v/length (.skips p)) 16))
+    (set! (.missed p) true)
+    (v/append! (.skips p) node)))
+(defn arm! [(p (ptr Plan)) (node u64) (env u64) (tail u64)] (-> u64)
+  (block :out
+    (when (and (!= 0 (.skips p)) (!= 0 tail) (= tail (.vars p)))
+      (for [x (v/view (.skips p))]
+        (when (= x node) (return-from :out (make NEVER (v/kw "exit") 0 0)))))
+    (let [r (plan! p node env tail)]
+      (when (<= (kind r) 0) (leave! p node tail))
+      r)))
+; The variable for a local from outside of the function.
+(defn capture! [(p (ptr Plan)) (name u64)] (-> u64)
+  (block :out
+    (unless (and (.region p) (= 0 (.depth p))) (return-from :out 0))
+    (for [i (range 0 (v/length (.names p)))]
+      (when (= (v/string name) (v/string (v/item (.names p) i))) (return-from :out (v/item (.captured p) i))))
+    (let [var (if (= (cir/none) (captured (.gen p) name false)) 0 (make UNKNOWN (v/kw "local") 0 0))]
+      (v/append! (.names p) name) (v/append! (.captured p) var)
+      (when (!= var 0) (v/append! (.params p) var))
+      var)))
 (defn plan! [(p (ptr Plan)) (node u64) (env u64) (tail u64)] (-> u64)
   (block :out
     (let [op (fld node "op")]
       (cond
-        (= op (v/kw "const")) (constant (fld node "val"))
-        (= op (v/kw "local")) (if (= 0 (fld node "dcast")) (col/lookup env (nm node) 0) 0)
+        (= op (v/kw "const"))
+        (let [x (fld node "val") val (constant x)]
+          (if (and (= val 0) (.scalars p)) (sc/literal x) val))
+        (and (.scalars p) (or (= op (v/kw "vector")) (= op (v/kw "map")))) (aggregate! p node env)
+        (= op (v/kw "local"))
+        (let [own (col/lookup env (nm node) v/ABSENT) x (if (= own v/ABSENT) (capture! p (nm node)) own)]
+          (cond (!= 0 (fld node "dcast")) 0
+                (or (= 0 x) (!= x (.builder p))) x
+                (= tail x) x
+                (= tail (.builder-loop p))
+                (make (if (= (.collection p) v/VECTOR) VECTOR DICT) (v/kw "end-edits") x 0)
+                :else 0))
         (= op (v/kw "var")) (global! p node)
-        (= op (v/kw "invoke")) (call! p node env)
+        (= op (v/kw "invoke")) (call! p node env tail)
         (= op (v/kw "host-call")) (string-op! p node env)
         (= op (v/kw "coerce"))
         (let [id (cast-id node) x (plan! p (fld node "expr") env 0)]
@@ -214,39 +535,78 @@
             (v/append! args x)
             (let [t (result! p id args)] (if (> t 0) (make t (v/small id) args 0) 0))))
         (= op (v/kw "if"))
-        (let [cond (fld node "test")]
-          (when (= (fld cond "op") (v/kw "const"))
-            (return-from :out (plan! p (fld node (if (v/truth? (fld cond "val")) "then" "else")) env tail)))
-          (let [test (plan! p cond env 0)]
-          (unless (= PRED (kind test)) (return-from :out 0))
-          (let [yes (plan! p (fld node "then") env tail) no (plan! p (fld node "else") env tail)
+        (let [pred (fld node "test")]
+          (when (= (fld pred "op") (v/kw "const"))
+            (return-from :out (plan! p (fld node (if (v/truth? (fld pred "val")) "then" "else")) env tail)))
+          (let [lookup (lookup-test! p pred env)
+                test (cond (!= 0 lookup) lookup
+                        (and (.scalars p) (sc/called? pred "re-find") (= 2 (col/count (fld pred "args"))))
+                        (let [xs (fld pred "args") x (plan! p (nth xs 1) env 0)]
+                          (require! p (fast/index-of "re-find"))
+                          (sc/search (nth xs 0) x PRED))
+                        :else (plan! p pred env 0))]
+          (unless (or (= PRED (kind test)) (= NAME-PART (kind test)) (= TAGGED (kind test))) (return-from :out 0))
+          (let [yes (arm! p (fld node "then") env tail) no (arm! p (fld node "else") env tail)
                 t (if (= NEVER (kind yes)) (kind no) (kind yes))]
-            (if (or (<= t 0) (and (!= (kind no) NEVER) (!= t (kind no)))) 0
-                (v/make v/BOX t op test yes no)))))
+            (cond (and (exit? yes) (exit? no)) 0
+                  (<= t 0) 0
+                  (and (!= (kind no) NEVER) (!= t (kind no))) (do (leave! p (fld node "else") tail) 0)
+                  :else (v/make v/BOX t op test yes no)))))
         (= op (v/kw "do"))
         (let [items (operands! p (fld node "statements") env)]
           (when (= 0 items) (return-from :out 0))
-          (let [r (plan! p (fld node "ret") env tail)] (if (= r 0) 0 (make (kind r) op items r))))
+          (for [x (v/view items)] (when (= sc/VIRTUAL (kind x)) (return-from :out 0)))
+          (let [r (plan! p (fld node "ret") env tail)] (if (< (kind r) 0) 0 (make (kind r) op items r))))
         (or (= op (v/kw "loop")) (= op (v/kw "let")))
         (let [bs (fld node "bindings") n (col/count bs) loop (= op (v/kw "loop"))
               (mut scope) env vars (v/buffer n)]
+          (when (= node (.loop p)) (set! (.vars p) vars))
           (when (v/truth? (fld node "letrec")) (return-from :out 0))
           (for [i (range 0 n)]
-            (let [pair (nth bs i) init (plan! p (nth pair 1) scope 0)]
+            (let [pair (nth bs i) raw (nth pair 1)
+                  atom (and (.scalars p) (not loop) (sc/called? raw "atom") (= 1 (col/count (fld raw "args"))))
+                  tag (if (and loop (= i (- n 1)) (= 0 (.builder p)) (= 0 (.depth p))) (empty-kind raw) 0)
+                  init (if (= tag 0) (plan! p (if atom (nth (fld raw "args") 0) raw) scope 0)
+                         (make EDIT (v/kw "begin-edits") (v/small tag) 0))]
               (when (or (= 0 init) (= NEVER (kind init))) (return-from :out 0))
               (when (and loop (= (kind init) UNKNOWN)) (v/set-length! init INT))
-              (let [local (if (and (not loop) (= (v/a init) (v/kw "local"))) init
-                               (make (kind init) (v/kw "local") init 0))]
-                (when (!= local init) (v/append! vars local))
-                (set! scope (col/assoc scope (nth pair 0) local)))))
+              (let [binding
+                (cond
+                  atom
+                  (do (unless (demand! init INT) (return-from :out 0))
+                      (require! p (fast/index-of "atom"))
+                      (let [x (make INT (v/kw "local") init 0)]
+                        (v/append! vars x) (sc/make "cell" x 0)))
+                  (and loop (= sc/VIRTUAL (kind init))) (return-from :out 0)
+                  (sc/is? init "decimal")
+                  (let [x (make INT (v/kw "local") (v/b init) 0)]
+                    (v/append! vars x) (sc/make "decimal" x (v/c init)))
+                  (or (= sc/VIRTUAL (kind init)) (and (not loop) (= (v/a init) (v/kw "local")))) init
+                  :else (let [x (make (kind init) (v/kw "local") init 0)]
+                          ;; A recur can supply a different record type.
+                          (when (and (not loop) (= (kind init) RECORD)) (v/set-meta! x (v/meta init)))
+                          (v/append! vars x) x))]
+                (when (!= tag 0)
+                  (set! (.builder p) binding) (set! (.builder-loop p) vars) (set! (.collection p) tag))
+                (set! scope (col/assoc scope (nth pair 0) binding)))))
           (let [r (plan! p (fld node "body") scope (if loop vars tail))]
-            (if (= r 0) 0 (make (kind r) op vars r))))
+            ;; Untagged record fields take their representation from the
+            ;; uses of the local. Unpack with that same guard at the load.
+            (for [var (v/view vars)]
+              (let [init (v/b var)]
+                (when (and (= (kind init) UNKNOWN) (= (v/a init) (v/kw "field")))
+                  (v/set-length! init (kind var)))))
+            (if (< (kind r) 0) 0 (make (kind r) op vars r))))
         (= op (v/kw "recur"))
-        (do (when (= tail 0) (return-from :out 0))
-            (let [args (operands! p (fld node "args") env)]
-              (when (or (= 0 args) (!= (v/length args) (v/length tail))) (return-from :out 0))
+        (do (when (or (= tail 0) (= tail (.builder p))) (return-from :out 0))
+            (let [xs (fld node "args") args (v/buffer (v/length tail))]
+              (when (!= (col/count xs) (v/length tail)) (return-from :out 0))
               (for [i (range 0 (v/length tail))]
-                (unless (demand! (v/item args i) (kind (v/item tail i))) (return-from :out 0)))
+                (let [dest (v/item tail i) edit (= dest (.builder p))
+                      x (plan! p (nth xs i) env (if edit dest 0))]
+                  (when (or (= 0 x) (= NEVER (kind x))) (return-from :out 0))
+                  (unless (if edit (= (kind x) EDIT) (demand! x (kind dest))) (return-from :out 0))
+                  (v/append! args x)))
               (when (= tail (.params p)) (set! (.self-recur p) true))
               (set! (.recur p) true)
               (make NEVER op args tail)))
@@ -288,6 +648,45 @@
                                        (e/cmp g cir/P-SLT (bin g op/OP-XOR r b) zero))]
             (if (= i FLOOR-DIV) (bin g op/OP-SUB (bin g op/OP-SDIV a b) adjust)
               (bin g op/OP-ADD r (choose g adjust b zero)))))))))
+;;; The same by a constant of at least 3 that is no power of two. A dividend
+;;; of 0 or more needs no correction for its sign: the high half of one
+;;; product is the quotient. In a loop that passes the remainder on, that
+;;; saves a third of the time of each turn.
+(defn divide-by! [(g (ptr Gen)) (i i64) (x u32) (d i64)] (-> u32)
+  (let [plain (e/block! g) signed (e/block! g) done (e/block! g) out (e/local! g)
+        k (- 63 (p/cast i64 (p/clz (cast u64 d))))
+        factor (+ 1 (p/cast i64 (cast u64 (/ (<< (: 1 u128) (cast u128 (+ 64 k))) (cast u128 d)))))]
+    (e/branch! g (e/cmp g cir/P-SGE x (e/iconst g 0)) plain signed)
+    (e/at! g signed)
+    (if (= i 5) (e/assign! g out (bin g op/OP-SDIV x (e/iconst g d)))
+      (let [r (bin g op/OP-SREM x (e/iconst g d))]
+        (e/assign! g out (if (= i 6) r (choose g (e/cmp g cir/P-SLT r (e/iconst g 0)) (e/add g r d) r)))))
+    (e/jump! g done)
+    (e/at! g plain)
+    (let [q (bin g op/OP-LSHR (bin g op/OP-UMULH x (e/iconst g factor)) (e/iconst g k))]
+      (e/assign! g out (if (= i 5) q (bin g op/OP-SUB x (bin g op/OP-MUL q (e/iconst g d))))))
+    (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+;;; The checked product of X and 2^k, 2^k - 1 or 2^k + 1 with one shift, which
+;;; loops that compute hashes wait for in each turn. A value that could be too
+;;; large for this takes the general product.
+(defn shift-of [(d i64)] (-> i64)
+  (block :found
+    (for [e [(: 0 i64) 1 -1]]
+      (let [b (+ d e)] (when (and (>= b 2) (<= d 1048576) (= 0 (& b (- b 1)))) (return-from :found (- 63 (p/cast i64 (p/clz (cast u64 b))))))))
+    0))
+(defn multiplier? [(i i64) (d i64)] (-> bool) (and (or (= i 2) (= i 35)) (> d 1) (> (shift-of d) 0)))
+(defn multiply-by! [(g (ptr Gen)) (x u32) (d i64) (slow u32)] (-> u32)
+  (let [small (e/block! g) large (e/block! g) done (e/block! g) out (e/local! g) k (shift-of d) high (<< (: 1 i64) (- 62 k))]
+    (e/branch! g (e/cmp g cir/P-ULT (e/add g x high) (e/iconst g (* 2 high))) small large)
+    (e/at! g large) (e/assign! g out (fast/checked! g op/OP-MUL x (e/iconst g d) slow)) (e/jump! g done)
+    (e/at! g small)
+    (let [product (bin g op/OP-SHL x (e/iconst g k)) b (<< (: 1 i64) k)]
+      (e/assign! g out (cond (= d b) product (< d b) (bin g op/OP-SUB product x) :else (bin g op/OP-ADD product x))))
+    (e/jump! g done)
+    (e/at! g done) (e/use! g out)))
+(defn divisor? [(i i64) (d i64)] (-> bool)
+  (and (or (= i 5) (= i 6) (= i 36)) (> d 2) (!= 0 (& d (- d 1)))))
 (defn integer-op! [(g (ptr Gen)) (i i64) (x u32) (y u32) (slow u32)] (-> u32)
   (let [zero (e/iconst g 0) one (e/iconst g 1)]
     (cond (or (= i 0) (= i 33)) (fast/checked! g op/OP-ADD x y slow)
@@ -340,23 +739,43 @@
                 r (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)]
             (clear! (mut (.flags g))) (for [i (range 0 3)] (push! (mut (.flags g)) 0))
             (clear! (mut (.types g))) (push! (mut (.types g)) (cast u8 op/T-I64)) r))))
+;;; Neither the length nor the storage of an array or a string changes, so
+;;; an input needs them loaded only once.
+(defn extents! [(g (ptr Gen)) (var u64) (x u32)] (-> void)
+  (let [k (kind var) array (and (>= k ARRAY) (< k RECORD))]
+    (when (or array (= k TEXT))
+      (let [size (e/local! g) data (e/local! g)]
+        (e/assign! g size (e/ld g x 8))
+        (e/assign! g data (if array (e/ld g x 24) x))
+        (v/set-meta! var (v/two v/BOX (cast u64 size) (cast u64 data)))
+        (do)))))
+(defn known? [(var u64)] (-> bool)
+  (and (= (v/a var) (v/kw "local")) (= 0 (v/b var)) (!= 0 (v/meta var))))
+(defn extent! [(g (ptr Gen)) (var u64) (x u32)] (-> u32)
+  (if (known? var) (e/use! g (cast u32 (v/a (v/meta var)))) (e/ld g x 8)))
+(defn storage! [(g (ptr Gen)) (var u64) (x u32)] (-> u32)
+  (if (known? var) (e/use! g (cast u32 (v/b (v/meta var)))) (e/ld g x 24)))
+(defn char-at! [(p (ptr Plan)) (g (ptr Gen)) (var u64) (x u32) (i u32)] (-> u32)
+  (guard! g (e/cmp g cir/P-ULT i (extent! g var x)) (.slow p))
+  (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD x i) 16 1 false))
 (defn array-op! [(p (ptr Plan)) (g (ptr Gen)) (id i64) (args u64)] (-> u32)
-  (let [a (v/item args 0) x (expr! p g a) length (e/ld g x 8) k (- (kind a) ARRAY)]
+  (let [a (v/item args 0) x (expr! p g a) length (extent! g a x) k (- (kind a) ARRAY)]
     (if (= id 39) length
       (let [idx (expr! p g (v/item args 1))
             value (if (= id 41) (expr! p g (v/item args 2)) (cir/none))
-            width (cond (= k 1) 1 (= k 2) 2 (= k 3) 4 :else 8)
+            width (cond (= k 1) 1 (or (= k 2) (= k 7)) 2 (= k 3) 4 :else 8)
             offset (bin g op/OP-MUL idx (e/iconst g width))]
         (guard! g (e/cmp g cir/P-ULT idx length) (.slow p))
-        (let [addr (bin g op/OP-ADD (e/ld g x 24) offset)]
+        (let [addr (bin g op/OP-ADD (storage! g a x) offset)]
           (cond
             (= id 41)
             (do
               (when (= k 1) (guard! g (e/cmp g cir/P-ULT (e/add g value 128) (e/iconst g 256)) (.slow p)))
-              (cir/store-mem! (.f g) addr (if (= k 0) (tag! g value (.slow p)) value) 0 width) value)
+              (let [tag (and (= k 0) (= INT (kind (v/item args 2))))]
+                (cir/store-mem! (.f g) addr (if tag (tag! g value (.slow p)) value) 0 width)) value)
             (= k 0) (int! g (e/ld g addr 0) (.slow p))
             (= k 6) (cir/load-mem! (.f g) op/T-F64 addr 0 8 false)
-            :else (cir/load-mem! (.f g) op/T-I64 addr 0 width true)))))))
+            :else (cir/load-mem! (.f g) op/T-I64 addr 0 width (!= k 7))))))))
 (defn cast! [(g (ptr Gen)) (id i64) (x u32) (t i64) (slow u32)] (-> u32)
   (let [v (if (= t FP)
             (do
@@ -376,11 +795,29 @@
     (let [a (v/item args 0) n (v/length args) (mut t) (kind a) (mut x) (expr! p g a)]
       (cond
         (>= id MATH)
-        (let [b (if (= n 1) 0 (v/item args 1))]
-          (libm! g (- id MATH) (number! g x t) (if (= b 0) (cir/none) (number! g (expr! p g b) (kind b)))))
-        (= id 52) (e/ld g x 8)
+        (let [b (if (= n 1) 0 (v/item args 1)) base (number! g x t)]
+          ; Math.pow with a literal exponent of two is one rounded
+          ; multiplication, including signed zero and infinities.
+          (if (and (= id (+ MATH 21)) (= (v/a b) (v/kw "const"))
+                   (or (and (= (kind b) FP) (= 2.0 (v/as-float (v/b b))))
+                       (and (= (kind b) INT) (= 2 (v/number (v/b b))))))
+            (typed! g op/OP-FMUL base base)
+            (libm! g (- id MATH) base (if (= b 0) (cir/none) (number! g (expr! p g b) (kind b))))))
+        (= id 52) (if (= t TEXT) (extent! g a x) (e/ld g x 8))
+        (fast/narrow? id n)
+        (let [y (if (= n 1) (e/iconst g (if (= id 109) 1 -1)) (expr! p g (v/item args 1)))
+              r (bin g (if (= id 112) op/OP-SUB op/OP-ADD) x y)]
+          (for [z [x y r]]
+            (guard! g (e/cmp g cir/P-ULT (e/add g z 2147483648) (e/iconst g 4294967296)) (.slow p)))
+          r)
+        (fast/identity-test? id n)
+        (fast/identity-test! g id x (if (= n 1) (cir/none) (expr! p g (v/item args 1))))
+        (and (= t TEXT) (or (= id 51) (= id 53))) (char-at! p g a x (expr! p g (v/item args 1)))
         (or (= id 51) (= id 53))
-        (let [i (expr! p g (v/item args 1))
+        ;; get uses Number.intValue. nth checks the conversion even
+        ;; when a not-found value was supplied.
+        (let [index (expr! p g (v/item args 1))
+              i (cast! g (if (= id 51) 43 44) index INT (.slow p))
               d (if (= n 3) (expr! p g (v/item args 2)) (cir/none))
               value (e/raw-call! g link/VECTOR-AT x i x)]
           (if (= n 2) (int! g value (.slow p))
@@ -396,7 +833,10 @@
             (let [b (v/item args i) y (expr! p g b)]
               (if (or (= t FP) (= (kind b) FP))
                 (do (set! x (float-op! g id (number! g x t) (number! g y (kind b)))) (set! t FP))
-                (set! x (integer-op! g id x y (.slow p)))))) x)))))
+                (let [by (if (and (= (v/a b) (v/kw "const")) (v/small? (v/b b))) (v/number (v/b b)) 0)]
+                  (set! x (cond (divisor? id by) (divide-by! g id x by)
+                                (multiplier? id by) (multiply-by! g x by (.slow p))
+                                :else (integer-op! g id x y (.slow p)))))))) x)))))
 
 
 (defn local! [(g (ptr Gen)) (t i64)] (-> u32)
@@ -410,19 +850,77 @@
   (let [op (v/a node) x (v/b node) y (v/c node) t (kind node)]
     (cond
       (v/small? op) (invoke! p g (v/number op) x)
-      (= op (v/kw "length")) (e/ld g (expr! p g x) 8)
+      (= op (v/kw "begin-edits"))
+      (let [tag (e/iconst g (v/number x))] (e/raw-call! g link/BEGIN-EDITS tag tag tag))
+      (= op (v/kw "end-edits"))
+      (let [b (e/use! g (slot x))] (e/raw-call! g link/END-EDITS b b b))
+      (= op (v/kw "edit-count"))
+      (e/ld g (e/ld g (e/use! g (slot x)) (if (= (v/number y) v/VECTOR) 40 24)) 8)
+      (or (= op (v/kw "edit-get")) (= op (v/kw "edit-put")))
+      (let [b (e/use! g (slot x)) get (= op (v/kw "edit-get"))
+            key (tag! g (expr! p g y) (.slow p))
+            val (if (!= 0 (v/d node)) (tag! g (expr! p g (v/d node)) (.slow p))
+                  (if get (e/iconst g 0) key))]
+        (if get (int! g (e/raw-call! g link/LOOKUP key b val) (.slow p))
+          (e/raw-call! g link/EDIT b key val)))
+      (= op (v/kw "read-cell")) (e/use! g (slot x))
+      (= op (v/kw "update-cell")) (let [value (expr! p g y)] (e/assign! g (slot x) value) value)
+      (or (= op (v/kw "hash-decimal")) (= op (v/kw "count-decimal")) (= op (v/kw "search-decimal")))
+      (let [value (expr! p g x)
+            id (cond (= op (v/kw "hash-decimal")) link/HASH-DECIMAL
+                     (= op (v/kw "count-decimal")) link/COUNT-DECIMAL :else link/SEARCH-DECIMAL)]
+        (e/raw-call! g id value (e/iconst g (v/number y)) value))
+      (= op (v/kw "constructor"))
+      (let [(mut args) (fast/args) cl (e/ld g (e/lit g x) 24)]
+        (for [arg (v/view y)]
+          (push! (mut args)
+            (cond (= (v/a arg) (v/kw "const")) (e/lit g (v/b arg))
+                  (= (kind arg) INT) (tag! g (expr! p g arg) (.slow p))
+                  :else (expr! p g arg))))
+        (let [r (e/invoke! g link/CONSTRUCTOR cl (slice args))]
+          (free! (mut args)) r))
+      (= op (v/kw "field"))
+      (let [obj (expr! p g x) offset (* 8 (v/number y))
+            value (if (<= (v/number (v/d node)) 2)
+                      (e/ld g obj (+ 40 offset)) (e/ld g (e/ld g obj 40) offset))]
+        (unpack! p g value t))
+      (= op (v/kw "length")) (extent! g x (expr! p g x))
+      (= op (v/kw "name-part")) (e/ld g (expr! p g x) (v/number y))
+      (= op (v/kw "symbol"))
+      (let [ns (if (= x 0) (e/iconst g 0) (expr! p g x)) name (expr! p g y)
+            sym (e/raw-call! g link/SYMBOL ns (e/iconst g (if (= x 0) 1 2)) name)]
+        (guard! g (e/cmp g cir/P-NE sym (e/lit g v/ABSENT)) (.slow p)) sym)
+      (= op (v/kw "hash-named"))
+      (let [val (expr! p g x)] (e/raw-call! g link/HASH-NAMED val val val))
+      (or (= op (v/kw "present")) (= op (v/kw "lookup-test")))
+      (let [dict (expr! p g x) key (expr! p g y) present (= op (v/kw "present"))
+            missing (e/lit g (if present v/ABSENT 0))]
+        (guard! g (fast/is-tag g (e/ld g key 0) v/KEY) (.slow p))
+        (let [val (e/raw-call! g link/LOOKUP key dict missing)]
+          (if present (e/cmp g cir/P-NE val missing) (e/test g val))))
+      (= op (v/kw "same-name"))
+      (let [a (expr! p g x) b (expr! p g y)]
+        (bin g op/OP-AND (e/cmp g cir/P-EQ (e/ld g a 0) (e/ld g b 0))
+          (bin g op/OP-AND (e/cmp g cir/P-EQ (e/ld g a 32) (e/ld g b 32))
+                            (e/cmp g cir/P-EQ (e/ld g a 40) (e/ld g b 40)))))
+      (= op (v/kw "named-count"))
+      (let [s (e/ld g (expr! p g x) (v/number y))]
+        (e/raw-call! g link/TEXT-COUNT s s s))
+      (= op (v/kw "index-byte"))
+      (let [text (expr! p g x)] (e/raw-call! g link/INDEX-BYTE text (e/iconst g (v/number y)) text))
       (= op (v/kw "char-at"))
-      (let [s (expr! p g x) idx (expr! p g y)]
-        (guard! g (e/cmp g cir/P-ULT idx (e/ld g s 8)) (.slow p))
-        (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD s idx) 16 1 false))
+      (let [s (expr! p g x)] (char-at! p g x s (expr! p g y)))
       (= op (v/kw "local")) (e/use! g (slot node))
+      (= op (v/kw "tagged")) (e/lit g x)
+      (= op (v/kw "exit")) (do (e/jump! g (.slow p)) (cir/none))
       (= op (v/kw "const"))
-      (cond (= t INT) (e/iconst g (v/number x)) (= t FP) (cir/const! (.f g) op/T-F64 (v/a x) 0)
+      (cond (= t INT) (e/iconst g (v/number x)) (= t CHAR) (e/iconst g (v/code x)) (= t FP) (cir/const! (.f g) op/T-F64 (v/a x) 0)
             :else (e/iconst g (if (= x v/TRUE) 1 0)))
       (= op (v/kw "if"))
       (let [test (expr! p g x) yes (e/block! g) no (e/block! g)
             out (local! g t) (mut exit) (cir/none)]
-        (e/branch! g test yes no)
+        (e/branch! g (cond (= NAME-PART (kind x)) (e/cmp g cir/P-NE test (e/iconst g 0))
+                           (= TAGGED (kind x)) (e/test g test) :else test) yes no)
         (for [arm [yes no]]
           (e/at! g arm)
           (let [val (expr! p g (if (= arm yes) y (v/d node)))]
@@ -434,6 +932,8 @@
       (do (for [v (v/view x)] (expr! p g v)) (expr! p g y))
       (= op (v/kw "recur"))
       (let [(mut vs) (fast/args)]
+        (when (.shared p) (e/stopover! g (.countdown p) (.slow p)))
+        (e/count! g)
         (for [v (v/view x)] (push! (mut vs) (expr! p g v)))
         (for [i (range 0 (len vs))] (e/assign! g (slot (v/item y i)) (get vs i)))
         (free! (mut vs)) (e/jump! g (.target g)) (cir/none))
@@ -443,10 +943,52 @@
         (when (= op (v/kw "loop"))
           (let [head (e/block! g)]
             (e/jump! g head) (e/at! g head) (set! (.target g) head)))
-        (let [r (expr! p g y)] (set! (.target g) outer) r)))))
+        (if (and (!= 0 (.vars p)) (= x (.vars p)))
+          (let [slow (.slow p) resume (e/block! g)]
+            (set! (.slow p) resume)
+            (let [r (expr! p g y) slots (v/buffer 4)]
+              (for [var (v/view x)] (v/append! slots (v/two v/BOX (cast u64 (slot var)) (cast u64 (kind var)))))
+              (v/append! (.resumes p) (v/two v/BOX (cast u64 resume) slots))
+              (set! (.slow p) slow)
+              (set! (.target g) outer) r))
+          (let [r (expr! p g y)] (set! (.target g) outer) r))))))
+;;; Enter the general loop with the values that the current iteration began
+;;; with. Nothing in it has had an effect that can't be repeated. The blocks
+;;; are filled in once the general loop has a head.
+(defn resume! [(g (ptr Gen)) (resumes u64) (generic (slice u32)) (head u32)] (-> void)
+  (for [entry (v/view resumes)]
+    (let [block (cast u32 (v/a entry))]
+      (e/at! g block)
+      (if (= (cir/none) (.pred-first (cir/blk (.f g) block))) (e/ret! g (e/iconst g 0))
+        (do
+          (for [i (range 0 (len generic))]
+            (let [var (v/item (v/b entry) i)]
+              (let [x (e/use! g (cast u32 (v/a var))) t (cast i64 (v/b var)) slot (get generic i)]
+                (e/rebind! g slot (cond (not (e/raw-slot? g slot)) (box! g x t) (= t INT) x
+                                        :else (fast/unlong! g (box! g x t)))))))
+          (e/jump! g head))))))
+(defn box! [(g (ptr Gen)) (x u32) (t i64)] (-> u32)
+  (cond (= t INT)
+        (let [out (e/local! g) twice (bin g op/OP-ADD x x) small (e/block! g) large (e/block! g) done (e/block! g)]
+          (e/branch! g (e/cmp g cir/P-EQ x (bin g op/OP-ASHR twice (e/iconst g 1))) small large)
+          (e/at! g small) (e/assign! g out (e/add g twice 1)) (e/jump! g done)
+          (e/at! g large) (e/assign! g out (e/raw-call! g link/INTEGER x x x)) (e/jump! g done)
+          (e/at! g done) (e/use! g out))
+        (= t EDIT) (e/raw-call! g link/END-EDITS x x x)
+        :else (pack! g x t)))
 (defn unpack! [(p (ptr Plan)) (g (ptr Gen)) (x u32) (t i64)] (-> u32)
   (let [slow (.slow p)]
-    (cond (= t UNKNOWN) x (= t INT) (int! g x slow)
+    (cond (or (= t UNKNOWN) (= t TAGGED)) x (= t INT) (int! g x slow)
+      (= t CHAR)
+      (do (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND x (e/iconst g 7)) (e/iconst g 4)) slow)
+          (bin g op/OP-LSHR x (e/iconst g 3)))
+      (= t NAMED)
+      (let [tag (fast/object-tag! g x slow)]
+        (guard! g (bin g op/OP-OR (fast/is-tag g tag v/KEY) (fast/is-tag g tag v/SYM)) slow) x)
+      (= t DICT)
+      (let [tag (fast/object-tag! g x slow)]
+        (guard! g (bin g op/OP-OR (fast/is-tag g tag v/MAP) (fast/is-tag g tag v/SET)) slow)
+        (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g 0)) slow) x)
       :else
       (do
         (guard! g (e/cmp g cir/P-NE x (e/iconst g 0)) slow)
@@ -454,7 +996,7 @@
         (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g (cond (= t FP) v/DOUBLE (= t TEXT) v/STR (= t VECTOR) v/VECTOR :else v/ARRAY))) slow)
         (cond (= t FP) (cir/load-mem! (.f g) op/T-F64 x 24 8 false)
               (= t VECTOR) x
-              (= t TEXT) (do (guard! g (e/raw-call! g link/ASCII x x x) slow) x)
+              (= t TEXT) (do (fast/ascii! g x slow) x)
               :else (do (guard! g (e/cmp g cir/P-EQ (e/ld g x 40) (e/iconst g (- t ARRAY))) slow)
               (when (and (= t ARRAY) (.writes p))
                 (guard! g (e/raw-call! g link/OBJECT-ARRAY x x x) slow))
@@ -472,12 +1014,23 @@
         (= t CHAR) (e/add g (bin g op/OP-SHL x (e/iconst g 3)) 4)
         (= t PRED) (choose g x (e/lit g v/TRUE) (e/lit g v/FALSE))
         :else x))
-(defn emit! [(p (ptr Plan)) (g (ptr Gen)) (root u64)] (-> void)
-  (let [slow (e/block! g) params (.params p) outer (.target g) (mut checks) (e/iconst g 1)]
-    (set! (.optimize g) true) (set! (.slow p) slow)
-    (for [i (range 0 64)]
-      (when (!= 0 (& (.uses p) (<< (: 1 u64) (p/cast u64 i))))
-        (set! checks (bin g op/OP-AND checks (fast/original? g i)))))
+(defn guards! [(p (ptr Plan)) (g (ptr Gen))] (-> u32)
+  (let [slow (.slow p) (mut checks) (e/iconst g 1)]
+    (when (!= 0 (.layouts p))
+      (let [pairs (col/pairs (.layouts p))]
+        (for [i (range 0 (v/length (.layouts p)))]
+          (let [cell (e/lit g (v/at pairs (* 2 i))) cl (v/at pairs (+ 1 (* 2 i)))
+                desc (e/lit g (vec/from [(v/a cl) (v/with-meta (v/d cl) 0) (vec/empty)]))
+                expected (e/raw-call! g link/RECORD-CLASS desc desc desc)]
+            (guard! g (e/cmp g cir/P-NE expected (e/iconst g 0)) slow)
+            (guard! g (e/cmp g cir/P-EQ (e/ld g cell 24) expected) slow)
+            (guard! g (e/cmp g cir/P-EQ (bin g op/OP-AND (e/ld g cell 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0)) slow)))))
+    (for [word (range 0 2)]
+      (let [uses (if (= word 0) (.uses p) (.extra p))]
+        (when (!= 0 uses)
+          (let [bits (e/iconst g (p/cast i64 uses))]
+            (set! checks (bin g op/OP-AND checks
+              (e/cmp g cir/P-EQ bits (bin g op/OP-AND bits (e/ld g (.rt g) (* 8 (+ link/INTACT word)))))))))))
     (for [pair (v/view (.globals p))]
       (let [cell (e/lit g (v/a pair)) root (e/ld g cell 24)]
         (if (v/is? (v/b pair) v/FN)
@@ -488,33 +1041,64 @@
             (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ root (e/lit g (v/b pair))))))
         (set! checks (bin g op/OP-AND checks (e/cmp g cir/P-EQ
                          (bin g op/OP-AND (e/ld g cell 8) (e/iconst g reg/DYNAMIC)) (e/iconst g 0))))))
-    ; Loads from mutable arrays rely on stable storage. If another
-    ; mutator could run, the generic loop supplies polling and rechecks
-    ; for representation changes at every operation.
-    (when (.recur p) (set! checks (bin g op/OP-AND checks (e/exclusive? g))))
-    (guard! g checks slow)
-    (for [i (range 0 (v/length params))]
-      (let [var (v/item params i)]
-        (when (or (not (.region p)) (!= UNKNOWN (kind var)))
-          (let [x (if (.region p) (e/use! g (p/cast u32 (v/c var))) (e/ld g (.argv g) (* i 8)))]
-            (bind! g var (unpack! p g x (kind var)))))))
+    checks))
+; A local from outside of a region, which can already be a primitive long.
+(defn outer [(b e/Binding) (name u64)] (-> u64)
+  (let [raw (= e/RAW (.form b))] (v/make v/BOX (if raw INT UNKNOWN) (v/kw "local") name (cast u64 (.local b)) (if raw 1 0))))
+(defn import! [(p (ptr Plan)) (g (ptr Gen)) (var u64)] (-> u32)
+  (let [x (e/use! g (cast u32 (v/c var)))] (if (= 1 (v/d var)) x (unpack! p g x (kind var)))))
+(defn unpack-inputs! [(p (ptr Plan)) (g (ptr Gen)) (arrays bool)] (-> void)
+  (for [i (range 0 (v/length (.params p)))]
+    (let [var (v/item (.params p) i) k (kind var)]
+      (when (and (= arrays (and (>= k ARRAY) (< k RECORD))) (or (not (.region p)) (!= UNKNOWN k)))
+        (let [value (if (.region p) (import! p g var) (unpack! p g (e/param! g i) k))]
+          (bind! g var value) (extents! g var value))))))
+(defn emit! [(p (ptr Plan)) (g (ptr Gen)) (root u64)] (-> void)
+  (let [slow (e/block! g) params (.params p) outer (.target g)]
+    (set! (.optimize g) true) (set! (.slow p) slow)
+    (when (.region p)
+      (for [i (range 0 (v/length (.names p)))]
+        (let [var (v/item (.captured p) i)]
+          (when (and (!= 0 var) (!= UNKNOWN (kind var)))
+            (let [slot (e/local! g)]
+              (e/assign! g slot (captured g (v/item (.names p) i) true))
+              (v/put-c! var (cast u64 slot)))))))
+    ; The kind of an array decides between the copies of a loop. So look at
+    ; that before anything else.
+    (unpack-inputs! p g true)
+    (guard! g (guards! p g) slow)
+    (unpack-inputs! p g false)
     (when (!= 0 (.hoists p))
       (for [x (v/view (.hoists p))] (bind! g x (expr! p g (v/b x)))))
-    (let [head (e/block! g)]
-      (e/jump! g head) (e/at! g head) (set! (.target g) head)
-      (let [val (expr! p g root)]
-        (unless (e/done? g)
-          (if (.region p)
-            (let [x (if (= (kind root) INT) (e/raw-call! g link/INTEGER val val val) (pack! g val (kind root)))]
-              (e/assign! g (.out p) x) (e/jump! g (.exit p)))
-            (do (set! (.specialized g) true) (e/ret! g (pack! g val (kind root))))))))
+    ; The only thread needs no polls in a loop. Other threads can change the
+    ; elements of an array meanwhile, but not its storage.
+    (when (.recur p)
+      (let [shared (e/block! g)
+            ; One copy is enough for each kind of array in a loop with exits.
+            alone (if (and (or (.flex p) (.indexed p)) (.region p) (> (v/length (.skips p)) 0)) (cir/none) (e/block! g))]
+        (if (= alone (cir/none)) (e/jump! g shared) (e/branch! g (e/exclusive? g) alone shared))
+        (e/at! g shared)
+        (set! (.countdown p) (e/local! g))
+        (e/assign! g (.countdown p) (e/iconst g e/STRIDE))
+        (set! (.shared p) true) (body! p g root) (set! (.shared p) false)
+        (unless (= alone (cir/none)) (e/at! g alone))))
+    (unless (e/done? g) (body! p g root))
     (set! (.target g) outer)
     (e/at! g slow)))
+(defn body! [(p (ptr Plan)) (g (ptr Gen)) (root u64)] (-> void)
+  (let [head (e/block! g)]
+    (e/jump! g head) (e/at! g head) (set! (.target g) head)
+    (let [val (expr! p g root)]
+      (unless (e/done? g)
+        (if (.region p)
+          (let [x (if (= (kind root) INT) (e/raw-call! g link/INTEGER val val val) (pack! g val (kind root)))]
+            (e/assign! g (.out p) x) (e/jump! g (.exit p)))
+          (do (set! (.specialized g) true) (e/ret! g (pack! g val (kind root)))))))))
 (defn variant! [(p (ptr Plan)) (g (ptr Gen)) (ar u64)] (-> void)
   (block :out
     (let [names (fld ar "params") n (col/count names) vars (v/buffer n) (mut env) (col/map-new)
           nh (fld ar "nhints") ah (fld ar "ahints") ret (param-kind (fld ar "ret-nhint"))]
-      (set! (.params p) vars) (set! (.globals p) (v/buffer 4))
+      (set! (.params p) vars) (set! (.globals p) (v/buffer 4)) (set! (.scalars p) true)
       (for [i (range 0 n)]
         (let [name (nth names i) num (fast/hint nh name)
               k (param-kind (if (!= 0 num) num (fast/hint ah name))) local (make k (v/kw "local") 0 0)]
@@ -533,7 +1117,7 @@
 (defn enter! [(g (ptr Gen)) (ar u64)] (-> void)
   (block :done
     (when (= 0 (fld ar "rest"))
-      (for [mode [6 4 0 3 1 2]]
+      (for [mode [6 4 0 3 1 2 7]]
         (let [(mut plan) (zeroed Plan)]
           (set! (.mode plan) mode)
           (variant! (mut plan) g ar)
@@ -548,24 +1132,31 @@
 ; Specialize the loop independently, importing only lexical slots used by
 ; the region. A rejected guard jumps to the original loop at its initial
 ; bindings. The surrounding code still executes exactly once.
-(defn region! [(g (ptr Gen)) (node u64) (out u32)] (-> u32)
+(defn region! [(g (ptr Gen)) (node u64) (out u32) (resumes u64)] (-> u32)
   (block :done
-    (let [(mut end) (cir/none)]
-      (for [mode [6 4 0 3 1 2]]
+    (let [(mut end) (cir/none) (mut mode) 0 (mut skips) (v/buffer 4) (mut texts) false (mut indexed) false]
+      (while (< mode 7)
         (let [(mut plan) (zeroed Plan) (mut env) (col/map-new) slots (v/buffer (len (.locals g)))]
-          (set! (.region plan) true) (set! (.mode plan) mode)
+          (set! (.region plan) true) (set! (.mode plan) (get [6 4 0 3 1 2 7] mode))
+          (set! (.loop plan) node) (set! (.skips plan) skips) (set! (.resumes plan) resumes)
           (set! (.params plan) slots) (set! (.globals plan) (v/buffer 4))
+          (set! (.gen plan) g) (set! (.names plan) (v/buffer 4)) (set! (.captured plan) (v/buffer 4)) (set! (.texts plan) texts)
           (for [local (.locals g)]
             (if (.boxed local)
               (set! env (col/assoc env (.name local) 0))
-              (let [var (make UNKNOWN (v/kw "local") 0 (p/cast u64 (.local local)))]
+              (let [var (outer local 0)]
                 (v/append! slots var)
                 (set! env (col/assoc env (.name local) var)))))
           (let [root (plan! (mut plan) node env 0)]
-            (when (and (> (kind root) 0) (!= (kind root) NEVER) (.recur plan)
-                       (not (and (.writes plan) (.reads plan))))
+            (when (and (> (kind root) 0) (or (!= (kind root) NEVER) (> (v/length skips) 0)) (.recur plan)
+                       (not (.missed plan)) (not (and (.writes plan) (.reads plan))))
               (when (= end (cir/none)) (set! end (e/block! g)))
               (set! (.out plan) out) (set! (.exit plan) end)
               (emit! (mut plan) g root)))
-          (unless (.flex plan) (return-from :done end))))
+          (when (.indexed plan) (set! indexed true))
+          (cond (.missed plan) (do)
+                ; Once more for texts.
+                (and indexed (not texts) (not (.flex plan))) (do (set! texts true) (set! skips (v/buffer 4)))
+                (not (.flex plan)) (return-from :done end)
+                :else (do (set! mode (+ mode 1)) (set! skips (v/buffer 4))))))
       end)))

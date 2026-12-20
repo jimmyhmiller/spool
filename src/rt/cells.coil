@@ -1,0 +1,59 @@
+;;; The words of atomic numbers, adders and accumulators.
+;;;
+;;; Numbers are stored as 64-bit words outside of the reach of the garbage
+;;; collector. Adding to an AtomicInteger may leave more than 32 bits in the
+;;; word, of which the lower ones count.
+;;;
+;;; The state of such an object has its words in a. An atomic has its kind
+;;; in b, an accumulator its function, and an adder nothing.
+(module clj.cells)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "coil.atomic" :as atomic)
+(import "coil.primitive" :as p)
+(const INT 1)
+(const LONG 2)
+(const BOOL 3)
+(const REF 4)
+(defn word [(cells u64) (at i64)] (-> (ptr i64)) (index (p/cast (ptr i64) cells) at))
+(defn words [(n i64)] (-> u64)
+  (let [cells (p/cast u64 (gc/bytes! (* n 8)))] (for [i (range 0 n)] (store! (word cells i) 0)) cells))
+(defn meant :inline (Always) [(kind i64) (x i64)] (-> i64) (if (= kind INT) (p/cast i64 (p/cast i32 x)) x))
+(defn fetch [(cells u64) (at i64) (kind i64)] (-> u64)
+  (if (<= kind LONG) (v/integer (meant kind (atomic/read (word cells at)))) (v/at cells at)))
+;;; When threads collide on an adder, it gets stripes: more words, each on
+;;; its own cache line, of which a thread uses one. The sum is that of all
+;;; words. The word of a DoubleAdder has the bits of the number.
+(const STRIPES 16)
+(const APART 16)
+(defn real [(bits i64)] (-> f64) (let [(mut x) bits] (load (p/cast (ptr f64) (mut x)))))
+(defn plus :inline (Always) [(old i64) (x i64) (double bool)] (-> i64)
+  (if double (p/cast i64 (v/bits (+ (real old) (real x)))) (p/iadd old x)))
+(defn stripes [(s u64)] (-> u64)
+  (when (= 0 (v/d s))
+    (let [more (words (* STRIPES APART))]
+      (gc/write! s)
+      (atomic/cas (p/cast (ptr i64) (+ s 48)) 0 (p/cast i64 more)) (do)))
+  (v/d s))
+(defn increase! [(s u64) (x i64) (double bool)] (-> u64)
+  (let [cell (word (v/a s) 0) old (atomic/read cell)]
+    (unless (and (= 0 (v/d s)) (= old (atomic/cas cell old (plus old x double))))
+      (let [own (p/cast i64 (>> (p/imul (p/cast u64 (sched/current)) (: 11400714819323198485 u64)) 60))
+            mine (word (stripes s) (* own APART))]
+        (if (not double) (do (atomic/add mine x) (do))
+          (let [(mut seen) (atomic/read mine) (mut waiting) true]
+            (while waiting
+              (let [found (atomic/cas mine seen (plus seen x double))]
+                (if (= found seen) (set! waiting false) (set! seen found))))))))
+    0))
+(defn drain! [(cell (ptr i64)) (reset bool)] (-> i64) (if reset (atomic/xchg cell 0) (atomic/read cell)))
+(defn sum [(s u64) (reset bool)] (-> u64)
+  (let [double (= v/TRUE (v/c s)) more (v/d s) (mut out) (drain! (word (v/a s) 0) reset)]
+    (when (!= more 0)
+      (for [i (range 0 STRIPES)] (set! out (plus out (drain! (word more (* i APART)) reset) double))))
+    (if double (v/floating (real out)) (v/integer out))))
+;;; The current value of one of these objects that is a java.lang.Number.
+(defn number [(x u64)] (-> u64)
+  (let [s (v/d x) b (v/b s)]
+    (cond (= b 0) (sum s false) (v/small? b) (fetch (v/a s) 0 (v/number b)) :else (v/at (v/a s) 0))))

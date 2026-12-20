@@ -9,6 +9,7 @@
 (import "clj.collections" :as col)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.types" :as ty)
+(import "clj.vector" :as vec)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
@@ -16,14 +17,28 @@
   (v/intern (cond (= s "int-array") "[I" (= s "float-array") "[F" (= s "double-array") "[D"
                   (= s "long-array") "[J" (= s "short-array") "[S" (= s "boolean-array") "[Z"
                   (= s "byte-array") "[B" (= s "char-array") "[C" :else "[Ljava.lang.Object;")))
+;;; The type names of arrays of primitives by storage code, then those of
+;;; Object[] and boolean[]. Arrays made here refer to these very strings.
+(const OBJECTS 0)
+(const BOOLEANS 8)
+(defn kinds [] (-> (ptr u64)) (p/alloc-static u64))
+(defn kind-at :inline (Always) [(i i64)] (-> u64) (v/at (load (kinds)) i))
+;;; The type name of arrays with elements of a class, or of Object[]. It is
+;;; an interned string, so arrays of one type usually share it. A table
+;;; remembers it by class.
+(const DESCRIPTORS 64)
+(defn descriptors [] (-> (ptr u64)) (p/alloc-static u64))
 (defn descriptor [(cl u64)] (-> u64)
-  (if (v/is? cl v/CLASS)
-      (let [s (ty/cls-name cl)]
-        (cond (or (= s "int") (= s "long") (= s "float") (= s "double") (= s "char") (= s "byte")
-                  (= s "boolean") (= s "short")) (array-type (v/string (v/join s "-array")))
-              (and (> (len s) 0) (= 91 (get s 0))) (v/join "[" s)
-              :else (v/join (v/string (v/join "[L" s)) ";")))
-      (array-type "")))
+  (if (not (v/is? cl v/CLASS)) (kind-at OBJECTS)
+    (let [i (p/cast i64 (& (^ (>> cl 4) (>> cl 10)) (: 63 u64))) e (v/at (load (descriptors)) i)]
+      (if (and (!= e 0) (= cl (v/a e))) (v/b e)
+        (let [d (v/intern (v/string (describe cl)))] (v/put! (load (descriptors)) i (v/make v/BOX 0 cl d 0 0)) d)))))
+(defn describe [(cl u64)] (-> u64)
+  (let [s (ty/cls-name cl)]
+    (cond (or (= s "int") (= s "long") (= s "float") (= s "double") (= s "char") (= s "byte")
+              (= s "boolean") (= s "short")) (array-type (v/string (v/join s "-array")))
+          (and (> (len s) 0) (= 91 (get s 0))) (v/join "[" s)
+          :else (v/intern (v/string (v/join (v/string (v/join "[L" s)) ";"))))))
 (defn fill [(kind u64)] (-> u64)
   (let [s (v/string kind)]
     (cond (or (= s "[I") (= s "[S") (= s "[B") (= s "[J")) (v/small 0)
@@ -76,16 +91,20 @@
 (defn storage-code [(desc String)] (-> u64)
   (cond (= desc "[B") v/A-BYTE (= desc "[S") v/A-SHORT (= desc "[I") v/A-INT
         (= desc "[J") v/A-LONG (= desc "[F") v/A-FLOAT (= desc "[D") v/A-DOUBLE (= desc "[C") v/A-CHAR :else 0))
+; Whether this is the name that arrays of objects share. The runtime makes
+; some arrays before it has the table of names.
+(defn objects? [(kind u64)] (-> bool)
+  (let [names (load (kinds))] (and (!= names 0) (= kind (v/at names OBJECTS)))))
 (defn allocate [(kind u64) (size i64) (init u64)] (-> u64)
   (if (or (< size 0) (> size 2147483647)) (v/error! "java.lang.NegativeArraySizeException" (v/string (number/radix-text (v/integer size) 10)))
-    (let [k (storage-code (v/string kind))]
+    (let [k (if (objects? kind) 0 (storage-code (v/string kind)))]
       (if (= 0 k)
-        (let [slots (v/slots size)]
-          (when (!= 0 init) (for [i (range 0 size)] (v/put! slots i init)))
-          (v/make v/ARRAY size slots kind 0 0))
-        (let [ptr (gc/bytes! (+ 1 (* size (v/stride k)))) x (v/make v/ARRAY size (p/cast u64 ptr) kind k 0)]
+        (let [x (v/object-array size kind)]
+          (when (!= 0 init) (for [i (range 0 size)] (v/put! (v/a x) i init)))
+          x)
+        (let [x (v/zeros size kind k)]
           (unless (or (= init 0) (= init (v/small 0)) (and (= k v/A-CHAR) (= init (v/character 0))) (and (number/float? init) (= 0 (v/a init))))
-            (if (= k v/A-BYTE) (do (c/memset ptr (p/cast i32 (v/number init)) (cast isize size)) (do))
+            (if (= k v/A-BYTE) (do (c/memset (p/cast (ptr i8) (v/a x)) (p/cast i32 (v/number init)) (cast isize size)) (do))
                 (for [i (range 0 size)] (v/put-item! x i init))))
           x)))))
 (defn clone [(x u64)] (-> u64)
@@ -93,11 +112,25 @@
     (if (v/packed? x)
       (let [y (allocate (v/b x) n 0)]
         (c/memcpy (p/cast (ptr i8) (v/a y)) (p/cast (ptr i8) (v/a x)) (cast isize (* n (v/stride (v/c x))))) y)
-      (v/make v/ARRAY n (v/duplicate (v/a x) n n) (v/b x) 0 0))))
+      (let [y (v/array-space! n (v/b x))] (v/block-copy! (v/a y) 0 (v/a x) 0 n) y))))
+;;; A new array of N elements with those of X from START on. START is in X,
+;;; or at its end. Elements that X does not have are those of a new array.
+(defn copied [(x u64) (start i64) (n i64)] (-> u64)
+  (let [kind (v/b x) have (min n (- (v/length x) start))]
+    (if (v/packed? x)
+      (let [y (allocate kind n 0) w (v/stride (v/c x))]
+        (if (= y v/FAIL) y
+          (do (c/memcpy (p/cast (ptr i8) (v/a y)) (index (p/cast (ptr i8) (v/a x)) (* start w)) (cast isize (* have w))) y)))
+      (let [init (if (objects? kind) 0 (fill kind)) y (v/array-space! n kind)]
+        (v/block-copy! (v/a y) 0 (v/a x) start have)
+        (when (< have n)
+          (if (= init 0) (v/clear! (v/a y) have (- n have))
+            (for [i (range have n)] (v/put! (v/a y) i init))))
+        y))))
 (defn create [(kind u64) (xs (slice u64))] (-> u64)
   (let [size (arg xs 0)]
     (cond (not (v/is? size v/LONG)) (v/type-error! "Array size must be an integer")
-          (= (len xs) 1) (allocate kind (v/number size) (fill kind))
+          (= (len xs) 1) (allocate kind (v/number size) (if (objects? kind) 0 (fill kind)))
           :else
           (block :done
             (let [type (v/join "[" (v/string kind)) arr (allocate type (v/number size) 0)]
@@ -107,6 +140,19 @@
                   (when (= r v/FAIL) (return-from :done r))
                   (v/put! (v/a arr) i r) (v/put-b! arr (v/join "[" (v/string (v/b r))))))
               arr)))))
+; Whether a value can be stored in an array as it is.
+(defn exact? [(x u64) (val u64)] (-> bool)
+  (let [k (v/c x) desc (v/string (v/b x))]
+    (cond (= k v/A-LONG) (v/is? val v/LONG)
+          (= k v/A-DOUBLE) (v/is? val v/DOUBLE)
+          (= k v/A-CHAR) (v/is? val v/CHAR)
+          (= k v/A-FLOAT) (v/is? val v/FLOAT)
+          (= k 0) (if (= 2 (len desc)) (and (= 90 (get desc 1)) (v/is? val v/BOOL))
+                      (or (= val 0) (= (v/b x) (kind-at OBJECTS)) (= desc "[Ljava.lang.Object;")))
+          (not (v/small? val)) false
+          :else (let [n (v/number val)]
+                  (cond (= k v/A-INT) (= n (p/cast i64 (p/cast i32 n))) (= k v/A-BYTE) (= n (p/cast i64 (p/cast i8 n)))
+                        :else (= n (p/cast i64 (p/cast i16 n))))))))
 (defn read-write [(x u64) (key u64) (val u64)] (-> u64)
   (let [idx (nums/index-cast key)]
    (cond (= idx v/FAIL) v/FAIL
@@ -115,8 +161,50 @@
         (or (< (v/number idx) 0) (>= (v/number idx) (v/length x)))
         (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Array index out of bounds")
         (= val v/ABSENT) (v/item x (v/number idx))
+        (exact? x val) (do (v/put-item! x (v/number idx) val) val)
         :else (let [y (element (v/string (v/b x)) val)]
                 (when (!= v/FAIL y) (v/put-item! x (v/number idx) y)) y))))
+(defn aset :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 3)
+    (read-write (load argv) (load (index argv 1)) (load (index argv 2)))
+    (op self n argv)))
+;;; The usual forms of the most used functions, without a look at the name.
+(defn aget :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (read-write (load argv) (load (index argv 1)) v/ABSENT) (op self n argv)))
+(defn alength :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (v/is? (load argv) v/ARRAY)) (v/small (v/length (load argv))) (op self n argv)))
+(defn aclone :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (v/is? (load argv) v/ARRAY)) (clone (load argv)) (op self n argv)))
+(defn hinted :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (load argv) (op self n argv)))
+(defn bytes? :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (v/boolean (bytes-array? (load argv))) (v/arity! n "bytes?")))
+(defn bytes-array? [(x u64)] (-> bool)
+  (and (v/is? x v/ARRAY) (or (= (v/c x) v/A-BYTE) (= "[B" (v/string (v/b x))))))
+; A new array of SIZE elements, as in (long-array 8).
+(defn blank [(i i64) (self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) 0)]
+    (if (not (and (v/small? x) (>= (v/number x) 0) (<= (v/number x) 2147483647))) (op self n argv)
+      (let [size (v/number x) kind (kind-at i)]
+        (cond (= i OBJECTS) (v/object-array size kind)
+              (= i BOOLEANS) (allocate kind size v/FALSE)
+              :else (v/zeros size kind (p/cast u64 i)))))))
+(defn blank! [(name Code) (i Code)] (-> Code)
+  `(defn ~name :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (blank ~i self n argv)))
+; Byte arrays are often short.
+(defn blank-bytes :inline (Never) [(size i64)] (-> u64) (v/zeros size (kind-at 1) v/A-BYTE))
+(defn few? :inline (Always) [(x u64)] (-> bool) (and (v/small? x) (< (p/cast u64 (v/number x)) 128)))
+(defn few-bytes :inline (Always) [(x u64)] (-> u64)
+  (let [arr (v/ready-bytes (v/number x) (kind-at 1))] (if (= arr 0) (blank-bytes (v/number x)) arr)))
+(defn byte-array :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) 0)] (if (few? x) (few-bytes x) (blank 1 self n argv))))
+(defn make-array :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (< n 2) (v/arity! n "make-array") (create (descriptor (load argv)) (slice::new (index argv 1) (- n 1)))))
+(blank! object-array OBJECTS) (blank! boolean-array BOOLEANS)
+; For compiled code, which has seen that N is at most v/SHORT-COPY.
+(defn quick-objects :cc (cc/NativeCc::C) [(n u64) (unused i64) (also (ptr u64))] (-> u64) (v/short-array (v/number n) (kind-at OBJECTS)))
+(blank! short-array 2) (blank! int-array 3) (blank! long-array 4)
+(blank! float-array 5) (blank! double-array 6) (blank! char-array 7)
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)
         name (if (and (= op "bytes") (!= x 0)
@@ -128,7 +216,6 @@
       (!= "" (hint name)) (if (= n 1) x (v/arity! n name))
       (= name "bytes?") (v/boolean (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
       (or (= name "array-value?") (= name "array?")) (v/boolean (v/is? x v/ARRAY))
-      (= name "make-array") (if (< n 2) (v/arity! n name) (create (descriptor x) (subslice xs 1 n)))
       (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (v/type-error! "Expected array"))
       (= name "aclone") (if (v/is? x v/ARRAY)
                         (clone x)
@@ -169,6 +256,43 @@
                 (v/put-item! arr i item))
               (set! i (+ i 1)) (set! s (col/next-of s))))
           arr)))))
+; The elements of a vector are copied in runs.
+(defn to-array :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (and (= n 1) (v/is? (load argv) v/VECTOR))
+    (let [x (load argv) size (v/length x) arr (v/object-array size (kind-at OBJECTS))]
+      (vec/copy-leaves! x 0 (v/a arr) 0 size) arr)
+    (op self n argv)))
+; An Object[] takes any value, so the elements need no test.
+(defn into-array :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv) y (if (= n 2) (load (index argv 1)) 0)]
+    (cond (or (!= n 2) (not (v/is? x v/CLASS)) (!= (ty/cls-name x) "java.lang.Object")) (op self n argv)
+          (v/is? y v/VECTOR) (to-array self 1 (index argv 1))
+          :else
+          (block :done
+            (let [(mut s) (col/seq y) size (if (= s v/FAIL) 0 (col/count s))]
+              (when (= s v/FAIL) (return-from :done s))
+              (let [arr (v/object-array size (kind-at OBJECTS))]
+                (for [i (range 0 size)]
+                  (let [item (col/first-of s)]
+                    (when (= item v/FAIL) (return-from :done item))
+                    (v/put! (v/a arr) i item))
+                  (set! s (col/next-of s))
+                  (when (= s v/FAIL) (return-from :done s)))
+                arr))))))
 (defn init! [] (-> void)
-  (bind/core! "array? bytes? bytes longs doubles ints floats chars booleans shorts objects make-array to-array object-array into-array boolean-array byte-array int-array char-array long-array short-array float-array double-array aget aset aset-int aset-double aset-long aset-byte aset-boolean aset-char aset-float aset-short aclone alength" (fnptr-of op))
-  (bind/host! "array-value?" (fnptr-of op)))
+  (gc/root! (descriptors)) (store! (descriptors) (v/slots DESCRIPTORS))
+  (gc/root! (kinds)) (store! (kinds) (v/slots 9))
+  (let [names ["" "byte-array" "short-array" "int-array" "long-array" "float-array" "double-array" "char-array" "boolean-array"]]
+    (for [i (range 0 9)] (v/put! (load (kinds)) i (array-type (get names i)))))
+  (bind/parallel-core! "aset" (fnptr-of aset)) (bind/parallel-core! "aget" (fnptr-of aget))
+  (bind/parallel-core! "alength" (fnptr-of alength)) (bind/parallel-core! "aclone" (fnptr-of aclone))
+  (bind/parallel-core! "bytes?" (fnptr-of bytes?)) (bind/parallel-core! "make-array" (fnptr-of make-array))
+  (bind/parallel-core! "longs doubles ints floats chars booleans shorts objects" (fnptr-of hinted))
+  (bind/parallel-core! "object-array" (fnptr-of object-array)) (bind/parallel-core! "boolean-array" (fnptr-of boolean-array))
+  (bind/parallel-core! "byte-array" (fnptr-of byte-array)) (bind/parallel-core! "short-array" (fnptr-of short-array))
+  (bind/parallel-core! "int-array" (fnptr-of int-array)) (bind/parallel-core! "long-array" (fnptr-of long-array))
+  (bind/parallel-core! "float-array" (fnptr-of float-array)) (bind/parallel-core! "double-array" (fnptr-of double-array))
+  (bind/parallel-core! "char-array" (fnptr-of char-array))
+  (bind/parallel-core! "array? bytes aset-int aset-double aset-long aset-byte aset-boolean aset-char aset-float aset-short" (fnptr-of op))
+  (bind/parallel-core! "into-array" (fnptr-of into-array)) (bind/parallel-core! "to-array" (fnptr-of to-array))
+  (bind/parallel-host! "array-value?" (fnptr-of op)))

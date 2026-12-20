@@ -1,0 +1,95 @@
+;;; Java classes that a library provides in Clojure. An instance is a tagged
+;;; table: mutable fields, and the methods registered for its tag. The
+;;; functions that say what such a value equals, hashes to, prints as or is
+;;; an instance of are registered with a predicate.
+;;;
+;;; A predicate can be any function, so there is no cache in front of it.
+;;; But only tables ask: every other value has its own implementation of
+;;; these operations, and never pays for a library's.
+(module clj.tables)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
+(import "coil.primitive" :as p)
+
+;;; Each list is a buffer that never changes: predicate, function and extra
+;;; function of each registration, the newest one first.
+(const EQ 0)
+(const HASH 1)
+(const STR 2)
+(const PR 3)
+(const COMPARE 4)
+(const CLASS 5)
+(defn hooks [] (-> (ptr u64)) (p/alloc-static u64))
+(defn hooks-of [(kind i64)] (-> u64) (v/at (load (hooks)) kind))
+(defn register! [(kind i64) (pred u64) (f u64) (extra u64)] (-> void)
+  (let [took (sched/take!) old (hooks-of kind) buf (v/buffer (+ 3 (v/length old)))]
+    (v/append! buf pred) (v/append! buf f) (v/append! buf extra)
+    (for [x (v/view old)] (v/append! buf x))
+    (v/put! (load (hooks)) kind buf)
+    (sched/drop! took)))
+;;; The position of the first registration whose predicate accepts the
+;;; arguments, -1 if there is none, and -2 after an error.
+(defn find [(list u64) (args (slice u64))] (-> i64)
+  (block :found
+    (for [i (range 0 (/ (v/length list) 3))]
+      (let [r (inv/apply (v/item list (* 3 i)) args)]
+        (when (= r v/FAIL) (return-from :found -2))
+        (when (v/truth? r) (return-from :found i))))
+    -1))
+; The answer of the first registration, ABSENT if there is none, or FAIL.
+(defn ask [(kind i64) (args (slice u64))] (-> u64)
+  (let [list (hooks-of kind) i (find list args)]
+    (cond (= i -1) v/ABSENT (= i -2) v/FAIL
+          :else (inv/apply (v/item list (+ 1 (* 3 i))) args))))
+
+(defn table? :inline (Always) [(x u64)] (-> bool) (v/flavor? x v/JTABLE))
+;;; The methods by tag. All tables with a tag share one table of methods.
+(defn tags [] (-> (ptr u64)) (p/alloc-static u64))
+(defn methods-of [(tag u64)] (-> u64)
+  (let [name (v/string tag) old (v/lookup (load (tags)) name)]
+    (if (!= old 0) old (v/memo! (load (tags)) (v/text name) (v/table)))))
+; The class of a table whose class is not known.
+(defn untyped [] (-> (ptr u64)) (p/alloc-static u64))
+(defn create [(tag u64) (fields u64)] (-> u64)
+  (v/make v/OBJECT v/JTABLE (load (untyped)) fields (methods-of tag) 0))
+; Replace the fields, if no other thread did so since they were read. The
+; class that was found for a table belongs to the fields it had then.
+(defn replace! [(x u64) (old u64) (fields u64)] (-> bool) (v/swap-at! x 4 old fields))
+
+;;; Constants of enums that a library declared, by identity. The entry has
+;;; the ordinal, the name and the row of the enum in clj.enums.
+(defn constants [] (-> (ptr u64)) (p/alloc-static u64))
+(defn enum-slot [(x u64)] (-> i64) (cast i64 (& (^ (>> x 4) (>> x 12)) 255)))
+; An enum has few constants, so each slot has a list of them.
+(defn enum-entry [(x u64)] (-> u64)
+  (let [(mut e) (v/at (load (constants)) (enum-slot x))]
+    (while (and (!= e 0) (!= x (v/d e))) (set! e (v/c e)))
+    e))
+(defn add-constant! [(x u64) (ordinal i64) (name u64) (row u64)] (-> void)
+  (let [took (sched/take!) i (enum-slot x) all (load (constants))]
+    (v/put! all i (v/make v/BOX ordinal name row (v/at all i) x))
+    (sched/drop! took)))
+
+(defn equal? [(x u64) (y u64)] (-> bool)
+  (let [r (ask EQ [x y])]
+    (if (!= r v/ABSENT) (and (!= r v/FAIL) (v/truth? r))
+      (let [a (if (table? x) x y) b (if (table? x) y x) equiv (v/object-method a "equiv")
+            f (if (= equiv 0) (v/object-method a "equals") equiv)]
+        (and (!= f 0) (= v/TRUE (inv/two f a b)))))))
+; ABSENT stands for the identity of the table.
+(defn hash [(x u64)] (-> u64)
+  (let [r (ask HASH [x])]
+    (if (!= r v/ABSENT) r
+      (let [f (v/object-method x "hashCode")] (if (= f 0) v/ABSENT (inv/one f x))))))
+; What str shows, or ABSENT.
+(defn text [(x u64)] (-> u64)
+  (let [r (ask STR [x])]
+    (if (!= r v/ABSENT) r
+      (let [f (v/object-method x "toString") e (if (= f 0) (enum-entry x) 0)]
+        (cond (!= f 0) (inv/one f x) (!= e 0) (v/a e) :else v/ABSENT)))))
+(defn init! [] (-> void)
+  (gc/root! (hooks)) (gc/root! (tags)) (gc/root! (untyped)) (gc/root! (constants))
+  (store! (hooks) (v/slots 6)) (store! (tags) (v/table)) (store! (constants) (v/slots 256))
+  (for [i (range 0 6)] (v/put! (load (hooks)) i (v/buffer 1))))

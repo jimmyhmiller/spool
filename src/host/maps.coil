@@ -67,15 +67,76 @@
         (let [holder (v/at ps (* 2 i))]
           (when (and (!= holder 0) (= 0 (col/key-object holder)))
             (v/put-a! cell (col/dissoc (v/a cell) holder))))))))
+;;; A ConcurrentHashMap begins as one cell like the other maps. When threads
+;;; keep colliding on its lock, it splits: from then on the cell has a box
+;;; with PARTS smaller maps, selected by the upper bits of the hash, and the
+;;; operations for one key only need the lock of its part. A map never goes
+;;; back. Whoever reads the cell finds either the last map before the split
+;;; or the parts.
+(const PARTS 64)
+(defn split? [(x u64)] (-> bool) (and (has? x CONCURRENT) (v/is? (v/a (root x)) v/BOX)))
+(defn parts [(x u64)] (-> u64) (v/a (v/a (root x))))
+(defn part [(x u64) (key u64)] (-> u64)
+  (v/at (parts x) (p/cast i64 (>> (col/hasheq key) 26))))
+; Runs with the lock of the cell. Adding a key can call its equals method,
+; during which others can change the map. Then the split has to wait.
+(defn split! [(x u64)] (-> void)
+  (block :done
+    (let [cell (root x) m (v/a cell) ps (col/pairs m) all (v/slots PARTS)]
+      (for [i (range 0 PARTS)] (v/put! all i (new (ty/cls-name (v/a x)) (flags x) 0)))
+      (for [i (range 0 (v/length m))]
+        (let [key (v/at ps (* 2 i)) home (root (v/at all (p/cast i64 (>> (col/hasheq key) 26))))
+              more (col/assoc (v/a home) key (v/at ps (+ 1 (* 2 i))))]
+          (when (= v/FAIL more) (return-from :done (do)))
+          (v/put-a! home more)))
+      (when (and (= m (v/a cell)) (= 0 (v/d cell)))
+        (v/put-a! cell (v/make v/BOX PARTS all 0 0 0))))))
+; Count the collisions in the meta word of the cell. Copying a large map
+; has to be worth it.
+(defn crowded! [(x u64)] (-> void)
+  (let [cell (root x) seen (if (= 0 (v/meta cell)) 1 (+ 1 (v/number (v/meta cell))))]
+    (v/set-meta! cell (v/small seen))
+    (when (and (>= seen 8) (= 0 (v/d cell)) (>= (* seen 256) (v/length (v/a cell)))) (split! x))))
+(defn merged [(all u64)] (-> u64)
+  (let [(mut out) (col/map-new)]
+    (for [i (range 0 PARTS)]
+      (let [m (v/a (root (v/at all i))) ps (col/pairs m)]
+        (for [j (range 0 (v/length m))] (set! out (col/assoc out (v/at ps (* 2 j)) (v/at ps (+ 1 (* 2 j))))))))
+    out))
 (defn backing [(x u64)] (-> u64)
   (when (has? x WEAK) (expire! (root x)))
-  (let [full (v/a (root x)) win (window x)] (if (= win 0) full (nav/clip full win))))
+  (let [full (v/a (root x)) win (window x)]
+    (cond (!= win 0) (nav/clip full win) (v/is? full v/BOX) (merged (v/a full)) :else full)))
+(defn size-of [(x u64)] (-> i64)
+  (if (split? x)
+      (let [all (parts x) (mut n) 0]
+        (for [i (range 0 PARTS)] (set! n (+ n (v/length (v/a (root (v/at all i))))))) n)
+      (v/length (backing x))))
+; The entries of one part after the other.
+(defn parts-tail :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [st (v/c self)] (parts-seq (v/a st) (v/length st) (v/number (v/b st)))))
+(defn parts-seq [(all u64) (from i64) (mode i64)] (-> u64)
+  (block :done
+    (for [i (range from PARTS)]
+      (let [m (v/a (root (v/at all i)))]
+        (when (!= 0 (v/length m))
+          (let [items (col/collect (col/dict-seq m mode))
+                rest (v/one v/LAZY (bind/parallel (bind/address (fnptr-of parts-tail)) "parts"
+                                                  (v/make v/BOX (+ i 1) all (v/small mode) 0 0)))]
+            (return-from :done (v/make v/CHUNK (v/length items) (v/item items 0) rest items 0))))))
+    0))
+;;; The kinds of maps that look at a key, or at what they hold, in another way
+;;; than a HashMap.
+(const PARTICULAR (| NONNULL IDENTITY SORTED CONCURRENT WEAK))
 (defn lookup [(x u64) (key u64) (default u64)] (-> u64)
-  (let [m (backing x)]
+  (cond (not (has? x PARTICULAR)) (col/lookup (v/a (root x)) key default)
+        (split? x) (lookup (part x key) key default)
+        :else (lookup-in (backing x) x key default)))
+(defn lookup-in [(m u64) (x u64) (key u64) (default u64)] (-> u64)
     (cond (= v/FAIL m) v/FAIL
           (and (= key 0) (has? x NONNULL)) (jl/npe!)
           (and (has? x SORTED) (= v/FAIL (nav/check! m key false))) v/FAIL
-          :else (col/lookup m (stored-key x key false) default))))
+          :else (col/lookup m (stored-key x key false) default)))
 (defn contains-key [(x u64) (k u64)] (-> u64)
   (let [r (lookup x k v/ABSENT)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT)))))
 (defn bump! [(cell u64)] (-> void) (v/set-length! cell (+ 1 (v/length cell))))
@@ -97,37 +158,55 @@
           (do (v/put-c! (v/d e) 0) (v/put-c! cell (col/dissoc nodes key)))
           (v/put-b! (v/d e) value)))))
 ;;; Updates to a different key may run while a mapping function is
-; parked. Reserve the individual key across callbacks. The scheduler
-; holds the mutator lock between safepoints, including claim/release.
+; parked. Reserve the individual key across callbacks. The lock of the
+; cell guards the reservations, except while a key's own equals method
+; runs, so look again before storing.
 (defn caller [] (-> u64)
   (let [f (sched/fiber)] (if (!= f 0) f (p/cast u64 (sched/current)))))
 (defn available! [(cell u64) (key u64)] (-> u64)
   (block :done
     (while (!= (v/d cell) 0)
-      (let [r (col/lookup (v/d cell) key 0)]
-        (when (= r 0) (return-from :done 0))
-        (when (= (caller) (v/a r))
-          (return-from :done (if (= (v/b r) v/TRUE) (obj/state! "Recursive update") 0)))
-        (v/put-c! r v/TRUE) (sched/await! sched/FOREVER)))
+      (let [seen (v/d cell) r (col/lookup seen key 0)]
+        (when (= seen (v/d cell))
+          (when (= r 0) (return-from :done 0))
+          (when (= (caller) (v/a r))
+            (return-from :done (if (= (v/b r) v/TRUE) (obj/state! "Recursive update") 0)))
+          (v/put-c! r v/TRUE) (sched/await! r sched/FOREVER))))
     0))
-(defn reserve! [(cell u64) (key u64) (absent bool)] (-> u64)
-  (let [tab (if (= 0 (v/d cell)) (col/map-new) (v/d cell))
-        active (col/lookup tab key 0)]
-    (if (!= 0 active) 0
-      (let [r (v/two v/BOX (caller) (v/boolean absent))]
-        (v/put-d! cell (col/assoc tab key r)) r))))
+; The result is 0 if the caller has the key already, END if another has it.
+(defn reserve! [(cell u64) (key u64)] (-> u64)
+  (let [seen (v/d cell) tab (if (= 0 seen) (col/map-new) seen) active (col/lookup tab key 0)]
+    (cond (!= 0 active) (if (= (caller) (v/a active)) 0 v/END)
+      :else
+      (let [r (v/two v/BOX (caller) v/FALSE) next (col/assoc tab key r)]
+        (if (= seen (v/d cell)) (do (v/put-d! cell next) r) (reserve! cell key))))))
 (defn release! [(cell u64) (key u64) (r u64)] (-> void)
   (unless (= 0 r)
-    (let [rest (col/dissoc (v/d cell) key)]
+    (let [(mut seen) (v/d cell) (mut rest) (col/dissoc seen key)]
+      (while (!= seen (v/d cell)) (set! seen (v/d cell)) (set! rest (col/dissoc seen key)))
       (v/put-d! cell (if (= 0 (v/length rest)) 0 rest))
-      (when (= v/TRUE (v/c r)) (sched/signal!)))))
+      (when (= v/TRUE (v/c r)) (sched/signal! r)))))
 (defn change! [(x u64) (key u64) (val u64)] (-> u64)
-  (write! x key val true))
-(defn write! [(x u64) (key u64) (val u64) (access bool)] (-> u64)
+  (write! x key val true v/ABSENT))
+; The same if the map still is the one that a decision was based on.
+; Otherwise the result is END. Only a concurrent map has to care.
+(defn change-from! [(x u64) (seen u64) (key u64) (val u64)] (-> u64)
+  (write! x key val true (if (has? x CONCURRENT) seen v/ABSENT)))
+(defn write! [(x u64) (key u64) (val u64) (access bool) (expected u64)] (-> u64)
   (block :done
     (when (has? x READONLY) (return-from :done (obj/unsupported!)))
-    (when (and (has? x CONCURRENT) (!= 0 (v/d (root x))) (= v/FAIL (available! (root x) key)))
-      (return-from :done v/FAIL))
+    (while (has? x CONCURRENT)
+      (when (and (!= 0 (v/d (root x))) (= v/FAIL (available! (root x) key))) (return-from :done v/FAIL))
+      (when (split? x)
+        (let [y (part x key) token (sched/enter-object! (root y)) r (write! y key val access expected)]
+          (sched/leave-object! token) (return-from :done r)))
+      (let [r (store-at! x key val access expected)]
+        (unless (and (= r v/END) (= expected v/ABSENT)) (return-from :done r))))
+    (store-at! x key val access expected)))
+; END means that others were faster, which only happens to a concurrent map
+; while a method of a key runs.
+(defn store-at! [(x u64) (key u64) (val u64) (access bool) (expected u64)] (-> u64)
+  (block :done
     (when (and (has? x ENUM) (!= val v/ABSENT)
                (= v/FAIL (enums/check-key! (v/d (root x)) key (has? x SET))))
       (return-from :done v/FAIL))
@@ -140,12 +219,15 @@
             (when (= ok v/FAIL) (return-from :done v/FAIL))
             (when (= ok v/FALSE) (return-from :done (if (= val v/ABSENT) v/ABSENT (v/illegal! "key out of range"))))))))
     (when (has? x WEAK) (expire! (root x)))
-    (let [cell (root x) b (v/a cell) remove (= val v/ABSENT)
-          id (stored-key x key (not remove)) prev (col/lookup b id v/ABSENT)]
+    (let [cell (root x) b (v/a cell) claims (v/d cell) remove (= val v/ABSENT)
+          id (stored-key x key (not remove)) prev (if (v/is? b v/BOX) (panic "store to a map that has split") (col/lookup b id v/ABSENT))]
       (when (= prev v/FAIL) (return-from :done v/FAIL))
       (when (and remove (= prev v/ABSENT)) (return-from :done v/ABSENT))
       (let [m (if remove (col/dissoc b id) (col/assoc b id val))]
         (when (= v/FAIL m) (return-from :done v/FAIL))
+        (when (has? x CONCURRENT)
+          (when (or (!= b (v/a cell)) (!= claims (v/d cell)) (and (!= expected v/ABSENT) (!= expected b)))
+            (return-from :done v/END)))
         (v/put-a! cell m) (notify-entry! cell key val)
         (when (or remove (= prev v/ABSENT))
           (bump! cell)
@@ -166,7 +248,8 @@
         prev))))
 (defn present [(r u64)] (-> u64) (if (= r v/ABSENT) 0 r))
 (defn seq-items [(x u64) (mode i64)] (-> u64)
-  (let [b (backing x)]
+  (if (split? x) (parts-seq (parts x) 0 mode) (seq-of x (backing x) mode)))
+(defn seq-of [(x u64) (b u64) (mode i64)] (-> u64)
     (cond (= b v/FAIL) v/FAIL
           (has? x ENUM)
           (let [universe (v/a (v/d (root x))) out (v/buffer (v/length b))]
@@ -188,7 +271,7 @@
           (for [i (range 0 (v/length buf))]
             (let [k (v/item buf (if (has? x REVERSED) (- (- (v/length buf) i) 1) i)) val (col/lookup b k 0)]
               (v/append! out (cond (= mode 1) k (= mode 2) val :else (vec/entry k val)))))
-          (col/seq out)))))
+          (col/seq out))))
 (defn as-text [(x u64)] (-> u64)
   (let [(mut out) (utf/builder) set (has? x SET) (mut s) (seq-items x (if set 1 0)) (mut first) true]
     (push! (mut out) (if set 91 123))
@@ -202,6 +285,15 @@
                                       :else (v/string (pr/string val)))))))
       (set! s (col/next-of s)))
     (push! (mut out) (if set 93 125)) (v/finish! (mut out))))
+;;; A map has the lock of its cell, together with everything that shows
+;;; or changes the same cell: wrappers, ranges, views, entries, iterators.
+(defn own :cc (cc/NativeCc::C) [(x u64)] (-> u64)
+  (let [(mut y) x]
+    (when (v/flavor? y v/JENTRY) (unless (= 0 (v/c (v/d y))) (set! y (v/c (v/d y)))))
+    (when (v/flavor? y v/JVIEW) (set! y (v/a (v/d y))))
+    (if (or (v/flavor? y v/JMAP) (v/flavor? y v/JSET)) (root y) (v/d y))))
+(defn own-iter :cc (cc/NativeCc::C) [(it u64)] (-> u64) (root (v/a (v/d it))))
+(defn finder [] (-> u64) (bind/finder (fnptr-of own)))
 ;;; key and val on a live entry read the current mapping. Entries returned
 ;;; by navigation are immutable snapshots even when the tree later changes.
 (defn entry-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -218,7 +310,7 @@
             :else (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds"))
       (= op "setValue")
       (cond immutable (obj/unsupported!)
-            (and (or concurrent (!= found v/ABSENT)) (= v/FAIL (write! owner k a false))) v/FAIL
+            (and (or concurrent (!= found v/ABSENT)) (= v/FAIL (write! owner k a false v/ABSENT))) v/FAIL
             :else (do (v/put-b! st a) value))
       (= op "hashCode") (v/small (cast i64 (p/cast i32 (^ (hc/hash k) (hc/hash value)))))
       (or (= op "equiv") (= op "equals"))
@@ -231,7 +323,7 @@
       :else (obj/unsupported!))))
 (defn entry [(cls String) (x u64) (k u64) (val u64) (immutable bool)] (-> u64)
   (let [st (v/make v/BOX (if immutable 1 0) k val x 0)
-        e (obj/make cls st "getKey getValue setValue hashCode equals equiv toString nth count size" (bind/address (fnptr-of entry-op)))]
+        e (obj/create cls st "getKey getValue setValue hashCode equals equiv toString nth count size" (bind/address (fnptr-of entry-op)) (finder))]
     (v/set-length! e v/JENTRY) e))
 (defn exported-entry [(x u64) (k u64) (val u64)] (-> u64)
   (let [cell (root x) cls (ty/cls-name (v/a x))]
@@ -407,8 +499,8 @@
         cls (iterator-class x mode)]
     (obj/parents! cls "java.util.Iterator")
     (if (has? x WRAPPED)
-        (obj/adapter cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))
-        (obj/make cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)))))))
+        (obj/adapter cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own-iter)))
+        (obj/create cls st "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op)) (bind/finder (fnptr-of own-iter)))))))
 (defn view-class [(x u64) (mode i64)] (-> String)
   (cond
     (has? x ENUM)
@@ -508,8 +600,8 @@
                               (while (and (!= s 0) (!= s v/FAIL))
                                 (set! h (p/iadd h (hc/hash (col/first-of s)))) (set! s (col/next-of s)))
                               (v/integer (cast i64 (p/cast i32 h))))
-          (or (= nm "size") (= nm "count")) (v/small (v/length (backing x)))
-          (= nm "isEmpty") (v/boolean (= 0 (v/length (backing x))))
+          (or (= nm "size") (= nm "count")) (v/small (size-of x))
+          (= nm "isEmpty") (v/boolean (= 0 (size-of x)))
           (= nm "iterator") (iterator x mode)
           (= nm "toArray") (jl/array (col/collect (exposed-seq x mode)) a)
           (= nm "contains") (cond (= mode 0) (entry-matches x a)
@@ -538,7 +630,7 @@
             :else (let [r (navigate! base op xs keys) e (mon/exit! lock)] (if (= e v/FAIL) e r))))))
 (defn install-nav! [(cl u64) (keys bool)] (-> void)
   (when (= 0 (v/lookup (v/b cl) "comparator"))
-    (obj/methods! cl (if keys (set-nav) (map-nav)) (bind/address (fnptr-of navigation-op)))))
+    (obj/extend! cl (if keys (set-nav) (map-nav)) (bind/address (fnptr-of navigation-op)) (finder))))
 ;;; Sequenced views share the original order and modification count.
 ; Insertion through a reversed map follows the backing map's ordinary
 ; policy. Only explicit putFirst / putLast reposition an existing key.
@@ -568,7 +660,7 @@
       (view x (cond (= nm "sequencedKeySet") 1 (= nm "sequencedValues") 2 :else 0))
       (or (utf/starts? nm "put") (utf/starts? nm "add"))
       (if view? (obj/unsupported!)
-        (let [set (has? x SET) prev (write! x k (if set k (arg xs 2)) false)]
+        (let [set (has? x SET) prev (write! x k (if set k (arg xs 2)) false v/ABSENT)]
           (if (= prev v/FAIL) prev (do (reposition! x k first) (if set 0 (present prev))))))
       (= len 0) (if (or view? (has? x SET)) (obj/exhausted!) 0)
       :else (let [key (v/item order (if (!= first (has? x REVERSED)) 0 (- len 1)))
@@ -604,15 +696,15 @@
         state (v/make v/BOX mode x 0 0 0)
         methods "seq snapshot count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString hashCode"
         fn (bind/address (fnptr-of view-op))
-        result (if (has? x WRAPPED) (obj/adapter cls state methods fn) (obj/make cls state methods fn))]
+        result (if (has? x WRAPPED) (obj/adapter cls state methods fn (finder)) (obj/create cls state methods fn (finder)))]
     (v/set-length! result v/JVIEW)
     (when (and (= mode 1) (= cls "java.util.concurrent.ConcurrentHashMap$KeySetView")
                (= 0 (v/lookup (v/b (v/a result)) "getMappedValue")))
-      (obj/methods! (v/a result) "getMappedValue" (bind/address (fnptr-of view-op))))
+      (obj/extend! (v/a result) "getMappedValue" (bind/address (fnptr-of view-op)) (finder)))
     (obj/parents! cls (if (= mode 2) "java.util.Collection java.lang.Iterable" "java.util.Set java.util.Collection java.lang.Iterable"))
     (when (and (has? x LINKED) (not (has? x (| COPY WRAPPED))) (= 0 (v/lookup (v/b (v/a result)) "reversed")))
-      (obj/methods! (v/a result) "reversed getFirst getLast removeFirst removeLast addFirst addLast"
-                    (bind/address (fnptr-of sequence-op)))
+      (obj/extend! (v/a result) "reversed getFirst getLast removeFirst removeLast addFirst addLast"
+                    (bind/address (fnptr-of sequence-op)) (finder))
       (obj/parents! cls (if (= mode 2) "java.util.SequencedCollection" "java.util.SequencedCollection java.util.SequencedSet")))
     (when sequenced (obj/parents! cls (if (= mode 2) "java.util.SequencedCollection"
                                                   "java.util.SequencedSet java.util.SequencedCollection")))
@@ -622,12 +714,17 @@
     result))
 (defn clear! [(x u64)] (-> u64)
   (let [cell (root x)]
-    (if (!= (window x) 0)
+    (cond (split? x)
+      (let [all (parts x)]
+        (for [i (range 0 PARTS)]
+          (let [y (v/at all i) token (sched/enter-object! (root y))] (clear! y) (sched/leave-object! token))) 0)
+      (!= (window x) 0)
       (block :out
         (let [(mut s) (seq-items x 1)]
           (while (and (!= 0 s) (!= s v/FAIL))
             (when (= v/FAIL (change! x (col/first-of s) v/ABSENT)) (return-from :out v/FAIL))
             (set! s (col/next-of s))) s))
+      :else
       (do
         (when (!= (v/c cell) 0)
           (let [nodes (v/c cell) ps (col/pairs nodes)]
@@ -647,7 +744,7 @@
           (when (= r v/FAIL) (return-from :done r))
           (when (or (!= order (v/b cell)) (>= i (v/length order)) (!= k (v/item order i)))
             (return-from :done (jl/cme!)))
-          (when (and replace (= v/FAIL (write! x k r false))) (return-from :done v/FAIL))
+          (when (and replace (= v/FAIL (write! x k r false v/ABSENT))) (return-from :done v/FAIL))
           (set! i (+ i 1))))
       (if (= prev (v/length cell)) 0 (jl/cme!)))))
 (defn each! [(x u64) (fn u64) (replace bool)] (-> u64)
@@ -659,18 +756,31 @@
         (let [e (col/first-of s) k (if set e (vec/nth e 0))
               r (if set (obj/invoke fn "accept" [k]) (obj/invoke fn (if replace "apply" "accept") [k (vec/nth e 1)]))]
           (when (= r v/FAIL) (return-from :done r))
-          (when (!= prev (v/length cell)) (return-from :done (jl/cme!)))
-          (when (and replace (= v/FAIL (write! x k r false))) (return-from :done v/FAIL)))
+          (cond (has? x CONCURRENT)
+                (when (and replace (= v/FAIL (replace-from! x k (vec/nth e 1) r fn))) (return-from :done v/FAIL))
+                (!= prev (v/length cell)) (return-from :done (jl/cme!))
+                replace (when (= v/FAIL (write! x k r false v/ABSENT)) (return-from :done v/FAIL))
+                :else (do)))
         (set! s (col/next-of s))) s)))
+; Replace the value that the function has seen, or else ask it again.
+(defn replace-from! [(x u64) (key u64) (old u64) (val u64) (fn u64)] (-> u64)
+  (let [(mut seen) old (mut next) val (mut r) v/FALSE]
+    (while (= r v/FALSE)
+      (set! r (if (= next v/FAIL) v/FAIL (update! x "replace" [x key seen next])))
+      (when (= r v/FALSE)
+        (set! seen (lookup x key v/ABSENT))
+        (cond (= seen v/FAIL) (set! r seen) (= seen v/ABSENT) (set! r v/TRUE)
+              :else (set! next (obj/invoke fn "apply" [key seen])))))
+    r))
 (defn put-all! [(x u64) (items u64)] (-> u64)
   (block :done
-    (let [set (has? x SET) before (v/length (backing x)) (mut s) (col/seq items)]
+    (let [set (has? x SET) before (if set (size-of x) 0) (mut s) (col/seq items)]
       (while (and (!= s 0) (!= s v/FAIL))
         (let [e (col/first-of s)]
           (unless (or set (col/map-entry? e) (and (vec/vector? e) (= 2 (v/length e)))) (return-from :done (v/type-error! "Expected map entry")))
           (when (= v/FAIL (if set (change! x e e) (change! x (col/nth e 0 0) (col/nth e 1 0)))) (return-from :done v/FAIL)))
         (set! s (col/next-of s)))
-      (if (or (= v/FAIL s) (not set)) s (v/boolean (!= before (v/length (backing x))))))))
+      (if (or (= v/FAIL s) (not set)) s (v/boolean (!= before (size-of x)))))))
 (defn update! [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [a (arg xs 1) b (arg xs 2) c (arg xs 3) multi (or (= nm "clear") (= nm "putAll") (= nm "addAll")
                          (= nm "removeAll") (= nm "replaceAll") (= nm "retainAll") (= nm "removeIf"))]
@@ -680,9 +790,13 @@
                 (and (= b 0) (or (= nm "replace") (= nm "merge") (= nm "putIfAbsent") (utf/starts? nm "compute")))
                 (and (= c 0) (or (= nm "merge") (and (= nm "replace") (= 4 (len xs))))))) (jl/npe!)
           (and (has? x CONCURRENT) (not multi) (= v/FAIL (available! (root x) a))) v/FAIL
-          :else (update-key! x nm xs))))
+          (and (not multi) (split? x))
+          (let [y (part x a) token (sched/enter-object! (root y)) r (update! y nm xs)]
+            (sched/leave-object! token) r)
+          :else (let [r (update-key! x nm xs)] (if (= r v/END) (update! x nm xs) r)))))
+(defn done [(r u64)] (-> u64) (if (or (= r v/FAIL) (= r v/END)) r v/TRUE))
 (defn update-key! [(x u64) (nm String) (xs (slice u64))] (-> u64)
-  (let [a (arg xs 1) b (arg xs 2) c (arg xs 3) n (len xs) m (backing x) set (has? x SET)
+  (let [a (arg xs 1) b (arg xs 2) c (arg xs 3) n (len xs) set (has? x SET) seen (v/a (root x))
         old (if (or (= nm "put") (= nm "add") (= nm "putAll") (= nm "addAll") (= nm "removeAll")
                     (= nm "retainAll") (= nm "removeIf") (= nm "clear") (= nm "replaceAll"))
                   v/ABSENT (lookup x a v/ABSENT)) empty (= old v/ABSENT) value (present old)]
@@ -692,7 +806,7 @@
       (= nm "clear") (clear! x)
       (or (= nm "removeAll") (= nm "retainAll") (= nm "removeIf"))
       (block :done
-        (let [items (if (= nm "removeIf") 0 (col/collect a)) (mut s) (seq-items x 1)]
+        (let [items (if (= nm "removeIf") 0 (col/collect a)) (mut s) (seq-items x 1) (mut changed) false]
           (when (= items v/FAIL) (return-from :done v/FAIL))
           (while (and (!= 0 s) (!= s v/FAIL))
             (let [k (col/first-of s) stamp (v/length (root x))
@@ -700,38 +814,61 @@
                             (v/boolean (= (= nm "retainAll") (< (jl/find items k false) 0))))]
               (when (= match v/FAIL) (return-from :done match))
               (when (and (not (has? x (| CONCURRENT COPY))) (!= stamp (v/length (root x)))) (return-from :done (jl/cme!)))
-              (when (and (v/truth? match) (= v/FAIL (change! x k v/ABSENT))) (return-from :done v/FAIL)))
+              (when (v/truth? match)
+                (let [r (change! x k v/ABSENT)]
+                  (when (= v/FAIL r) (return-from :done v/FAIL))
+                  (unless (= r v/ABSENT) (set! changed true)))))
             (set! s (col/next-of s)))
-          (v/boolean (!= (v/length m) (v/length (backing x))))))
+          (v/boolean changed)))
       (or (= nm "putAll") (= nm "addAll")) (put-all! x a)
       (= nm "replaceAll") (each! x a true)
       (= nm "add") (let [r (change! x a a)] (if (= r v/FAIL) r (v/boolean (= r v/ABSENT))))
       (or (= nm "put") (= nm "setProperty")) (present (change! x a b))
-      (= nm "putIfAbsent") (if (= 0 value) (present (change! x a b)) (do (accessed! x a) value))
+      (= nm "putIfAbsent") (if (= 0 value) (present (change-from! x seen a b)) (do (accessed! x a) value))
       (= nm "replace")
-      (cond (= n 3) (if empty 0 (change! x a b))
+      (cond (= n 3) (if empty 0 (change-from! x seen a b))
             (or empty (not (same? x old b))) v/FALSE
-            :else (if (= v/FAIL (change! x a c)) v/FAIL v/TRUE))
+            :else (done (change-from! x seen a c)))
       (= nm "remove")
       (if (or set (= n 3))
           (cond (or empty (and (not set) (not (same? x old b)))) v/FALSE
-                (= v/FAIL (change! x a v/ABSENT)) v/FAIL :else v/TRUE)
+                :else (done (change-from! x seen a v/ABSENT)))
           (present (change! x a v/ABSENT)))
       (and (= nm "computeIfAbsent") (!= value 0)) (do (accessed! x a) value)
       (and (= nm "computeIfPresent") (= value 0)) 0
       (and (= nm "merge") (= b 0)) (jl/npe!)
       (or (= nm "merge") (utf/starts? nm "compute"))
-      (let [cell (root x) generation (v/length cell) concurrent (has? x CONCURRENT)
-            reserved (if concurrent (reserve! cell a empty) 0)
-            val (cond (= nm "computeIfAbsent") (obj/invoke b "apply" [a])
-                      (= nm "merge") (if (= value 0) b (obj/invoke c "apply" [value b]))
-                      :else (obj/invoke b "apply" [a value]))]
-        (release! cell a reserved)
-        (cond (= v/FAIL val) val
-              (and (not concurrent) (not (has? x (| IDENTITY WEAK))) (!= generation (v/length cell))) (jl/cme!)
-              (and (= nm "computeIfAbsent") (= val 0)) 0
-              (= v/FAIL (change! x a (if (= 0 val) v/ABSENT val))) v/FAIL :else val))
+      (if (has? x CONCURRENT) (compute-alone! x nm xs)
+        (let [cell (root x) generation (v/length cell) val (computed nm xs value)]
+          (cond (= v/FAIL val) val
+                (and (not (has? x (| IDENTITY WEAK))) (!= generation (v/length cell))) (jl/cme!)
+                (and (= nm "computeIfAbsent") (= val 0)) 0
+                (= v/FAIL (change! x a (if (= 0 val) v/ABSENT val))) v/FAIL :else val)))
       :else (bind/unimplemented! "Unknown Java collection method " nm))))
+(defn computed [(nm String) (xs (slice u64)) (value u64)] (-> u64)
+  (let [a (arg xs 1) b (arg xs 2)]
+    (cond (= nm "computeIfAbsent") (obj/invoke b "apply" [a])
+          (= nm "merge") (if (= value 0) b (obj/invoke (arg xs 3) "apply" [value b]))
+          :else (obj/invoke b "apply" [a value]))))
+; The key is reserved from before its value is read until the new one is
+; stored. A map with a reservation does not split, but it can do so while
+; the first one is made, which may call the key's own equals method.
+(defn compute-alone! [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (block :done
+    (when (split? x) (return-from :done v/END))
+    (let [cell (root x) key (arg xs 1) hold (reserve! cell key)]
+      (when (= hold v/END) (return-from :done v/END))
+      (when (split? x) (release! cell key hold) (return-from :done v/END))
+      (let [old (lookup x key v/ABSENT) value (present old)
+            settled (or (= old v/FAIL) (and (= nm "computeIfAbsent") (!= value 0))
+                        (and (= nm "computeIfPresent") (= value 0)))]
+        (unless (= hold 0) (v/put-b! hold (v/boolean (= old v/ABSENT))))
+        (let [(mut val) (if settled value (computed nm xs value))]
+          (unless (or settled (= val v/FAIL) (and (= nm "computeIfAbsent") (= val 0)))
+            (let [(mut r) v/END]
+              (while (= r v/END) (set! r (store-at! x key (if (= 0 val) v/ABSENT val) true v/ABSENT)))
+              (when (= r v/FAIL) (set! val v/FAIL))))
+          (release! cell key hold) val)))))
 (defn map-for-each :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
     (let [xs (slice::new argv n) x (arg xs 0) fn (arg xs 1)]
@@ -787,7 +924,9 @@
     (v/small (p/cast i64 (p/cast i32 result)))))
 (defn map-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)
-        b (backing x) set (has? x SET) mode (if set 1 0)]
+        ; Only these two need the parts of a split map in one map.
+        b (if (and (split? x) (not (or (= nm "snapshot") (= nm "hashCode")))) 0 (backing x))
+        set (has? x SET) mode (if set 1 0)]
     (cond
       (= b v/FAIL) v/FAIL
       (= nm "seq") (exposed-seq x mode)
@@ -798,14 +937,14 @@
           (set! s (col/next-of s))) out)
       (= nm "snapshot") b
       (or (= nm "equiv") (= nm "equals")) (identity-equal x k)
-      (or (= nm "size") (= nm "count")) (v/small (v/length b))
-      (= nm "isEmpty") (v/boolean (= (v/length b) 0))
+      (or (= nm "size") (= nm "count")) (v/small (size-of x))
+      (= nm "isEmpty") (v/boolean (= (size-of x) 0))
       (and (= nm "hashCode") (has? x (| IDENTITY WEAK))) (special-hash x b)
       (= nm "hashCode") (hc/value b)
       (= nm "toString") (as-text x)
       (= nm "iterator") (iterator x mode)
       (= nm "toArray") (jl/array (col/collect (seq-items x mode)) k)
-      (= nm "mappingCount") (v/integer (v/length b))
+      (= nm "mappingCount") (v/integer (size-of x))
       (= nm "keySet")
       (if (and (has? x CONCURRENT) (= n 2))
         (if (= 0 k) (jl/npe!) (let [out (make-view x 1 false)] (v/put-b! (v/d out) k) out))
@@ -836,26 +975,74 @@
       (and (= nm "clone") (has? x SORTED)) (sorted-ctor set x (has? x SKIP))
       (= nm "clone") (new (ty/cls-name (v/a x)) (flags x) x)
       :else (update! x nm xs))))
+;;; Change a ConcurrentHashMap for one key. This takes the lock of the cell
+;;; or of a part itself, and notices collisions.
+(defn keyed-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (when (= n 1) (return-from :done (obj/slower self n argv)))
+    (let [x (load argv) xs (slice::new argv n) nm (opname self) put (and (= n 3) (= nm "put"))]
+      (while (not (split? x))
+        (let [before (sched/collisions) token (sched/enter-object! (root x)) collided (!= before (sched/collisions))
+              whole (not (split? x))
+              r (cond (not whole) 0 put (present (change! x (arg xs 1) (arg xs 2))) :else (update! x nm xs))]
+          (when (and whole collided (!= r v/FAIL) (not (split? x))) (crowded! x))
+          (sched/leave-object! token)
+          (when whole (return-from :done r))))
+      (if put (present (change! x (arg xs 1) (arg xs 2))) (update! x nm xs)))))
+;;; A map is a persistent map in a cell, so reading it needs no lock,
+;;; unless that has to record the access or to drop dead keys.
+(defn readable? [(x u64)] (-> bool) (not (has? x (| WEAK (| ACCESS LOCKED)))))
+(defn quick-get :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (and (or (= n 2) (= n 3)) (readable? x)) (lookup x (load (index argv 1)) (if (= n 3) (load (index argv 2)) 0))
+        (obj/slower self n argv))))
+(defn quick-contains :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (and (= n 2) (readable? x)) (contains-key x (load (index argv 1))) (obj/slower self n argv))))
+(defn quick-put :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load argv)]
+    (if (and (= n 3) (not (has? x LOCKED))) (present (change! x (load (index argv 1)) (load (index argv 2)))) (map-op self n argv))))
+(defn install-quick! :inline (Never) [(cl u64) (set bool)] (-> void)
+  (let [took (sched/take!) key (if set "contains" "containsKey")]
+    (unless (= (bind/address (fnptr-of quick-contains)) (v/a (v/lookup (v/b cl) key)))
+      (unless set
+        (obj/quicken! cl "get" (bind/address (fnptr-of quick-get)))
+        (obj/quicken! cl "getOrDefault" (bind/address (fnptr-of quick-get)))
+        (obj/quicken! cl "valAt" (bind/address (fnptr-of quick-get)))
+        (obj/extend! cl "put" (bind/address (fnptr-of quick-put)) (finder)))
+      (obj/quicken! cl key (bind/address (fnptr-of quick-contains))))
+    (sched/drop! took)))
+;;; The entry for the methods of Properties that read and write files, which
+;;; clj.properties supplies.
+(defn stored [] (-> (ptr u64)) (p/alloc-static u64))
 (defn wrap [(name String) (cell u64) (flags i64)] (-> u64)
   (let [set (!= 0 (& flags SET))
-        x (obj/make name (v/make v/BOX flags cell 0 0 0)
+        x (obj/create name (v/make v/BOX flags cell 0 0 0)
             (if set "seq snapshot size count isEmpty hashCode toString iterator toArray forEach contains containsAll valAt add addAll remove removeAll retainAll removeIf clear clone"
                     "seq snapshot size count isEmpty hashCode toString keySet values entrySet forEach contains containsValue containsKey get valAt getOrDefault put putAll putIfAbsent replace replaceAll compute computeIfAbsent computeIfPresent merge clear remove clone getProperty setProperty")
-            (bind/address (fnptr-of map-op)))]
+            (bind/address (fnptr-of map-op)) (finder))]
+    (unless (= (bind/address (fnptr-of quick-contains)) (v/a (v/lookup (v/b (v/a x)) (if set "contains" "containsKey"))))
+      (install-quick! (v/a x) set))
     (when (and (= name "java.util.IdentityHashMap") (= 0 (v/lookup (v/b (v/a x)) "equiv")))
-      (obj/methods! (v/a x) "equiv equals" (bind/address (fnptr-of map-op))))
+      (obj/extend! (v/a x) "equiv equals" (bind/address (fnptr-of map-op)) (finder)))
     (when (and (= name "java.util.Properties") (= 0 (v/lookup (v/b (v/a x)) "stringPropertyNames")))
-      (obj/methods! (v/a x) "stringPropertyNames propertyNames" (bind/address (fnptr-of map-op))))
+      (obj/extend! (v/a x) "stringPropertyNames propertyNames" (bind/address (fnptr-of map-op)) (finder))
+      (obj/extend! (v/a x) "load store" (load (stored)) obj/NOTHING))
     (when (and (= name "java.util.concurrent.ConcurrentHashMap") (= 0 (v/lookup (v/b (v/a x)) "mappingCount")))
-      (obj/methods! (v/a x) "mappingCount" (bind/address (fnptr-of map-op))))
+      (let [took (sched/take!)]
+        (when (= 0 (v/lookup (v/b (v/a x)) "mappingCount"))
+          (for [nm (split "put putIfAbsent replace compute computeIfAbsent computeIfPresent merge remove" " ")]
+            (obj/quicken! (v/a x) nm (bind/address (fnptr-of keyed-op))))
+          (obj/extend! (v/a x) "mappingCount" (bind/address (fnptr-of map-op)) (finder)))
+        (sched/drop! took)))
     (when (and (!= 0 (& flags SORTED))
                (or (= 0 (& flags WRAPPED)) (utf/ends? name "SortedMap") (utf/ends? name "SortedSet")
                    (utf/ends? name "NavigableMap") (utf/ends? name "NavigableSet") (utf/starts? name "java.util.ReverseOrder")))
       (install-nav! (v/a x) set))
     (when (and (!= 0 (& flags LINKED)) (= 0 (& flags (| COPY WRAPPED))) (= 0 (v/lookup (v/b (v/a x)) "reversed")))
-      (obj/methods! (v/a x) (if set "reversed addFirst addLast getFirst getLast removeFirst removeLast"
+      (obj/extend! (v/a x) (if set "reversed addFirst addLast getFirst getLast removeFirst removeLast"
           "reversed firstEntry lastEntry pollFirstEntry pollLastEntry putFirst putLast sequencedKeySet sequencedValues sequencedEntrySet")
-          (bind/address (fnptr-of sequence-op)))
+          (bind/address (fnptr-of sequence-op)) (finder))
       (obj/parents! name (if set "java.util.Set java.util.SequencedSet java.util.SequencedCollection java.lang.Iterable"
                                  "java.util.Map java.util.SequencedMap")))
     (v/set-length! x (if set v/JSET v/JMAP)) x))
@@ -947,7 +1134,7 @@
           (= kind "Collection")
           (let [obj (obj/adapter cls (v/make v/BOX mode x 0 0 0)
                          "seq count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString"
-                         (bind/address (fnptr-of collection-op)))]
+                         (bind/address (fnptr-of collection-op)) (finder))]
             (v/set-length! obj v/JCOLLECTION) obj)
           :else
           (let [native (and (v/flavor? x (if set v/JSET v/JMAP)) (not (v/proxy? x)))

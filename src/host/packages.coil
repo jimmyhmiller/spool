@@ -1,0 +1,65 @@
+;;; java.lang.Package and java.lang.Module, which follow from the name of a
+;;; class. The table says which module of the JDK has a package. A package that
+;;; is not listed belongs to the unnamed module, as everything on a class path
+;;; does.
+(module clj.packages)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.objects" :as obj)
+(import "clj.scheduler" :as sched)
+(import "clj.collections" :as col)
+(import "clj.throwable" :as err)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+; The longest prefix wins, so that a part comes before the whole.
+(const MODULES ["java.net.http" "java.net.http" "java.lang.management" "java.management" "javax.management" "java.management"
+                "java.lang.instrument" "java.instrument" "java.util.logging" "java.logging" "java.util.prefs" "java.prefs"
+                "javax.security.auth.kerberos" "java.security.jgss" "org.ietf.jgss" "java.security.jgss"
+                "java.sql" "java.sql" "javax.sql" "java.sql" "java.rmi" "java.rmi" "javax.naming" "java.naming"
+                "javax.script" "java.scripting" "javax.tools" "java.compiler" "javax.lang.model" "java.compiler"
+                "javax.annotation.processing" "java.compiler" "javax.xml" "java.xml" "org.w3c.dom" "java.xml" "org.xml.sax" "java.xml"
+                "java.awt" "java.desktop" "java.beans" "java.desktop" "java.applet" "java.desktop" "javax.swing" "java.desktop"
+                "javax.imageio" "java.desktop" "javax.sound" "java.desktop" "javax.print" "java.desktop" "javax.accessibility" "java.desktop"
+                "jdk.javadoc" "jdk.javadoc" "com.sun.net.httpserver" "jdk.httpserver" "com.sun.source" "jdk.compiler"
+                "java" "java.base" "javax.crypto" "java.base" "javax.net" "java.base" "javax.security" "java.base"
+                "sun" "java.base" "jdk.internal" "java.base"])
+(const PACKAGE "java.lang.Package")
+(const MODULE "java.lang.Module")
+;;; The object for each name, which is the same every time it is asked for.
+(defn known [] (-> (ptr u64)) (p/alloc-static u64))
+(defn the [(kind String) (name u64)] (-> u64)
+  (let [key (v/string (v/join kind (v/string (v/join " " (v/string name))))) old (v/lookup (load (known)) key)]
+    (if (!= 0 old) old
+      (let [took (sched/take!) again (v/lookup (load (known)) key)
+            x (if (!= 0 again) again
+                (obj/parallel kind name "getName toString isNamed getDescriptor isExported isOpen getImplementationTitle getImplementationVendor getImplementationVersion getSpecificationTitle getSpecificationVendor getSpecificationVersion isSealed" (bind/address (fnptr-of op))))]
+        (when (= 0 again) (v/add! (load (known)) (v/intern key) x))
+        (sched/drop! took) x))))
+;;; The package of a class by its name, or the empty text.
+(defn package-name [(cl String)] (-> String)
+  (block :done
+    (when (or (ty/primitive? cl) (utf/starts? cl "[")) (return-from :done "java.lang"))
+    (let [short (len (ty/bare cl))] (if (= short (len cl)) "" (sub cl 0 (- (- (len cl) short) 1))))))
+(defn package [(cl String)] (-> u64)
+  (if (or (ty/primitive? cl) (utf/starts? cl "[")) 0 (the PACKAGE (v/text (package-name cl)))))
+(defn module-of [(cl String)] (-> u64)
+  (let [name (package-name cl)]
+    (block :found
+      (for [i (range 0 (/ (len MODULES) 2))]
+        (let [prefix (get MODULES (* 2 i))]
+          (when (and (utf/starts? name prefix) (or (= (len name) (len prefix)) (= 46 (get name (len prefix)))))
+            (return-from :found (the MODULE (v/intern (get MODULES (+ 1 (* 2 i)))))))))
+      (the MODULE (v/text "")))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (load argv) name (v/d x) module (= MODULE (ty/cls-name (ty/of x))) unnamed (and module (= "" (v/string name)))]
+    (cond (= nm "getName") (if unnamed 0 name)
+          (= nm "isNamed") (v/boolean (not unnamed))
+          (or (= nm "isExported") (= nm "isOpen")) v/TRUE
+          (= nm "isSealed") v/FALSE
+          (= nm "toString") (cond unnamed (v/intern "unnamed module") module (v/join "module " (v/string name)) :else (v/join "package " (v/string name)))
+          :else 0)))
+(defn init! [] (-> void) (gc/root! (known)) (store! (known) (v/table)))

@@ -20,7 +20,7 @@
       (let [path (v/qualified "/usr/share/zoneinfo" name)
             result (match (fs/read-file (gc/byte-allocator) (v/string path))
                      (Ok [b] (v/text (cast String b))) (Err [_] (v/intern "")))]
-        (v/add! table (v/text name) result) (v/string result)))))
+        (v/string (v/memo! table (v/text name) result))))))
 (defn be [(s String) (i i64) (n i64)] (-> i64)
   (let [(mut word) (: 0 u64)]
     (for [j (range i (+ i n))] (set! word (| (<< word 8) (p/cast u64 (get s j)))))
@@ -28,23 +28,37 @@
 (defn next-header [(s String)] (-> i64)
   (+ 44 (+ (+ (be s 20 4) (be s 24 4))
            (+ (+ (* 8 (be s 28 4)) (* 5 (be s 32 4))) (+ (* 6 (be s 36 4)) (be s 40 4))))))
-(defn abbreviation [(zone String) (ms i64)] (-> String)
+;;; The position of the six bytes that describe the local time at a second of
+;;; the epoch: an offset, a flag, and an index for its name. The answer is -1
+;;; without data. The time of the last transition goes to `last`.
+(defn type-at [(s String) (time i64) (last (ptr i64)) (names (ptr i64))] (-> i64)
   (block :done
-    (let [s (zone-data zone)]
-      (when (or (< (len s) 44) (!= (sub s 0 4) "TZif")) (return-from :done ""))
-      (let [next (next-header s) extended (and (<= (+ next 44) (len s)) (= "TZif" (sub s next (+ next 4))))
-            base (if extended next 0) stride (if extended 8 4) times (+ base 44)
-            n (be s (+ base 32) 4) k (be s (+ base 36) 4)
-            types (+ times (* stride n)) table (+ types n) names (+ table (* k 6))
-            (mut lo) 0 (mut hi) n time (- (/ ms 1000) (if (< (% ms 1000) 0) 1 0))]
-        (when (>= names (len s)) (return-from :done ""))
-        (while (< lo hi)
-          (let [mid (/ (+ hi lo) 2) raw (be s (+ times (* stride mid)) stride)
-                stamp (if extended raw (p/cast i64 (p/cast i32 raw)))]
-            (if (> stamp time) (set! hi mid) (set! lo (+ 1 mid)))))
-        (let [id (if (> lo 0) (p/cast i64 (get s (- (+ types lo) 1))) 0)]
-          (when (>= id k) (return-from :done ""))
-          (let [start (+ names (p/cast i64 (get s (+ table (+ 5 (* 6 id)))))) (mut end) start]
-            (when (>= start (len s)) (return-from :done ""))
-            (while (and (< end (len s)) (!= (get s end) 0)) (set! end (+ end 1)))
-            (sub s start end)))))))
+    (when (or (< (len s) 44) (!= (sub s 0 4) "TZif")) (return-from :done -1))
+    (let [next (next-header s) extended (and (<= (+ next 44) (len s)) (= "TZif" (sub s next (+ next 4))))
+          base (if extended next 0) stride (if extended 8 4) times (+ base 44)
+          n (be s (+ base 32) 4) k (be s (+ base 36) 4)
+          types (+ times (* stride n)) table (+ types n) (mut lo) 0 (mut hi) n]
+      (store! names (+ table (* k 6)))
+      (when (>= (load names) (len s)) (return-from :done -1))
+      (store! last (if (= n 0) -9223372036854775807 (stamp-at s times stride (- n 1))))
+      (while (< lo hi)
+        (let [mid (/ (+ hi lo) 2)]
+          (if (> (stamp-at s times stride mid) time) (set! hi mid) (set! lo (+ 1 mid)))))
+      (let [id (if (> lo 0) (p/cast i64 (get s (- (+ types lo) 1))) 0)]
+        (if (>= id k) -1 (+ table (* 6 id)))))))
+(defn stamp-at [(s String) (times i64) (stride i64) (i i64)] (-> i64)
+  (let [raw (be s (+ times (* stride i)) stride)] (if (= stride 8) raw (p/cast i64 (p/cast i32 raw)))))
+;;; Whether the local time stays the same after the last transition. The last
+;;; line of the file has the rules, if there are any.
+(defn settled? [(s String)] (-> bool)
+  (let [(mut i) (- (len s) 2) (mut plain) true]
+    (while (and (>= i 0) (!= (get s i) 10)) (when (= (get s i) 44) (set! plain false)) (set! i (- i 1)))
+    (and (>= (get s 4) 50) (= (get s (- (len s) 1)) 10) plain)))
+(defn abbreviation [(zone String) (ms i64)] (-> String)
+  (let [s (zone-data zone) (mut last) 0 (mut names) 0
+        at (type-at s (- (/ ms 1000) (if (< (% ms 1000) 0) 1 0)) (mut last) (mut names))]
+    (if (< at 0) ""
+      (let [start (+ names (p/cast i64 (get s (+ at 5)))) (mut end) start]
+        (if (>= start (len s)) ""
+          (do (while (and (< end (len s)) (!= (get s end) 0)) (set! end (+ end 1)))
+              (sub s start end)))))))

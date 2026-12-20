@@ -7,6 +7,7 @@
 (import "clj.heap" :as gc)
 (import "clj.input" :use [num])
 (import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
 (import "clj.lists" :as jl)
 (import "clj.maps" :as maps)
 (import "clj.objects" :as obj)
@@ -51,7 +52,7 @@
         (= k 3) "java.util.Spliterator$OfDouble" :else "java.util.Spliterator"))
 (defn make [(name String) (mode i64) (flags i64) (k i64) (x u64) (size i64)] (-> u64)
   (let [s (p/cast (ptr State) (gc/allocate (cast i64 (sizeof State)) false))
-        sp (obj/make name (p/cast u64 s)
+        sp (obj/owned name (p/cast u64 s)
           "estimateSize getExactSizeIfKnown characteristics hasCharacteristics getComparator tryAdvance trySplit forEachRemaining"
           (bind/address (fnptr-of member)))]
     (unless (ty/isa? (v/a sp) "java.util.Spliterator")
@@ -84,7 +85,7 @@
   (let [it (v/c f) more (obj/invoke it "hasNext" [])]
     (cond (= v/FAIL more) more (v/truth? more) (obj/invoke it "next" []) :else v/END)))
 (defn iterator-pull [(it u64)] (-> u64)
-  (bind/builtin (bind/address (fnptr-of fetch-iterator)) "next" it))
+  (bind/parallel (bind/address (fnptr-of fetch-iterator)) "next" it))
 (defn from-map [(x u64) (backing u64) (mode i64)] (-> u64)
   (let [cls (ty/cls-name (v/a backing)) values (= mode 2)
         suffix (cond values "$ValueSpliterator" (= mode 0) "$EntrySpliterator" :else "$KeySpliterator")
@@ -150,9 +151,11 @@
     (let [mode (.mode s) x (.owner s)]
       (cond
         (= mode LIST)
-        (do (unless (jl/valid? x) (return-from :out (jl/cme!)))
-            (set! (.version s) (v/c (jl/buffer x)))
-            (set! (.fence s) (v/length (jl/buffer x))))
+        (when (= v/FAIL (sched/owning (jl/state x)
+                (if (not (jl/valid? x)) (jl/cme!)
+                  (do (set! (.version s) (v/c (jl/buffer x)))
+                      (set! (.fence s) (v/length (jl/buffer x))) 0))))
+          (return-from :out v/FAIL))
         (= mode MAP)
         (let [origin (.base s) b (col/collect x)]
           (when (= b v/FAIL) (return-from :out v/FAIL))
@@ -160,7 +163,7 @@
           (set! (.fence s) (v/length b)))
         (= mode WRAPPED)
         (let [up (state (.base s)) nm (v/string (.operation s)) a (num (.argument s) 0)]
-          (when (= (bind! up) v/FAIL) (return-from :out v/FAIL))
+          (when (= (sched/owning (p/cast u64 up) (bind! up)) v/FAIL) (return-from :out v/FAIL))
           (let [n (- (.fence up) (.index up))]
             (set! (.fence s) (cond (not (has? s SIZED)) n (= nm "skip") (max 0 (- n a))
                                    (= nm "limit") (min n a) :else n))))
@@ -183,8 +186,9 @@
     (let [mode (.mode s) i (.index s) x (.owner s)]
       (when (and (>= i (.fence s)) (!= mode WRAPPED) (!= mode CURSOR)) (return-from :out v/END))
       (let [result
-            (cond (= mode LIST) (cond (< i (v/length (jl/buffer x))) (jl/at x i)
-                                      (jl/has? x jl/DEQUE) (jl/cme!) :else 0)
+            (cond (= mode LIST)
+                  (sched/owning (jl/state x)
+                    (cond (< i (v/length (jl/buffer x))) (jl/at x i) (jl/has? x jl/DEQUE) (jl/cme!) :else 0))
                   (= mode RANGE) (v/integer (+ (.bias s) i))
                   (= mode MAP) (v/item (.items s) i)
                   (= mode INDEXED) (if (vec/vector? x) (vec/nth x i) (v/item x i))
@@ -194,10 +198,11 @@
           (set! (.index s) (+ 1 i)))
         result))))
 (defn fetch :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [s (state (v/c f)) r (next! s)]
-    (if (or (= r v/FAIL) (= v/FAIL (check! s))) v/FAIL r)))
+  (let [s (state (v/c f))]
+    (sched/owning (p/cast u64 s)
+      (let [r (next! s)] (if (or (= r v/FAIL) (= v/FAIL (check! s))) v/FAIL r)))))
 (defn pull [(x u64)] (-> u64)
-  (bind/builtin (bind/address (fnptr-of fetch)) "advance" x))
+  (bind/parallel (bind/address (fnptr-of fetch)) "advance" x))
 (defn consume! [(s (ptr State)) (fn u64) (once bool)] (-> u64)
   (block :done
     (when (= fn 0) (return-from :done (jl/npe!)))

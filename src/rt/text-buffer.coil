@@ -1,59 +1,179 @@
-;;; StringBuilder and StringBuffer use a growable UTF-16 array. A cached
-;;; immutable string is invalidated on mutation. StringWriter.getBuffer
+;;; StringBuilder and StringBuffer count UTF-16 code units. Keep compact
+;;; ASCII until a non-ASCII write or a request for a UTF-16 pointer.
+;;; A cached immutable string is invalidated on mutation. StringWriter
 ;;; exposes this same object for the lifetime of the writer.
 (module clj.text-buffer)
 (import "clj.value" :as v)
+(import "clj.vector" :as vec)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
 (import "clj.unicode" :as uc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
-(import "coil.math" :use [max])
-(defn capacity [(b u64)] (-> i64) (p/cast i64 (v/b b)))
-(defn size [(b u64)] (-> i64) (p/cast i64 (v/c b)))
-(defn chars [(b u64)] (-> (ptr u16)) (p/cast (ptr u16) (v/a b)))
+(import "clj.scheduler" :as sched)
+(import "coil.math" :use [max min])
+; The first word of the storage holds its capacity in characters, and in
+; the high bit whether they take two bytes each. The block itself can have
+; room for more. The capacity then grows in place, through the sizes that a
+; program can ask for, without a copy for each of them. Each operation
+; loads the storage once and takes its limits from there. Threads which share a
+; StringBuilder by mistake can then lose updates, but not write elsewhere.
+(const WIDE (: 0x8000000000000000 u64))
+(defn word :inline (Always) [(a u64)] (-> u64) (load (p/cast (ptr u64) a)))
+(defn is-wide? :inline (Always) [(a u64)] (-> bool) (!= 0 (& (word a) WIDE)))
+(defn room :inline (Always) [(a u64)] (-> i64) (p/cast i64 (& (word a) 0x7fffffffffffffff)))
+(defn bytes-of :inline (Always) [(a u64)] (-> (ptr u8)) (p/cast (ptr u8) (+ a 8)))
+(defn chars-of :inline (Always) [(a u64)] (-> (ptr u16)) (p/cast (ptr u16) (+ a 8)))
+(defn sync? [(b u64)] (-> bool) (!= 0 (v/length b)))
+(defn wide? [(b u64)] (-> bool) (is-wide? (v/a b)))
+(defn capacity [(b u64)] (-> i64) (room (v/a b)))
+(defn size :inline (Always) [(b u64)] (-> i64) (p/cast i64 (v/c b)))
+; The number of characters that the loaded storage really has.
+(defn filled [(b u64) (a u64)] (-> i64) (min (size b) (room a)))
+(const SMALL-BLOCK 88)
+; With the first word, and room for whole words that end after the last
+; character. See v/copy-over!.
+(defn bytes-for [(n i64) (wide bool)] (-> i64) (+ 16 (* (if wide 2 1) n)))
+(defn alloc [(n i64) (wide bool)] (-> u64)
+  (let [bytes (bytes-for n wide)
+        a (gc/uninitialized-bytes! (if (and (>= bytes 24) (< bytes SMALL-BLOCK)) SMALL-BLOCK bytes))]
+    (store! (p/cast (ptr u64) a) (| (if wide WIDE 0) (cast u64 n))) a))
+; A StringBuffer is atomic. Its length word is 1, or 2 while a thread is
+; changing it. Nothing within may call user code. Allocations can wait for
+; a collection, so a waiting thread takes part in one as well. The only
+; thread needs no lock: another one starts between two operations.
+(const OPEN 1)
+(const BUSY 2)
+(defn contend! :inline (Never) [(b u64)] (-> void)
+  (while (not (v/change-phase! b OPEN BUSY)) (sched/relax!)))
+(defn enter! :inline (Always) [(b u64)] (-> void)
+  (when (and (sync? b) (sched/multiple?)) (unless (v/change-phase! b OPEN BUSY) (contend! b))))
+(defn leave! :inline (Always) [(b u64)] (-> void)
+  (when (sync? b) (v/set-length! b OPEN)))
+(defn widen! [(b u64)] (-> u64)
+  (let [a (v/a b)]
+    (if (is-wide? a) a
+      (let [new (alloc (room a) true)]
+        (utf/widen-ascii! (chars-of new) (bytes-of a) (filled b a))
+        (v/put-a! b new) new))))
+(defn chars [(b u64)] (-> (ptr u16)) (chars-of (widen! b)))
 (defn ptr [(b u64) (off i64)] (-> (ptr i8)) (p/cast (ptr i8) (index (chars b) off)))
-(defn alloc [(n i64)] (-> u64) (p/cast u64 (gc/bytes! (* 2 (+ 1 n)))))
 (defn create [(sync bool) (cap i64)] (-> u64)
-  (v/make v/STRING-BUILDER (if sync 1 0) (alloc cap) (p/cast u64 cap) 0 0))
-(defn resize! [(b u64) (cap i64)] (-> void)
-  (let [new (alloc cap)]
-    (c/memcpy (p/cast (ptr i8) new) (ptr b 0) (p/cast isize (* 2 (size b))))
-    (v/put-a! b new) (v/put-b! b (p/cast u64 cap))))
-(defn ensure! [(b u64) (cap i64)] (-> void)
-  (when (> cap (capacity b)) (resize! b (max cap (+ 2 (* 2 (capacity b)))))))
+  (v/make v/STRING-BUILDER (if sync OPEN 0) (alloc cap false) 0 0 0))
+(defn resize! [(b u64) (cap i64)] (-> u64)
+  (let [a (v/a b) wide (is-wide? a) new (alloc cap wide)]
+    (c/memcpy (p/cast (ptr i8) (+ new 8)) (p/cast (ptr i8) (+ a 8))
+              (p/cast isize (* (if wide 2 1) (min cap (filled b a)))))
+    (v/put-a! b new) new))
+; Make room for a total number of characters, and return the storage.
+(defn ensure! :inline (Always) [(b u64) (cap i64)] (-> u64)
+  (let [a (v/a b)] (if (> cap (room a)) (grow! b a cap) a)))
+(defn grow! :inline (Never) [(b u64) (a u64) (cap i64)] (-> u64)
+  (let [n (max cap (+ 2 (* 2 (room a)))) wide (is-wide? a) bytes (bytes-for n wide)]
+    (if (<= bytes (* 8 (gc/words-in a)))
+      (do (store! (p/cast (ptr u64) a) (| (if wide WIDE 0) (cast u64 n))) a)
+      (resize! b n))))
+; The string is remembered until the next change. A thread that raced with
+; a change could store it too late, hence the comparison of the sizes.
 (defn text [(b u64)] (-> u64)
-  (when (= 0 (v/d b)) (v/put-d! b (utf/decode (chars b) (size b))))
-  (v/d b))
-(defn nth [(b u64) (i i64)] (-> u64) (v/character (p/cast i64 (load (index (chars b) i)))))
+  (enter! b)
+  (let [s (v/d b) a (v/a b) n (filled b a)]
+    (if (and (!= 0 s) (= n (utf/size s))) (do (leave! b) s)
+      (let [new (if (is-wide? a) (utf/decode (chars-of a) n)
+                  (let [s (v/text (cast String (slice::new (bytes-of a) n)))] (v/cache-count! s n) s))]
+        (v/put-d! b new) (leave! b) new))))
+(defn nth [(b u64) (i i64)] (-> u64)
+  (let [a (v/a b)]
+    (v/character (cond (>= i (room a)) 0
+                       (is-wide? a) (p/cast i64 (load (index (chars-of a) i)))
+                       :else (p/cast i64 (load (index (bytes-of a) i)))))))
 (defn put! [(b u64) (i i64) (c i64)] (-> void)
-  (v/put-d! b 0) (store! (index (chars b) i) (p/cast u16 c)))
+  (v/put-d! b 0)
+  (let [narrow (and (>= c 0) (< c 128)) a (if narrow (v/a b) (widen! b))]
+    (cond (>= i (room a)) (do)
+          (is-wide? a) (store! (index (chars-of a) i) (p/cast u16 c))
+          :else (store! (index (bytes-of a) i) (p/cast u8 c)))))
 (defn length! [(b u64) (n i64)] (-> void)
-  (ensure! b n)
-  (when (> n (size b)) (c/memset (ptr b (size b)) 0 (p/cast isize (* 2 (- n (size b))))))
-  (v/put-c! b (p/cast u64 n)) (v/put-d! b 0))
+  (let [a (ensure! b n) old (size b)]
+    (when (> n old)
+      (let [width (if (is-wide? a) 2 1)]
+        (c/memset (index (p/cast (ptr i8) (+ a 8)) (* width old)) 0
+                  (p/cast isize (* width (- n old))))))
+    (v/put-c! b (p/cast u64 n)) (v/put-d! b 0)))
+(defn push-unit! [(b u64) (c i64)] (-> void)
+  (let [n (size b)]
+    (ensure! b (+ n 1)) (put! b n c) (v/put-c! b (cast u64 (+ n 1)))))
 (defn splice! [(b u64) (a i64) (end i64) (s String)] (-> void)
   (let [n (utf/units s) tail (- (size b) end) total (+ (+ a n) tail)]
     (ensure! b total)
-    (when (and (> tail 0) (!= (+ a n) end))
-      (c/memmove (ptr b (+ a n)) (ptr b end) (p/cast isize (* 2 tail))))
-    (let [(mut i) a]
-      (for [r (runes s)]
-        (let [cp (p/cast i64 (.value r))]
-          (when (> cp 65535)
-            (store! (index (chars b) i) (p/cast u16 (uc/high cp))) (set! i (+ i 1)))
-          (store! (index (chars b) i) (p/cast u16 (if (> cp 65535) (uc/low cp) cp)))
-          (set! i (+ i 1)))))
+    (let [storage (widen! b) dest (chars-of storage) (mut i) a]
+      ; Another thread can have replaced the storage by a smaller one.
+      (when (<= (max total (size b)) (room storage))
+        (when (and (> tail 0) (!= (+ a n) end))
+          (c/memmove (p/cast (ptr i8) (index dest (+ a n))) (p/cast (ptr i8) (index dest end)) (p/cast isize (* 2 tail))))
+        (for [r (runes s)]
+          (let [cp (p/cast i64 (.value r))]
+            (when (> cp 65535)
+              (store! (index dest i) (p/cast u16 (uc/high cp))) (set! i (+ i 1)))
+            (store! (index dest i) (p/cast u16 (if (> cp 65535) (uc/low cp) cp)))
+            (set! i (+ i 1))))))
     (v/put-c! b (p/cast u64 total)) (v/put-d! b 0)))
-(defn append! [(b u64) (s u64)] (-> void) (splice! b (size b) (size b) (v/string s)))
-(defn swap! [(b u64) (i i64) (j i64)] (-> void)
-  (let [a (index (chars b) i) c (index (chars b) j) saved (load a)]
-    (store! a (load c)) (store! c saved)))
+(defn copy-ascii! :inline (Always) [(a u64) (wide bool) (pos i64) (s u64)] (-> void)
+  (let [n (v/length s) src (p/cast (ptr u8) (+ s 16))]
+    (if wide (utf/widen-ascii! (index (chars-of a) pos) src n)
+      (v/copy-over! (p/cast u64 (index (bytes-of a) pos)) (p/cast u64 src) n))))
+(defn append! :inline (Always) [(b u64) (s u64)] (-> void)
+  (if (and (v/is? s v/STR) (utf/ascii? s))
+      (let [n (v/length s) pos (size b) total (+ pos n) a (ensure! b total)]
+        (copy-ascii! a (is-wide? a) pos s)
+        (v/put-c! b (cast u64 total)) (v/put-d! b 0))
+      (splice! b (size b) (size b) (v/string s))))
+;;; Append text that need not be a value of its own.
+(defn append-text! [(b u64) (s String)] (-> void)
+  (if (utf/ascii-bytes? (data s) (len s))
+    (let [n (len s) pos (size b) total (+ pos n) a (ensure! b total)]
+      (if (is-wide? a) (utf/widen-ascii! (index (chars-of a) pos) (data s) n)
+        (v/move-bytes! (p/cast u64 (index (bytes-of a) pos)) (p/cast u64 (data s)) n))
+      (v/put-c! b (cast u64 total)) (v/put-d! b 0))
+    (splice! b (size b) (size b) s)))
+(defn append-code! :inline (Always) [(b u64) (c i64)] (-> void)
+  (let [n (size b) a (v/a b)]
+    (cond (and (< c 128) (< n (p/cast i64 (word a))))
+          (do (store! (index (bytes-of a) n) (p/cast u8 c))
+              (v/put-c! b (p/cast u64 (+ n 1))) (v/put-d! b 0))
+          (> c 65535) (append! b (utf/single c))
+          :else (push-unit! b c))))
+; Validate all elements before changing the builder. Reproduce the
+; capacity after each append even though the buffer grows only once.
+; A view can start and finish partway through a leaf.
+(defn append-all! [(b u64) (xs u64)] (-> bool)
+  (block :miss
+    (let [stop (v/length xs) from (size b) (mut cap) (capacity b) (mut n) from (mut i) 0]
+      (while (< i stop)
+        (let [items (vec/span xs i)]
+          (for [s items]
+            (unless (and (v/is? s v/STR) (utf/ascii? s)) (return-from :miss false))
+            (set! n (+ n (v/length s)))
+            (when (> n cap) (set! cap (max n (+ 2 (* 2 cap))))))
+          (set! i (+ i (len items)))))
+      (set! i 0)
+      (let [a (if (> cap (capacity b)) (resize! b cap) (ensure! b cap)) wide (is-wide? a) (mut pos) from]
+        (while (< i stop)
+          (let [items (vec/span xs i)]
+            (for [s items]
+              (copy-ascii! a wide pos s)
+              (set! pos (+ pos (v/length s))))
+            (set! i (+ i (len items))))))
+      (v/put-c! b (cast u64 n)) (v/put-d! b 0)
+      true)))
 (defn reverse! [(b u64)] (-> void)
-  (let [n (size b) (mut i) 1]
-    (for [j (range 0 (/ n 2))] (swap! b j (- (- n 1) j)))
+  (let [a (widen! b) cs (chars-of a) n (filled b a) (mut i) 1]
+    (for [j (range 0 (/ n 2))] (swap! cs j (- (- n 1) j)))
     (while (< i n)
-      (when (and (uc/low? (v/code (nth b (- i 1)))) (uc/high? (v/code (nth b i))))
-        (swap! b (- i 1) i) (set! i (+ 1 i)))
+      (when (and (uc/low? (p/cast i64 (load (index cs (- i 1))))) (uc/high? (p/cast i64 (load (index cs i)))))
+        (swap! cs (- i 1) i) (set! i (+ 1 i)))
       (set! i (+ 1 i)))
     (v/put-d! b 0)))
+(defn swap! [(cs (ptr u16)) (i i64) (j i64)] (-> void)
+  (let [a (index cs i) c (index cs j) saved (load a)]
+    (store! a (load c)) (store! c saved)))

@@ -3,11 +3,15 @@
 (module clj.namespace)
 (import "clj.value" :as v)
 (import "clj.refs" :as refs)
+(import "clj.classpath" :as cp)
+(import "clj.installation" :as installation)
 (import "clj.heap" :as gc)
 (import "clj.collections" :as col)
 (import "clj.forms" :as forms)
 (import "clj.vector" :as vec)
 (import "clj.types" :as ty)
+(import "clj.providers" :as prov)
+(import "clj.ffi-deferred" :as later)
 (import "clj.registry" :as reg)
 (import "clj.invoke" :as inv)
 (import "clj.eval" :as ev)
@@ -22,37 +26,100 @@
 (import "coil.os" :as os)
 (import "coil.result" :use *)
 
-(defn loading [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn loaded [] (-> u64) (refs/read-ref (reg/core "*loaded-libs*")))
 (defn add-loaded! [(sym u64)] (-> void)
-  (let [r (reg/core "*loaded-libs*") libs (col/assoc (loaded) sym sym)]
+  (let [r (reg/core "*loaded-libs*")]
     (if (= 0 (load (refs/txn)))
-        (do (store! (refs/clock) (+ 1 (load (refs/clock)))) (refs/commit-value! r libs (load (refs/clock))))
-        (do (refs/write! r "ref-set" libs []) (do)))))
+        (let [(mut open) true]
+          (while open
+            (let [now (refs/current r)]
+              (set! open (not (refs/supersede! r now (col/assoc (v/a now) sym sym)))))))
+        (do (refs/write! r "ref-set" (col/assoc (loaded) sym sym) []) (do)))))
 (defn roots [] (-> (ptr u64)) (p/alloc-static u64))
+;;; The root with the sources that belong to this runtime.
+(defn library [] (-> (ptr u64)) (p/alloc-static u64))
 (defn environment [(key String)] (-> String)
   (match (os/get-env (gc/byte-allocator) key)
     (Ok [value] (match value (Some [s] s) (None [] ""))) (Err [_] "")))
 (defn home [(name String)] (-> u64)
-  (let [root (environment "COIL_CLOJURE_HOME")]
+  (let [root (installation/root)]
     (if (= root "") (v/text name) (v/qualified root name))))
 (defn exists? [(s String)] (-> bool)
   (match (fs/exists? (gc/byte-allocator) s) (Ok [b] b) (Err [_] false)))
 (defn add-root! [(path String)] (-> void)
   (for [s (split path ":")]
     (when (> (len s) 0) (v/append! (load (roots)) (v/text s)))))
+;;; Another root, unless it is one already. The caller has the runtime lock.
+(defn adopt-root! [(path u64)] (-> void)
+  (let [old (load (roots)) (mut known) false new (v/buffer (+ 1 (v/length old)))]
+    (for [root (v/view old)]
+      (when (= (v/string root) (v/string path)) (set! known true))
+      (v/append! new root))
+    (unless known (v/append! new path) (gc/publish! (roots) new))))
 (defn file-name [(name String)] (-> u64)
   (let [(mut path) (utf/builder)]
     (for [c name] (push! (mut path) (cond (= c 46) (: 47 u8) (= c 45) (: 95 u8) :else c)))
     (v/finish! (mut path))))
+;;; The source roots that belong to the installation, in this order. The
+;;; second one is for libraries written for another runtime that work here
+;;; with an implementation of our own. They come after all other roots.
+(const OWN ["stdlib" "compatibility"])
+;;; Except for these, which have to win over a copy on a path: it could be
+;;; another version of what is in use here, or need a Java library.
+(const BUILTIN ["cheshire/core" "clojure/data/json" "jsonista/core"])
+;;; A project can still name those it supplies, with :jolt/replaces.
+(defn replaced [] (-> (ptr u64)) (p/alloc-static u64))
+(defn replace! [(name u64)] (-> u64)
+  (if (not (or (v/is? name v/SYM) (v/is? name v/STR))) (v/illegal! ":jolt/replaces in deps.edn expects a collection of namespace names")
+    (let [all (v/buffer 4)]
+      (for [x (v/view (load (replaced)))] (v/append! all x))
+      (v/append! all (file-name (v/string name))) (gc/publish! (replaced) all) 0)))
+(defn replace-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (replace! (load argv)) (v/arity! n "replace-builtin-ns!")))
+;;; Is a file the source of a namespace that the installation supplies, even if
+;;; another root has it?
+(defn installed-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "installed-source?")
+    (let [s (v/string (load argv)) end (cond (utf/ends? s ".clj") (- (len s) 4) (utf/ends? s ".cljc") (- (len s) 5) :else 0)]
+      (v/boolean (and (> end 0) (builtin? (sub s 0 end)))))))
+(defn part-of? [(path String) (base String)] (-> bool)
+  (and (utf/starts? path base) (or (= (len path) (len base)) (= 47 (byte-at path (len base))))))
+(defn builtin? [(path String)] (-> bool)
+  (block :done
+    (for [x (v/view (load (replaced)))] (when (part-of? path (v/string x)) (return-from :done false)))
+    (for [base BUILTIN] (when (part-of? path base) (return-from :done true))) false))
+; Is it a file of the installation?
+(defn ours? [(path String)] (-> bool)
+  (block :done
+    (for [base OWN]
+      (let [root (v/string (home base))]
+        (when (and (utf/starts? path root) (> (len path) (len root)) (= 47 (byte-at path (len root)))) (return-from :done true))))
+    false))
+(defn locate-in [(root String) (path String)] (-> u64)
+  (block :found
+    (for [ext [".clj" ".cljc"]]
+      (let [target (cp/find-in root (v/string (v/join path ext)))]
+        (when (!= target 0) (return-from :found target))))
+    0))
+;;; The jar of Clojure itself. Its namespaces are part of this runtime, so that
+;;; nothing is loaded from there. It answers for the resources that no other
+;;; root has.
+(defn reference? [(root String)] (-> bool)
+  (and (contains? root "/org/clojure/clojure/") (utf/ends? root ".jar")))
+;;; What the executable contains comes first. A build leaves out what the
+;;; installation supplies.
 (defn locate [(path String)] (-> u64)
   (block :found
+    (for [ext [".clj" ".cljc"]]
+      (let [name (cp/embedded-name (v/string (v/join path ext)))]
+        (when (!= name 0) (return-from :found (if (= name v/FAIL) name (cp/place (v/string name)))))))
+    (when (builtin? path)
+      (for [root OWN]
+        (let [x (locate-in (v/string (home root)) path)] (when (!= x 0) (return-from :found x)))))
     (for [root (v/view (load (roots)))]
-      (let [base (v/qualified (v/string root) path)]
-        (for [ext [".clj" ".cljc"]]
-          (let [target (v/join (v/string base) ext)]
-            (when (exists? (v/string target)) (return-from :found target))))))
-    0))
+      (unless (reference? (v/string root))
+        (let [x (locate-in (v/string root) path)] (when (!= x 0) (return-from :found x)))))
+    (locate-in (v/string (home "compatibility")) path)))
 (defn space [(x u64)] (-> u64)
   (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x))))
 (defn need-space [(x u64)] (-> u64)
@@ -97,17 +164,17 @@
   (block :end
     (when (= ns v/FAIL) (return-from :end ns))
     (let [(mut out) (col/map-new) here (reg/ns-name ns) all (= kind "ns-map")
-          alias (= kind "ns-aliases") tab (if alias (v/c ns) (v/d ns))]
+          alias (= kind "ns-aliases") tab (v/rows-of (if alias (v/c ns) (v/d ns)))]
       (when (and (or all (= kind "ns-imports")) (!= 0 (load (auto-imports))))
         (set! out (load (auto-imports))))
       (when (or all (= kind "ns-refers"))
         (unless (= here "clojure.core")
           (for [vr (v/view (reg/each (v/b (reg/ensure-ns "clojure.core"))))]
             (let [key (v/c vr)]
-              (when (and (not (ty/class-cell? vr)) (= 0 (& (v/length vr) reg/PRIVATE)) (= vr (reg/resolve here key)))
+              (when (and (not (ty/class-cell? vr)) (= 0 (& (v/length vr) (| reg/PRIVATE reg/HIDDEN))) (= vr (reg/resolve here key)))
                 (set! out (col/assoc out key vr)))))))
       (when (or alias all (= kind "ns-refers") (= kind "ns-imports"))
-        (for [i (range 0 (p/cast i64 (v/b tab)))]
+        (for [i (range 0 (v/rows tab))]
           (let [nm (v/item tab (* i 2)) val (v/item tab (+ 1 (* i 2)))]
             (when (and (= val v/ABSENT) (!= nm 0) (not alias))
               (set! out (col/dissoc out (v/symbol "" (v/string nm)))))
@@ -117,9 +184,9 @@
       (when (or all (= kind "ns-imports") (= kind "ns-interns") (= kind "ns-publics"))
         (for [vr (v/view (reg/each (v/b ns)))]
           (if (ty/class-cell? vr)
-              (when (and (or all (= kind "ns-imports")) (!= (v/d (v/a vr)) 0))
+              (when (and (or all (= kind "ns-imports")) (or (!= (v/d (v/a vr)) 0) (ty/interface? (v/a vr))))
                 (set! out (col/assoc out (v/c vr) (v/a vr))))
-              (unless (or (= kind "ns-imports") (and (= kind "ns-publics") (!= 0 (& (v/length vr) reg/PRIVATE))))
+              (unless (or (= kind "ns-imports") (and (= kind "ns-publics") (!= 0 (& (v/length vr) (| reg/PRIVATE reg/HIDDEN)))))
                 (set! out (col/assoc out (v/c vr) vr))))))
       out)))
 (defn alias! [(alias u64) (ns u64)] (-> u64)
@@ -145,10 +212,10 @@
             (when (v/is? k v/SYM) (v/add! policy k v/TRUE))
             (set! s (col/next-of s))))))
     (when (!= old 0)
-      (for [i (range 0 (p/cast i64 (v/b old)))]
+      (for [i (range 0 (v/rows old))]
         (let [k (v/item old (* 2 i))]
           (when (!= k 0) (v/add! policy k v/TRUE)))))
-    (for [i (range 0 (p/cast i64 (v/b policy)))]
+    (for [i (range 0 (v/rows policy))]
       (let [k (v/item policy (* 2 i))]
         (when (!= 0 k)
           (let [admit (or (and (!= old 0) (reg/admitted? old (v/string k)))
@@ -173,7 +240,14 @@
                              (v/join nm " is not public"))]
                   (return-from :done (v/error! "java.lang.IllegalAccessError" (v/string msg))))))
             (set! s (col/next-of s)))))
-      (when core (refer-policy! table only excluded ren))
+      (when core
+        (refer-policy! table only excluded ren)
+        ; What ns-unmap took away is there again.
+        (for [i (range 0 (v/rows table))]
+          (let [k (v/item table (* 2 i))]
+            (when (and (!= k 0) (= v/ABSENT (v/item table (+ 1 (* 2 i)))) (!= 0 (v/lookup (v/b ns) (v/string k)))
+                       (reg/admitted? (v/meta table) (v/string k)))
+              (v/put-item! table (+ 1 (* 2 i)) 0)))))
       (unless (and core (= ren 0))
         (for [vr (v/view (reg/each (v/b ns)))]
           (let [k (v/c vr) name (v/string k) alias (col/get-key ren k 0)
@@ -184,33 +258,93 @@
                 (when (and (v/is? old v/VAR) (!= old vr) (!= "clojure.core" (reg/ns-name (v/b old))))
                   (return-from :done (v/error! "java.lang.IllegalStateException" (v/string (v/join name " already refers to a different Var")))))
                 (unless (and core (= alias 0)) (v/add! table key vr))))))) 0)))
-(defn scoped-load! [(path u64)] (-> u64)
+(defn scoped-load! [(path u64) (shown u64)] (-> u64)
   (let [ns (reg/find-var "clojure.core" "*ns*")]
     (reg/push-frame! (col/assoc (col/map-new) ns (load (reg/current))))
-    (let [result (ev/file! path)] (reg/pop-frame!) result)))
+    (let [result (ev/part! path shown)] (reg/pop-frame!) result)))
 (defn scoped-unit! [(name u64) (path u64) (unit u64)] (-> u64)
   (let [ns (reg/find-var "clojure.core" "*ns*")]
     (if (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) ns (load (reg/current))))) v/FAIL
         (let [result (ev/unit! name path unit)] (reg/pop-frame!) result))))
+;;; What load reads is beside the source of the current namespace, unless the
+;;; path begins with a slash. An executable contains the code of a file that
+;;; was loaded while it was built, under this path.
+(defn load-path [(s String)] (-> u64)
+  (if (utf/starts? s "/") (v/text s)
+    (let [here (file-name (reg/active)) (mut end) (v/length here)]
+      (while (and (> end 0) (!= 47 (get (v/string here) (- end 1)))) (set! end (- end 1)))
+      (v/join "/" (v/string (v/join (sub (v/string here) 0 end) s))))))
+(defn load! [(path String)] (-> u64)
+  (let [unit (im/unit path) file (if (= unit 0) (locate (sub path 1 (len path))) (v/b unit))]
+    (cond (= file v/FAIL) file
+          (= file 0) (v/error! "java.io.FileNotFoundException" (v/string (v/join (v/string (v/join "Could not locate " (sub path 1 (len path)))) ".clj on classpath")))
+          (or (!= unit 0) (and (load (im/recording)) (!= 0 (load (im/active))))) (scoped-unit! (v/text path) file unit)
+          :else (scoped-load! file (ev/resource-path (v/text (sub path 1 (len path))) file)))))
 (defn ensure-lib! [(lib u64) (force bool)] (-> u64)
   (block :done
     (let [name (v/string lib) old (space lib) sym (v/symbol "" name)]
-      (when (and (not force) (!= 0 old) (!= 0 (col/get-key (loaded) sym 0))) (return-from :done old))
-      (when (member? (load (loading)) sym)
+      (when (and (not force) (!= 0 old) (!= 0 (col/get-key (loaded) sym 0)))
+        (return-from :done old))
+      (when (member? (load (prov/loading)) sym)
         (return-from :done (v/error! "java.lang.RuntimeException" (v/string (v/join "Cyclic load dependency: " name)))))
       (let [resource (file-name name) unit (im/unit name) file (if (= 0 unit) (locate (v/string resource)) (v/b unit))]
+        (when (= file v/FAIL) (return-from :done file))
         (when (= file 0)
           (when (and (!= 0 old) (not force) (> (v/length (v/b old)) 0)) (return-from :done old))
           (return-from :done (v/error! "java.io.FileNotFoundException" (v/string (v/join "Could not locate " (v/string (v/join (v/string resource) ".clj on classpath")))))))
-        (let [prior (load (loading))]
-          (store! (loading) (col/cons sym prior))
+        (when (and (= 0 unit) (later/any?) (= v/FAIL (later/open-for! (v/string file) sym)))
+          (return-from :done v/FAIL))
+        (let [prior (load (prov/loading))]
+          (store! (prov/loading) (col/cons sym prior))
           (let [val (scoped-unit! lib file unit) ns (space lib)]
-            (store! (loading) prior)
+            (store! (prov/loading) prior)
             (when (= val v/FAIL)
               (when (= old 0) (v/add! (load (reg/namespaces)) lib 0))
               (return-from :done val))
+            (when (and (!= 0 ns) (reg/runtime? name) (not (ours? (v/string file)))) (reg/flags! ns reg/HIDDEN 0))
             (when (= 0 ns) (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " name)))))
             (add-loaded! sym) ns))))))
+;;; The paths of the project itself, as its deps.edn has them. While an
+;;; executable loads its namespaces, these are the directories that the build
+;;; saw. Then they are relative to the place where it runs.
+(defn project [] (-> (ptr u64)) (p/alloc-static u64))
+;;; What a build has to know besides them: the namespaces that nothing in the
+;;; program names, and the function that packs the resources. See
+;;; jolt.main.resources.
+(defn include [] (-> (ptr u64)) (p/alloc-static u64))
+(defn packer [] (-> (ptr u64)) (p/alloc-static u64))
+(defn project-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) nm (opname self) xs (col/collect (arg args 0)) ys (col/collect (arg args 1))]
+    (cond (!= n (if (= nm "enter-project!") 2 3)) (v/arity! n nm)
+          (or (= xs v/FAIL) (= ys v/FAIL)) v/FAIL
+          (= nm "enter-project!") (do (store! (project) ys) (enter! (v/view xs)) 0)
+          :else (do (store! (project) xs) (store! (include) ys) (store! (packer) (arg args 2)) 0))))
+(defn enter! [(paths (slice u64))] (-> void)
+  (let [all (v/buffer 8)]
+    (for [x paths] (v/append! all x))
+    (for [x (v/view (load (roots)))] (v/append! all x))
+    (gc/publish! (roots) all)))
+(defn run-here! [(absolute i64)] (-> void)
+  (let [old (load (roots)) dir (environment "JOLT_PWD") all (v/buffer 8)]
+    (for [x (v/view (load (project)))]
+      (v/append! all (if (or (= dir "") (utf/starts? (v/string x) "/")) x (v/qualified dir (v/string x)))))
+    (for [i (range absolute (v/length old))] (v/append! all (v/item old i)))
+    (gc/publish! (roots) all)))
+;;; The roots that a project adds come before those of the runtime. Jolt
+;;; keeps the compiled code of immutable roots. That makes no difference to a
+;;; program, and nothing here is kept.
+(defn roots-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) x (if (> n 0) (load argv) 0)]
+    (cond (!= n (if (= nm "source-roots") 0 1)) (v/arity! n nm)
+          (= nm "source-roots") (vec/from (v/view (load (roots))))
+          (= nm "add-immutable-roots!") 0
+          :else (let [new (col/collect x)]
+                  (if (= new v/FAIL) new (do (gc/publish! (roots) new) 0))))))
+;;; Load the namespace that installs the classes of a library, or answer
+;;; ABSENT if it is nowhere. An executable contains it.
+(defn install-provider :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [lib (load argv) name (v/string lib)]
+    (if (and (= 0 (im/unit name)) (= 0 (locate (v/string (file-name name))))) v/ABSENT (ensure-lib! lib false))))
 (defn require-spec! [(prefix String) (spec u64) (use bool) (reload bool)] (-> u64)
   (block :done
     (let [seq? (col/sequential? spec) lib (if seq? (col/first spec) spec)
@@ -252,12 +386,17 @@
                            (v/string (v/join "Unable to resolve component classname: " (v/string prefix))))
                 :else (ty/named (v/string cls))))
         0)))
+; A class by its full name or an import. Another namespace can define it.
+(defn class-of [(here String) (name String)] (-> u64)
+  (let [cl (ty/resolve here name)]
+    (if (or (!= cl 0) (not (contains? name ".")) (not (prov/pending? name))) cl
+      (if (= v/FAIL (prov/install! name)) v/FAIL (ty/resolve here name)))))
 (defn resolve [(ns u64) (sym u64)] (-> u64)
   (cond (= ns v/FAIL) ns
         (= 0 sym) (v/error! "java.lang.NullPointerException" "Symbol is nil")
         :else (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
       (cond (ty/class-cell? vr) (v/a vr)
-            (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (ty/resolve here (v/string sym))
+            (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (class-of here (v/string sym))
             (v/is? sym v/SYM) (array-class here sym)
             :else 0))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -279,27 +418,29 @@
       (= name "loaded-libs") (loaded)
       (= name "requiring-resolve")
       (cond (or (not (v/is? x v/SYM)) (= 0 (v/b x))) (v/illegal! "Not a qualified symbol")
-            (!= 0 (resolve here x)) (resolve here x)
+            (and (!= 0 (resolve here x)) (not (awaited? (resolve here x)))) (resolve here x)
             (= v/FAIL (ensure-lib! (v/symbol "" (v/string (v/b x))) false)) v/FAIL
             :else (resolve here x))
       (= name "load")
       (block :done
         (for [v xs]
-          (let [s (v/string v) file (locate (if (utf/starts? s "/") (sub s 1 (len s)) s))]
-            (when (= file 0) (return-from :done (v/error! "java.io.FileNotFoundException" s)))
-            (when (= (scoped-load! file) v/FAIL) (return-from :done v/FAIL)))) 0)
+          (when (= v/FAIL (load! (v/string (load-path (v/string v))))) (return-from :done v/FAIL))) 0)
       (= name "alias") (alias! x (need-space y))
       (= name "ns-unalias")
       (let [ns (need-space x)]
-        (if (= ns v/FAIL) ns (do (v/add! (v/c ns) y 0) 0)))
+        (if (= ns v/FAIL) ns (do (v/add! (v/c ns) (v/intern (v/string y)) 0) 0)))
       (= name "ns-unmap")
       (let [ns (need-space x)]
-        (if (= ns v/FAIL) ns (do (v/add! (v/b ns) y 0) (v/add! (v/d ns) y v/ABSENT) 0)))
+        (if (= ns v/FAIL) ns (let [key (v/intern (v/string y))] (v/add! (v/b ns) key 0) (v/add! (v/d ns) key v/ABSENT) 0)))
       (= name "remove-ns")
       (let [old (space x)]
         (if (= (v/string x) "clojure.core") (v/illegal! "Cannot remove clojure.core ns")
-          (do (v/add! (load (reg/namespaces)) x 0) old)))
-      (= name "all-ns") (col/seq (vec/from-buffer (reg/each (load (reg/namespaces)))))
+          (do (v/add! (load (reg/namespaces)) (v/intern (v/string x)) 0) old)))
+      (= name "all-ns") 
+      (let [out (v/buffer 64)]
+        (for [ns (v/view (reg/each (load (reg/namespaces))))]
+          (when (= 0 (& reg/HIDDEN (v/length ns))) (v/append! out ns)))
+        (col/seq (vec/from-buffer out)))
       (= name "intern")
       (let [ns (need-space x)]
         (cond (= ns v/FAIL) ns
@@ -314,11 +455,56 @@
       (= name "ns-resolve") (resolve (need-space x) (if (= n 3) z y))
       (= name "ns-name") (let [ns (need-space x)] (if (= v/FAIL ns) ns (v/a ns)))
       :else (ns-map (if (and (= name "ns-aliases") (= n 0)) here (need-space x)) name))))
+;;; The code in an executable refers to Vars of namespaces that it contains
+;;; but has not loaded. Such a Var is there, without its value.
+(defn awaited? [(vr u64)] (-> bool)
+  (if (or (not (v/is? vr v/VAR)) (!= v/UNBOUND (reg/value vr))) false
+    (let [name (reg/ns-name (v/b vr)) sym (v/symbol "" name)]
+      (and (!= 0 (im/unit name)) (= 0 (col/get-key (loaded) sym 0)) (not (member? (load (prov/loading)) sym))))))
+; Finding what is there already needs no lock.
+(defn requiring-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (= n 1) (load argv) 0) found (if (and (v/is? x v/SYM) (!= 0 (v/b x))) (resolve (load (reg/current)) x) 0)]
+    (if (and (!= found 0) (!= found v/FAIL) (not (awaited? found))) found (inv/locked (fnptr-of op) self n argv))))
 (defn unquote-arg [(x u64)] (-> u64)
   (if (and (col/seq? x) (= "quote" (v/string (col/first x)))) (col/nth x 1 0) x))
+;;; (definline name doc? attr-map? [params] template). The body of the function
+;;; is the template applied to its parameters. As on the JVM, the function
+;;; from forms to a form is kept as :inline metadata.
+(defn inline-definition [(name u64) (decl (slice u64))] (-> u64)
+  (block :done
+    (for [i (range 0 (len decl))]
+      (when (vec/vector? (get decl i))
+        (unless (and (v/is? name v/SYM) (= (+ i 2) (len decl))) (return-from :done (v/illegal! "definline expects a name, parameters and one template")))
+        (let [params (get decl i) vr (col/list-of [(v/symbol "" "var") name])
+              template (col/list-of [(v/symbol "clojure.core" "fn") params (get decl (+ i 1))])
+              f (inv/one (reg/value (reg/find-var "clojure.core" "eval")) template)]
+          (when (= f v/FAIL) (return-from :done f))
+          (let [args (v/buffer 4)]
+            (when (= v/FAIL (col/append-all! args params)) (return-from :done v/FAIL))
+            (let [body (inv/apply f (v/view args)) definition (v/buffer 8)]
+              (when (= body v/FAIL) (return-from :done body))
+              (v/append! definition (v/symbol "clojure.core" "defn")) (v/append! definition name)
+              (for [j (range 0 i)] (v/append! definition (get decl j)))
+              (v/append! definition params) (v/append! definition body)
+              (return-from :done
+                (col/list-of [(v/symbol "" "do") (col/list-of (v/view definition))
+                              (col/list-of [(v/symbol "clojure.core" "alter-meta!") vr (v/symbol "clojure.core" "assoc") (v/kw "inline") template]) vr])))))))
+    (v/illegal! "definline expects a parameter vector")))
+;;; (definterface name signature*) defines the class of the interface, and its
+;;; short name in this namespace. The value is the class. Methods are looked up
+;;; by name, so the signatures say nothing more.
+(defn interface-definition [(name u64)] (-> u64)
+  (if (not (and (v/is? name v/SYM) (= 0 (v/b name)))) (v/illegal! "definterface expects a simple name")
+    (let [old (v/meta name) meta (col/assoc (if (= 0 old) (col/map-new) old) (v/keyword "jolt" "interface") v/TRUE)]
+      (col/list-of [(v/symbol "" "do")
+                    (col/list-of [(v/symbol "" "def") (v/with-meta name meta)
+                                  (col/list-of [(v/symbol "clojure.core" "__define-interface") (v/c name)])])
+                    name]))))
 (defn macro-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) nm (opname self)]
     (cond (< n 2) (v/arity! n nm)
+          (= nm "definterface") (if (= n 2) (v/arity! n nm) (interface-definition (get xs 2)))
+          (= nm "definline") (inline-definition (get xs 2) (subslice xs 3 n))
           (= nm "defmacro") (inv/one (reg/value (reg/find-var "jolt.analyzer" "defmacro-expansion")) (get xs 0))
           :else
           (let [args (v/buffer n) q (v/symbol "" "quote")]
@@ -331,17 +517,39 @@
                                (col/list-of [q (col/field-of opts "rename")])])))))))
 (defn install! [] (-> void)
   (init-imports!)
-  (bind/core! "the-ns find-ns ns-name refer-clojure-register!" (fnptr-of op))
-  (for [name ["defmacro" "refer-clojure"]]
+  (bind/parallel-core! "the-ns find-ns ns-name" (fnptr-of op))
+  (bind/core! "refer-clojure-register!" (fnptr-of op))
+  (for [name ["defmacro" "refer-clojure" "definline" "definterface"]]
     (let [vr (reg/declare! "clojure.core" name)]
-      (reg/define! vr (bind/builtin (bind/address (fnptr-of macro-op)) name 0) (v/meta vr) true))))
+      (reg/define! vr (bind/parallel (bind/address (fnptr-of macro-op)) name 0) (v/meta vr) true))))
 (defn loaded! [] (-> void)
   (for [ns (v/view (reg/each (load (reg/namespaces))))]
     (when (> (v/length (v/b ns)) 0)
       (let [k (v/a ns)] (add-loaded! k)))))
 (defn init! [] (-> void)
-  (gc/root! (loading)) (gc/root! (roots))
-  (store! (roots) (v/buffer 8)) (reg/dynamic! "*loaded-libs*" (refs/make-ref v/REF (col/set-new) []))
+  (gc/root! (prov/loading)) (gc/root! (roots))
+  (store! (roots) (v/buffer 8)) (gc/root! (replaced)) (store! (replaced) (v/buffer 1)) (gc/root! (project)) (store! (project) (v/buffer 1)) (gc/root! (include)) (store! (include) (v/buffer 1)) (gc/root! (packer))
+  (bind/host! "enter-project! bundle-project!" (fnptr-of project-op)) (reg/dynamic! "*loaded-libs*" (refs/make-ref v/REF (col/set-new) []))
+  (cp/init!)
+  (later/init!)
+  (bind/host! "replace-builtin-ns!" (fnptr-of replace-op))
+  (bind/host! "installed-source?" (fnptr-of installed-op))
+  (bind/host! "source-roots set-source-roots! add-immutable-roots!" (fnptr-of roots-op))
+  (store! (prov/loader) (bind/builtin (bind/address (fnptr-of install-provider)) "install-provider" 0))
+  (prov/core! "jolt.time.base" "java.time.Instant java.time.LocalDate java.time.LocalTime java.time.LocalDateTime java.time.Duration java.time.Period java.time.Year java.time.YearMonth java.time.MonthDay java.time.Month java.time.DayOfWeek java.time.temporal.ChronoUnit java.time.temporal.ChronoField java.time.temporal.ValueRange java.time.temporal.TemporalAdjusters")
+  (prov/core! "coil.java.nrepl" "nrepl.QuotaExceeded nrepl.DaemonThreadFactory nrepl.SessionThread nrepl.JvmtiAgent nrepl.out.QuotaExceeded nrepl.out.QuotaBoundWriter nrepl.out.TeeOutputStream nrepl.out.CallbackBufferedOutputStream nrepl.in.QueuePollingReader")
+  (prov/core! "coil.java.cider" "mx.cider.orchard.TruncatingStringWriter mx.cider.orchard.TruncatingStringWriter$TotalLimitExceeded mx.cider.orchard.LruMap cider.nrepl.middleware.DebugSupport")
+  (prov/core! "coil.java.difflib" "difflib.DiffUtils *.difflib.DiffUtils")
+  (prov/core! "coil.java.security" "java.security.Key java.security.KeyFactory java.security.KeyStore java.security.PrivateKey java.security.PublicKey java.security.cert.Certificate java.security.cert.CertificateException java.security.cert.CertificateFactory java.security.cert.X509Certificate java.security.spec.PKCS8EncodedKeySpec javax.net.ssl.HandshakeCompletedListener javax.net.ssl.KeyManager javax.net.ssl.KeyManagerFactory javax.net.ssl.SSLContext javax.net.ssl.SSLException javax.net.ssl.SSLHandshakeException javax.net.ssl.SSLServerSocket javax.net.ssl.SSLSocket javax.net.ssl.TrustManager javax.net.ssl.TrustManagerFactory javax.net.ssl.X509KeyManager javax.net.ssl.X509TrustManager")
+  (prov/core! "coil.java.modules" "java.lang.module.ModuleFinder java.lang.module.ModuleReference java.lang.module.ModuleReader java.lang.module.ModuleDescriptor")
+  (prov/core! "coil.java.javadoc" "javax.swing.text.html.HTML$Tag javax.swing.text.html.HTMLEditorKit$Parser javax.swing.text.html.HTMLEditorKit$ParserCallback javax.swing.text.html.parser.ParserDelegator javax.lang.model.AnnotatedConstruct javax.lang.model.element.Element javax.lang.model.element.ElementKind javax.lang.model.element.ExecutableElement javax.lang.model.element.TypeElement javax.lang.model.element.VariableElement javax.tools.ToolProvider jdk.javadoc.doclet.Doclet jdk.javadoc.doclet.DocletEnvironment")
+  (prov/core! "coil.java.text" "java.text.MessageFormat")
+  (prov/core! "coil.java.logging" "java.util.logging.Level java.util.logging.LogRecord java.util.logging.Filter java.util.logging.Formatter java.util.logging.SimpleFormatter java.util.logging.ErrorManager java.util.logging.Handler java.util.logging.StreamHandler java.util.logging.ConsoleHandler java.util.logging.FileHandler java.util.logging.Logger java.util.logging.LogManager")
+  (prov/core! "coil.java.net" "java.net.SocketAddress java.net.InetAddress java.net.Inet4Address java.net.Inet6Address java.net.InterfaceAddress java.net.NetworkInterface java.net.Socket java.net.ServerSocket java.net.InetSocketAddress java.net.StandardSocketOptions java.net.UnixDomainSocketAddress java.nio.channels.SocketChannel java.nio.channels.ServerSocketChannel java.nio.channels.Channels")
   (add-root! (environment "JOLT_PATH")) (add-root! (environment "CLASSPATH"))
-  (add-root! ".:src") (add-root! (v/string (home "stdlib")))
-  (bind/core! "ns-name resolve ns-resolve find-var ns-map ns-publics ns-aliases ns-unmap ns-unalias ns-refers ns-interns ns-imports all-ns remove-ns alias refer refer-clojure require requiring-resolve use load loaded-libs intern" (fnptr-of op)))
+  (add-root! ".:src")
+  (let [own (home "stdlib")] (add-root! (v/string own)) (gc/root! (library)) (store! (library) own))
+  (bind/parallel-core! "ns-name resolve ns-resolve find-var" (fnptr-of op))
+  (bind/parallel-core! "requiring-resolve" (fnptr-of requiring-op))
+  (bind/parallel-core! "ns-map ns-publics ns-aliases ns-refers ns-interns ns-imports all-ns loaded-libs" (fnptr-of op))
+  (bind/core! "ns-unmap ns-unalias remove-ns alias refer refer-clojure require use load intern" (fnptr-of op)))

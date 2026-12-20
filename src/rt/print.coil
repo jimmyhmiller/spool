@@ -7,11 +7,14 @@
 (import "clj.calendar" :as cal)
 
 (import "clj.arrays" :as ar)
+(import "clj.print-methods" :as pm)
 (import "clj.value" :as v)
 (import "clj.text-buffer" :as tb)
 (import "clj.numeric" :as num)
+(import "clj.cells" :as cells)
 (import "clj.registry" :as reg)
 (import "clj.types" :as ty)
+(import "clj.tables" :as tab)
 (import "clj.utf" :as utf)
 (import "clj.vector" :as vec)
 (import "clj.collections" :as col)
@@ -29,16 +32,28 @@
         (= 0 (v/length writer)) (tb/text (v/a writer))
         :else (let [(mut b) (utf/builder)]
                 (for [part (v/view (v/a writer))] (push-str! (mut b) (v/string part))) (v/finish! (mut b)))))
+;;; Standard output and standard error. One string goes out as a whole,
+;;; also if several threads print.
+(defstruct Output [(fd i32) (from (ptr i8)) (size isize)])
+(defn console [(fd i32)] (-> (ptr sched/Guard))
+  (index (p/cast (ptr sched/Guard) (p/alloc-static (array sched/Guard 3))) (p/cast i64 fd)))
+(defn write-out :cc (cc/NativeCc::C) [(raw u64)] (-> i64)
+  (let [o (p/cast (ptr Output) raw)] (p/cast i64 (c/write (.fd o) (.from o) (.size o)))))
 (defn write-fd [(fd i32) (s String)] (-> u64)
+  (sched/holding (console fd) (write-all fd s)))
+(defn write-all [(fd i32) (s String)] (-> u64)
   (block :end
     (let [(mut pos) 0]
       (while (< pos (len s))
-        (let [n (p/cast i64 (c/write fd (p/cast (ptr i8) (index (data s) pos)) (p/cast isize (- (len s) pos))))]
+        (let [(mut o) (Output :fd fd :from (p/cast (ptr i8) (index (data s) pos)) :size (p/cast isize (- (len s) pos)))
+              n (sched/block! (fnptr-of write-out) (p/cast u64 (p/cast (ptr Output) (mut o))))]
           (when (<= n 0) (return-from :end (v/error! "java.io.IOException" "Write failed")))
           (set! pos (+ pos n)))))
     0))
 (defn hook [] (-> (ptr u64)) (p/alloc-static u64))
 (defn route [] (-> (ptr u64)) (p/alloc-static u64))
+; Whether any output was ever routed to the hook.
+(defn routed [] (-> (ptr u64)) (p/alloc-static u64))
 ; A nested with-out-str temporarily binds a different writer. The hook
 ; only handles the exact writer for which the route was installed.
 (defn append! [(w u64) (s u64)] (-> u64)
@@ -47,14 +62,15 @@
     (let [r (inv/one (load (hook)) s)]
       (cond (= r v/FAIL) v/FAIL (v/truth? r) 0 :else (write-to! w s)))
     (write-to! w s)))
+(defn add! [(b u64) (s u64)] (-> void) (tb/enter! b) (tb/append! b s) (tb/leave! b))
 (defn write-to! [(w u64) (s u64)] (-> u64)
   (cond (= s v/FAIL) v/FAIL
+        (and (v/is? w v/WRITER) (= 0 (v/c w)) (= 0 (v/length w))) (do (add! (v/a w) s) 0)
         (v/is? w v/WRITER)
         (cond (!= 0 (v/c w)) (inv/three (v/c w) w (v/kw "write") s)
-              (= (v/length w) 0) (do (tb/append! (v/a w) s) 0)
               (< (v/length w) 0) (v/error! "java.io.IOException" "Stream closed")
               :else (write-fd (p/cast i32 (v/length w)) (v/string s)))
-        (v/is? w v/STRING-BUILDER) (do (tb/append! w s) w)
+        (v/is? w v/STRING-BUILDER) (do (add! w s) w)
         (!= 0 (ty/method w "write")) (inv/two (ty/method w "write") w s)
         (!= 0 (ty/method w "-write")) (inv/two (ty/method w "-write") w s)
         :else (v/type-error! "Expected writer")))
@@ -102,24 +118,12 @@
           (= f (/ 1.0 0.0)) (push-str! (mut buf) (if str? "Infinity" "##Inf"))
           (= f (/ -1.0 0.0)) (push-str! (mut buf) (if str? "-Infinity" "##-Inf"))
           :else (dg/render-real! (mut buf) f (v/is? x v/FLOAT)))))
-(defn limit [(name String)] (-> i64)
-  (let [v (reg/core name)] (if (v/is? v v/LONG) (v/number v) -1)))
+(defn limit [(v u64)] (-> i64) (if (v/is? v v/LONG) (v/number v) -1))
 (defstruct Style [(dup bool) (readable bool) (meta bool) (level i64) (length i64) (active u64)])
 (defn style [(readable bool)] (-> Style)
   (let [dup (v/truth? (reg/core "*print-dup*"))]
     (Style :dup dup :readable (or dup readable) :meta (or dup (and readable (v/truth? (reg/core "*print-meta*"))))
-           :level (if dup -1 (limit "*print-level*")) :length (if dup -1 (limit "*print-length*")) :active 0)))
-(defn tag [(x u64)] (-> u64)
-  (let [t (v/tag x)]
-    (cond (= 0 x) 0 (ty/instance? x) (v/a x)
-          (= t v/STR) (v/kw "string") (= t v/KEY) (v/kw "keyword") (= t v/SYM) (v/kw "symbol")
-          (num/number? x) (v/kw "number") (= t v/MAP) (v/kw "map") (= t v/SET) (v/kw "set")
-          (vec/vector? x) (v/kw "vector") (col/seq? x) (v/kw "seq") :else (ty/of x))))
-(defn custom [(x u64)] (-> u64)
-  (let [mf (reg/core "print-method")]
-    (if (and (v/is? mf v/MULTI) (> (v/length (v/b mf)) 1))
-        (let [t (col/field-of (v/meta x) "type")]
-          (col/lookup (v/b mf) (if (v/is? t v/KEY) t (tag x)) 0)) 0)))
+           :level (if dup -1 (limit (reg/core "*print-level*"))) :length (if dup -1 (limit (reg/core "*print-length*"))) :active 0)))
 ; Namespace-map syntax is valid only when every key has the same
 ; nonempty namespace. Keep the original entry order for the print walk.
 (defn shared-ns [(entries u64)] (-> u64)
@@ -170,7 +174,7 @@
 (defn reference? [(x u64)] (-> bool)
   (let [t (v/tag x)]
     (or (= t v/ATOM) (= t v/AGENT) (= t v/REF) (= t v/DELAY) (= t v/VOLATILE) (= t v/REDUCED)
-        (and (= t v/OBJECT) (!= 0 (ty/method x "deref")) (ty/isa? (v/a x) "clojure.lang.IDeref")))))
+        (and (= t v/OBJECT) (not (tab/table? x)) (!= 0 (ty/method x "deref")) (ty/isa? (v/a x) "clojure.lang.IDeref")))))
 (defn status [(x u64)] (-> u64)
   (let [pending (or (v/is? x v/DELAY) (!= 0 (ty/method x "isRealized")))
         ready (if pending (inv/one (reg/core "realized?") x) v/TRUE)
@@ -178,19 +182,32 @@
         state (cond (= ready v/FALSE) (v/kw "pending") (= item v/FAIL) (v/kw "failed") :else (v/kw "ready"))]
     (if (= ready v/FAIL) v/FAIL
       (col/from-pairs [(v/kw "status") state (v/kw "val") (if (= item v/FAIL) (v/take-error!) item)] false))))
+;;; Whether a value has a text other than that of java.lang.Object.
+(defn own-text? [(x u64)] (-> bool)
+  (or (!= 0 (ty/method x "toString")) (v/is? x v/STRING-BUILDER) (and (v/is? x v/WRITER) (= 0 (v/length x)))))
 (defn object-text [(x u64)] (-> u64)
-  (let [t (v/tag x) method (ty/method x "toString")]
+  (if (tab/table? x)
+    (let [s (tab/text x)]
+      (cond (= s v/ABSENT) (identity-text x (v/small (cast i64 (col/hasheq x))))
+            (or (= s v/FAIL) (v/is? s v/STR)) s :else (string x)))
+    (native-text x)))
+(defn identity-text [(x u64) (hash u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}@{:x}" (ty/cls-name (ty/of x)) (p/cast u32 (v/number hash))) (v/finish! (mut b))))
+(defn native-text [(x u64)] (-> u64)
+  (let [t (v/tag x) method (ty/method x "toString") base (v/base x)]
     (cond (!= 0 method) (inv/one method x)
-          (or (= t v/FILE) (= t v/PATH) (= t v/FILE-TIME) (= t v/URI) (= t v/URL) (= t v/CHARSET)) (v/a x)
-          (and (= t v/BYTE-OUT) (= (v/length x) io/MEMORY)) (io/member x "toString" [])
+          ; A proxy inherits the method of its superclass.
+          (and (!= base 0) (own-text? base)) (object-text base)
+          (or (= t v/FILE) (= t v/PATH) (= t v/FILE-TIME) (= t v/URI) (= t v/URL) (= t v/CHARSET) (= t v/NS)) (v/a x)
+          (and (= t v/BYTE-OUT) (= (v/length x) io/MEMORY))
+          (io/member x "toString" [])
           (or (= t v/STRING-BUILDER) (and (= t v/WRITER) (= 0 (v/length x)))) (captured x)
           :else
           (let [hash-method (ty/method x "hashCode")
                 hash (cond (!= 0 hash-method) (inv/one hash-method x)
-                           (= t v/RECORD) (hc/value x) :else (v/small (p/cast i64 (h/identity x))))
-                (mut b) (utf/builder)]
-            (if (= hash v/FAIL) hash
-              (do (format! (mut b) "{}@{:x}" (ty/cls-name (ty/of x)) (p/cast u32 (v/number hash))) (v/finish! (mut b))))))))
+                           (= t v/RECORD) (hc/value x) :else (v/small (p/cast i64 (h/identity x))))]
+            (if (= hash v/FAIL) hash (identity-text x hash))))))
 (defn stack-overflow! [] (-> u64)
   (v/raise! (v/two v/ERROR (v/intern "java.lang.StackOverflowError") 0)))
 ;;; The value in a reference can itself be a reference. Walk such chains
@@ -212,7 +229,7 @@
           (when (= d v/FAIL) (return-from :done v/FAIL))
           (let [item (col/field-of d "val")]
             (if (and (reference? item) (or (< (.length style) 0) (>= (.length style) 2))
-                     (or (not (.meta style)) (= 0 (v/meta item))) (= 0 (custom item)))
+                     (or (not (.meta style)) (= 0 (v/meta item))) (= 0 (pm/custom item)))
                 (do (push-str! (mut out) "{:status :") (push-str! (mut out) (v/string (col/field-of d "status")))
                     (push-str! (mut out) ", :val ")
                     (set! at (+ 1 at)) (set! suffixes (+ 1 suffixes)) (set! cursor item))
@@ -225,8 +242,38 @@
       (let [text (object-text x)]
         (when (= text v/FAIL) (return-from :done v/FAIL))
         (push-str! (mut out) (v/string text)) (return-from :done 0)))
-    (when (reference? x) (return-from :done (emit-reference! (mut out) x style depth)))
-    (let [name (ty/cls-name (ty/of x)) readable (.readable style)]
+    (if (reference? x) (emit-reference! (mut out) x style depth) (emit-tagged! (mut out) x (.readable style)))))
+;;; A throwable, from the map that Throwable->map makes of it.
+(defn emit-throwable! [(out (mut StringBuilder)) (x u64) (style Style) (depth i64)] (-> u64)
+  (block :done
+    (let [m (inv/one (reg/core "Throwable->map") x)]
+      (when (= m v/FAIL) (return-from :done m))
+      (push-str! (mut out) "#error {\n :cause ")
+      (emit-field! (mut out) (col/field-of m "cause") style depth)
+      (let [data (col/field-of m "data") via (col/field-of m "via") trace (col/field-of m "trace")]
+        (unless (= data 0)
+          (push-str! (mut out) "\n :data ") (when (= v/FAIL (emit-field! (mut out) data style depth)) (return-from :done v/FAIL)))
+        (push-str! (mut out) "\n :via\n [")
+        (for [i (range 0 (v/length via))]
+          (let [e (vec/nth via i)]
+            (push-str! (mut out) (if (= i 0) "{:type " "\n  {:type ")) (emit-field! (mut out) (col/field-of e "type") style depth)
+            (push-str! (mut out) "\n   :message ") (emit-field! (mut out) (col/field-of e "message") style depth)
+            (for [key ["data" "at"]]
+              (let [val (col/field-of e key)]
+                (unless (= val 0)
+                  (format! (mut out) "\n   :{} " key) (when (= v/FAIL (emit-field! (mut out) val style depth)) (return-from :done v/FAIL)))))
+            (push! (mut out) 125)))
+        (push-str! (mut out) "]\n :trace\n [")
+        (for [i (range 0 (v/length trace))]
+          (when (> i 0) (push-str! (mut out) "\n  "))
+          (emit-field! (mut out) (vec/nth trace i) style depth))
+        (push-str! (mut out) "]}") 0))))
+(defn emit-field! [(out (mut StringBuilder)) (x u64) (style Style) (depth i64)] (-> u64)
+  (emit! (mut out) x style (+ depth 1) false true))
+;;; The text of an object without a printer of its own.
+(defn emit-tagged! [(out (mut StringBuilder)) (x u64) (readable bool)] (-> u64)
+  (block :done
+    (let [name (ty/cls-name (ty/of x))]
       (push-str! (mut out) "#object[")
       (if (and readable (v/is? x v/ARRAY)) (escape! (mut out) name) (push-str! (mut out) name))
       (format! (mut out) " 0x{:x} " (h/identity x))
@@ -250,7 +297,8 @@
     (when (and (> depth 64) (sched/near-limit?)) (return-from :done (stack-overflow!)))
     (let [t (v/tag x) read (and (.readable style) (not str?))]
       (when (or (and allow-custom (not str?)) (and (.dup style) str? (or (col/sequential? x) (col/dict? x) (= t v/RECORD))))
-        (let [method (if (.dup style) (reg/core "print-dup") (custom x))]
+        (let [method (if (.dup style) (reg/core "print-dup") (pm/custom x))]
+          (when (= method v/FAIL) (return-from :done method))
           (when (!= 0 method)
             (let [w (capture) result (inv/two method x w)]
               (when (= result v/FAIL) (return-from :done result))
@@ -292,7 +340,7 @@
         (if str? (push-str! (mut out) (v/string (cal/string x)))
             (do (push-str! (mut out) "#inst ") (escape! (mut out) (v/string (cal/literal x)))))
         (= t v/REGEX) (do (unless str? (push-str! (mut out) "#\"")) (push-str! (mut out) (v/string (v/a x))) (unless str? (push! (mut out) 34)))
-        (= t v/NS) (push-str! (mut out) (reg/ns-name x))
+        (= t v/NS) (if str? (push-str! (mut out) (reg/ns-name x)) (return-from :done (emit-object! (mut out) x style depth false)))
         (= t v/VAR) (do (push-str! (mut out) "#'") (push-str! (mut out) (v/string (v/d x))))
         (= t v/CLASS)
         (let [name (ty/cls-name x)]
@@ -304,10 +352,17 @@
             (do (when (and str? (not (ty/primitive? name)))
                   (push-str! (mut out) (if (ty/interface? x) "interface " "class ")))
                 (push-str! (mut out) name))))
+        (and (= t v/ERROR) (not str?)) (return-from :done (emit-throwable! (mut out) x style depth))
         (= t v/ERROR) (do (push-str! (mut out) (v/string (v/a x)))
                           (when (!= (v/b x) 0) (push-str! (mut out) ": ") (push-str! (mut out) (v/string (v/b x))))
                           (when (and (v/is? (v/c x) v/MAP) (= (v/string (v/a x)) "clojure.lang.ExceptionInfo"))
                             (push! (mut out) 32) (push-str! (mut out) (text (v/c x)))))
+        (tab/table? x)
+        (let [text (if str? v/ABSENT (tab/ask tab/PR [x]))]
+          (cond (= text v/FAIL) (return-from :done text)
+                (= text v/ABSENT) (return-from :done (emit-object! (mut out) x style depth str?))
+                (v/is? text v/STR) (push-str! (mut out) (v/string text))
+                :else (return-from :done (emit! (mut out) text style depth true false))))
         (and str? (= t v/RECORD)) (return-from :done (emit-object! (mut out) x style depth true))
         (or (col/sequential? x) (col/dict? x) (= t v/RECORD)
             (and (not str?) (or (v/implements? x "clojure.lang.ISeq") (v/implements? x "clojure.lang.IPersistentMap")
@@ -315,31 +370,126 @@
                                 (v/implements? x "java.util.Set") (col/java-dict? x) (v/flavor? x v/JLIST) (v/flavor? x v/JCOLLECTION))))
         (return-from :done (emit-coll! (mut out) x style depth))
         (= t v/UNBOUND-VAR) (format! (mut out) "Unbound: #'{}" (v/string (v/d (v/a x))))
-        (v/flavor? x v/JNUMBER) (format! (mut out) "{}" (v/number (v/item (v/d x) 0)))
+        (v/flavor? x v/JNUMBER) (return-from :done (emit! (mut out) (cells/number x) style depth str? false))
+        (and (not str?) (= t v/OBJECT) (= (ty/cls-name (ty/of x)) "java.lang.StackTraceElement"))
+        (let [d (v/d x)]
+          (return-from :done (emit! (mut out) (vec/from [(v/symbol "" (v/string (v/a d))) (v/symbol "" (v/string (v/b d))) (v/c d) (v/d d)]) style depth false true)))
         (and (not str?) (= t v/OBJECT) (!= 0 (ty/method x "entrySet")) (ty/isa? (ty/of x) "java.util.Map"))
         (let [m (java-map! x)] (return-from :done (if (= m v/FAIL) m (emit-coll! (mut out) m style depth))))
         (or (= t v/OBJECT) (= t v/FN) (= t v/BUILTIN) (= t v/ARRAY) (= t v/READER) (= t v/WRITER) (= t v/STRING-BUILDER)
             (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/FILE) (= t v/PATH) (= t v/FILE-TIME)
             (= t v/URI) (= t v/URL) (= t v/CHARSET) (reference? x))
         (return-from :done (emit-object! (mut out) x style depth str?))
-        :else (format! (mut out) "#object[{} 0x{:x}]" (ty/cls-name (ty/of x)) x))
+        :else (return-from :done (emit-object! (mut out) x style depth str?)))
       0)))
+; Values without metadata or a custom printer don't depend on the
+; print depth or length. Avoid a temporary builder for plain scalars.
+(defn scalar [(x u64) (t i64) (readable bool)] (-> u64)
+  (block :general
+    (cond
+      (or (= t v/KEY) (= t v/SYM) (= t v/LONG) (not readable)) (string x)
+      (= t v/STR)
+      (let [s (v/string x) n (len s)]
+        (for [ch s]
+          (when (or (< ch 32) (= ch 34) (= ch 92)) (return-from :general v/ABSENT)))
+        (let [out (v/text-space (+ 2 n)) p (p/cast (ptr u8) (+ out 16))]
+          (store! p 34) (v/copy-text! out 1 s) (store! (index p (+ n 1)) 34) out))
+      :else
+      (let [c (v/code x)]
+        (if (and (> c 32) (< c 128))
+          (let [s (v/text-space 2) p (p/cast (ptr u8) (+ s 16))]
+            (store! p 92) (store! (index p 1) (cast u8 c)) s)
+          v/ABSENT)))))
 (defn render [(x u64) (readable bool) (str? bool) (methods bool)] (-> u64)
-  (let [(mut sb) (utf/builder) r (emit! (mut sb) x (style readable) 0 str? methods)]
-    (if (= r v/FAIL) r (v/finish! (mut sb)))))
+  (block :done
+    (let [t (v/tag x)]
+      (when (and (not str?) (or (= t v/STR) (= t v/KEY) (= t v/SYM) (= t v/LONG) (= t v/CHAR))
+                 (= 0 (v/meta x)) (not (v/truth? (reg/core "*print-dup*")))
+                 (or (not methods) (= 0 (pm/custom x))))
+        (let [s (scalar x t readable)]
+          (when (!= s v/ABSENT) (return-from :done s)))))
+    (let [(mut sb) (utf/builder) r (emit! (mut sb) x (style readable) 0 str? methods)]
+      (if (= r v/FAIL) r (v/finish! (mut sb))))))
 (defn pr [(x u64)] (-> u64) (render x true false true))
+(defn decimal-text [(x i64)] (-> u64)
+  (let [k (decimal-size x) out (v/text-space k)]
+    (digits! (p/cast (ptr u8) (+ out 16)) x k)
+    (v/cache-count! out k) out))
 (defn string [(x u64)] (-> u64)
-  (if (v/is? x v/STR) x (render x true true false)))
+  (cond (v/is? x v/STR) x
+        (v/is? x v/LONG) (decimal-text (v/number x))
+        (v/is? x v/KEY) (v/join ":" (v/string x))
+        (v/is? x v/SYM) (v/a x)
+        (v/is? x v/CHAR) (utf/single (v/code x))
+        (v/is? x v/STRING-BUILDER) (tb/text x)
+        (v/is? x v/BOOL) (v/intern (if (= x v/TRUE) "true" "false"))
+        (= x 0) (v/intern "")
+        (v/is? x v/DOUBLE) (let [(mut sb) (utf/builder)] (floating! (mut sb) x true) (v/finish! (mut sb)))
+        :else (let [own (if (v/is? x v/OBJECT) (ty/method x "toString") 0) s (if (= own 0) 0 (inv/one own x))]
+                (cond (= own 0) (render x true true false) (or (= s v/FAIL) (v/is? s v/STR)) s :else (v/text (v/string s))))))
+(defn to-string :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (string x))
+;;; The size of the text of a simple value in bytes, -1 for other ones.
+(defn simple-size [(x u64)] (-> i64)
+  (let [t (v/tag x)]
+    (cond (or (= t v/STR) (= t v/SYM)) (len (v/string x))
+          (= x 0) 0
+          (= t v/KEY) (+ 1 (len (v/string x)))
+          (= t v/LONG)
+          (decimal-size (v/number x))
+          (= t v/CHAR) (let [c (v/code x)] (cond (< c 128) 1 (< c 2048) 2 (< c 65536) 3 :else 4))
+          (= x v/TRUE) 4 (= x v/FALSE) 5 :else -1)))
+; Use an unsigned magnitude so Long/MIN_VALUE needs no special case.
+(defn decimal-size [(x i64)] (-> i64)
+  (let [(mut k) (if (< x 0) 2 1) (mut n) (magnitude x)]
+    (while (>= n 10) (set! n (/ n 10)) (set! k (+ k 1))) k))
+(defn magnitude [(x i64)] (-> u64) (if (< x 0) (p/isub (: 0 u64) (p/cast u64 x)) (p/cast u64 x)))
+;;; Write the text of a simple value of that size at i.
+(defn put-simple! [(out u64) (i i64) (x u64) (size i64)] (-> void)
+  (let [t (v/tag x) to (index (p/cast (ptr u8) (+ out 16)) i)]
+    (cond (= t v/KEY) (do (store! to 58) (v/copy-text! out (+ i 1) (v/string x)))
+          (= t v/LONG) (digits! to (v/number x) size)
+          (= t v/CHAR)
+          (let [c (v/code x)]
+            (if (= size 1) (store! to (p/cast u8 c))
+              (do (for [k (range 1 size)]
+                    (store! (index to (- size k)) (p/cast u8 (| 128 (& 63 (>> c (* 6 (- k 1))))))))
+                  (store! to (p/cast u8 (| (& 255 (>> 0xff00 size)) (>> c (* 6 (- size 1)))))))))
+          (= t v/BOOL) (v/copy-text! out i (if (= x v/TRUE) "true" "false"))
+          (!= x 0) (v/copy-text! out i (v/string x))
+          :else (do))))
+(defn digits! [(to (ptr u8)) (x i64) (size i64)] (-> void)
+  (let [(mut n) (magnitude x) (mut k) (- size 1)]
+    (while (>= n 10)
+      (store! (index to k) (p/cast u8 (+ 48 (% n 10)))) (set! n (/ n 10)) (set! k (- k 1)))
+    (store! (index to k) (p/cast u8 (+ 48 n)))
+    (when (< x 0) (store! to 45))))
+(defn concat-text [(xs (slice u64))] (-> u64)
+  (block :done
+    (let [(mut n) 0]
+      (for [x xs]
+        (let [k (simple-size x)]
+          (when (< k 0) (return-from :done v/ABSENT))
+          (set! n (+ n k))))
+      (let [out (v/text-space n) (mut i) 0]
+        (for [x xs] (let [k (simple-size x)] (put-simple! out i x k) (set! i (+ i k))))
+        out))))
 (defn text [(x u64)] (-> String) (v/string (pr x)))
+;;; The error for pairs of which the last has only a key.
+(defn no-value! [(key u64)] (-> u64)
+  (let [x (if (= key 0) (v/intern "null") (string key))]
+    (if (= x v/FAIL) x (v/illegal! (v/string (v/join "No value supplied for key: " (v/string x)))))))
+;;; The function str.
+(defn str-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (string (load argv))
+    (block :done
+      (let [xs (slice::new argv n) result (concat-text xs)]
+        (unless (= result v/ABSENT) (return-from :done result))
+        (let [(mut sb) (utf/builder) st (style true)]
+          (for [x xs] (when (= v/FAIL (emit! (mut sb) x st 0 true false)) (return-from :done v/FAIL)))
+          (v/finish! (mut sb)))))))
 (defn io :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
-      (= op "str")
-      (if (= n 1) (string x)
-          (block :done
-            (let [(mut sb) (utf/builder) st (style true)]
-              (for [arg xs] (when (= v/FAIL (emit! (mut sb) arg st 0 true false)) (return-from :done v/FAIL)))
-              (v/finish! (mut sb)))))
       (= op "__pr-str1") (render x (v/truth? (reg/core "*print-readably*")) false true)
       (= op "__pr-to") (append! y (render x (v/truth? (reg/core "*print-readably*")) false false))
       (= op "__pr-out") (append! (reg/core "*out*") (render x (v/truth? (reg/core "*print-readably*")) false true))
@@ -347,10 +497,14 @@
       (= op "__append")
       (let [w (reg/core "*out*") f (ty/method w "append")]
         (if (= f 0) (append! w (string x)) (inv/two f w (string x))))
-      (= op "__type-tag") (tag x)
+      (= op "__type-tag") (pm/class-of x)
+      (= op "print-object")
+      (if (!= n 2) (v/arity! n "clojure.core/print-object")
+        (let [(mut sb) (utf/builder)] (if (= v/FAIL (emit-tagged! (mut sb) x true)) v/FAIL (append! y (v/finish! (mut sb))))))
       (= op "__set-pprint-write-hook!") (do (store! (hook) x) 0)
       (= op "__with-pprint-routing")
       (let [m (col/assoc (col/map-new) (load (route)) (reg/core "*out*"))]
+        (store! (routed) 1)
         (if (= v/FAIL (reg/push-frame! m)) v/FAIL
             (let [res (inv/zero x)] (reg/pop-frame!) res)))
       (= op "__with-out-str")
@@ -361,7 +515,8 @@
       (flush! (reg/core "*out*"))
       :else (panic "unknown printing operation {}" op))))
 (defn init! [] (-> void)
-  (gc/root! (hook))
+  (gc/root! (hook)) (pm/init!)
+  (reg/private! "print-object" (bind/parallel (bind/address (fnptr-of io)) "print-object" 0))
   (reg/private-dynamic! (route) "pprint writer" 0)
   (reg/dynamic! "*out*" (v/make v/WRITER 1 0 0 0 0))
   (reg/dynamic! "*err*" (v/make v/WRITER 2 0 0 0 0))
@@ -369,4 +524,6 @@
   (reg/dynamic! "*verbose-defrecords*" v/FALSE)
   (reg/dynamic! "*print-dup*" v/FALSE)
   (reg/dynamic! "*print-namespace-maps*" v/TRUE)
-  (bind/core! "str __pr-str1 __pr-to __pr-out __print-out __append __with-out-str __type-tag __set-pprint-write-hook! __with-pprint-routing flush" (fnptr-of io)))
+  (bind/parallel-core! "str" (fnptr-of str-op))
+  (bind/parallel-core! "__pr-str1 __pr-to __pr-out __print-out __append __with-out-str __type-tag __with-pprint-routing flush" (fnptr-of io))
+  (bind/core! "__set-pprint-write-hook!" (fnptr-of io)))

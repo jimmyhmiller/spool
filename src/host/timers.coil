@@ -1,6 +1,6 @@
 ;;; One timer owns one scheduler thread and a binary min-heap. Deadlines
 ;;; are wall-clock milliseconds, just like Date. Positive periods denote
-;;; fixed rate, negative ones fixed delay. The mutator lock guards the queue.
+;;; fixed rate, negative ones fixed delay. The runtime lock guards the queue.
 (module clj.timers)
 (import "clj.calendar" :as cal)
 (import "clj.value" :as v)
@@ -23,8 +23,8 @@
     (if (= (opname self) "cancel")
         (do (v/set-length! s CANCELLED) (v/boolean pending))
         (v/c s))))
-(defn install-task! [(cl u64) (task u64)] (-> void)
-  (v/put-d! task (v/make v/BOX VIRGIN 0 0 (v/small 0) 0))
+(defn init-task! [(task u64)] (-> void) (v/put-d! task (v/make v/BOX VIRGIN 0 0 (v/small 0) 0)))
+(defn install-task! [(cl u64)] (-> void)
   (obj/methods! cl "cancel scheduledExecutionTime" (bind/address (fnptr-of task-op))))
 (defn at [(q u64) (i i64)] (-> i64) (v/number (v/a (v/d (v/item q i)))))
 (defn queue! [(q u64) (x u64)] (-> void)
@@ -59,10 +59,10 @@
       (for [j (range 0 (/ k 2))] (sink! q (- (- (/ k 2) j) 1))))
     (v/small (- n k))))
 (defn stop! [(s u64)] (-> void)
-  (v/set-length! s 1) (v/put-a! s 0) (sched/signal!))
+  (v/set-length! s 1) (v/put-a! s 0) (sched/signal! s))
 (defn abandon! :cc (cc/NativeCc::C) [(obj u64)] (-> void)
   ; Previously scheduled tasks still run when the Timer is unreachable.
-  (v/set-length! (v/d obj) 1) (sched/signal!))
+  (v/set-length! (v/d obj) 1) (sched/signal! (v/d obj)))
 (defn plus [(a i64) (b i64)] (-> i64) (if (> a (- sched/FOREVER b)) sched/FOREVER (+ a b)))
 (defn worker :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
@@ -70,11 +70,11 @@
       (while (!= 0 (v/a s))
         (let [q (v/a s)]
           (cond
-            (= 0 (v/length q)) (if (= 0 (v/length s)) (th/await! sched/FOREVER) (return-from :done 0))
+            (= 0 (v/length q)) (if (= 0 (v/length s)) (th/await-through! s sched/FOREVER) (return-from :done 0))
             (= (v/length (v/d (v/item q 0))) CANCELLED) (remove-head! q)
             :else
             (let [due (at q 0) now (cal/now)]
-              (if (> due now) (th/await! (sched/ms (- due now)))
+              (if (> due now) (th/await-through! s (sched/ms (- due now)))
                 (let [task (v/item q 0) state (v/d task) period (v/number (v/b state))]
                   (v/put-c! state (v/a state))
                   (if (= period 0)
@@ -107,7 +107,7 @@
               (do (v/set-length! task PENDING)
                   (v/put-a! task (v/integer (if (v/is? t v/LONG) (+ now delay) delay)))
                   (v/put-b! task (v/integer (if (= nm "scheduleAtFixedRate") period (- 0 period))))
-                  (queue! (v/a s) x) (sched/signal!) 0))))))
+                  (queue! (v/a s) x) (sched/signal! s) 0))))))
 (defn construct [(cl String) (xs (slice u64))] (-> u64)
   (if (!= cl "Timer") v/ABSENT
     (let [a (arg xs 0) daemon (= v/TRUE (arg xs (if (v/is? a v/STR) 1 0)))

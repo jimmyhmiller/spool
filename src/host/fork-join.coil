@@ -1,0 +1,114 @@
+;;; RecursiveTask, RecursiveAction and the calls of ForkJoinPool that take
+;;; them. Programs extend these classes with a proxy that has a compute
+;;; method. The state of such a task is the one of a FutureTask.
+;;;
+;;; Whoever first wants to run a task claims it. A thread that joins a task
+;;; which nobody has claimed runs it itself, and otherwise waits for a
+;;; thread that is running it. So no number of nested joins can use up the
+;;; pool. The job of a claimed task, still in a queue, does nothing.
+(module clj.fork-join)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.tasks" :as task)
+(import "clj.pool" :as pool)
+(import "clj.objects" :as obj)
+(import "clj.collections" :as col)
+(import "clj.types" :as ty)
+(import "clj.throwable" :as err)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+(const TASK "java.util.concurrent.ForkJoinTask")
+(defn task? [(x u64)] (-> bool) (and (!= x 0) (ty/isa? (ty/of x) TASK)))
+(defn compute :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (obj/invoke (v/c self) "compute" []))
+(defn init-task! [(x u64) (result bool)] (-> void)
+  (let [s (p/cast (ptr task/Task) (gc/allocate (sizeof task/Task) false))]
+    (v/put-d! x (p/cast u64 s)) (reset! x result)))
+(defn reset! [(x u64) (result bool)] (-> void)
+  (let [s (task/state x)]
+    (set! (.function s) (bind/parallel (bind/address (fnptr-of compute)) "compute" x))
+    ; The value of an action is always null.
+    (set! (.runnable s) (not result)) (set! (.supplied s) 0) (set! (.value s) 0) (set! (.error s) 0)
+    (set! (.runner s) 0) (set! (.status s) task/PENDING)))
+(defn finish! [(x u64)] (-> void)
+  (task/run! x)
+  (while (not (task/done? x))
+    (th/await-when! x sched/FOREVER (not (task/done? x)))))
+;;; The result of a finished task. Errors are the original ones.
+(defn outcome [(x u64)] (-> u64)
+  (if (= task/ERROR (task/status x)) (v/raise! (.error (task/state x))) (task/outcome x)))
+(defn join! [(x u64)] (-> u64) (finish! x) (outcome x))
+;;; The pool of the current thread, if it is a worker of one, or the common one.
+(defn own-pool [] (-> u64)
+  (if (in-pool?) (v/a (v/c (.target (th/self)))) (load (pool/common))))
+(defn in-pool? [] (-> bool) (= "java.util.concurrent.ForkJoinWorkerThread" (ty/cls-name (v/a (th/current)))))
+(defn start! [(to u64) (x u64)] (-> u64)
+  (let [job (task/action x) s (task/state x)]
+    ; For tryUnfork.
+    (set! (.executor s) to) (set! (.dependents s) job)
+    (obj/invoke to "execute" [job])))
+(defn unfork! [(x u64)] (-> u64)
+  (let [s (task/state x)]
+    (if (= 0 (.executor s)) v/FALSE (obj/invoke (.executor s) "remove" [(.dependents s)]))))
+;;; Fork all but the first one, run that, and wait for the others.
+(defn all! [(xs (slice u64))] (-> u64)
+  (block :done
+    (for [x xs] (unless (task? x) (return-from :done (if (= x 0) (th/exception! "java.lang.NullPointerException") (err/cast-error! x TASK)))))
+    (let [to (own-pool) (mut bad) (: 0 u64)]
+      (for [i (range 1 (len xs))] (when (= v/FAIL (start! to (get xs i))) (return-from :done v/FAIL)))
+      (for [x xs]
+        (finish! x)
+        (when (and (= bad 0) (!= task/SUCCESS (task/status x))) (set! bad x)))
+      (if (= bad 0) 0 (outcome bad)))))
+(defn method :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) a (arg xs 1) s (task/state x) nm (opname self) k (task/status x)]
+    (cond (= nm "fork") (if (= v/FAIL (start! (own-pool) x)) v/FAIL x)
+          (or (= nm "join") (= nm "invoke")) (join! x)
+          (or (= nm "quietlyJoin") (= nm "quietlyInvoke")) (do (finish! x) 0)
+          (= nm "get") (do (task/run! x) (task/member x nm (subslice-after xs)))
+          (= nm "getRawResult") (if (= k task/SUCCESS) (.value s) 0)
+          (= nm "isCompletedNormally") (v/boolean (= k task/SUCCESS))
+          (= nm "isCompletedAbnormally") (v/boolean (> k task/SUCCESS))
+          (= nm "getException") (cond (= k task/ERROR) (.error s)
+                                      (= k task/CANCEL) (do (task/cancelled!) (v/take-error!)) :else 0)
+          (= nm "complete") (do (when (task/settle! s) (task/ready! x task/SUCCESS a 0)) 0)
+          (= nm "completeExceptionally") (do (when (task/settle! s) (task/ready! x task/ERROR 0 a)) 0)
+          (= nm "tryUnfork") (unfork! x)
+          (= nm "reinitialize") (do (reset! x (ty/isa? (ty/of x) "java.util.concurrent.RecursiveTask")) 0)
+          :else (task/member x nm (subslice-after xs)))))
+(defn subslice-after [(xs (slice u64))] (-> (slice u64)) (slice::new (index (data xs) 1) (- (len xs) 1)))
+(defn install-task! [(cl u64)] (-> void)
+  (obj/extend! cl "fork join invoke quietlyJoin quietlyInvoke get getRawResult isCompletedNormally isCompletedAbnormally getException complete completeExceptionally tryUnfork reinitialize cancel isCancelled isDone state resultNow exceptionNow toString"
+    (bind/address (fnptr-of method)) obj/NOTHING))
+(defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
+  (cond (not (or (= cl "ForkJoinTask") (= cl "RecursiveTask") (= cl "RecursiveAction"))) v/ABSENT
+        (= nm "invokeAll")
+        (let [a (arg args 0)]
+          (if (or (!= 1 (len args)) (task? a)) (all! args)
+            (let [items (col/collect a)] (if (or (= items v/FAIL) (= v/FAIL (all! (v/view items)))) v/FAIL a))))
+        (= nm "inForkJoinPool") (v/boolean (in-pool?))
+        (= nm "getPool") (if (in-pool?) (own-pool) 0)
+        :else v/ABSENT))
+;;; The methods of a ForkJoinPool for which tasks are special. They are in
+;;; front of those of all executors.
+(defn pool-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) pool (load argv) x (if (> n 1) (load (index argv 1)) 0)]
+   (cond (= nm "invoke")
+        (cond (= x 0) (th/exception! "java.lang.NullPointerException")
+              (not (task? x)) (err/cast-error! x TASK)
+              (= v/FAIL (start! pool x)) v/FAIL
+              ; It runs in the pool, and so do the tasks that it forks.
+              :else (do (while (not (task/done? x)) (th/await-when! x sched/FOREVER (not (task/done? x)))) (outcome x)))
+        (not (task? x)) (obj/slower self n argv)
+        (= nm "submit") (if (= v/FAIL (start! pool x)) v/FAIL x)
+        :else (start! pool x))))
+(defn init! [] (-> void)
+  (let [cl (ty/named "java.util.concurrent.ForkJoinPool")]
+    (for [name (split "invoke submit execute" " ")] (obj/quicken! cl name (bind/address (fnptr-of pool-op)))))
+  (obj/parents! TASK "java.util.concurrent.Future java.io.Serializable")
+  (for [name (split "java.util.concurrent.RecursiveTask java.util.concurrent.RecursiveAction" " ")]
+    (obj/parents! name "java.util.concurrent.ForkJoinTask java.util.concurrent.Future java.io.Serializable")))

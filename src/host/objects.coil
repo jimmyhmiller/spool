@@ -5,27 +5,76 @@
 (import "clj.collections" :as col)
 (import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
+(import "clj.heap" :as gc)
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 
-(defn methods! [(cl u64) (names String) (fn u64)] (-> void)
-  (for [nm (split names " ")]
-    (v/add! (v/b cl) (v/intern nm) (bind/builtin fn nm 0))))
+;;; What guards the methods of an object: the runtime lock, nothing, or
+;;; the lock of the state which a finder function returns for it.
+(const RUNTIME 0)
+(const NOTHING 1)
+(defn method-table [(names String) (fn u64) (guard u64)] (-> u64)
+  (let [table (v/table)]
+    (for [nm (split names " ")]
+      (v/fill! table (v/intern nm) (cond (= guard RUNTIME) (bind/builtin fn nm 0) (= guard NOTHING) (bind/parallel fn nm 0)
+                                         :else (bind/owned fn nm 0 guard))))
+    table))
+; Add methods to a class. Other threads see all of them at the same time.
+(defn methods! [(cl u64) (names String) (fn u64)] (-> void) (extend! cl names fn RUNTIME))
+(defn extend! [(cl u64) (names String) (fn u64) (guard u64)] (-> void)
+  (let [took (sched/take!) old (v/b cl) table (method-table names fn guard)]
+    (for [i (range 0 (v/rows old))]
+      (let [k (v/item old (* 2 i))]
+        (when (and (!= 0 k) (= 0 (v/lookup table (v/string k)))) (v/fill! table k (v/item old (+ 1 (* 2 i)))) (do))))
+    (ty/methods! cl table)
+    (sched/drop! took)))
+; The first instance brings the methods of its class.
+(defn first-methods! :inline (Never) [(cl u64) (names String) (fn u64) (guard u64)] (-> void)
+  (let [took (sched/take!)]
+    (when (= (v/length (v/b cl)) 0) (extend! cl names fn guard))
+    (sched/drop! took)))
 (defn make [(name String) (payload u64) (names String) (fn u64)] (-> u64)
+  (create name payload names fn RUNTIME))
+; An object whose methods need no lock.
+(defn parallel [(name String) (payload u64) (names String) (fn u64)] (-> u64)
+  (create name payload names fn NOTHING))
+; Put a faster function in front of a method, which can find that method
+; in its c word. It needs no lock and must not rely on one.
+(defn quicken! [(cl u64) (name String) (fn u64)] (-> void)
+  (let [took (sched/take!) f (v/lookup (v/b cl) name)]
+    (extend! cl name 0 NOTHING)
+    (v/fill! (v/b cl) (v/intern name) (bind/parallel fn name f))
+    (sched/drop! took)))
+(defn slower [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (inv/execute (v/a (v/c self)) (v/c self) (slice::new argv n)))
+; An object that shares its state with no others.
+(defn payload :cc (cc/NativeCc::C) [(x u64)] (-> u64) (v/d x))
+(defn owned [(name String) (state u64) (names String) (fn u64)] (-> u64)
+  (create name state names fn (bind/finder (fnptr-of payload))))
+;;; The same for an object whose payload is not a separate block.
+(defn itself :cc (cc/NativeCc::C) [(x u64)] (-> u64) x)
+(defn single [(name String) (payload u64) (names String) (fn u64)] (-> u64)
+  (create name payload names fn (bind/finder (fnptr-of itself))))
+(defn create [(name String) (payload u64) (names String) (fn u64) (guard u64)] (-> u64)
   (let [cl (ty/named name)]
-    (when (= (v/length (v/b cl)) 0) (methods! cl names fn))
+    (when (= (v/length (v/b cl)) 0) (first-methods! cl names fn guard))
     (v/make v/OBJECT 0 cl (col/map-new) 0 payload)))
 ; Some JDK wrapper classes can delegate to different native storage
 ; representations. Keep their dispatch tables private to the adapter.
-(defn adapter [(name String) (payload u64) (names String) (fn u64)] (-> u64)
-  (let [table (v/table) cls (ty/named name)]
-    (for [nm (split names " ")] (v/add! table (v/intern nm) (bind/builtin fn nm 0)))
+(defn adapter [(name String) (payload u64) (names String) (fn u64) (guard u64)] (-> u64)
+  (ty/vary! name)
+  (let [table (method-table names fn guard) cls (ty/named name)]
     (v/make v/OBJECT 0 cls (col/map-new) table payload)))
 (defn parents! [(name String) (parents String)] (-> void)
-  (let [cl (ty/named name)]
-    (for [nm (split parents " ")] (ty/implement! cl (v/intern nm)))))
+  (let [cl (ty/named name) (mut missing) false]
+    (for [nm (split parents " ")] (when (= 0 (v/lookup (v/c cl) nm)) (set! missing true)))
+    (when missing
+      (let [took (sched/take!)]
+        (for [nm (split parents " ")] (ty/implement! cl (v/intern nm)))
+        (sched/drop! took)))))
 (defn invoke [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [f (ty/method x nm)]
     (if (!= 0 f) (ty/call x f xs) (inv/apply x xs))))
@@ -40,7 +89,7 @@
 (defn iter-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) it (arg xs 0) state (v/d it)]
     (cond (= nm "remove") (unsupported!)
-          (= nm "asIterator") (cursor (bind/builtin (bind/address (fnptr-of pull-iter)) "remaining" it))
+          (= nm "asIterator") (cursor (bind/parallel (bind/address (fnptr-of pull-iter)) "remaining" it))
           (= nm "forEachRemaining")
           (block :done
             (while true
@@ -55,22 +104,121 @@
                         (= r v/END) (exhausted!)
                         :else (do (v/put-b! state v/ABSENT) r))))))
 (defn cursor [(pull u64)] (-> u64)
-  (make "java.util.Iterator" (v/two v/BOX pull v/ABSENT) "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op))))
-(defn seq-iterator [(x u64)] (-> u64)
-  (make "clojure.lang.SeqIterator" (v/two v/BOX (source x) v/ABSENT)
-        "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op))))
+  (owned "java.util.Iterator" (v/two v/BOX pull v/ABSENT) "hasNext next remove forEachRemaining" (bind/address (fnptr-of iter-op))))
 (defn enumeration [(name String) (pull u64)] (-> u64)
-  (make name (v/two v/BOX pull v/ABSENT) "hasMoreElements nextElement asIterator" (bind/address (fnptr-of iter-op))))
+  (owned name (v/two v/BOX pull v/ABSENT) "hasMoreElements nextElement asIterator" (bind/address (fnptr-of iter-op))))
 (defn pull-iter :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [it (v/c self) r (peek! it)] (v/put-b! (v/d it) v/ABSENT) r))
+  (let [it (v/c self)]
+    (sched/owning (v/d it) (let [r (peek! it)] (v/put-b! (v/d it) v/ABSENT) r))))
 (defn pull-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [s (col/seq (v/c self))]
     (cond (= 0 s) v/END (= v/FAIL s) v/FAIL
           :else (let [x (col/first-of s)] (v/put-c! self (col/tail-of s)) x))))
-(defn source [(x u64)] (-> u64) (bind/builtin (bind/address (fnptr-of pull-seq)) "pull" x))
-(defn iterator [(x u64)] (-> u64) (cursor (source x)))
+(defn source [(x u64)] (-> u64) (bind/parallel (bind/address (fnptr-of pull-seq)) "pull" x))
+;;; The iterator of a persistent vector only has a position, in the length
+;;; word of its state. The vector does not change, so the methods need no
+;;; lock: threads that share an iterator can see an item twice, as on the JVM.
+(const VECTOR-ITERATOR "clojure.lang.PersistentVector$2")
+(defn vector-cell [] (-> (ptr u64)) (p/alloc-static u64))
+(defn has-more :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "hasNext") (v/boolean (there? (v/d (load argv))))))
+(defn next-item :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "next") (next-of! (v/d (load argv)))))
+(defn next-of! [(state u64)] (-> u64)
+  (let [i (v/length state) x (v/a state)]
+    (if (>= i (v/length x)) (exhausted!)
+      (do (v/set-length! state (+ i 1)) (vec/nth x i)))))
+(defn each-item :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (when (!= n 2) (return-from :done (v/arity! n "forEachRemaining")))
+    (let [state (v/d (load argv)) x (v/a state) f (load (index argv 1))]
+      (while (< (v/length state) (v/length x))
+        (let [i (v/length state)]
+          (v/set-length! state (+ i 1))
+          (when (= v/FAIL (invoke f "accept" [(vec/nth x i)])) (return-from :done v/FAIL))))
+      0)))
+;;; The iterator of any other collection walks its seq, as in Clojure. It
+;;; has the node that it returned last, and the next one, which is equal to
+;;; it until somebody asks for it. Both words always are whole seqs, so it
+;;; needs no lock either.
+; A seq that only is a position in a vector or a buffer needs no nodes. The
+; first word then is the vector, the third one is true, and the length of the
+; state is the next position.
+(const SEQ-ITERATOR "clojure.lang.SeqIterator")
+(defn positions? :inline (Always) [(state u64)] (-> bool) (!= 0 (v/c state)))
+(defn item-at :inline (Always) [(x u64) (i i64)] (-> u64) (if (v/is? x v/BUFFER) (v/item x i) (vec/nth x i)))
+(defn there? :inline (Always) [(state u64)] (-> bool) (< (v/length state) (v/length (v/a state))))
+(defn class-cell [] (-> (ptr u64)) (p/alloc-static u64))
+(defn upcoming! [(state u64)] (-> u64)
+  (let [last (v/a state) next (v/b state)]
+    (if (and (!= last v/END) (!= last next)) next
+      (let [s (if (= last v/END) (col/seq next) (col/next-of last))]
+        (unless (= s v/FAIL) (v/put-b! state s) (v/put-a! state 0))
+        s))))
+(defn seq-more :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "hasNext") (more-in! (v/d (load argv)))))
+(defn more-in! [(state u64)] (-> u64)
+  (if (positions? state) (v/boolean (there? state))
+    (let [s (upcoming! state)] (if (= s v/FAIL) s (v/boolean (!= s 0))))))
+(defn seq-next :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "next") (next-in! (v/d (load argv)))))
+(defn next-in! [(state u64)] (-> u64)
+  (let [i (v/length state) s (if (positions? state) 0 (upcoming! state))]
+    (cond (and (positions? state) (there? state)) (do (v/set-length! state (+ i 1)) (item-at (v/a state) i))
+          (= s v/FAIL) s (= s 0) (exhausted!)
+          :else (do (v/put-a! state s) (col/first-of s)))))
+;;; hasNext and next of these two classes for call sites. ABSENT is for an
+;;; instance of any other one.
+(defn more? [(x u64)] (-> u64)
+  (cond (not (v/is? x v/OBJECT)) v/ABSENT
+        (= (v/a x) (load (class-cell))) (more-in! (v/d x))
+        (= (v/a x) (load (vector-cell))) (v/boolean (there? (v/d x))) :else v/ABSENT))
+(defn take! [(x u64)] (-> u64)
+  (cond (not (v/is? x v/OBJECT)) v/ABSENT
+        (= (v/a x) (load (class-cell))) (next-in! (v/d x))
+        (= (v/a x) (load (vector-cell))) (next-of! (v/d x)) :else v/ABSENT))
+(defn seq-each :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (when (!= n 2) (return-from :done (v/arity! n "forEachRemaining")))
+    (let [state (v/d (load argv)) f (load (index argv 1))]
+      (while (and (positions? state) (there? state))
+        (let [i (v/length state)]
+          (v/set-length! state (+ i 1))
+          (when (= v/FAIL (invoke f "accept" [(item-at (v/a state) i)])) (return-from :done v/FAIL))))
+      (when (positions? state) (return-from :done 0))
+      (while true
+        (let [s (upcoming! state)]
+          (when (= s v/FAIL) (return-from :done s))
+          (when (= s 0) (return-from :done 0))
+          (v/put-a! state s)
+          (when (= v/FAIL (invoke f "accept" [(col/first-of s)])) (return-from :done v/FAIL)))))
+    0))
+(defn seq-iterator [(x u64)] (-> u64)
+  (if (and (v/is? x v/SEQ) (= 0 (v/c x)) (or (v/is? (v/a x) v/VECTOR) (v/is? (v/a x) v/BUFFER)))
+    (v/stateful 0 (load (class-cell)) (p/cast i64 (v/b x)) (v/a x) 0 v/TRUE 0)
+    (v/stateful 0 (load (class-cell)) 0 v/END x 0 0)))
+(defn no-remove :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (unsupported!))
+(defn vector-iterators! [] (-> void)
+  (let [cl (ty/named VECTOR-ITERATOR)]
+    (gc/root! (vector-cell)) (store! (vector-cell) cl)
+    (ty/bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "java.util.Iterator")]))
+    (extend! cl "hasNext" (bind/address (fnptr-of has-more)) NOTHING)
+    (extend! cl "next" (bind/address (fnptr-of next-item)) NOTHING)
+    (extend! cl "forEachRemaining" (bind/address (fnptr-of each-item)) NOTHING)
+    (extend! cl "remove" (bind/address (fnptr-of no-remove)) NOTHING))
+  (let [cl (ty/named SEQ-ITERATOR)]
+    (gc/root! (class-cell)) (store! (class-cell) cl)
+    (ty/bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "java.util.Iterator")]))
+    (extend! cl "hasNext" (bind/address (fnptr-of seq-more)) NOTHING)
+    (extend! cl "next" (bind/address (fnptr-of seq-next)) NOTHING)
+    (extend! cl "forEachRemaining" (bind/address (fnptr-of seq-each)) NOTHING)
+    (extend! cl "remove" (bind/address (fnptr-of no-remove)) NOTHING)))
+(defn iterator [(x u64)] (-> u64)
+  (if (v/is? x v/VECTOR)
+    (v/stateful 0 (load (vector-cell)) 0 x 0 0 0)
+    (seq-iterator x)))
 (defn to-seq :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (!= n 1) (v/arity! n "iterator-seq") (col/iterator-seq (load argv))))
 (defn init! [] (-> void)
-  (ty/bases! (ty/named "clojure.lang.SeqIterator") (vec/from [(v/intern "java.lang.Object") (v/intern "java.util.Iterator")]))
-  (bind/core! "iterator-seq" (fnptr-of to-seq)))
+  (vector-iterators!)
+  (bind/parallel-core! "iterator-seq" (fnptr-of to-seq)))

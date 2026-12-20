@@ -1,0 +1,539 @@
+;;; A backtracking matcher over UTF-8 text, as java.util.regex works on
+;;; UTF-16. A choice is only recorded if the next byte allows both ways, and
+;;; a repetition whose characters cannot begin what follows never gives any
+;;; back, so most patterns run without backtracking. A search that takes
+;;; many steps begins to mark the choices that it has reached. One that is
+;;; reached again at the same position has failed before, which bounds the
+;;; work by the product of the sizes of the pattern and the text.
+(module clj.backtrack)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.unicode" :as uc)
+(import "clj.pattern" :as pat)
+(import "clj.regex-tree" :as tree)
+(import "coil.primitive" :as p)
+(import "coil.libc" :as c)
+(import "coil.math" :use [min max])
+
+; a = byte
+(const BYTE 1)
+; a = string
+(const STR 2)
+; a, b, w = set
+(const SET 3)
+; a, b, w = set, low and high are the limits, kind as in the tree
+(const RUN 4)
+; next or other
+(const SPLIT 5)
+; a = slot
+(const SAVE 6)
+(const ACCEPT 7)
+; The end of the pattern within an assertion or an atomic group.
+(const DONE 20)
+; Remember where a pass begins in register a, and go to next after one that
+; has matched something, otherwise to other. Registers follow the slots.
+(const MARK 21)
+(const CHECK 22)
+; As DONE, for a lookbehind: only where it began.
+(const BACK 23)
+; The assertions have the numbers that they have in the tree, from 8 on.
+(const START tree/START)
+(const END tree/END)
+(const LINE-START tree/LINE-START)
+(const LINE-END tree/LINE-END)
+(const LAST tree/LAST)
+(const WORD tree/WORD)
+(const AHEAD tree/AHEAD)
+(const BEHIND tree/BEHIND)
+(const ATOMIC tree/ATOMIC)
+
+;;; Which bytes can come first on a path. Bytes of characters outside
+;;; ASCII are all alike. An empty path can come to the end without any.
+(defstruct First [(low u64) (high u64) (wide bool) (empty bool)])
+(defstruct Inst [(op i64) (next i64) (other i64) (a u64) (b u64) (w u64) (low i64) (high i64) (kind i64)
+                 (memo i64) (filter bool) (x First) (y First)])
+(defstruct Program
+  [(code (ptr Inst)) (count i64) (start i64) (slots i64) (cells i64) (groups i64) (shortest i64) (reach i64) (final First) (first First)
+   (choices i64) (shield i64) (prefix u64) (anchored bool) (begins bool) (lines bool) (tree u64) (names u64)])
+(defn program-of :inline (Always) [(raw u64)] (-> (ptr Program)) (p/cast (ptr Program) raw))
+
+(defn emit! [(g (ptr Program)) (op i64) (next i64) (a u64) (b u64) (w u64)] (-> i64)
+  (let [pc (.count g) none (First :low 0 :high 0 :wide false :empty true)]
+    (store! (index (.code g) pc)
+      (Inst :op op :next next :other 0 :a a :b b :w w :low 1 :high 1 :kind 0 :memo 0 :filter false :x none :y none))
+    (set! (.count g) (+ 1 pc)) pc))
+; A choice can only be marked if the position says everything about what is
+; still to come. That is not the case within an assertion or atomic group,
+; nor in a pass that may match nothing, since it depends on where it began.
+(defn number! [(g (ptr Program)) (pc i64)] (-> void)
+  (when (= 0 (.shield g))
+    (set! (.choices g) (+ 1 (.choices g))) (set! (.memo (index (.code g) pc)) (.choices g))))
+(defn shielded! [(g (ptr Program)) (e u64) (next i64)] (-> i64)
+  (set! (.shield g) (+ (.shield g) 1))
+  (let [pc (build! g e next)] (set! (.shield g) (- (.shield g) 1)) pc))
+(defn split! [(g (ptr Program)) (x i64) (y i64)] (-> i64)
+  (let [pc (emit! g SPLIT x 0 0 0)] (number! g pc) (set! (.other (index (.code g) pc)) y) pc))
+;;; How many instructions a tree needs, up to a limit.
+(const LIMIT 2048)
+(defn size [(e u64)] (-> i64)
+  (let [op (v/length e)]
+    (cond (= op tree/EMPTY) 0
+          (or (= op tree/SEQ) (= op tree/ALT))
+          (let [(mut n) 0] (for [x (v/view (v/a e))] (set! n (min (+ LIMIT 1) (+ n (+ 1 (size x)))))) n)
+          (= op tree/GROUP) (+ 2 (size (v/a e)))
+          (or (= op tree/AHEAD) (= op tree/BEHIND) (= op tree/ATOMIC)) (+ 2 (size (v/a e)))
+          (= op tree/REPEAT)
+          (if (tree/single? (v/a e)) 1
+            (min (+ LIMIT 1) (* (+ 3 (size (v/a e))) (+ 1 (max (p/cast i64 (v/b e)) (p/cast i64 (v/c e)))))))
+          :else 1)))
+(defn build! [(g (ptr Program)) (e u64) (next i64)] (-> i64)
+  (let [op (v/length e) x (v/a e)]
+    (cond
+      (= op tree/EMPTY) next
+      (= op tree/BYTE) (emit! g BYTE next x 0 0)
+      (= op tree/STR) (emit! g STR next x 0 0)
+      (= op tree/SET) (emit! g SET next x (v/b e) (v/c e))
+      (= op tree/SEQ)
+      (let [(mut at) next n (v/length x)]
+        (for [i (range 0 n)] (set! at (build! g (v/item x (- (- n i) 1)) at))) at)
+      (= op tree/ALT)
+      (let [n (v/length x) (mut at) (build! g (v/item x (- n 1)) next)]
+        (for [i (range 1 n)] (set! at (split! g (build! g (v/item x (- (- n i) 1)) next) at))) at)
+      (= op tree/GROUP)
+      (let [last (emit! g SAVE next (+ 1 (* 2 (v/b e))) 0 0)] (emit! g SAVE (build! g x last) (* 2 (v/b e)) 0 0))
+      (= op tree/REPEAT) (repeat! g e next)
+      (or (= op tree/AHEAD) (= op tree/BEHIND) (= op tree/ATOMIC))
+      (let [sub (shielded! g x (emit! g (if (= op tree/BEHIND) BACK DONE) 0 0 0 0)) pc (emit! g op next (v/b e) 0 0) ins (index (.code g) pc)]
+        (set! (.other ins) sub) (set! (.low ins) (p/cast i64 (v/c e))) (set! (.high ins) (p/cast i64 (v/d e))) pc)
+      :else (emit! g op next x 0 0))))
+;;; One pass of a repetition, which then goes on at again. If the body can
+;;; match nothing, such a pass is the last one.
+(defn pass! [(g (ptr Program)) (x u64) (again i64) (next i64) (nullable bool)] (-> i64)
+  (if (not nullable) (build! g x again)
+    (let [reg (p/cast u64 (.cells g)) check (do (set! (.cells g) (+ 1 (.cells g))) (emit! g CHECK again reg 0 0))]
+      (set! (.other (index (.code g) check)) next)
+      (emit! g MARK (shielded! g x check) reg 0 0))))
+;;; A single character repeats within one instruction. Otherwise copy the
+;;; body for each mandatory or optional pass.
+(defn repeat! [(g (ptr Program)) (e u64) (next i64)] (-> i64)
+  (let [x (v/a e) low (p/cast i64 (v/b e)) high (p/cast i64 (v/c e)) kind (p/cast i64 (v/d e))
+        nullable (and (tree/nullable? x) (!= high 1)) (mut at) next]
+    (if (tree/single? x)
+      (let [byte (= tree/BYTE (v/length x)) bit (<< (: 1 u64) (& (v/a x) 63))
+            pc (emit! g RUN next (cond (not byte) (v/a x) (< (v/a x) 64) bit :else 0)
+                                 (cond (not byte) (v/b x) (< (v/a x) 64) 0 :else bit) (if byte 0 (v/c x)))
+            ins (index (.code g) pc)]
+        (number! g pc) (set! (.low ins) low) (set! (.high ins) high) (set! (.kind ins) kind) pc)
+      (do
+        (if (< high 0)
+          (let [pc (split! g next next) ins (index (.code g) pc) body (pass! g x pc next nullable)]
+            (if (= kind tree/LAZY) (set! (.other ins) body) (set! (.next ins) body))
+            (set! at (if (= low 0) pc body)))
+          (for [i (range low high)]
+            (let [body (pass! g x at next nullable)]
+              (set! at (if (= kind tree/LAZY) (split! g next body) (split! g body next))))))
+        (for [i (range (if (< high 0) 1 0) low)] (set! at (pass! g x at next nullable)))
+        at))))
+
+;;; Some assertions hold within a repetition of characters, others only at
+;;; its edge or at the end of a line.
+(defstruct Scan [(f First) (inner bool) (line bool) (seen u64)])
+(defn scan! [(g (ptr Program)) (pc i64) (s (ptr Scan))] (-> void)
+  (when (= 0 (v/at (.seen s) pc))
+    (store! (index (v/raw (.seen s)) pc) 1)
+    (let [ins (index (.code g) pc) op (.op ins) a (.a ins)]
+      (cond
+        (or (= op ACCEPT) (= op DONE)) (set! (.. s f empty) true)
+        (= op BACK) (do (set! (.. s f empty) true) (set! (.inner s) true))
+        (= op BYTE) (add-byte! (mut (.f s)) (p/cast i64 a))
+        (= op STR) (add-byte! (mut (.f s)) (p/cast i64 (get (v/string a) 0)))
+        (or (= op SET) (= op RUN))
+        (do (set! (.. s f low) (| (.. s f low) a)) (set! (.. s f high) (| (.. s f high) (.b ins)))
+            (when (!= 0 (.w ins)) (set! (.. s f wide) true))
+            (when (and (= op RUN) (= 0 (.low ins))) (scan! g (.next ins) s)))
+        (or (= op SPLIT) (= op CHECK)) (do (scan! g (.next ins) s) (scan! g (.other ins) s))
+        (= op ATOMIC)
+        (let [empty (.. s f empty)]
+          (set! (.. s f empty) false) (scan! g (.other ins) s)
+          (if (.. s f empty) (do (set! (.. s f empty) empty) (scan! g (.next ins) s)) (set! (.. s f empty) empty)))
+        :else
+        (do (cond (or (= op LINE-END) (= op LAST)) (set! (.line s) true)
+                  (or (= op SAVE) (= op MARK) (= op END)) (do) :else (set! (.inner s) true))
+            (scan! g (.next ins) s))))))
+(defn add-byte! [(f (ptr First)) (x i64)] (-> void)
+  (cond (> x 127) (set! (.wide f) true)
+        (< x 64) (set! (.low f) (| (.low f) (<< (: 1 u64) (p/cast u64 x))))
+        :else (set! (.high f) (| (.high f) (<< (: 1 u64) (p/cast u64 (- x 64)))))))
+(defn scan [(g (ptr Program)) (pc i64)] (-> Scan)
+  (let [(mut s) (Scan :f (First :low 0 :high 0 :wide false :empty false) :inner false :line false
+                      :seen (gc/allocate (* 8 (.count g)) true))]
+    (scan! g pc (mut s)) s))
+(defn terminator? [(ins (ptr Inst))] (-> bool)
+  (or (!= 0 (& (.a ins) 0x3c00)) (tree/wide? (.w ins) 133) (tree/wide? (.w ins) 8232) (tree/wide? (.w ins) 8233)))
+;;; Whether a greedy repetition can keep all that it has matched: after a
+;;; shorter one, the rest of the pattern would begin with a character of the
+;;; set. The end of the pattern is no reason to give any back, since the
+;;; longest repetition gets there first.
+(defn keeps? [(g (ptr Program)) (ins (ptr Inst)) (s (ptr Scan))] (-> bool)
+  (let [f (mut (.f s)) (mut after) (index (.code g) (.next ins))]
+    (while (= SAVE (.op after)) (set! after (index (.code g) (.next after))))
+    (or (and (= WORD (.op after)) (= 0 (.a after)) (> (.low ins) 0) (= 0 (.w ins))
+             (= 0 (& (.a ins) (^ tree/WORD-LOW 0xffffffffffffffff))) (= 0 (& (.b ins) (^ tree/WORD-HIGH 0xffffffffffffffff))))
+        (and (= 0 (& (.a ins) (.low f))) (= 0 (& (.b ins) (.high f))) (not (and (!= 0 (.w ins)) (.wide f)))
+             (or (not (.empty f)) (and (not (.inner s)) (not (and (.line s) (terminator? ins)))))))))
+(defn analyze! [(g (ptr Program)) (e u64)] (-> void)
+  (when (<= (.count g) 512)
+    (for [pc (range 0 (.count g))]
+      (let [ins (index (.code g) pc)]
+        (cond
+          (= (.op ins) SPLIT)
+          (let [s (scan g (.next ins)) t (scan g (.other ins))]
+            (set! (.x ins) (.f s)) (set! (.y ins) (.f t)) (set! (.filter ins) (not (and (.empty (.f s)) (.empty (.f t))))))
+          (= (.op ins) RUN)
+          (let [(mut s) (scan g (.next ins))]
+            (set! (.x ins) (.f s)) (set! (.filter ins) (not (.empty (.f s))))
+            (when (and (= (.kind ins) tree/GREEDY) (keeps? g ins (mut s))) (set! (.kind ins) tree/POSSESSIVE)))
+          :else (do)))))
+  (set! (.first g) (.f (scan g (.start g))))
+  (let [(mut ins) (index (.code g) (.start g))]
+    (set! (.begins g) (= START (.op ins)))
+    (while (= SAVE (.op ins)) (set! ins (index (.code g) (.next ins))))
+    (set! (.anchored g) (= START (.op ins)))
+    (set! (.lines g) (= LINE-START (.op ins)))
+    (when (= STR (.op ins)) (set! (.prefix g) (.a ins)))))
+;;; Add the last bytes of what a node can match. The result tells whether it
+;;; can match nothing.
+(defn final! [(f (ptr First)) (e u64)] (-> bool)
+  (let [op (v/length e)]
+    (cond
+      (= op tree/BYTE) (do (add-byte! f (p/cast i64 (v/a e))) false)
+      (= op tree/STR) (do (add-byte! f (p/cast i64 (get (v/string (v/a e)) (- (v/length (v/a e)) 1)))) false)
+      (= op tree/SET) (do (set! (.low f) (| (.low f) (v/a e))) (set! (.high f) (| (.high f) (v/b e)))
+                          (when (!= tree/NONE (v/c e)) (set! (.wide f) true)) false)
+      (or (= op tree/GROUP) (= op tree/ATOMIC)) (final! f (v/a e))
+      (= op tree/REPEAT) (let [r (final! f (v/a e))] (or r (= 0 (v/b e))))
+      (= op tree/SEQ)
+      (let [(mut i) (v/length (v/a e)) (mut more) true]
+        (while (and more (> i 0)) (set! i (- i 1)) (set! more (final! f (v/item (v/a e) i))))
+        more)
+      (= op tree/ALT) (let [(mut r) false] (for [x (v/view (v/a e))] (when (final! f x) (set! r true))) r)
+      :else true)))
+; The room that a caller gives for slots and registers.
+(const CELLS 192)
+;;; The compiled form of a pattern, 0 if only ICU can run it.
+(defn compile [(s String) (flags i64)] (-> u64)
+  (block :done
+    (when (> (len s) 65536) (return-from :done 0))
+    (let [plain (or (!= 0 (& flags pat/LITERAL)) (< (utf/find-bytes s "\\Q" 0 (len s)) 0))
+          (mut r) (tree/parser (if plain s (v/string (pat/unquote s))) flags) e (tree/read! (mut r))]
+      (when (or (= e v/FAIL) (> (.groups r) 64) (> (size e) LIMIT)) (return-from :done 0))
+      (let [raw (gc/allocate (sizeof Program) false) g (program-of raw)]
+        (set! (.code g) (p/cast (ptr Inst) (gc/allocate (* (sizeof Inst) (+ 1 (size e))) false)))
+        (set! (.groups g) (.groups r)) (set! (.slots g) (* 2 (+ 1 (.groups r)))) (set! (.cells g) (.slots g))
+        (set! (.names g) (.names r)) (set! (.tree g) e)
+        (set! (.shortest g) (tree/shortest e)) (set! (.reach g) (tree/reach e))
+        (set! (.empty (mut (.final g))) (final! (mut (.final g)) e))
+        (set! (.start g) (build! g e (emit! g ACCEPT 0 0 0 0)))
+        (when (> (.cells g) CELLS) (return-from :done 0))
+        (analyze! g e) raw))))
+;;; The text of a pattern that matches exactly one string, or 0.
+(defn literal [(raw u64)] (-> u64)
+  (if (= 0 raw) 0
+    (let [e (.tree (program-of raw)) op (v/length e)]
+      (cond (= op tree/STR) (v/a e) (= op tree/BYTE) (utf/single (p/cast i64 (v/a e))) :else 0))))
+
+; Return to pc, or put back the value of a slot, or let a greedy run be one
+; character shorter or a lazy one longer.
+(const TRY 0)
+(const RESTORE 1)
+(const SHORTER 2)
+(const LONGER 3)
+(defstruct Frame [(kind i64) (pc i64) (pos i64) (extra i64)])
+(defstruct Machine
+  [(code (ptr Inst)) (text (ptr u8)) (lo i64) (hi i64) (caps (ptr i64)) (frames (ptr Frame)) (room i64) (top i64)
+   (steps i64) (choices i64) (marks (ptr u8)) (until i64) (whole bool) (hit bool) (require bool)])
+(defn grow! :inline (Never) [(m (ptr Machine))] (-> void)
+  (let [bytes (* (.room m) (sizeof Frame)) new (p/cast (ptr i8) (gc/uninitialized-bytes! (* 2 bytes)))]
+    (c/memcpy new (p/cast (ptr i8) (.frames m)) (p/cast isize bytes))
+    (set! (.frames m) (p/cast (ptr Frame) new)) (set! (.room m) (* 2 (.room m)))))
+(defn push! :inline (Always) [(m (ptr Machine)) (kind i64) (pc i64) (pos i64) (extra i64)] (-> void)
+  (when (= (.top m) (.room m)) (grow! m))
+  (store! (index (.frames m) (.top m)) (Frame :kind kind :pc pc :pos pos :extra extra))
+  (set! (.top m) (+ 1 (.top m))))
+(defn byte :inline (Always) [(m (ptr Machine)) (i i64)] (-> i64) (p/cast i64 (load (index (.text m) i))))
+(defn bit? :inline (Always) [(low u64) (high u64) (x i64)] (-> bool)
+  (!= 0 (& 1 (>> (if (< x 64) low high) (p/cast u64 (& x 63))))))
+(defn first? :inline (Always) [(f (ptr First)) (x i64)] (-> bool)
+  (or (.empty f) (if (< x 128) (bit? (.low f) (.high f) x) (.wide f))))
+(defn char-size :inline (Always) [(x i64)] (-> i64) (cond (< x 128) 1 (>= x 240) 4 (>= x 224) 3 :else 2))
+(defn char-at [(m (ptr Machine)) (i i64)] (-> i64)
+  (let [x (byte m i) n (char-size x) (mut cp) (if (= n 1) x (& x (- (>> 128 n) 1)))]
+    (for [k (range 1 n)] (set! cp (| (<< cp 6) (& 63 (byte m (+ i k))))))
+    cp))
+(defn before [(m (ptr Machine)) (i i64)] (-> i64)
+  (let [(mut j) (- i 1)] (while (and (> j 0) (= 128 (& 192 (byte m j)))) (set! j (- j 1))) j))
+;;; The position after the character at i, which is before the end, or -1 if
+;;; it is not in the set.
+(defn step :inline (Always) [(m (ptr Machine)) (ins (ptr Inst)) (i i64)] (-> i64)
+  (let [x (byte m i)]
+    (cond (< x 128) (if (bit? (.a ins) (.b ins) x) (+ i 1) -1)
+          (= 0 (.w ins)) -1
+          (or (= 1 (.w ins)) (tree/wide? (.w ins) (char-at m i))) (+ i (char-size x)) :else -1)))
+;;; The length of a line terminator, 0 for other characters.
+(defn line-break [(m (ptr Machine)) (i i64)] (-> i64)
+  (let [x (byte m i)]
+    (cond (or (= x 10) (= x 13)) 1 (< x 128) 0
+          (and (= x 194) (= 133 (byte m (+ i 1)))) 2
+          (and (= x 226) (= 128 (byte m (+ i 1))) (= 168 (& 254 (byte m (+ i 2))))) 3 :else 0)))
+(defn word? [(x i64)] (-> bool) (bit? tree/WORD-LOW tree/WORD-HIGH x))
+(const NO -1)
+;;; Record the arrival at a choice. The result tells whether it is the first.
+(defn arrive! [(m (ptr Machine)) (id i64) (pos i64)] (-> bool)
+  (let [i (+ (* (- id 1) (+ 1 (- (.hi m) (.lo m)))) (- pos (.lo m))) cell (index (.marks m) (>> i 3)) bit (<< 1 (& i 7)) old (p/cast i64 (load cell))]
+    (store! cell (p/cast u8 (| old bit)))
+    (= 0 (& old bit))))
+(defn fresh? :inline (Always) [(m (ptr Machine)) (ins (ptr Inst)) (pos i64)] (-> bool)
+  (or (= 0 (p/cast u64 (.marks m))) (= 0 (.memo ins)) (arrive! m (.memo ins) pos)))
+;;; Once the steps have run out. Without room for the marks, go on as before.
+(const MOST-MARKS 0x40000000)
+(defn mark! :inline (Never) [(m (ptr Machine))] (-> void)
+  (set! (.steps m) 0x7fffffffffffffff)
+  (let [bits (* (.choices m) (+ 1 (- (.hi m) (.lo m))))]
+    (when (and (> bits 0) (<= bits MOST-MARKS)) (set! (.marks m) (p/cast (ptr u8) (gc/bytes! (+ 1 (>> bits 3))))))))
+;;; Whether the character at i belongs to a word. Outside ASCII this only
+;;; applies to the nonspacing marks that follow a letter or digit.
+(defn word-at [(m (ptr Machine)) (i i64)] (-> bool)
+  (let [x (byte m i)]
+    (if (< x 128) (word? x)
+      (block :done
+        (let [(mut j) i]
+          (while (= 6 (uc/property (char-at m j) 2))
+            (when (= j (.lo m)) (return-from :done false))
+            (set! j (before m j))
+            (when (!= 0 (& 8 (uc/property (char-at m j) 1))) (return-from :done true)))
+          false)))))
+;;; Whether an assertion holds.
+(defn holds [(m (ptr Machine)) (ins (ptr Inst)) (pos i64)] (-> bool)
+  (block :done
+    (let [op (.op ins) hi (.hi m) end (= pos hi)]
+      (cond
+        (= op START) (= pos (.lo m))
+        (= op END) (do (when end (set! (.hit m) true)) end)
+        (= op LINE-START)
+        (cond end (do (set! (.hit m) true) false) (= pos (.lo m)) true
+              :else (let [j (before m pos)] (and (!= 0 (line-break m j)) (not (and (= 13 (byte m j)) (= 10 (byte m pos)))))))
+        (or (= op LINE-END) (= op LAST))
+        (let [n (if end 0 (line-break m pos)) more (= op LINE-END)]
+          (cond end (do)
+                (= n 0) (return-from :done false)
+                (and (= 10 (byte m pos)) (> pos 0) (= 13 (byte m (- pos 1)))) (return-from :done false)
+                more (return-from :done true)
+                (= hi (+ pos n)) (do)
+                (and (= 13 (byte m pos)) (= hi (+ pos 2)) (= 10 (byte m (+ pos 1)))) (do)
+                :else (return-from :done false))
+          (set! (.hit m) true) (set! (.require m) true) true)
+        :else
+        (let [left (and (> pos (.lo m)) (word-at m (before m pos))) right (and (not end) (word-at m pos))]
+          (when end (set! (.hit m) true) (set! (.require m) true))
+          (= (!= left right) (= 0 (.a ins))))))))
+;;; Drop the choices from base on. The values of the slots before them are
+;;; still needed if an earlier choice is taken back.
+(defn commit! [(m (ptr Machine)) (base i64)] (-> void)
+  (let [(mut n) base]
+    (for [i (range base (.top m))]
+      (let [f (index (.frames m) i)]
+        (when (= RESTORE (.kind f))
+          (when (!= i n) (store! (index (.frames m) n) (load f)))
+          (set! n (+ n 1)))))
+    (set! (.top m) n)))
+(defn exec [(m (ptr Machine)) (from i64) (start i64)] (-> i64)
+  (block :done
+    (let [base (.top m) code (.code m) hi (.hi m) (mut pc) from (mut pos) start]
+      (while true
+        (let [ins (index code pc) op (.op ins) (mut ok) true]
+          (set! pc (.next ins))
+          (cond
+            (= op BYTE)
+            (cond (= pos hi) (do (set! (.hit m) true) (set! ok false))
+                  (= (.a ins) (p/cast u64 (byte m pos))) (set! pos (+ pos 1)) :else (set! ok false))
+            (= op SET)
+            (if (= pos hi) (do (set! (.hit m) true) (set! ok false))
+              (let [q (step m ins pos)] (if (< q 0) (set! ok false) (set! pos q))))
+            (= op RUN)
+            (let [low (.low ins) kind (.kind ins) high (cond (= kind tree/LAZY) low (< (.high ins) 0) 0x7fffffffffffffff :else (.high ins))
+                  again (and (!= kind tree/POSSESSIVE) (not (fresh? m ins pos)))
+                  wide (!= 0 (.w ins)) x (.a ins) y (.b ins) (mut q) pos (mut n) 0 (mut least) (if (= low 0) pos -1)]
+              (if (and (not wide) (<= low 1))
+                (let [stop (if (< high (- hi pos)) (+ pos high) hi)]
+                  (while (and (< q stop) (let [c (byte m q)] (and (< c 128) (bit? x y c)))) (set! q (+ q 1)))
+                  (set! n (- q pos)) (set! least (+ pos low)))
+                (while (and (< n high) (< q hi))
+                  (let [r (step m ins q)]
+                    (when (< r 0) (break))
+                    (set! q r) (set! n (+ n 1))
+                    (when (= n low) (set! least q)))))
+              (when (and (= q hi) (< n high)) (set! (.hit m) true))
+              (set! (.steps m) (- (.steps m) (>> (- q pos) 3)))
+              (cond (or again (< n low)) (set! ok false)
+                    (= kind tree/LAZY)
+                    (do (when (!= n (.high ins)) (push! m LONGER (- (p/cast i64 ins) (p/cast i64 code)) q n)) (set! pos q))
+                    :else (do (when (and (= kind tree/GREEDY) (> q least)) (push! m SHORTER (- (p/cast i64 ins) (p/cast i64 code)) q least))
+                              (set! pos q))))
+            (= op SPLIT)
+            (cond (not (fresh? m ins pos)) (set! ok false)
+              (and (.filter ins) (< pos hi))
+              (let [c (byte m pos)]
+                (if (first? (mut (.x ins)) c) (when (first? (mut (.y ins)) c) (push! m TRY (.other ins) pos 0))
+                  (if (first? (mut (.y ins)) c) (set! pc (.other ins)) (set! ok false))))
+              :else (push! m TRY (.other ins) pos 0))
+            (= op STR)
+            ; Both are string values, whose last words can be read whole.
+            (let [n (v/length (.a ins)) from (+ (.a ins) 16) at (p/cast u64 (index (.text m) pos)) (mut i) 0 (mut same) true]
+              (while (and same (< i n))
+                (let [x (^ (v/word-at (+ from (cast u64 i))) (v/word-at (+ at (cast u64 i)))) left (- n i)
+                      differ (if (< left 8) (& x (- (<< (: 1 u64) (cast u64 (* 8 left))) 1)) x)]
+                  (if (= differ 0) (set! i (+ i 8))
+                    (do (set! i (+ i (>> (p/cast i64 (p/ctz differ)) 3))) (set! same false)))))
+              (if (and same (<= (+ pos n) hi)) (set! pos (+ pos n))
+                (do (when (or same (>= (+ pos i) hi)) (set! (.hit m) true)) (set! ok false))))
+            (or (= op SAVE) (= op MARK))
+            (let [k (p/cast i64 (.a ins)) slot (index (.caps m) k)]
+              (push! m RESTORE k (load slot) 0) (store! slot pos))
+            (= op CHECK) (when (= pos (load (index (.caps m) (p/cast i64 (.a ins))))) (set! pc (.other ins)))
+            (= op ACCEPT) (if (and (.whole m) (!= pos hi)) (set! ok false) (return-from :done pos))
+            (= op DONE) (do (commit! m base) (return-from :done pos))
+            (or (= op AHEAD) (= op ATOMIC))
+            (let [end (exec m (.other ins) pos)]
+              (if (= op ATOMIC) (if (< end 0) (set! ok false) (set! pos end))
+                (do (when (and (= 1 (.a ins)) (= pos hi)) (set! (.require m) true))
+                    (set! ok (= (>= end 0) (= 0 (.a ins)))))))
+            (= op BEHIND)
+            (let [(mut j) pos (mut k) 0 (mut end) NO until (.until m)]
+              (set! (.until m) pos)
+              (while (and (= end NO) (<= k (.high ins)))
+                (when (>= k (.low ins)) (set! end (exec m (.other ins) j)))
+                (set! k (+ k 1))
+                (if (> j (.lo m)) (set! j (before m j)) (break)))
+              (set! (.until m) until)
+              (set! ok (= (>= end 0) (= 0 (.a ins)))))
+            (= op BACK) (if (= pos (.until m)) (do (commit! m base) (return-from :done pos)) (set! ok false))
+            :else (set! ok (holds m ins pos)))
+          (unless ok
+            (block :resumed
+              (while (> (.top m) base)
+                (let [f (load (index (.frames m) (- (.top m) 1))) kind (.kind f)]
+                  (set! (.top m) (- (.top m) 1)) (set! (.steps m) (- (.steps m) 1))
+                  (when (< (.steps m) 0) (mark! m))
+                  (cond
+                    (= kind RESTORE) (store! (index (.caps m) (.pc f)) (.pos f))
+                    (= kind TRY) (do (set! pc (.pc f)) (set! pos (.pos f)) (return-from :resumed (do)))
+                    :else
+                    (let [r (p/cast (ptr Inst) (+ (p/cast i64 code) (.pc f))) wide (!= 0 (.w r)) filter (.filter r) (mut q) (.pos f)]
+                      (if (= kind SHORTER)
+                        (while (> q (.extra f))
+                          (set! q (- q 1))
+                          (when wide (while (= 128 (& 192 (byte m q))) (set! q (- q 1))))
+                          (when (or (not filter) (first? (mut (.x r)) (byte m q)))
+                            (when (> q (.extra f)) (push! m SHORTER (.pc f) q (.extra f)))
+                            (set! pc (.next r)) (set! pos q) (return-from :resumed (do))))
+                        (let [(mut n) (.extra f)]
+                          (while (!= n (.high r))
+                            (when (= q hi) (set! (.hit m) true) (break))
+                            (let [t (step m r q)]
+                              (when (< t 0) (break))
+                              (set! q t) (set! n (+ n 1))
+                              (when (or (not filter) (= q hi) (first? (mut (.x r)) (byte m q)))
+                                (push! m LONGER (.pc f) q n)
+                                (set! pc (.next r)) (set! pos q) (return-from :resumed (do)))))))
+                      (set! (.steps m) (- (.steps m) (>> (if (> q (.pos f)) (- q (.pos f)) (- (.pos f) q)) 3)))))))
+              (return-from :done NO))))))
+    NO))
+
+;;; The next position, from pos on, where a match can begin, or -1.
+(defn candidate [(g (ptr Program)) (m (ptr Machine)) (s String) (from i64)] (-> i64)
+  (block :found
+    (let [(mut pos) from hi (.hi m) f (mut (.first g))]
+      (while (and (< pos hi) (= 128 (& 192 (byte m pos)))) (set! pos (+ pos 1)))
+      (cond
+        (> (+ pos (.shortest g)) hi) -1
+        (!= 0 (.prefix g))
+        (let [p (v/string (.prefix g)) (mut i) 0 n (len p)]
+          ; Often the text begins with it.
+          (while (and (< i n) (< (+ pos i) hi) (= (get p i) (load (index (.text m) (+ pos i))))) (set! i (+ i 1)))
+          (if (= i n) pos (utf/find-bytes s p pos hi)))
+        (.lines g)
+        (do (while (and (> pos (.lo m)) (< pos hi) (= 0 (line-break m (before m pos))))
+              (set! pos (+ pos (char-size (byte m pos)))))
+            pos)
+        (.empty f) pos
+        :else
+        (let [low (.low f) high (.high f) wide (.wide f)]
+          (while (< pos hi)
+            (let [x (byte m pos)]
+              (when (if (< x 128) (bit? low high x) (and wide (!= 128 (& 192 x)))) (return-from :found pos)))
+            (set! pos (+ pos 1)))
+          -1)))))
+(const FIND 0)
+(const FULL 1)
+(const PREFIX 2)
+(defstruct Edges [(hit bool) (require bool)])
+;;; Search s between lo and hi, from start on. All are byte offsets. The
+;;; result tells whether there is a match, with the offsets of its groups in caps.
+;;; Whether nothing follows a run of ASCII characters that takes all it can.
+;;; Then giving some back cannot help, and there is nothing to choose.
+(defn last-run? [(code (ptr Inst)) (ins (ptr Inst))] (-> bool)
+  (and (= RUN (.op ins)) (= 0 (.w ins)) (!= tree/LAZY (.kind ins)) (= ACCEPT (.op (index code (.next ins))))))
+;;; Where such a run from pos ends the match, as exec would say it.
+(defn finish-run [(m (ptr Machine)) (ins (ptr Inst)) (pos i64)] (-> i64)
+  (let [hi (.hi m) high (.high ins) bounded (and (>= high 0) (< high (- hi pos))) stop (if bounded (+ pos high) hi) x (.a ins) y (.b ins) (mut q) pos]
+    (while (and (< q stop) (let [c (byte m q)] (and (< c 128) (bit? x y c)))) (set! q (+ q 1)))
+    (when (and (= q hi) (!= (- q pos) high)) (set! (.hit m) true))
+    (if (or (< (- q pos) (.low ins)) (and (.whole m) (!= q hi))) NO q)))
+(defn search :inline (Never) [(raw u64) (s String) (lo i64) (hi i64) (start i64) (mode i64) (caps (ptr i64)) (edges (ptr Edges))] (-> bool)
+  (let [g (program-of raw) n (.slots g) frames (p/cast (ptr Frame) (p/alloc-stack (array Frame 64)))
+        (mut m) (Machine :code (.code g) :text (p/cast (ptr u8) (data s)) :lo lo :hi hi :caps caps :frames frames
+                         :room 64 :top 0 :steps (+ 1024 (* 4 (- hi lo))) :choices (.choices g) :marks (p/cast (ptr u8) 0) :until 0 :whole (= mode FULL) :hit false :require false)
+        hopeless (and (= mode FIND) (not (.anchored g)) (>= (.reach g) 0) (> hi start) (not (.empty (.final g)))
+                      (let [c (p/cast i64 (get s (- hi 1)))] (and (< c 128) (!= c 10) (!= c 13) (not (first? (mut (.final g)) c)))))
+        find (and (= mode FIND) (not (.anchored g))) (mut pos) (cond hopeless -1 find (candidate g (mut m) s (if (< (.reach g) 0) start (max start (- hi (.reach g))))) :else start) (mut end) NO
+        ; A candidate has the text that the pattern begins with.
+        entry (index (.code g) (.start g)) skip (and find (= STR (.op entry)) (!= 0 (.prefix g)))
+        from (if skip (.next entry) (.start g)) size (if skip (v/length (.a entry)) 0)
+        first (index (.code g) from) simple (last-run? (.code g) first)]
+    ; Two for each group, and a pattern seldom has more than a few.
+    (when (> n 2)
+      (store! (index caps 2) -1) (store! (index caps 3) -1)
+      (when (> n 4) (store! (index caps 4) -1) (store! (index caps 5) -1) (for [i (range 6 n)] (store! (index caps i) -1))))
+    (when (or (not (.anchored g)) (= start lo))
+      (while (>= pos 0)
+        ; A failed attempt has put all the slots back.
+        (set! end (if simple (finish-run (mut m) first (+ pos size)) (exec (mut m) from (+ pos size))))
+        (when (or (!= end NO) (not find) (>= pos hi)) (break))
+        (set! pos (candidate g (mut m) s (+ pos 1)))))
+    (store! edges (Edges :hit (or (.hit m) (and (= mode FIND) (not (.begins g)) (< end 0))) :require (.require m)))
+    (store! (index caps 0) pos) (store! (index caps 1) end)
+    (>= end 0)))
+;;; Whether a match that has to begin at lo fails in the text that each one
+;;; begins with, before the end of S. That is what most patterns of a list
+;;; of alternatives do. Both texts can be read in words, see STR above.
+(defn refuses? :inline (Always) [(raw u64) (s String) (lo i64) (hi i64)] (-> bool)
+  (let [prefix (.prefix (program-of raw))]
+    (if (or (= 0 prefix) (= lo hi)) false
+      (let [n (min 8 (min (v/length prefix) (- hi lo)))
+            x (^ (v/word-at (+ prefix 16)) (v/word-at (+ (p/cast u64 (data s)) (cast u64 lo))))]
+        (!= 0 (<< x (cast u64 (* 8 (- 8 n)))))))))
+;;; In a boolean search, a single consuming instruction or a nonempty
+;;; repetition of it succeeds iff one byte belongs to its character set.
+;;; Return the membership mask for a restricted alphabet. An unsupported
+;;; expression (including a capture or an anchor) has no such mask.
+(defn search-mask [(source String) (alphabet String)] (-> i64)
+  (let [raw (compile source 0) e (if (= 0 raw) 0 (.tree (program-of raw)))
+        x (cond (= e 0) 0 (and (= tree/REPEAT (v/length e)) (= 1 (v/b e))) (v/a e) :else e)]
+    (if (or (= x 0) (not (tree/single? x)) (> (len alphabet) 63)) -1
+      (let [(mut mask) 0]
+        (for [i (range 0 (len alphabet))]
+          (let [c (cast i64 (get alphabet i))]
+            (when (if (= tree/BYTE (v/length x)) (= c (cast i64 (v/a x))) (bit? (v/a x) (v/b x) c))
+              (set! mask (| mask (<< 1 i))))))
+        mask))))

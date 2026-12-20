@@ -1,6 +1,6 @@
 ;;; Array maps preserve insertion order up to eight pairs. Beyond that
 ;;; threshold maps and sets use a bitmap-indexed hash trie. Each occupied
-;;; branch is either [key value] or [ABSENT child]. A collision node contains
+;;; branch is either [key value] or a child pointer. A collision node contains
 ;;; the count followed by all pairs sharing their complete hash.
 (module clj.collections)
 (import "clj.heap" :as gc)
@@ -16,8 +16,12 @@
 (import "clj.hash" :as h)
 (import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
+(import "clj.tables" :as tab)
+(import "clj.types" :as ty)
 (import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
 (import "coil.math" :use [min max])
+(import "coil.string" :use [format!])
 
 (defn map-new [] (-> u64) (v/singleton v/MAP))
 (defn set-new [] (-> u64) (v/singleton v/SET))
@@ -26,159 +30,335 @@
   (p/cast i64 (p/popcount bits)))
 (defn bit [(hash u32) (shift i64)] (-> u64)
   (<< (: 1 u64) (p/cast u64 (& (>> hash (p/cast u32 shift)) 31))))
-(defn key-eq? [(l u64) (r u64)] (-> bool)
-  (or (= l r) (and (not (v/is? l v/KEY)) (equal? l r))))
+(defn key-eq? :inline (Always) [(l u64) (r u64)] (-> bool)
+  (cond (= l r) true
+        (or (and (v/small? l) (v/small? r)) (v/is? l v/CHAR) (v/is? l v/KEY)) false
+        (and (v/is? l v/STR) (v/is? r v/STR)) (v/same-text? (v/string l) (v/string r))
+        (and (v/is? l v/SYM) (not (v/is? r v/OBJECT)))
+        (and (v/is? r v/SYM) (= (v/b l) (v/b r)) (= (v/c l) (v/c r)))
+        (and (v/is? l v/STR) (v/is? r v/STR)) (v/same-text? (v/string l) (v/string r))
+        :else (equal? l r)))
 (defn pair-index [(data u64) (base i64) (n i64) (key u64)] (-> i64)
   (block :done
-    (for [i (range 0 n)]
-      (let [at (+ base (* 2 i))]
-        (when (key-eq? key (v/at data at)) (return-from :done at))))
+    ; Interned keywords and Vars can probe the whole array by identity.
+    (if (or (v/is? key v/KEY) (v/is? key v/VAR))
+      (for [i (range 0 n)]
+        (let [at (+ base (* 2 i))]
+          (when (= key (v/at data at)) (return-from :done at))))
+      (if (v/is? key v/STR)
+      ; Only a text of the same length can be equal to a text, and a symbol
+      ; has its names interned. An object decides for itself.
+      (let [text (v/string key)]
+        (for [i (range 0 n)]
+          (let [at (+ base (* 2 i)) k (v/at data at)]
+            (when (or (= k key) (if (v/is? k v/STR) (and (= (v/length k) (len text)) (v/same-text? (v/string k) text)) (and (v/is? k v/OBJECT) (equal? key k))))
+              (return-from :done at)))))
+      (if (v/is? key v/SYM)
+      (let [space (v/b key) name (v/c key)]
+        (for [i (range 0 n)]
+          (let [at (+ base (* 2 i)) k (v/at data at)]
+            (when (or (= k key) (if (v/is? k v/SYM) (and (= (v/b k) space) (= (v/c k) name)) (and (v/is? k v/OBJECT) (equal? key k))))
+              (return-from :done at)))))
+      (for [i (range 0 n)]
+        (let [at (+ base (* 2 i))]
+          (when (key-eq? key (v/at data at)) (return-from :done at)))))))
     -1))
-(defn trie-index [(root u64) (hash u32) (key u64)] (-> u64)
+;;; Bitmap-indexed hash trie. The high half identifies the occupied branches,
+;;; the low half those of them with a key/value pair. The others are child
+;;; pointers. So the number of bits is the number of words: a pair takes two,
+;;; a child just one, and all entries can stay in hash order.
+;;; At depth 35, equal hashes use an ordinary counted array of pairs.
+(const DENSE (: 0xffffffff00000000 u64))
+(defn both :inline (Always) [(b u64)] (-> u64) (| b (<< b 32)))
+(defn position :inline (Always) [(bits u64) (b u64)] (-> i64)
+  (+ 1 (rank (& bits (both (- b 1))))))
+(defn width :inline (Always) [(bits u64)] (-> i64) (+ 1 (rank bits)))
+(defn branches :inline (Always) [(bits u64)] (-> i64) (rank (>> bits 32)))
+(defn leading :inline (Always) [(bits u64)] (-> u64)
+  (let [occupied (>> bits 32)]
+    (& occupied (p/isub (: 0 u64) occupied))))
+; Whether a node with only pairs has these bits. They then lie next to each other.
+(defn pairs-only? :inline (Always) [(bits u64)] (-> bool) (= bits (both (>> bits 32))))
+; Whether an occupied branch is a pair, and the branches without it.
+(defn paired? :inline (Always) [(bits u64) (b u64)] (-> bool) (!= 0 (& bits b)))
+(defn without-branch :inline (Always) [(bits u64) (b u64)] (-> u64) (& bits (^ 0xffffffffffffffff (both b))))
+; The place of the pair if it has the key, or else 0. The trie comes here for
+; keys that are not the same object.
+(defn matching :inline (Never) [(key u64) (at u64)] (-> u64) (if (key-eq? key (v/at at 0)) at 0))
+(defn collided :inline (Never) [(n u64) (bits u64) (key u64)] (-> u64)
+  (let [i (pair-index n 1 (p/cast i64 bits) key)] (if (< i 0) 0 (+ n (cast u64 (* i 8))))))
+(defn trie-place :inline (Always) [(root u64) (hash u32) (key u64)] (-> u64)
   (let [(mut n) root (mut shift) 0]
     (block :done
       (while (!= 0 n)
         (let [bits (v/at n 0)]
-          (when (>= shift 32)
-            (let [i (pair-index n 1 (p/cast i64 bits) key)]
-              (return-from :done (if (< i 0) 0 (+ n (p/cast u64 (* i 8)))))))
-          (let [b (bit hash shift)]
-            (when (= 0 (& b bits)) (return-from :done 0))
-            (let [i (+ 1 (* 2 (rank (& bits (- b 1))))) k (v/at n i)]
-              (if (= k v/ABSENT)
-                  (do (set! n (v/at n (+ i 1))) (set! shift (+ 5 shift)))
-                  (return-from :done (if (key-eq? key k) (+ n (p/cast u64 (* i 8))) 0)))))))
+          (when (>= shift 32) (return-from :done (collided n bits key)))
+          (if (= bits DENSE)
+            (set! n (v/at n (+ 1 (& 31 (>> (cast i64 hash) shift)))))
+            (let [b (bit hash shift)]
+              (when (= 0 (& b (>> bits 32))) (return-from :done 0))
+              (let [i (position bits b) at (+ n (cast u64 (* i 8)))]
+                (when (!= 0 (& bits b)) (return-from :done (let [k (v/at at 0)]
+                  (cond (= key k) at (and (v/small? k) (v/small? key)) 0 :else (matching key at)))))
+                (set! n (v/at at 0)))))
+          (set! shift (+ 5 shift))))
       0)))
-(defn find-pair [(coll u64) (key u64)] (-> u64)
+(defn trie-index [(root u64) (hash u32) (key u64)] (-> u64) (trie-place root hash key))
+; The value of a key in the trie of a map.
+(defn trie-value [(root u64) (hash u32) (key u64) (default u64)] (-> u64)
+  (let [at (trie-place root hash key)] (if (= at 0) default (v/at at 1))))
+;;; The pair of a keyword in a flat array of pairs, or 0.
+(defn keyword-pair :inline (Always) [(coll u64) (key u64)] (-> u64)
+  (let [(mut at) (v/a coll) end (+ at (p/cast u64 (* 16 (v/length coll))))]
+    (while (and (!= at end) (!= key (v/at at 0))) (set! at (+ at 16)))
+    (if (= at end) 0 at)))
+; A text mostly has its hash already.
+(defn quick-hash :inline (Always) [(key u64)] (-> u32)
+  (let [known (if (v/is? key v/STR) (load (index (v/text-cache key) 1)) (: 0 u32))] (if (= known 0) (hasheq key) known)))
+(defn pair-of :inline (Always) [(coll u64) (key u64)] (-> u64)
   (cond (!= 0 (v/c coll)) (tree/lookup coll key)
-      (= 0 (v/b coll))
-      (let [i (pair-index (v/a coll) 0 (v/length coll) key)]
-        (if (< i 0) 0 (+ (v/a coll) (p/cast u64 (* 8 i)))))
-      :else (trie-index (v/a coll) (hasheq key) key)))
+        (!= 0 (v/b coll)) (trie-index (v/a coll) (quick-hash key) key)
+        (v/is? key v/KEY) (keyword-pair coll key)
+        :else
+        (let [i (pair-index (v/a coll) 0 (v/length coll) key)]
+          (if (< i 0) 0 (+ (v/a coll) (p/cast u64 (* 8 i)))))))
+(defn find-pair [(coll u64) (key u64)] (-> u64) (pair-of coll key))
 (defn lookup [(coll u64) (key u64) (default u64)] (-> u64)
-  (let [p (find-pair coll key)] (cond (= p 0) default (= p v/FAIL) v/FAIL
+  (if (and (!= 0 (v/b coll)) (and (= 0 (v/c coll)) (v/is? coll v/MAP))) (trie-value (v/a coll) (quick-hash key) key default)
+    (lookup-other coll key default)))
+(defn lookup-other :inline (Never) [(coll u64) (key u64) (default u64)] (-> u64)
+  (let [p (pair-of coll key)] (cond (= p 0) default (= p v/FAIL) v/FAIL
       :else (v/at p (if (v/is? coll v/SET) 0 1)))))
 (defn field-of [(m u64) (k String)] (-> u64)
   (if (v/is? m v/MAP) (lookup m (v/kw k) v/NIL) v/NIL))
-(defn insert-pair [(data u64) (len i64) (i i64) (k u64) (x u64)] (-> u64)
-  (let [node (v/slots (+ len 2))]
-    (v/block-copy! node 0 data 0 i)
-    (v/put! node i k) (v/put! node (+ i 1) x)
-    (v/block-copy! node (+ i 2) data i (- len i))
-    node))
-(defn remove-pair [(data u64) (len i64) (i i64)] (-> u64)
-  (let [node (v/slots (- len 2))]
-    (v/block-copy! node 0 data 0 i)
-    (v/block-copy! node i data (+ i 2) (- (- len i) 2))
-    node))
-; The two words preceding a trie node identify its edit token and
-; capacity. Persistent writes always copy. A transient copies a path
-; only on first touch and owns those copies exclusively. Once sealed,
-; no subsequent transient receives the same token. The GC accepts
-; interior pointers and therefore traces both prefix words.
+; The preceding word is an edit token, zero for a persistent allocation.
+; Transients reserve capacity in one additional prefix word. A fresh
+; token per transient ensures that a sealed path cannot be edited again.
+; Reserve spare slots only when inserting, since a copy made for a
+; replacement or removal typically never grows. In particular a dense
+; 32-child node cannot accept another key without descending.
+(defn node-space [(len i64) (token u64) (growing bool)] (-> u64)
+  (if (= token 0)
+    (let [raw (gc/overwrite! (* 8 (+ len 1)))]
+      (v/put! raw 0 0) (+ raw 8))
+    (let [cap (cond (not growing) len (<= len 5) 5 (<= len 13) 13 (<= len 29) 29
+                    (<= len 61) 61 (<= len 65) 65 :else (* 2 len))
+          raw (gc/overwrite! (* 8 (+ cap 2)))]
+      ; The caller writes the words that it asked for.
+      (v/clear! raw (+ len 2) (- cap len))
+      (v/put! raw 0 (cast u64 cap)) (v/put! raw 1 token)
+      (+ raw 16))))
 (defn new-node [(len i64) (token u64)] (-> u64)
-  (let [cap (cond (= token 0) len (<= len 5) 5 (<= len 13) 13 (<= len 29) 29
-                  (<= len 61) 61 (<= len 65) 65 :else (* 2 len))
-        raw (v/slots (+ cap 2))]
-    (v/put! raw 0 token) (v/put! raw 1 (p/cast u64 cap))
-    (+ raw 16)))
+  (node-space len token true))
 (defn owned? [(ptr u64) (token u64)] (-> bool)
-  (and (!= token 0) (= (v/at (- ptr 16) 0) token)))
+  (and (!= token 0) (= (v/at (- ptr 8) 0) token)))
 (defn editable [(ptr u64) (len i64) (token u64)] (-> u64)
   (if (owned? ptr token) ptr
-      (let [n (new-node len token)] (v/block-copy! n 0 ptr 0 len) n)))
+      (let [n (node-space len token false)] (v/block-copy! n 0 ptr 0 len) n)))
 (defn move! [(ptr u64) (dst i64) (src i64) (n i64)] (-> void)
-  (when (> n 0)
-    (c/memmove (p/cast (ptr i8) (index (v/raw ptr) dst)) (p/cast (ptr i8) (index (v/raw ptr) src))
-               (p/cast isize (* n 8))) (do)))
+  (v/move-words! (p/cast u64 (index (v/raw ptr) dst)) (p/cast u64 (index (v/raw ptr) src)) n))
+;;; A node for the persistent operations. Nothing can refer to it yet, so
+;;; filling it needs no barrier.
+(defn fresh-node :inline (Always) [(len i64)] (-> u64)
+  (let [raw (gc/overwrite! (* 8 (+ len 1)))] (store! (v/raw raw) 0) (+ raw 8)))
+(defn fill-node! :inline (Always) [(n u64) (start i64) (from u64) (off i64) (len i64)] (-> void)
+  (if (<= len v/SHORT-COPY)
+    (v/copy-words! (p/cast u64 (index (v/raw n) start)) (p/cast u64 (index (v/raw from) off)) len)
+    (do (c/memcpy (p/cast (ptr i8) (index (v/raw n) start)) (p/cast (ptr i8) (index (v/raw from) off)) (p/cast isize (* len 8))) (do))))
+; A copy with room for a pair at a place, and one without some words there.
+(defn with-room [(node u64) (len i64) (at i64)] (-> u64)
+  (let [n (fresh-node (+ len 2))]
+    (fill-node! n 0 node 0 at) (fill-node! n (+ at 2) node at (- len at)) n))
+(defn without-words [(node u64) (len i64) (at i64) (by i64)] (-> u64)
+  (let [n (fresh-node (- len by))]
+    (fill-node! n 0 node 0 at) (fill-node! n at node (+ at by) (- (- len by) at)) n))
 (defn grow-node [(node u64) (len i64) (at i64) (token u64)] (-> u64)
-  (if (and (owned? node token) (>= (v/at (- node 8) 0) (p/cast u64 (+ len 2))))
+  (cond
+    (= token 0) (with-room node len at)
+    (and (owned? node token) (>= (v/at (- node 16) 0) (p/cast u64 (+ len 2))))
     (do (move! node (+ 2 at) at (- len at)) node)
+    :else
     (let [n (new-node (+ 2 len) token)]
       (v/block-copy! n 0 node 0 at)
       (v/block-copy! n (+ 2 at) node at (- len at)) n)))
-(defn trie-write [(node u64) (shift i64) (hash u32) (key u64) (val u64) (added (ptr bool)) (token u64)] (-> u64)
-  (cond
-    (= 0 node)
-    (let [n (new-node 3 token)]
-      (v/put! n 0 (if (>= shift 32) 1 (bit hash shift))) (v/put! n 1 key) (v/put! n 2 val)
-      (store! added true) n)
-    (>= shift 32)
-    (let [count (p/cast i64 (v/at node 0)) len (+ 1 (* 2 count)) i (pair-index node 1 count key)]
-      (if (< i 0)
-          (let [n (grow-node node len len token)]
-            (v/put! n len key) (v/put! n (+ 1 len) val)
-            (store! added true) (v/put! n 0 (p/cast u64 (+ 1 count))) n)
-          (if (= val (v/at node (+ i 1))) node
-            (let [n (editable node len token)] (v/put! n (+ i 1) val) n))))
-    :else
-    (let [b (bit hash shift) bits (v/at node 0)
-          i (+ 1 (* 2 (rank (& bits (- b 1))))) len (+ 1 (* 2 (rank bits)))]
-      (if (= 0 (& bits b))
-          (let [n (grow-node node len i token)]
-            (v/put! n i key) (v/put! n (+ 1 i) val)
-            (store! added true) (v/put! n 0 (| bits b)) n)
-          (let [k (v/at node i) old (v/at node (+ i 1))]
-            (if (and (!= k v/ABSENT) (key-eq? key k))
-                (if (= old val) node
-                    (let [n (editable node len token)] (v/put! n (+ i 1) val) n))
-                (let [s (+ shift 5)
-                      sub (if (= k v/ABSENT) old (trie-write 0 s (hasheq k) k old added token))
-                      child (trie-write sub s hash key val added token)]
-                  (if (and (= k v/ABSENT) (= child old)) node
-                    (let [n (editable node len token)]
-                      (v/put! n i v/ABSENT) (v/put! n (+ i 1) child) n)))))))))
-(defn trie-assoc [(node u64) (shift i64) (hash u32) (key u64) (val u64) (added (ptr bool))] (-> u64)
-  (trie-write node shift hash key val added 0))
+(defn shrink-node [(node u64) (len i64) (at i64) (by i64) (token u64)] (-> u64)
+  (let [size (- len by)]
+    (cond
+      (= token 0) (without-words node len at by)
+      (owned? node token)
+      (do (move! node at (+ at by) (- size at))
+          (for [i (range size len)] (v/put! node i 0)) node)
+      :else
+      (let [n (node-space size token false)]
+        (v/block-copy! n 0 node 0 at)
+        (v/block-copy! n at node (+ at by) (- size at)) n))))
+; Split a conflicting pair directly at its first distinct hash digit.
+; Ancestors need only one child. Full collisions preserve insertion order.
+(defn split-node [(shift i64) (h u32) (k u64) (x u64) (hash u32) (key u64) (val u64) (token u64)] (-> u64)
+  (let [leaf (>= shift 32) a (if leaf 0 (bit h shift)) b (if leaf 0 (bit hash shift))]
+    (if (and (not leaf) (= a b))
+      (let [sub (split-node (+ 5 shift) h k x hash key val token) n (new-node 2 token)]
+        (v/put! n 0 (<< a 32)) (v/put! n 1 sub) n)
+      (let [n (new-node 5 token) i (if (<= a b) 1 3) j (- 4 i)]
+        (v/put! n 0 (if leaf 2 (both (| a b))))
+        (v/put! n i k) (v/put! n (+ 1 i) x)
+        (v/put! n j key) (v/put! n (+ 1 j) val) n))))
+(defn replace-slot [(node u64) (len i64) (i i64) (val u64) (token u64)] (-> u64)
+  (if (= (v/at node i) val) node
+    (let [n (editable node len token)] (v/put! n i val) n)))
+;;; Set the value of a key. Nodes that do not belong to the token are copied
+;;; on the way down, each into the place that the one before it has for it.
+;;; The answer is the same root when the key has that value already.
+(defn trie-write [(root u64) (hash u32) (key u64) (val u64) (added (ptr bool)) (token u64)] (-> u64)
+  (let [(mut top) root (mut node) root (mut owner) (: 0 u64) (mut slot) 0 (mut shift) 0]
+    (block :done
+      (while true
+        (let [bits (if (= 0 node) 0 (v/at node 0)) b (if (>= shift 32) 0 (bit hash shift))
+              i (if (= bits DENSE) (+ 1 (& 31 (>> (cast i64 hash) shift))) (position bits b))
+              ; A leaf has the changed node, and a branch goes on with a child.
+              n (cond
+                  (= 0 node)
+                  (let [n (new-node 3 token)]
+                    (v/put! n 0 (if (>= shift 32) 1 (both b))) (v/put! n 1 key) (v/put! n 2 val)
+                    (store! added true) n)
+                  (>= shift 32)
+                  (let [count (p/cast i64 bits) len (+ 1 (* 2 count)) at (pair-index node 1 count key)]
+                    (cond (< at 0)
+                          (let [n (grow-node node len len token)]
+                            (v/put! n len key) (v/put! n (+ 1 len) val)
+                            (store! added true) (v/put! n 0 (cast u64 (+ 1 count))) n)
+                          (= val (v/at node (+ at 1))) (return-from :done root)
+                          :else (let [n (editable node len token)] (v/put! n (+ at 1) val) n)))
+                  (= 0 (& (>> bits 32) b))
+                  (let [n (grow-node node (width bits) i token)]
+                    (v/put! n i key) (v/put! n (+ 1 i) val)
+                    (store! added true) (v/put! n 0 (| bits (both b))) n)
+                  (= 0 (& bits b)) (if (owned? node token) node (editable node (width bits) token))
+                  (key-eq? key (v/at node i))
+                  (if (= val (v/at node (+ 1 i))) (return-from :done root)
+                    (let [n (editable node (width bits) token)] (v/put! n (+ 1 i) val) n))
+                  :else
+                  (let [k (v/at node i)
+                        child (split-node (+ shift 5) (hasheq k) k (v/at node (+ 1 i)) hash key val token)
+                        n (shrink-node node (width bits) (+ i 1) 1 token)]
+                    (store! added true)
+                    (v/put! n 0 (^ bits b)) (v/put! n i child) n))]
+          (cond (= owner 0) (set! top n) (!= n node) (v/put! owner slot n))
+          (when (or (>= shift 32) (= 0 (& (>> bits 32) b)) (!= 0 (& bits b))) (return-from :done top))
+          (set! owner n) (set! slot i) (set! node (v/at n i)) (set! shift (+ 5 shift))))
+      top)))
+; ABSENT means no key matched. Zero means the last entry was removed.
+; Reporting both avoids searching the path twice on successful removals.
 (defn trie-remove [(node u64) (shift i64) (hash u32) (key u64) (token u64)] (-> u64)
-  (let [bits (v/at node 0) leaf (>= shift 32) b (if leaf 0 (bit hash shift))
-        count (if leaf (p/cast i64 bits) (rank bits)) len (+ 1 (* 2 count))
-        i (if leaf (pair-index node 1 count key) (+ 1 (* 2 (rank (& bits (- b 1))))))
-        sub (if (= v/ABSENT (v/at node i)) (trie-remove (v/at node (+ i 1)) (+ shift 5) hash key token) 0)]
-    (cond (!= 0 sub) (let [n (editable node len token)] (v/put! n (+ i 1) sub) n)
-          (= count 1) 0
-          :else (let [new-len (- len 2)
-                      n (if (owned? node token)
-                          (do (move! node i (+ i 2) (- new-len i))
-                              (v/put! node new-len 0) (v/put! node (+ new-len 1) 0) node)
-                          (let [n (new-node new-len token)]
-                            (v/block-copy! n 0 node 0 i)
-                            (v/block-copy! n i node (+ i 2) (- new-len i)) n))]
-                  (v/put! n 0 (if leaf (- bits 1) (^ bits b))) n))))
+  (block :out
+    (when (= node 0) (return-from :out v/ABSENT))
+    (let [bits (v/at node 0) leaf (>= shift 32) dense (= bits DENSE) b (if leaf 0 (bit hash shift))
+          child (and (= 0 (& bits b)) (!= 0 (& (>> bits 32) b))) count (if leaf (p/cast i64 bits) (branches bits))
+          len (if leaf (+ 1 (* 2 count)) (width bits))
+          i (cond dense (+ 1 (& 31 (>> (cast i64 hash) shift)))
+                  leaf (pair-index node 1 count key) :else (position bits b))]
+      (cond
+        child
+        (let [sub (trie-remove (v/at node i) (+ shift 5) hash key token)]
+          (when (= sub v/ABSENT) (return-from :out v/ABSENT))
+          (when (!= sub 0) (return-from :out (replace-slot node len i sub token))))
+        leaf (when (< i 0) (return-from :out v/ABSENT))
+        :else (unless (and (!= 0 (& bits b)) (key-eq? key (v/at node i))) (return-from :out v/ABSENT)))
+      (cond
+        (= count 1) 0
+        ; A transient collision array has no bitmap ordering constraint.
+        ; As in Clojure, fill the hole with its last pair in constant time.
+        (and leaf (!= token 0))
+        (let [n (editable node len token) last (- len 2)]
+          (v/put! n i (v/at n last)) (v/put! n (+ 1 i) (v/at n (+ last 1)))
+          (v/put! n last 0) (v/put! n (+ last 1) 0) (v/put! n 0 (- bits 1)) n)
+        :else
+        (let [n (shrink-node node len i (if child 1 2) token)]
+          (v/put! n 0 (if leaf (- bits 1) (^ bits (if child (<< b 32) (both b))))) n)))))
 (defn changed [(m u64) (n i64) (root u64) (trie u64)] (-> u64)
-  (v/set-meta! (v/make (v/tag m) n root trie (v/c m) 0) (v/meta m)))
+  (let [x (gc/object! (sizeof v/Obj))]
+    (store! (v/obj x) (v/Obj :tag (v/tag m) :n n :meta (v/meta m) :a root :b trie :c (v/c m) :d 0)) x))
 (defn as-trie [(m u64)] (-> u64)
   (let [(mut root) (: 0 u64) (mut added) false]
     (for [i (range 0 (v/length m))]
       (let [k (v/item m (* 2 i))]
-        (set! root (trie-assoc root 0 (hasheq k) k (v/item m (+ 1 (* 2 i))) (mut added)))))
+        (set! root (trie-write root (hasheq k) k (v/item m (+ 1 (* 2 i))) (mut added) 0))))
     (changed m (v/length m) root 1)))
+;;; Most maps are small, and most new values are for a keyword that they have.
 (defn assoc [(m u64) (key u64) (val u64)] (-> u64)
+  (let [pair (if (and (v/is? m v/MAP) (= 0 (| (v/b m) (v/c m))) (v/is? key v/KEY)) (keyword-pair m key) 0)]
+    (cond (= pair 0) (assoc-any m key val) (= val (v/at pair 1)) m :else (v/with-value m pair val))))
+(defn assoc-any [(m u64) (key u64) (val u64)] (-> u64)
   (let [data (v/a m) count (v/length m)]
     (cond (!= 0 (v/c m)) (tree/update m key val)
         (= 0 (v/b m))
-        (let [i (pair-index data 0 count key) n (* count 2)]
+        (let [i (if (v/is? key v/KEY) (let [p (keyword-pair m key)] (if (= p 0) -1 (p/cast i64 (>> (- p data) 3)))) (pair-index data 0 count key))
+              n (* count 2)]
           (cond
-            (>= i 0) (if (= val (v/at data (+ 1 i))) m
-                          (let [a (v/duplicate data n n)] (v/put! a (+ 1 i) val) (changed m count a 0)))
-            (>= count 8) (assoc (as-trie m) key val)
-            :else (changed m (+ count 1) (insert-pair data n n key val) 0)))
-        :else (let [(mut added) false root (trie-assoc data 0 (hasheq key) key val (mut added))]
-          (changed m (if added (+ 1 count) count) root 1)))))
+            (and (>= i 0) (= val (v/at data (+ 1 i)))) m
+            (and (< i 0) (>= count 8)) (assoc (as-trie m) key val)
+            :else
+            (let [out (v/flat-space! (v/tag m) (if (< i 0) (+ count 1) count) (v/meta m))
+                  a (v/a out)]
+              (v/block-copy! a 0 data 0 n)
+              (when (< i 0) (v/put! a n key))
+              (v/put! a (+ 1 (if (< i 0) n i)) val)
+              out)))
+        :else (let [(mut added) false root (trie-write data (hasheq key) key val (mut added) 0)]
+          (if (= root data) m (changed m (if added (+ 1 count) count) root 1))))))
+;;; Add several keys with their values to an array map. The result must not
+;;; have more entries than an array map can have.
+(defn assoc-pairs [(m u64) (xs (slice u64))] (-> u64)
+  (let [data (v/a m) count (v/length m) (mut fresh) 0 (mut same) true]
+    (for [i (range 0 (/ (len xs) 2))]
+      (let [at (pair-index data 0 count (get xs (* 2 i)))]
+        (if (< at 0) (set! fresh (+ 1 fresh))
+          (unless (= (get xs (+ 1 (* 2 i))) (v/at data (+ 1 at))) (set! same false)))))
+    (if (and same (= 0 fresh)) m
+      (let [out (v/flat-space! (v/tag m) (+ count fresh) (v/meta m)) to (v/a out) (mut n) count]
+        (v/block-copy! to 0 data 0 (* 2 count))
+        (for [i (range (* 2 count) (* 2 (+ count fresh)))] (v/put! to i 0))
+        (for [i (range 0 (/ (len xs) 2))]
+          (let [key (get xs (* 2 i)) val (get xs (+ 1 (* 2 i))) at (pair-index to 0 n key)]
+            (if (>= at 0) (v/put! to (+ 1 at) val)
+              (do (v/put! to (* 2 n) key) (v/put! to (+ 1 (* 2 n)) val) (set! n (+ 1 n))))))
+        ; A new key can occur twice.
+        (v/set-length! out n)
+        out))))
 (defn dissoc [(m u64) (key u64)] (-> u64)
-  (let [data (v/a m) count (v/length m) hash (hasheq key)]
+  (let [data (v/a m) count (v/length m)]
     (cond (!= 0 (v/c m)) (tree/update m key v/ABSENT)
           (= 0 (v/b m))
           (let [i (pair-index data 0 count key)]
-            (if (< i 0) m (changed m (- count 1) (remove-pair data (* 2 count) i) 0)))
-          (= 0 (trie-index data hash key)) m
-          :else (changed m (- count 1) (trie-remove data 0 hash key 0) 1))))
+            (if (< i 0) m
+              (let [out (v/flat-space! (v/tag m) (- count 1) (v/meta m))]
+                (v/block-copy! (v/a out) 0 data 0 i)
+                (v/block-copy! (v/a out) i data (+ i 2) (- (* 2 count) (+ i 2)))
+                out)))
+          :else (let [node (trie-remove data 0 (hasheq key) key 0)]
+                  (if (= node v/ABSENT) m (changed m (- count 1) node 1))))))
+;;; The private array map of a transient has room for as many pairs as an
+;;; array map can have, so that edits need no allocation. It follows the
+;;; transient in the same block, and persistent! copies it.
+(const ROOM 8)
+(defn roomy [(m u64)] (-> u64)
+  (let [n (v/length m) size (cast u64 (sizeof v/Obj)) x (gc/overwrite! (+ (* 2 (sizeof v/Obj)) (* 16 ROOM))) own (+ x size) data (+ own size)]
+    (store! (v/obj x) (v/Obj :tag v/TRANSIENT :n 0 :meta v/NIL :a own :b 0 :c 0 :d 0))
+    (store! (v/obj own) (v/Obj :tag v/MAP :n n :meta 0 :a data :b 0 :c 0 :d 0))
+    (v/block-copy! data 0 (v/a m) 0 (* 2 n))
+    (for [i (range (* 2 n) (* 2 ROOM))] (store! (index (v/raw data) i) 0))
+    x))
+(defn array-map? :inline (Always) [(m u64)] (-> bool) (and (v/is? m v/MAP) (= 0 (| (v/b m) (v/c m)))))
 (defn transient! [(x u64)] (-> u64)
-  (if (vec/vector? x)
-    (v/make v/TRANSIENT 0 x 0 (v/buffer 8) 0)
+  (cond
+    (vec/vector? x) (v/make v/TRANSIENT 0 x 0 (v/buffer 8) 0)
+    (and (array-map? x) (<= (v/length x) ROOM)) (roomy x)
+    ; Only the token's identity matters. The nodes retain it, without
+    ; keeping the transient container or the old root reachable.
+    :else
     (let [m (v/clone x)]
       (v/set-meta! m 0) (v/put-d! m 0)
-      (v/make v/TRANSIENT 0 m 0 (v/one v/BOX 0) 0))))
+      (v/make v/TRANSIENT 0 m 0 (gc/allocate 8 true) 0))))
 (defn expired! [] (-> u64) (v/error! "java.lang.IllegalAccessError" "Transient used after persistent!"))
 (defn transient-size [(x u64)] (-> i64)
   (if (!= 0 (v/b x)) (do (expired!) -2)
@@ -189,67 +369,149 @@
         (< i (v/length (v/a x))) (vec/nth (v/a x) i)
         :else (let [j (- i (v/length (v/a x)))]
                 (if (< j (v/length (v/c x))) (v/item (v/c x) j) d))))
+;;; Change the array map of a transient in place. As in Clojure, the last
+;;; pair fills the place of a removed one.
+(defn edit-pairs! [(x u64) (m u64) (key u64) (val u64)] (-> void)
+  (let [data (v/a m) n (v/length m) i (pair-index data 0 n key) last (* 2 (- n 1))]
+    (cond
+      (= val v/ABSENT)
+      (when (>= i 0)
+        (v/put! data i (v/at data last)) (v/put! data (+ i 1) (v/at data (+ last 1)))
+        (v/put! data last 0) (v/put! data (+ last 1) 0) (v/set-length! m (- n 1)))
+      (>= i 0) (v/put! data (+ i 1) val)
+      (< n ROOM)
+      (do (v/put! data (* 2 n) key) (v/put! data (+ 1 (* 2 n)) val) (v/set-length! m (+ n 1)))
+      :else
+      (let [token (gc/allocate 8 true) (mut root) (: 0 u64) (mut added) false]
+        (v/put-c! x token)
+        (for [j (range 0 n)]
+          (let [k (v/at data (* 2 j))]
+            (set! root (trie-write root (hasheq k) k (v/at data (+ 1 (* 2 j))) (mut added) token))))
+        (set! root (trie-write root (hasheq key) key val (mut added) token))
+        (v/put-a! x (v/make v/MAP (+ n 1) root 1 0 0))))))
 (defn edit-map! [(x u64) (key u64) (val u64)] (-> void)
   (let [m (v/a x) deleting (= val v/ABSENT)]
-    (if (= 0 (v/b m))
-      (v/put-a! x (if deleting (dissoc m key) (assoc m key val)))
+    (if (= 0 (v/b m)) (edit-pairs! x m key val)
       (let [root (v/a m) hash (hasheq key) token (v/c x)]
         (if deleting
-          (when (!= 0 (trie-index root hash key))
-            (v/put-a! m (trie-remove root 0 hash key token))
-            (v/set-length! m (- (v/length m) 1)))
-          (let [(mut added) false new (trie-write root 0 hash key val (mut added) token)]
+          (let [next (trie-remove root 0 hash key token)]
+            (unless (= next v/ABSENT)
+              (v/put-a! m next) (v/set-length! m (- (v/length m) 1))))
+          (let [(mut added) false new (trie-write root hash key val (mut added) token)]
             (when (!= root new) (v/put-a! m new))
             (when added (v/set-length! m (+ 1 (v/length m))))))))))
+;;; Set an element of the vector part of a transient, at a valid index.
+(defn edit-vector! [(x u64) (i i64) (val u64)] (-> void)
+  (if (or (not (v/is? (v/a x) v/VECTOR)) (!= 0 (v/c (v/a x))))
+    (v/put-a! x (vec/assoc (v/a x) i val))
+    (do
+      ; The header, which holds the last elements, is copied only once.
+      (when (= 0 (v/length x))
+        (let [own (v/clone (v/a x))]
+          (v/set-meta! own 0) (v/put-d! own 0) (v/put-a! x own) (v/set-length! x 1)))
+      (when (= 0 (v/d x)) (v/put-d! x (gc/allocate 8 true)))
+      (vec/edit! (v/a x) i val (v/d x)))))
 (defn persistent! [(x u64)] (-> u64)
-  (let [a (v/a x) buf (v/c x)]
-    (v/put-b! x v/TRUE) (v/put-c! x 0)
-    (if (not (vec/vector? a)) a
+  (let [a (v/a x) buf (v/c x) own (= 1 (v/length x))]
+    (v/put-b! x v/TRUE) (v/put-c! x 0) (v/put-d! x 0)
+    (cond
+      (not (vec/vector? a))
+      (if (and (array-map? a) (<= (v/length a) ROOM))
+        (let [n (v/length a) m (v/flat-space! v/MAP n 0)] (v/block-copy! (v/a m) 0 (v/a a) 0 (* 2 n)) m)
+        a)
+      (and own (= 0 (v/length buf))) a
+      :else
       (let [base (if (= 0 (v/c a)) a (vec/into (vec/empty) a))
             result (cond (= 0 (v/length buf)) (v/clone base)
                          (= 0 (v/length base)) (vec/from-buffer buf)
                          :else (vec/into base (vec/from-buffer buf)))]
         (v/set-meta! result 0)))))
 (defn flatten! [(node u64) (shift i64) (dest u64) (at i64)] (-> i64)
-  (let [n (if (>= shift 32) (p/cast i64 (v/at node 0)) (rank (v/at node 0))) (mut p) at]
-    (for [i (range 0 n)]
-      (let [j (+ 1 (* i 2)) k (v/at node j) x (v/at node (+ j 1))]
-        (if (= k v/ABSENT)
-            (set! p (flatten! x (+ shift 5) dest p))
-            (do (v/put! dest p k) (v/put! dest (+ p 1) x) (set! p (+ 2 p))))))
-    p))
+  (let [bits (v/at node 0) (mut p) at]
+    (if (or (>= shift 32) (pairs-only? bits))
+      (let [n (if (>= shift 32) (* 2 (cast i64 bits)) (rank bits))]
+        (v/block-copy! dest at node 1 n) (+ at n))
+      (let [(mut rest) bits (mut i) 1]
+        (while (!= 0 rest)
+          (let [b (leading rest)]
+            (if (paired? rest b)
+              (do (v/put! dest p (v/at node i)) (v/put! dest (+ p 1) (v/at node (+ i 1)))
+                  (set! p (+ 2 p)) (set! i (+ 2 i)))
+              (do (set! p (flatten! (v/at node i) (+ shift 5) dest p))
+                  (set! i (+ 1 i))))
+            (set! rest (without-branch rest b))))
+        p))))
 (defn pairs [(m u64)] (-> u64)
   (if (or (= (v/b m) 0) (= (v/a m) 0)) (v/a m)
-      (let [dest (v/slots (* 2 (v/length m)))]
+      (let [dest (gc/overwrite! (* 16 (v/length m)))]
         (if (= 0 (v/c m)) (flatten! (v/a m) 0 dest 0) (tree/flatten! (v/a m) dest 0 (v/is? m v/SET)))
         dest)))
-(defn array-map [(xs (slice u64))] (-> u64)
+;;; An array map of at most eight pairs whose keys are known to differ.
+(defn flat-map [(xs (slice u64))] (-> u64)
+  (if (= (len xs) 0) (map-new)
+    (let [m (v/flat-space! v/MAP (/ (len xs) 2) 0)]
+      (v/block-copy! (v/a m) 0 (p/cast u64 (data xs)) 0 (len xs)) m)))
+(defn array-pairs [(xs (slice u64)) (check bool)] (-> u64)
   (block :out
-    (when (!= 0 (& 1 (len xs))) (return-from :out (v/illegal! "No value supplied for key")))
     (when (= (len xs) 0) (return-from :out (map-new)))
-    (let [pairs (v/slots (len xs)) (mut n) 0]
-      (for [i (range 0 (/ (len xs) 2))]
-        (let [k (get xs (* 2 i)) x (get xs (+ 1 (* 2 i))) at (pair-index pairs 0 n k)]
-          (if (>= at 0) (v/put! pairs (+ 1 at) x)
-              (do (v/put! pairs (* n 2) k) (v/put! pairs (+ 1 (* n 2)) x) (set! n (+ n 1))))))
-      (v/make v/MAP n pairs 0 0 0))))
+    (let [m (v/flat-space! v/MAP (/ (len xs) 2) 0)]
+      ; Equality may call user code. Initialize all slots first.
+      (v/block-copy! (v/a m) 0 (p/cast u64 (data xs)) 0 (len xs))
+      (settle! m check))))
+; Where an interned key is among the first N pairs, or -1.
+(defn same-index :inline (Always) [(pairs u64) (n i64) (k u64)] (-> i64)
+  (let [(mut i) 0]
+    (while (and (< i n) (!= k (v/at pairs (* 2 i)))) (set! i (+ i 1)))
+    (if (< i n) (* 2 i) -1)))
+;;; Merge the pairs with equal keys in a new array map. The later value stays
+;;; at the place of the first key.
+(defn settle! [(m u64) (check bool)] (-> u64)
+  (block :out
+    (let [size (v/length m) pairs (v/a m) (mut n) 0]
+      (for [i (range 0 size)]
+        (let [k (v/at pairs (* 2 i)) x (v/at pairs (+ 1 (* 2 i))) at (if (v/is? k v/KEY) (same-index pairs n k) (pair-index pairs 0 n k))]
+          (if (>= at 0)
+            (do (when check (return-from :out (v/illegal! "Duplicate key")))
+                (v/put! pairs (+ 1 at) x))
+            (do (when (!= i n)
+                  (v/put! pairs (* n 2) k) (v/put! pairs (+ 1 (* n 2)) x))
+                (set! n (+ 1 n))))))
+      (for [i (range (* n 2) (* size 2))] (v/put! pairs i 0))
+      (v/set-length! m n) m)))
+(defn array-map [(xs (slice u64))] (-> u64)
+  (if (!= 0 (& 1 (len xs))) (v/illegal! "No value supplied for key") (array-pairs xs false)))
 (defn from-pairs [(xs (slice u64)) (check bool)] (-> u64)
   (block :done
     (when (!= 0 (& 1 (len xs))) (return-from :done (v/illegal! "Map literal must contain an even number of forms")))
-    (let [(mut m) (map-new)]
+    (when (<= (len xs) 16) (return-from :done (array-pairs xs check)))
+    ; More than eight entries make a trie, which only this function can
+    ; see until it is complete. Duplicates can leave fewer entries than
+    ; that, and those keep the order of an array map.
+    (let [token (v/one v/BOX 0) (mut root) v/NIL (mut count) 0]
       (for [i (range 0 (/ (len xs) 2))]
-        (let [n (v/length m)]
-          (set! m (assoc m (get xs (* i 2)) (get xs (+ 1 (* i 2)))))
-          (when (and check (= n (v/length m))) (return-from :done (v/illegal! "Duplicate key")))))
-      m)))
+        (let [(mut added) false k (get xs (* 2 i))]
+          (set! root (trie-write root (hasheq k) k (get xs (+ 1 (* 2 i))) (mut added) token))
+          (if added (set! count (+ 1 count))
+            (when check (return-from :done (v/illegal! "Duplicate key"))))))
+      (if (> count 8) (v/make v/MAP count root 1 0 0)
+        (let [(mut m) (map-new)]
+          (for [i (range 0 (/ (len xs) 2))] (set! m (assoc m (get xs (* i 2)) (get xs (+ 1 (* i 2))))))
+          m)))))
+;;; The same, but a hash map for any number of entries.
+(defn hashed [(xs (slice u64)) (check bool)] (-> u64)
+  (let [m (from-pairs xs check)] (if (or (= m v/FAIL) (!= 0 (v/b m))) m (as-trie m))))
 (defn from-set [(xs (slice u64)) (check bool)] (-> u64)
   (block :done
-    (let [(mut m) (set-new)]
+    (when (= 0 (len xs)) (return-from :done (set-new)))
+    ; No intermediate root escapes. Allocate a single edit token for the
+    ; entire construction, then discard it as for persistent!.
+    (let [token (if (> (len xs) 8) (v/one v/BOX 0) 0) (mut root) v/NIL (mut count) 0]
       (for [k xs]
-        (let [n (v/length m)]
-          (set! m (assoc m k k))
-          (when (and check (= n (v/length m))) (return-from :done (v/illegal! "Duplicate key")))))
-      m)))
+        (let [(mut added) false]
+          (set! root (trie-write root (hasheq k) k k (mut added) token))
+          (if added (set! count (+ 1 count))
+            (when check (return-from :done (v/illegal! "Duplicate key"))))))
+      (v/make v/SET count root 1 0 0))))
 (defn field! [(m u64) (k String) (x u64)] (-> u64) (assoc m (v/kw k) x))
 
 ;;; Sequences are persistent. A lazy sequence caches the result of its
@@ -305,81 +567,118 @@
       (if (= 0 m) (v/error! "java.lang.AbstractMethodError" "charAt") (inv/two m x (v/small i))))))
 (defn seqable? [(x u64)] (-> bool)
   (or (= x 0) (v/is? x v/RECORD) (sequential? x) (dict? x) (v/is? x v/STR) (v/is? x v/ARRAY) (iterable? x) (character-seq? x)))
+; The phase of a lazy sequence or a delay: 0 pending, 1 being realized by
+; the thread in d, -1 the same while others wait for it, 2 with a result,
+; and 3 with an error. One thread moves a cell from 0 to 1 and runs its
+; producer. It signals the cell if anybody waits.
+(defn await-cell! [(x u64)] (-> void)
+  (sched/prepare! x)
+  (if (or (v/change-phase! x 1 -1) (= -1 (v/phase x))) (sched/commit! sched/FOREVER) (sched/cancel!)))
 (defn delay! [(x u64)] (-> u64)
-  (while (and (= (v/length x) 1) (!= (v/d x) (sched/owner)))
-    (sched/await! sched/FOREVER))
-  (cond
-    (= (v/length x) 2) (v/b x)
-    (= (v/length x) 3) (v/raise! (v/b x))
-    (= (v/length x) 1) (v/error! "java.lang.IllegalStateException" "Recursive realization")
-    :else
-    (do (v/set-length! x 1) (v/put-d! x (sched/owner))
-        (let [r (inv/zero (v/a x))]
-          (v/put-d! x 0) (sched/signal!)
-          (cond
-            (!= r v/FAIL) (do (v/put-b! x r) (v/put-a! x 0) (v/set-length! x 2))
-            (v/is? x v/DELAY) (do (v/put-b! x (load (v/pending))) (v/put-a! x 0) (v/set-length! x 3))
-            :else (v/set-length! x 0))
-          r))))
+  (block :done
+    (while true
+      (let [n (v/phase x)]
+        (cond (= n 2) (return-from :done (v/b x))
+              (= n 3) (return-from :done (v/raise! (v/b x)))
+              ; A producer that has captured nothing has nothing to produce.
+              (and (= n 0) (= 0 (| (v/a x) (v/b x))) (!= 0 (v/c x)))
+              (when (v/change-phase! x 0 2) (v/put-c! x 0) (return-from :done 0))
+              (= n 0) (when (v/change-phase! x 0 1) (return-from :done (realize! x)))
+              (= (v/d x) (sched/owner))
+              (return-from :done (v/error! "java.lang.IllegalStateException" "Recursive realization"))
+              :else (await-cell! x))))
+    0))
+(defn realize! [(x u64)] (-> u64)
+  (v/put-d! x (sched/owner))
+  ;; A native lazy producer stores its two captures directly in
+  ;; the pending cell. User thunks keep the zero-argument ABI. One that
+  ;; fails after it has passed some of its input puts the rest in the place
+  ;; of the second capture, where the next attempt goes on.
+  (let [(mut captured) [(v/a x) (v/b x)] native (!= 0 (v/c x))
+        r (if native (inv/apply (v/c x) (slice::new (index (p/cast (ptr u64) (mut captured)) 0) 2)) (inv/zero (v/a x)))
+        error (if (and (= r v/FAIL) (v/is? x v/DELAY)) (load (v/pending)) 0)
+        phase (cond (!= r v/FAIL) 2 (!= error 0) 3 :else 0)]
+    (cond (!= phase 0) (do (v/put-b! x (if (= phase 2) r error)) (v/put-a! x 0) (v/put-c! x 0))
+          native (v/put-b! x (get captured 1)) :else (do))
+    (v/put-d! x 0)
+    (when (= -1 (v/enter-phase! x phase)) (sched/signal! x))
+    r))
 (defn indexed [(x u64) (i i64)] (-> u64)
   (if (>= i (v/length x)) 0 (v/make v/SEQ (- (v/length x) i) x (p/cast u64 i) 0 0)))
-;;; A map sequence holds the unfinished part of a single HAMT path.
-;;; Each frame points at its next pair and the next sibling of its parent.
-;;; Advancing creates only the new part of the path, so two consumers may
-;;; advance independently. Array maps need only the initial flat frame.
+;;; Sequence frames hold the next slot, depth, unfinished parent and
+;;; remaining bitmap. Flat and full-collision arrays use a zero bitmap.
+(defn frame [(node u64) (depth u64) (parent u64)] (-> u64)
+  (let [bits (v/at node 0) leaf (>= depth 32)]
+    (v/make v/BOX (if leaf (cast i64 bits) (branches bits)) (+ node 8) depth parent (if leaf 0 bits))))
 (defn node-seq [(remaining i64) (mode u64) (trie u64) (frames u64)] (-> u64)
   (block :out
     (let [(mut stack) frames]
       (while (!= 0 stack)
-        (let [n (v/length stack) pairs (v/a stack) k (v/at pairs 0) x (v/at pairs 1)
-              depth (v/b stack) more (if (= 1 n) (v/c stack)
-                 (v/make v/BOX (- n 1) (+ pairs 16) depth (v/c stack) 0))]
-          (if (= k v/ABSENT)
-            (let [next (+ depth 5) size (if (>= next 32) (cast i64 (v/at x 0)) (rank (v/at x 0)))]
-              (set! stack (v/make v/BOX size (+ x 8) next more 0)))
-            (return-from :out
-              (v/make v/NODE-SEQ remaining
-                (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)) more mode trie)))))
+        (let [n (v/length stack) data (v/a stack) bits (v/d stack) b (leading bits)
+              child (and (!= 0 b) (not (paired? bits b))) depth (v/b stack)
+              more (if (= 1 n) (v/c stack)
+                 (v/make v/BOX (- n 1) (+ data (if child 8 16)) depth (v/c stack)
+                         (without-branch bits b)))]
+          (if child
+            (set! stack (frame (v/at data 0) (+ depth 5) more))
+            (let [k (v/at data 0) x (v/at data 1)]
+              (return-from :out
+                (v/make v/NODE-SEQ remaining
+                  (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)) more mode trie))))))
       0)))
+;;; The entries of a small map or set lie next to each other. Its sequence has
+;;; the address of the next pair in place of frames.
+(defn flat-seq [(remaining i64) (mode u64) (at u64)] (-> u64)
+  (if (<= remaining 0) 0
+    (let [k (v/at at 0) x (v/at at 1)]
+      (v/make v/NODE-SEQ remaining (cond (= mode 1) k (= mode 2) x :else (vec/entry k x)) (if (= remaining 1) 0 (+ at 16)) mode 0))))
 (defn dict-seq [(m u64) (mode i64)] (-> u64)
   (let [n (v/length m) trie (v/b m) root (v/a m)]
     (cond (= n 0) 0 (!= 0 (v/c m)) (tree/walk root mode true)
-          :else (node-seq n (cast u64 mode) trie
-            (if (= trie 0) (v/make v/BOX n root 0 0 0)
-                (v/make v/BOX (rank (v/at root 0)) (+ root 8) 0 0 0))))))
+          (= trie 0) (flat-seq n (cast u64 mode) root)
+          :else (node-seq n (cast u64 mode) trie (frame root 0 0)))))
 ; A queue is a front sequence and an append-only rear vector. Rotate the
 ; rear into the front by taking its sequence when the front runs out.
+(defn queue-like :inline (Always) [(q u64) (n i64) (front u64) (rear u64)] (-> u64)
+  (let [x (gc/object! (sizeof v/Obj))]
+    (store! (v/obj x) (v/Obj :tag v/QUEUE :n n :meta (v/meta q) :a front :b rear :c 0 :d 0)) x))
 (defn enqueue [(q u64) (x u64)] (-> u64)
-  (v/set-meta!
-    (if (= 0 (v/length q)) (v/make v/QUEUE 1 (cons x 0) (vec/empty) 0 0)
-        (v/make v/QUEUE (+ 1 (v/length q)) (v/a q) (vec/conj (v/b q) x) 0 0)) (v/meta q)))
+  (if (= 0 (v/length q)) (queue-like q 1 (cons x 0) (vec/empty))
+      (queue-like q (+ 1 (v/length q)) (v/a q) (vec/conj (v/b q) x))))
 (defn dequeue [(q u64)] (-> u64)
   (if (= 0 (v/length q)) q
       (let [s (next-of (v/a q))]
-        (v/set-meta!
-          (if (= s 0) (v/make v/QUEUE (- (v/length q) 1) (seq (v/b q)) (vec/empty) 0 0)
-              (v/make v/QUEUE (- (v/length q) 1) s (v/b q) 0 0)) (v/meta q)))))
+        (if (= s 0) (queue-like q (- (v/length q) 1) (seq (v/b q)) (vec/empty))
+            (queue-like q (- (v/length q) 1) s (v/b q))))))
 (defn endless? [(s u64)] (-> bool)
   (or (v/is? s v/ITERATE) (v/is? s v/CYCLE) (and (v/is? s v/ITER) (= 0 (v/length s)))))
 ;;; rest can return a pending cell. The first request for its contents
 ;;; computes and caches the element, dropping the previous reference.
+;;; Threads can do this at the same time. The element is written once. A
+;;; cycle has its rest by then, as b still is the position before it.
 (defn realize-step! [(s u64)] (-> u64)
-  (if (!= (v/a s) v/ABSENT) s
-    (let [cycle (v/is? s v/CYCLE) next (if cycle (next-of (v/b s)) 0) current (if (= 0 next) (v/c s) next)
-          value (if cycle (first-of current) (inv/one (v/b s) (v/d s)))]
-      (if (= value v/FAIL) v/FAIL
-          (do (if cycle (v/put-b! s current) (v/put-d! s 0)) (v/put-a! s value) s)))))
+  (let [prior (v/settled-d s)]
+    (if (!= (v/a s) v/ABSENT) s
+      (let [cycle (v/is? s v/CYCLE) next (if cycle (next-of (v/b s)) 0)
+            current (cond (!= 0 next) next cycle (v/c s) :else 0)
+            value (cond (= next v/FAIL) v/FAIL cycle (first-of current) :else (inv/one (v/b s) prior))]
+        (cond (= value v/FAIL) v/FAIL
+              cycle (do (when (= 0 (v/d s)) (v/put-d! s (v/make v/CYCLE -1 v/ABSENT current (v/c s) 0)))
+                        (v/put-a! s value) s)
+              :else (do (when (v/swap-a! s v/ABSENT value) (v/put-d! s 0)) s))))))
 (defn seq [(x u64)] (-> u64)
   (let [(mut val) x]
     (while (v/is? val v/LAZY) (set! val (delay! val)))
     (let [t (v/tag val)]
       (cond
-        (or (= val v/FAIL) (= val 0)) val
+        (or (= val v/FAIL) (= val 0) (= t v/SEQ) (= t v/CONS) (= t v/NODE-SEQ) (= t v/CHUNK)) val
+        (= t v/VECTOR) (indexed val 0)
+        (= t v/MAP) (dict-seq val 0)
         (or (= t v/ITERATE) (= t v/CYCLE)) (realize-step! val)
         (= t v/QUEUE) (if (= 0 (v/length val)) 0 (v/make v/QUEUE-SEQ (v/length val) (first-of (v/a val)) val 0 0))
         (= t v/LIST) (if (= 0 (v/length val)) 0 val)
         (or (and (!= t v/OBJECT) (seq? val)) (= t v/CHUNK)) val
-        (or (vec/vector? val) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
+        (or (= t v/ENTRY) (= t v/ARRAY) (= t v/BUFFER) (= t v/STR)) (indexed val 0)
         (= t v/RECORD) (dict-seq (record-map val) 0)
         (and (= t v/OBJECT) (!= 0 (v/object-method val "seq")))
         (let [s (inv/one (v/object-method val "seq") val)]
@@ -389,45 +688,80 @@
           (cond (= n -2) v/FAIL (<= n 0) 0 :else (v/make v/SEQ n val 0 v/TRUE 0)))
         (and (= t v/OBJECT) (!= 0 (v/object-method val "iterator")))
         (seq (iterator-seq (inv/one (v/object-method val "iterator") val)))
-        (= t v/MAP) (dict-seq val 0)
         (= t v/SET) (dict-seq val 1)
-        :else (v/illegal! "Don't know how to create ISeq from value")))))
+        :else (unsupported! "java.lang.IllegalArgumentException" "Don't know how to create ISeq from: " (ty/cls-name (ty/of val)))))))
+; An exception about the class of a value that an operation is not for.
+(defn unsupported! [(class String) (msg String) (name String)] (-> u64)
+  (v/error! class (v/string (v/join msg name))))
+(defn simple-name [(x u64)] (-> String)
+  (let [s (ty/cls-name (ty/of x)) (mut i) (len s)]
+    ; The names of functions and of the program's classes can have a $.
+    (while (and (> i 0) (!= 46 (get s (- i 1))) (or (!= 36 (get s (- i 1))) (not (or (utf/starts? s "java.") (utf/starts? s "clojure.lang."))))) (set! i (- i 1)))
+    (sub s i (len s))))
+; Values that count and nth take. The others have a length of their own kind.
+(defn countable? [(x u64)] (-> bool)
+  (or (known-length? x) (seqable? x) (v/is? x v/TRANSIENT) (v/is? x v/BUFFER) (v/is? x v/ITER) (v/flavor? x v/JENTRY)
+      (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))))
 (defn first-of [(s u64)] (-> u64)
   (if (or (= s 0) (= s v/FAIL)) s
       (if (v/is? s v/OBJECT) (inv/one (v/object-method s "first") s)
           (if (= v/SEQ (v/tag s))
           (let [x (v/a s) i (p/cast i64 (v/b s))]
-            (cond (= (v/c s) v/TRUE) (char-at x i) (vec/vector? x) (vec/nth x i)
+            (cond (= (v/c s) v/TRUE) (char-at x i) (v/is? x v/BUFFER) (v/at (v/a x) i) (v/is? x v/STR) (character-at x i) (vec/vector? x) (vec/nth x i)
                   (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "nth"))) (inv/two (v/object-method x "nth") x (v/small i))
-                  (v/is? x v/STR) (v/character (p/cast i64 (.value (rune-at (v/string x) i))))
                   :else (v/item x i)))
           (v/a s)))))
+;;; The character at byte i of a string.
+(defn character-at :inline (Always) [(x u64) (i i64)] (-> u64)
+  (let [b (p/cast i64 (load (index (p/cast (ptr u8) (+ x 16)) i)))]
+    (v/character (if (< b 128) b (p/cast i64 (.value (rune-at (v/string x) i)))))))
+(defn after-character :inline (Always) [(x u64) (i i64)] (-> i64)
+  (if (< (load (index (p/cast (ptr u8) (+ x 16)) i)) 128) (+ 1 i) (next-boundary (v/string x) i)))
 (defn first [(x u64)] (-> u64)
-  (cond (and (dict? x) (!= 0 (v/c x)))
+  (cond (or (v/is? x v/LIST) (v/is? x v/CONS)) (v/a x)
+        (walking? x) (first-of x)
+        (and (dict? x) (!= 0 (v/c x)))
         (let [(mut t) (v/a x)]
           (while (and (!= 0 t) (!= 0 (v/b t))) (set! t (v/b t)))
           (tree/entry t (if (v/is? x v/SET) 1 0)))
+        (dict? x)
+        (let [(mut data) (v/a x)]
+          (when (!= 0 (v/b x))
+            (when (!= 0 data)
+              (let [(mut shift) 0]
+                (while (and (< shift 32) (= 0 (& (v/at data 0) (leading (v/at data 0)))))
+                  (set! data (v/at data 1)) (set! shift (+ 5 shift)))
+                (set! data (+ data 8)))))
+          (cond (= 0 (v/length x)) 0
+                (v/is? x v/SET) (v/at data 0)
+                :else (vec/entry (v/at data 0) (v/at data 1))))
         (vec/vector? x) (vec/get-or x 0 0)
         :else (first-of (seq x))))
+;;; The sequences that can go on forever without a call of any function.
+;;; Their steps see that the thread is to stop.
+(defn steps-natively? [(t i64)] (-> bool) (or (= t v/REAL-RANGE) (= t v/RANGE) (= t v/CYCLE) (= t v/ITERATE) (= t v/ITER)))
 (defn tail-of [(s u64)] (-> u64)
   (let [t (v/tag s)]
     (cond (or (= s 0) (= s v/FAIL)) s
+          (and (= t v/SEQ) (= 0 (v/c s)))
+          (let [x (v/a s) i (p/cast i64 (v/b s))] (indexed x (if (v/is? x v/STR) (after-character x i) (+ 1 i))))
           (= t v/OBJECT)
           (let [m (v/object-method s "more")] (if (= 0 m) (inv/one (v/object-method s "next") s) (inv/one m s)))
           (= t v/QUEUE-SEQ) (seq (dequeue (v/b s)))
-          (= t v/NODE-SEQ) (node-seq (- (v/length s) 1) (v/c s) (v/d s) (v/b s))
+          (= t v/NODE-SEQ) (if (= 0 (v/d s)) (flat-seq (- (v/length s) 1) (v/c s) (v/b s)) (node-seq (- (v/length s) 1) (v/c s) (v/d s) (v/b s)))
           (= t v/TREE-SEQ) (tree/next s)
           (and (= t v/SEQ) (= (v/c s) v/TRUE))
           (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (+ (v/b s) 1) v/TRUE 0))
           (and (= t v/SEQ) (= (v/c s) v/END))
           (if (= (v/length s) 1) 0 (v/make v/SEQ (- (v/length s) 1) (v/a s) (- (v/b s) 1) v/END 0))
           (= t v/SEQ)
-          (let [x (v/a s) i (p/cast i64 (v/b s))]
-            (indexed x (if (v/is? x v/STR) (next-boundary (v/string x) i) (+ 1 i))))
+          (indexed (v/a s) (+ 1 (p/cast i64 (v/b s))))
           (= t v/CHUNK)
           (let [buf (v/c s) i (+ 1 (p/cast i64 (v/d s)))]
             (if (>= i (v/length buf)) (v/b s)
               (v/make v/CHUNK (- (v/length buf) i) (v/item buf i) (v/b s) buf (p/cast u64 i))))
+          (and (sched/crowded?) (or (= t v/REAL-RANGE) (< (v/length s) (if (= t v/ITER) 1 0))) (steps-natively? t) (sched/interrupted?))
+          (v/interrupted!)
           (= t v/CYCLE)
           (if (!= (v/d s) 0) (v/d s)
               (let [tail (v/make v/CYCLE -1 v/ABSENT (v/b s) (v/c s) 0)] (v/put-d! s tail) tail))
@@ -448,8 +782,19 @@
               (let [tail (v/make v/ITERATE -1 v/ABSENT (v/b s) 0 (v/a s))] (v/put-c! s tail) tail))
           :else (v/b s))))
 (defn next-of [(s u64)] (-> u64)
-  (if (and (v/is? s v/OBJECT) (!= 0 (v/object-method s "next"))) (inv/one (v/object-method s "next") s) (seq (tail-of s))))
-(defn next [(x u64)] (-> u64) (next-of (seq x)))
+  (cond
+    (v/is? s v/LIST) (if (> (v/length s) 1) (v/b s) 0)
+    ; The rest of these is a nonempty sequence or nil already.
+    (or (v/is? s v/SEQ) (v/is? s v/NODE-SEQ)) (tail-of s)
+    (and (v/is? s v/OBJECT) (!= 0 (v/object-method s "next"))) (inv/one (v/object-method s "next") s) :else (seq (tail-of s))))
+(defn next [(x u64)] (-> u64)
+  (cond (and (v/is? x v/SEQ) (= 0 (v/c x)) (v/is? (v/a x) v/VECTOR)) (indexed (v/a x) (+ 1 (p/cast i64 (v/b x))))
+        (and (v/is? x v/NODE-SEQ) (= 0 (v/d x))) (flat-seq (- (v/length x) 1) (v/c x) (v/b x))
+        (walking? x) (tail-of x)
+        (v/is? x v/LIST) (if (> (v/length x) 1) (v/b x) 0)
+        :else (next-of (seq x))))
+; A nonempty sequence whose rest is one too, or nil.
+(defn walking? :inline (Always) [(x u64)] (-> bool) (or (v/is? x v/SEQ) (v/is? x v/NODE-SEQ)))
 (defn rest [(x u64)] (-> u64)
   (if (and (v/is? x v/LIST) (= 0 (v/length x))) x
       (let [v (tail-of (seq x))] (if (= v 0) (empty-list) v))))
@@ -462,21 +807,53 @@
     (v/is? x v/RECORD) (+ (v/length x) (if (= 0 (v/b x)) 0 (v/length (v/b x))))
     (v/is? x v/TRANSIENT) (transient-size x)
     (and (v/is? x v/ITER) (> (v/length x) 0)) (v/length x)
-    (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/REAL-RANGE)
-        (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR)))
-    (let [(mut n) 0 (mut s) (seq x)]
-      (while (and (!= s 0) (!= s v/FAIL)) (set! n (+ n 1)) (set! s (next-of s))) (if (= s v/FAIL) -2 n))
+    ; A StringSeq stores a byte offset and a remaining byte length. Count
+    ; code points in the suffix without allocating an ISeq per character.
+    (and (v/is? x v/SEQ) (v/is? (v/a x) v/STR))
+    (let [s (v/a x)]
+      (cond (= 0 (v/b x)) (utf/size s)
+            (utf/ascii? s) (v/length x)
+            :else (utf/points (sub (v/string s) (cast i64 (v/b x)) (v/length s)))))
+    (or (iterable? x) (v/is? x v/CHUNK) (v/is? x v/CONS) (v/is? x v/LAZY) (v/is? x v/REAL-RANGE))
+    ; A lazy head or cons can expose a counted tail, including a string
+    ; sequence whose byte count differs from its number of characters.
+    ; Only force enough cells to reach it. A chunk is already realized.
+    (block :done
+      (let [(mut n) 0 (mut s) (seq x)]
+        (while (and (!= s 0) (!= s v/FAIL))
+          (cond (or (known-length? s) (v/is? s v/SEQ)) (return-from :done (+ n (count s)))
+                (v/is? s v/CHUNK) (do (set! n (+ n (v/length s))) (set! s (seq (v/b s))))
+                :else (do (set! n (+ n 1)) (set! s (next-of s)))))
+        (if (= s v/FAIL) -2 n)))
     (v/ptr? x) (v/length x)
     :else -1))
+(defn append-vector! [(buf u64) (x u64) (start i64)] (-> void)
+  (let [(mut i) start]
+    (while (< i (v/length x))
+      (let [items (vec/span x i)] (v/append-run! buf (data items) (len items)) (set! i (+ i (len items)))))))
 (defn append-all! [(buf u64) (x u64)] (-> u64)
-  (if (vec/vector? x)
-      (do (for [i (range 0 (v/length x))] (v/append! buf (vec/nth x i))) buf)
-      (let [(mut s) (seq x)]
+  (cond
+      (vec/vector? x) (do (append-vector! buf x 0) buf)
+      (and (v/is? x v/MAP) (= 0 (| (v/b x) (v/c x))))
+      (do (for [i (range 0 (v/length x))] (v/append! buf (vec/entry (v/item x (* 2 i)) (v/item x (+ 1 (* 2 i)))))) buf)
+      :else (let [(mut s) (seq x)]
         (while (and (!= s v/FAIL) (!= s 0))
-          (v/append! buf (first-of s))
-          (set! s (next-of s)))
+          (cond
+            (v/is? s v/CHUNK)
+            (let [items (v/c s)]
+              (for [i (range (p/cast i64 (v/d s)) (v/length items))] (v/append! buf (v/item items i)))
+              (set! s (seq (v/b s))))
+            (and (v/is? s v/SEQ) (= 0 (v/c s)) (vec/vector? (v/a s)))
+            (do (append-vector! buf (v/a s) (p/cast i64 (v/b s))) (set! s 0))
+            ; What is left of (repeat n x).
+            (and (v/is? s v/ITER) (> (v/length s) 0))
+            (do (for [i (range 0 (v/length s))] (v/append! buf (v/a s))) (set! s 0))
+            :else
+            (do (v/append! buf (first-of s))
+                (set! s (next-of s)))))
         (if (= s v/FAIL) v/FAIL buf))))
-(defn collect [(x u64)] (-> u64) (append-all! (v/buffer 8) x))
+(defn collect [(x u64)] (-> u64)
+  (append-all! (v/buffer (if (or (v/is? x v/VECTOR) (v/is? x v/MAP)) (v/length x) 8)) x))
 (defn map-entry? [(x u64)] (-> bool) (or (v/is? x v/ENTRY) (v/flavor? x v/JENTRY)))
 (defn nth [(x u64) (i i64) (d u64)] (-> u64)
   (cond (< i 0) d
@@ -501,7 +878,7 @@
           :else v/ABSENT)))
 ; Record instances have a class, optional extension map and declared
 ; values in declaration order. The first two values fit in the object
-; header for small types. Wider types share an immutable slot array.
+; header for small types. Wider types own their inline field words.
 ; Every class owns its field keys (a plain vector) and an optional
 ; index for larger layouts. Keyword identity is canonical.
 (defn field-index [(cl u64) (key u64) (hint i64)] (-> i64)
@@ -515,37 +892,109 @@
         -1))))
 (defn record-at :inline (Always) [(x u64) (i i64)] (-> u64)
   (cond (> (v/length x) 2) (v/at (v/c x) i) (= i 0) (v/c x) :else (v/d x)))
-(defn record-get [(x u64) (key u64) (d u64)] (-> u64)
-  (let [i (field-index (v/a x) key -1)]
-    (cond (>= i 0) (record-at x i)
-          (and (v/is? key v/KEY) (!= 0 (v/b key)) (= (v/string key) "jolt/deftype")) (v/a (v/a x))
-          (= 0 (v/b x)) d
-          :else (lookup (v/b x) key d))))
+(defn record-get :inline (Always) [(x u64) (key u64) (d u64)] (-> u64)
+  (block :found
+    (let [n (v/length x) ks (v/d (v/a x))]
+      (when (v/is? key v/KEY)
+        (if (<= n 8)
+          (let [keys (v/a ks)]
+            (when (and (> n 0) (= key (v/at keys 0))) (return-from :found (record-at x 0)))
+            (when (and (> n 1) (= key (v/at keys 1))) (return-from :found (record-at x 1)))
+            (for [i (range 2 n)]
+              (when (= key (v/at keys i)) (return-from :found (record-at x i)))))
+          (let [i (field-index (v/a x) key -1)]
+            (when (>= i 0) (return-from :found (record-at x i)))))
+        (when (and (!= 0 (v/b key)) (= (v/string key) "jolt/deftype"))
+          (return-from :found (v/a (v/a x)))))
+      (if (= 0 (v/b x)) d (lookup (v/b x) key d)))))
 (defn record-assoc [(x u64) (k u64) (val u64)] (-> u64)
-  (let [r (v/clone x) i (field-index (v/a x) k -1) n (v/length x)]
+  (let [i (field-index (v/a x) k -1) n (v/length x) r (if (> n 2) (v/wide-record n (v/a x) (v/b x) (v/meta x) (v/c x)) (v/clone x))]
     (cond (< i 0) (v/put-b! r (assoc (if (= 0 (v/b x)) (map-new) (v/b x)) k val))
-          (> n 2) (let [slots (v/duplicate (v/c x) n n)] (v/put! slots i val) (v/put-c! r slots))
+          (> n 2) (v/put! (v/c r) i val)
           (= i 0) (v/put-c! r val)
           :else (v/put-d! r val))
     r))
+;;; A record with several keys and their values, copied once.
+(defn record-assoc-pairs [(x u64) (xs (slice u64))] (-> u64)
+  (let [r (record-assoc x (get xs 0) (get xs 1)) n (v/length x)]
+    (for [j (range 1 (/ (len xs) 2))]
+      (let [k (get xs (* 2 j)) val (get xs (+ 1 (* 2 j))) i (field-index (v/a x) k -1)]
+        (cond (< i 0) (v/put-b! r (assoc (if (= 0 (v/b r)) (map-new) (v/b r)) k val))
+              (> n 2) (v/put! (v/c r) i val)
+              (= i 0) (v/put-c! r val)
+              :else (v/put-d! r val))))
+    r))
 (defn record-map [(x u64)] (-> u64)
   (let [n (v/length x) keys (v/d (v/a x)) ext (v/b x) extra (if (= ext 0) 0 (v/length ext))
-        total (+ n extra) data (v/slots (* 2 total))]
+        tail (if (> extra 0) (pairs ext) 0)
+        m (v/flat-space! v/MAP (+ n extra) 0) data (v/a m)]
     (for [i (range 0 n)]
       (v/put! data (* 2 i) (vec/nth keys i))
       (v/put! data (+ 1 (* 2 i)) (record-at x i)))
-    (when (> extra 0) (v/block-copy! data (* 2 n) (pairs ext) 0 (* 2 extra)))
-    (v/make v/MAP total data 0 0 0)))
+    (when (> extra 0) (v/block-copy! data (* 2 n) tail 0 (* 2 extra)))
+    m))
 (defn record-equal? [(x u64) (y u64)] (-> bool)
   (block :done
     (unless (= (v/a x) (v/a y)) (return-from :done false))
     (for [i (range 0 (v/length x))]
       (unless (equal? (record-at x i) (record-at y i)) (return-from :done false)))
     (equal? (v/b x) (v/b y))))
+;;; An instance of a class of the program with no methods of its own and
+;;; nothing of the runtime in it.
+(defn plain? :inline (Always) [(x u64)] (-> bool)
+  (and (v/is? x v/OBJECT) (= 0 (| (p/cast u64 (v/length x)) (| (v/b x) (v/c x))))))
+;;; Most lookups are in a map, in nil or in a transient map.
 (defn get-key [(x u64) (key u64) (d u64)] (-> u64)
+  (let [t (v/tag x)]
+    (cond (or (= t v/MAP) (= t v/SET)) (lookup x key d)
+          (= x 0) d
+          (and (= t v/TRANSIENT) (= 0 (v/b x)) (dict? (v/a x))) (lookup (v/a x) key d)
+          :else (get-other x key d))))
+;;; Values without fields, which code asks for one to find out what they are.
+(defn bare? [(x u64)] (-> bool)
+  (let [t (v/tag x)] (or (= t v/FN) (= t v/KEY) (= t v/SYM) (= t v/LONG) (= t v/BOOL) (= t v/BUILTIN) (= t v/DOUBLE))))
+;;; Ask an object with the method of ILookup that has the parameter for a
+;;; default, or with the one without it.
+(defn ask :inline (Always) [(x u64) (key u64) (d u64) (given bool)] (-> u64)
+  (let [m (v/object-method x "valAt")]
+    (cond (= m 0) (unasked x d given) given (inv/three m x key d) :else (inv/two m x key))))
+(defn unasked :inline (Never) [(x u64) (d u64) (given bool)] (-> u64)
+  (if (v/implements? x "clojure.lang.ILookup") (abstract! x "valAt" (if given 2 1)) d))
+;;; As get-key, where the code gives the default itself. For get-key, nil is
+;;; what a lookup without a default has.
+(defn get-or :inline (Always) [(x u64) (key u64) (d u64)] (-> u64)
+  (if (and (= d 0) (v/is? x v/OBJECT)) (get-or-nil x key) (get-key x key d)))
+(defn get-or-nil :inline (Never) [(x u64) (key u64)] (-> u64)
+  (if (and (or (not (v/proxy? x)) (!= 0 (v/object-method x "valAt"))) (not (v/is? (v/base x) v/ERROR)))
+    (ask x key 0 true) (get-key x key 0)))
+;;; The methods with several arities that the runtime calls, as their
+;;; interfaces declare them. Nothing for another number of arguments.
+(defn interface-of [(name String) (n i64)] (-> String)
+  (cond (= name "valAt") "clojure.lang.ILookup" (= name "nth") "clojure.lang.Indexed" (= name "invoke") "clojure.lang.IFn"
+        (= name "kvreduce") "clojure.lang.IKVReduce" (= name "reduce") (if (= n 1) "clojure.lang.IReduce" "clojure.lang.IReduceInit") :else ""))
+(defn declares? [(name String) (n i64)] (-> bool)
+  (cond (= name "invoke") true (= name "kvreduce") (= n 2) :else (and (!= "" (interface-of name n)) (or (= n 1) (= n 2)))))
+;;; The error of the JVM for a method that a class should have and does not.
+(defn abstract! [(x u64) (name String) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (for [i (range 0 (min n 21))]
+      (when (> i 0) (push-str! (mut b) ", "))
+      (push-str! (mut b) (cond (and (= i 0) (= name "nth")) "int" (and (= i 0) (or (= name "reduce") (= name "kvreduce"))) "clojure.lang.IFn"
+                               (= i 20) "java.lang.Object[]" :else "java.lang.Object")))
+    (lacks! x name (v/string (v/finish! (mut b))) (interface-of name n))))
+(defn lacks! [(x u64) (name String) (params String) (iface String)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Receiver class {} does not define or inherit an implementation of the resolved method 'abstract java.lang.Object {}({})' of interface {}."
+      (v/string (v/a (v/a x))) name params iface)
+    (v/error! "java.lang.AbstractMethodError" (v/string (v/finish! (mut b))))))
+(defn get-other :inline (Never) [(x u64) (key u64) (d u64)] (-> u64)
   (cond
-    (dict? x) (lookup x key d)
     (v/is? x v/RECORD) (record-get x key d)
+    (and (v/is? x v/OBJECT) (not (v/proxy? x)))
+    (ask x key d (!= d 0))
+    (bare? x) d
+    ; These only have indices.
+    (and (v/is? key v/KEY) (or (v/is? x v/STR) (v/is? x v/VECTOR) (v/is? x v/LIST))) d
     (v/is? x v/TRANSIENT) (cond (!= 0 (v/b x)) (expired!)
                              (and (vec/vector? (v/a x)) (num/int? key)) (transient-get x (num/int-value key) d)
                              :else (get-key (v/a x) key d))
@@ -564,26 +1013,56 @@
     (or (v/is? x v/ATOM) (v/is? x v/REF) (v/is? x v/AGENT) (v/is? x v/VOLATILE))
     (cond (= key (v/kw "val")) (v/a x) (= key (v/kw "validator")) (v/b x)
           (= key (v/kw "watches")) (v/c x) :else d)
-    (!= 0 (v/object-method x "valAt")) (inv/three (v/object-method x "valAt") x key d)
+    (!= 0 (v/object-method x "valAt")) (ask x key d (!= d 0))
     (or (and (vec/vector? x) (num/int? key))
         (and (or (v/is? x v/STR) (v/is? x v/ARRAY)) (num/number? key)))
     (nth x (num/int-value key) d)
     :else d))
 (defn ordered-hash [(x u64)] (-> u32)
+  (if (v/too-deep?) (: 0 u32)
   (let [(mut code) (: 1 u32) (mut n) 0 (mut s) (seq x)]
     (while (and (!= s 0) (!= s v/FAIL))
       (set! code (h/step code (hasheq (first-of s))))
       (set! n (+ 1 n)) (set! s (next-of s)))
-    (h/coll code n)))
+    (h/coll code n))))
+(defn vector-hash [(x u64)] (-> u32)
+  (if (v/too-deep?) (: 0 u32)
+  (let [(mut code) (: 1 u32) (mut i) 0]
+    (while (< i (v/length x))
+      (let [items (vec/span x i)]
+        (for [item items] (set! code (h/step code (hasheq item))))
+        (set! i (+ i (len items)))))
+    (h/coll code (v/length x)))))
+; Traverse directly when a consumer needs every entry in sequence order.
+; No flat array is materialized. Reduced stays wrapped through the recursive
+; returns so no sibling can run after an early termination.
+(defn reduce-trie [(node u64) (shift i64) (f u64) (init u64)] (-> u64)
+  (block :done
+    (when (= 0 node) (return-from :done init))
+    (let [bits (v/at node 0) leaf (>= shift 32)
+          (mut mask) (if leaf (: 0 u64) bits) (mut i) 1 (mut acc) init
+          len (if leaf (+ 1 (* 2 (cast i64 bits))) (width bits))]
+      (while (< i len)
+        (let [b (leading mask)]
+          (if (and (not leaf) (not (paired? mask b)))
+            (do (set! acc (reduce-trie (v/at node i) (+ 5 shift) f acc))
+                (set! i (+ 1 i)))
+            (do (set! acc (inv/three f acc (v/at node i) (v/at node (+ i 1))))
+                (set! i (+ i 2))))
+          (set! mask (without-branch mask b))
+          (when (or (= acc v/FAIL) (v/is? acc v/REDUCED)) (return-from :done acc))))
+      acc)))
 (defn dict-hash [(x u64)] (-> u32)
+  (if (v/too-deep?) (: 0 u32)
   (let [kvs (pairs x) (mut sum) (: 0 u32)]
     (for [i (range 0 (v/length x))]
       (let [k (hasheq (v/at kvs (* i 2)))]
         (set! sum (p/iadd sum (if (v/is? x v/SET) k (h/entry k (hasheq (v/at kvs (+ 1 (* i 2))))))))))
-    (h/coll sum (v/length x))))
+    (h/coll sum (v/length x)))))
 ; defrecord hashes the class symbol and its map entries. Pointer
 ; identity would change between processes and after class redefinition.
 (defn record-hash [(x u64)] (-> u32)
+  (if (v/too-deep?) (: 0 u32)
   (let [ks (v/d (v/a x)) ext (v/b x) (mut sum) (: 0 u32)]
     (for [i (range 0 (v/length x))]
       (set! sum (p/iadd sum (h/entry (h/named (vec/nth ks i)) (hasheq (record-at x i))))))
@@ -591,32 +1070,93 @@
       (let [ps (pairs ext)]
         (for [i (range 0 (v/length ext))]
           (set! sum (p/iadd sum (h/entry (hasheq (v/at ps (* i 2))) (hasheq (v/at ps (+ 1 (* 2 i))))))))))
-    (^ (h/named (v/c (v/meta ks))) (h/coll sum (count x)))))
+    (^ (h/named (v/c (v/meta ks))) (h/coll sum (count x))))))
 (defn key-object [(x u64)] (-> u64)
   (cond (v/is? x v/IDENTITY-KEY) (v/a x)
         (v/is? x v/WEAK-KEY) (if (= 0 (v/a x)) (v/c x) (gc/weak-value (v/a x)))
         :else x))
-(defn hasheq [(x u64)] (-> u32)
-  (cond (or (dict? x) (vec/vector? x))
+; The kinds that need no more than a few loads are found where the hash is
+; needed. Everything else saves registers first.
+(defn hasheq :inline (Always) [(x u64)] (-> u32)
+  (if (v/small? x) (h/long-hash (v/number x)) (hash-object x)))
+(defn hash-object [(x u64)] (-> u32)
+  (let [t (v/tag x)]
+    (cond
+      (or (= t v/KEY) (= t v/SYM)) (h/named x)
+      ; A collection keeps its hash, unless that is zero.
+      (and (or (= t v/VECTOR) (= t v/MAP) (= t v/SET)) (!= 0 (v/d x))) (p/cast u32 (v/d x))
+      (= t v/STR) (h/string-hash x)
+      (= t v/LIST) (ordered-hash x)
+      (= t v/FN) (h/scalar x)
+      :else (hash-of x))))
+(defn hash-of [(x u64)] (-> u32)
+  (cond (plain? x)
+        (let [own (v/object-method x "hasheq") f (if (= 0 own) (v/object-method x "hashCode") own)]
+          (if (= f 0) (if (sequential? x) (ordered-hash x) (h/scalar x))
+            (let [r (inv/one f x)] (if (v/is? r v/LONG) (p/cast u32 (v/number r)) 0))))
+        (or (dict? x) (vec/vector? x) (v/is? x v/QUEUE))
         (if (!= 0 (v/d x)) (p/cast u32 (v/d x))
-            (let [h (if (dict? x) (dict-hash x) (ordered-hash x))]
-              (v/put-d! x (p/cast u64 h)) h))
+            (let [h (cond (dict? x) (dict-hash x) (vec/vector? x) (vector-hash x) :else (ordered-hash x))]
+              (when (= 0 (load (v/pending))) (v/put-d! x (p/cast u64 h))) h))
         (or (v/is? x v/TAGGED) (v/is? x v/CONDITIONAL)) (h/step (hasheq (v/a x)) (hasheq (v/b x)))
         (v/is? x v/IDENTITY-KEY) (h/identity (v/a x))
         (v/is? x v/WEAK-KEY) (p/cast u32 (v/b x))
-        (v/is? x v/RECORD) (record-hash x)
+        (v/is? x v/RECORD)
+        ; For wide records the field array lives in c. Their last header
+        ; word is free and wide-record clears it on every structural copy.
+        (cond (<= (v/length x) 2) (record-hash x)
+              (!= 0 (v/d x)) (p/cast u32 (v/d x))
+              :else (let [hash (record-hash x)] (when (= 0 (load (v/pending))) (v/put-d! x (cast u64 hash))) hash))
+        (tab/table? x)
+        (let [r (tab/hash x)]
+          (cond (= r v/ABSENT) (h/scalar x) (num/int? r) (p/cast u32 (num/int-value r)) :else 0))
         (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "hasheq")))
         (let [r (inv/one (v/object-method x "hasheq") x)] (if (v/is? r v/LONG) (p/cast u32 (v/number r)) 0))
         (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "hashCode")))
         (let [r (inv/one (v/object-method x "hashCode") x)] (if (v/is? r v/LONG) (p/cast u32 (v/number r)) 0))
         (sequential? x) (ordered-hash x)
         :else (h/scalar x)))
+(defn known-length? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= t v/VECTOR) (= t v/ENTRY) (= t v/LIST) (= t v/QUEUE) (= t v/QUEUE-SEQ)
+        (= t v/NODE-SEQ) (= t v/TREE-SEQ)
+        (and (= t v/ITER) (> (v/length x) 0)) (and (= t v/RANGE) (>= (v/length x) 0))
+        (and (= t v/SEQ) (not (v/is? (v/a x) v/STR))))))
+;;; Vectors and sequences of one, whose elements lie in runs of words. Sort
+;;; answers a sequence of a buffer.
+(defn runs? [(x u64)] (-> bool)
+  (or (vec/vector? x)
+      (and (v/is? x v/SEQ) (= 0 (v/c x)) (or (vec/vector? (v/a x)) (v/is? (v/a x) v/BUFFER)))))
+(defn run [(x u64) (i i64)] (-> (slice u64))
+  (if (not (v/is? x v/SEQ)) (vec/span x i)
+    (let [s (v/a x) at (+ i (cast i64 (v/b x)))]
+      (if (v/is? s v/BUFFER) (subslice (v/view s) at (v/length s)) (vec/span s at)))))
+(defn runs-equal? [(x u64) (y u64)] (-> bool)
+  (block :done
+    (unless (= (v/length x) (v/length y)) (return-from :done false))
+    (when (v/too-deep?) (return-from :done false))
+    (let [(mut i) 0]
+      (while (< i (v/length x))
+        (let [a (run x i) b (run y i) n (min (len a) (len b)) left (data a) right (data b)]
+          (unless (= (p/cast u64 left) (p/cast u64 right))
+            (for [k (range 0 n)]
+              (let [l (load (index left k)) r (load (index right k))]
+                (unless (or (= l r) (equal? l r)) (return-from :done false)))))
+          (set! i (+ i n)))))
+    true))
 (defn seq-equal? [(x u64) (y u64)] (-> bool)
   (block :done
-    (when (and (vec/vector? x) (vec/vector? y))
-      (when (!= (v/length x) (v/length y)) (return-from :done false))
-      (for [i (range 0 (v/length x))]
-        (unless (equal? (vec/nth x i) (vec/nth y i)) (return-from :done false)))
+    (when (and (runs? x) (runs? y)) (return-from :done (runs-equal? x y)))
+    (when (and (known-length? x) (known-length? y) (!= (v/length x) (v/length y)))
+      (return-from :done false))
+    (when (v/too-deep?) (return-from :done false))
+    (when (and (v/is? x v/LIST) (v/is? y v/LIST))
+      (let [(mut a) x (mut b) y]
+        (for [i (range 0 (v/length x))]
+          (when (= a b) (return-from :done true))
+          (let [l (v/a a) r (v/a b)]
+            (unless (or (= l r) (equal? l r)) (return-from :done false)))
+          (set! a (v/b a)) (set! b (v/b b))))
       (return-from :done true))
     (let [(mut a) (seq x) (mut b) (seq y)]
       (while (and (!= a 0) (!= b 0))
@@ -628,6 +1168,7 @@
 (defn dict-equal? [(x u64) (y u64)] (-> bool)
   (block :done
     (unless (= (v/length x) (v/length y)) (return-from :done false))
+    (when (v/too-deep?) (return-from :done false))
     (let [set (v/is? x v/SET) ps (pairs (if set y x)) target (if set x y)]
       (for [i (range 0 (v/length x))]
         (let [other (lookup target (v/at ps (* i 2)) v/ABSENT)]
@@ -644,36 +1185,56 @@
        (and (= v/JVIEW (v/length x)) (!= 2 (v/length (v/d x)))))))
 (defn snapshot [(x u64)] (-> u64)
   (if (java-dict? x) (inv/one (v/object-method x "snapshot") x) x))
+;;; Equality where at least one side is an object: its own method decides, or
+;;; the collection that it stands for.
+(defn object-equal? [(x u64) (y u64)] (-> bool)
+  (let [own (v/is? x v/OBJECT)]
+    (cond (or (tab/table? x) (tab/table? y)) (tab/equal? x y)
+          (and (v/flavor? x v/JMAP) (!= 0 (v/object-method x "equiv"))) (= v/TRUE (inv/two (v/object-method x "equiv") x y))
+          (and (v/flavor? y v/JMAP) (!= 0 (v/object-method y "equiv"))) (= v/TRUE (inv/two (v/object-method y "equiv") y x))
+          (or (java-dict? x) (java-dict? y)) (equal? (snapshot x) (snapshot y))
+          (and (or (sequential? x) (v/flavor? x v/JLIST)) (or (sequential? y) (v/flavor? y v/JLIST))) (seq-equal? x y)
+          (and own (!= 0 (v/object-method x "equiv"))) (= v/TRUE (inv/two (v/object-method x "equiv") x y))
+          ; A collection is also asked about what is on its left, unless that
+          ; is one itself.
+          (and (v/is? y v/OBJECT) (!= x 0) (not (sequential? x)) (not (dict? x)) (not (and own (v/implements? x "clojure.lang.IPersistentCollection")))
+               (v/implements? y "clojure.lang.IPersistentCollection") (!= 0 (v/object-method y "equiv"))) (= v/TRUE (inv/two (v/object-method y "equiv") y x))
+          (and own (!= 0 (v/object-method x "equals"))) (= v/TRUE (inv/two (v/object-method x "equals") x y))
+          (num/number? x) (num/equal? x y)
+          :else false)))
+; Values that only equal others of their own kind, or sequences.
+(defn never-map? :inline (Always) [(t i64)] (-> bool)
+  (or (= t v/T-NIL) (= t v/STR) (= t v/VECTOR) (= t v/LIST) (= t v/LONG)))
 (defn equal? [(x u64) (y u64)] (-> bool)
   (if (= x y) true
       (let [tx (v/tag x) ty (v/tag y)]
-        (cond (and (= tx v/IDENTITY-KEY) (= ty v/IDENTITY-KEY)) (= (v/a x) (v/a y))
+        (cond (and (= tx v/VECTOR) (= ty v/VECTOR)) (runs-equal? x y)
+              (and (= tx v/MAP) (= ty v/MAP)) (dict-equal? x y)
+              (and (= tx v/LIST) (= ty v/LIST)) (seq-equal? x y)
+              (and (= tx v/LONG) (= ty v/LONG)) (= (v/number x) (v/number y))
+              (or (and (= tx v/MAP) (never-map? ty)) (and (= ty v/MAP) (never-map? tx))) false
+              (and (= tx v/STR) (= ty v/STR)) (v/same-text? (v/string x) (v/string y))
+              (and (or (= tx v/KEY) (= tx v/SYM)) (!= ty v/OBJECT))
+              (and (= tx ty) (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
+              (and (plain? x) (or (!= ty v/OBJECT) (= 0 (v/length y))) (not (v/implements? x "clojure.lang.Sequential")))
+              (let [equiv (v/object-method x "equiv") f (if (= 0 equiv) (v/object-method x "equals") equiv)]
+                (and (!= f 0) (= v/TRUE (inv/two f x y))))
+              (and (= tx v/IDENTITY-KEY) (= ty v/IDENTITY-KEY)) (= (v/a x) (v/a y))
               (and (= tx v/WEAK-KEY) (= ty v/WEAK-KEY)) (and (!= 0 (key-object x)) (equal? (key-object x) (key-object y)))
-              (and (v/flavor? x v/JMAP) (!= 0 (v/object-method x "equiv"))) (= v/TRUE (inv/two (v/object-method x "equiv") x y))
-              (and (v/flavor? y v/JMAP) (!= 0 (v/object-method y "equiv"))) (= v/TRUE (inv/two (v/object-method y "equiv") y x))
-              (or (java-dict? x) (java-dict? y)) (equal? (snapshot x) (snapshot y))
-              (and (or (sequential? x) (v/flavor? x v/JLIST)) (or (sequential? y) (v/flavor? y v/JLIST))) (seq-equal? x y)
-              (and (= tx v/OBJECT) (!= 0 (v/object-method x "equiv")))
-              (= v/TRUE (inv/two (v/object-method x "equiv") x y))
-              (and (= tx v/OBJECT) (!= 0 (v/object-method x "equals")))
-              (= v/TRUE (inv/two (v/object-method x "equals") x y))
+              (or (= tx v/OBJECT) (= ty v/OBJECT)) (object-equal? x y)
+              (and (sequential? x) (sequential? y)) (seq-equal? x y)
               (num/number? x) (num/equal? x y)
               (!= tx ty) false
-              (= tx v/LONG) (= (v/number x) (v/number y))
-              (= tx v/DOUBLE) (= (v/as-float x) (v/as-float y))
               (or (= tx v/TAGGED) (= tx v/CONDITIONAL))
               (and (equal? (v/a x) (v/a y))
                    (or (not (num/number? (v/b x))) (= (v/tag (v/b x)) (v/tag (v/b y))))
                    (equal? (v/b x) (v/b y)))
               (= tx v/FILE-TIME) (= 0 (v/time-compare x y))
-              (or (= tx v/FILE) (= tx v/PATH)) (= (v/string (v/a x)) (v/string (v/a y)))
+              (or (= tx v/FILE) (= tx v/PATH)) (and (= (v/b x) (v/b y)) (= (v/string (v/a x)) (v/string (v/a y))))
               (or (= tx v/URI) (= tx v/URL)) (= (v/string (v/b x)) (v/string (v/b y)))
               (= tx v/UUID) (and (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
               (= tx v/INSTANT) (= (v/length x) (v/length y))
               (= tx v/ZONE) (= (v/a x) (v/a y))
-              (= tx v/STR) (= (v/string x) (v/string y))
-              (or (= tx v/KEY) (= tx v/SYM))
-              (and (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
               (= tx v/RECORD) (record-equal? x y)
               (dict? x) (dict-equal? x y)
               :else false))))

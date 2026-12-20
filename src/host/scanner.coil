@@ -2,6 +2,7 @@
 ;;; grow the buffer but never advances the visible cursor. In particular
 ;;; nextLine sees the separator left behind by a numeric read.
 (module clj.scanner)
+(import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -26,10 +27,13 @@
 (import "coil.string" :use [format!])
 (import "coil.primitive" :as p)
 
+; A scanner keeps its guard while it reads, also from a Reader of the user.
+; Closing does not wait for that.
 (defstruct Scanner
-  [(source u64) (input u64) (chunk u64) (delimiter u64) (last u64) (error u64)
+  [(own sched/Guard) (source u64) (input u64) (chunk u64) (delimiter u64) (last u64) (error u64)
    (pos i64) (lo i64) (hi i64) (radix i64) (cached bool) (closed bool) (eof bool)])
 (defn state [(x u64)] (-> (ptr Scanner)) (p/cast (ptr Scanner) (v/d x)))
+(defn guard [(s (ptr Scanner))] (-> (ptr sched/Guard)) (p/cast (ptr sched/Guard) s))
 (defn exception! [(name String) (msg u64)] (-> u64)
   (v/raise! (v/two v/ERROR (v/intern name) msg)))
 (defn save-error! [(s (ptr Scanner))] (-> u64)
@@ -247,14 +251,17 @@
     (gc/write! (v/d (v/c f)))
     (cond (= (opname f) "close") (close! s)
           (.closed s) (obj/state! "Scanner closed")
-          :else (let [ok (token! s)]
-                  (cond (= ok v/FAIL) v/FAIL (= ok v/FALSE) v/END
-                        :else (read-token! s "" false 0 0))))))
+          :else (sched/holding (guard s)
+                  (let [ok (token! s)]
+                    (cond (= ok v/FAIL) v/FAIL (= ok v/FALSE) v/END
+                          :else (read-token! s "" false 0 0)))))))
 (defn op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (state (load argv))]
+    (gc/write! (v/d (load argv)))
+    (if (= (opname f) "close") (close! s) (sched/holding (guard s) (scan! f n argv)))))
+(defn scan! [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [self (load argv) s (state self) op (opname f) a (arg (slice::new argv n) 1)]
-    (gc/write! (v/d self))
     (cond (= op "remove") (obj/unsupported!)
-          (= op "close") (close! s)
           (= op "ioException") (.error s)
           (= op "delimiter") (if (= 0 (.delimiter s)) (rx/pattern (v/intern "\\p{javaWhitespace}+")) (.delimiter s))
           (= op "useDelimiter") (let [pat (rx/pattern a)]
@@ -266,7 +273,7 @@
           (= op "match") (last-match s)
           (.closed s) (obj/state! "Scanner closed")
           (= op "tokens") (let [entry (bind/address (fnptr-of pull))]
-                            (pipe/source (bind/builtin entry "next" self) (bind/builtin entry "close" self)))
+                            (pipe/source (bind/parallel entry "next" self) (bind/parallel entry "close" self)))
           (= op "skip") (skip! self (rx/pattern a))
           (= op "findInLine") (let [p (rx/pattern a)] (if (= p v/FAIL) p (line! s false p)))
           (or (= op "nextLine") (= op "hasNextLine")) (line! s (= op "hasNextLine") 0)
@@ -286,7 +293,7 @@
             b (tb/create false (if str (utf/size x) 1024))]
         (set! (.source s) src) (set! (.eof s) str) (set! (.input s) b) (set! (.radix s) 10)
         (if str (tb/append! b x) (set! (.chunk s) (ar/allocate (v/intern "[C") 1024 0)))
-        (obj/make "java.util.Scanner" p
+        (obj/parallel "java.util.Scanner" p
           "next hasNext nextLine hasNextLine nextInt hasNextInt nextLong hasNextLong nextByte hasNextByte nextShort hasNextShort nextBigInteger hasNextBigInteger nextFloat hasNextFloat nextDouble hasNextDouble nextBigDecimal hasNextBigDecimal nextBoolean hasNextBoolean findInLine match skip useDelimiter delimiter useRadix radix reset close tokens ioException remove"
           (bind/address (fnptr-of op)))))))
 (defn init! [] (-> void)

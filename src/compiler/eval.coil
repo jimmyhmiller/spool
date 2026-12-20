@@ -2,12 +2,19 @@
 (import "clj.diagnostics" :as diag)
 (import "clj.image" :as im)
 (import "clj.forms" :as forms)
+(import "clj.utf" :as utf)
+(import "clj.classpath" :as cp)
+(import "clj.providers" :as prov)
+(import "clj.vector" :as vec)
 (import "clj.input" :as input)
+(import "clj.paths" :as paths)
 (import "clj.reader" :as rdr)
 (import "clj.lower" :as lower)
+(import "clj.types" :as ty)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.collections" :as col)
+(import "clj.vector" :as vec)
 (import "clj.invoke" :as inv)
 (import "clj.registry" :as reg)
 (import "clj.print" :as pr)
@@ -16,11 +23,53 @@
 (import "coil.fs" :as fs)
 (import "coil.cc" :as cc)
 (defn trace [] (-> (ptr bool)) (p/alloc-static bool))
-; Compile-time effects establish names, imports, macros and metadata.
-; Ordinary top-level calls (including the script body) are emitted only.
+; Whether a name means a class that no library provides, like a deftype of
+; the program with the short name of a provided class.
+(defn own-class? [(name String)] (-> bool)
+  (let [cl (ty/resolve (reg/active) name)] (and (!= cl 0) (= 0 (prov/provider-of (ty/cls-name cl))))))
+; The class of a member that is read or called without arguments.
+(defn member-class [(x u64)] (-> String)
+  (let [f (col/field-of x "fn") xs (col/field-of x "args")]
+    (if (and (v/is? f v/MAP) (= "static-member" (v/string (col/field-of f "name"))) (= "jolt.host" (v/string (col/field-of f "ns")))
+             (= 2 (col/count xs)) (v/is? (col/field-of (vec/nth xs 0) "val") v/STR))
+      (v/string (col/field-of (vec/nth xs 0) "val")) "")))
+;;; A class of a library gets into an executable if the program refers to a
+;;; static member or a constructor. What installs it is loaded after all that
+;;; the program loads itself: it can need a namespace that is being loaded
+;;; now. The code that runs meanwhile loads what it asks for, as always.
+(defn wanted [] (-> (ptr u64)) (p/alloc-static u64))
+(defn provide-wanted! [] (-> u64)
+  (block :done
+    (while (!= 0 (load (wanted)))
+      (let [names (load (wanted)) name (v/string (col/first names))]
+        (gc/publish! (wanted) (col/next names))
+        (when (and (prov/pending? name) (= v/FAIL (prov/install! name))) (return-from :done v/FAIL))))
+    0))
+(defn provide-for! [(x u64)] (-> void)
+  (block :done
+    (cond (v/is? x v/MAP)
+          (let [op (col/field-of x "op")
+                name (cond (or (= op (v/kw "host-static")) (= op (v/kw "host-new"))) (v/string (col/field-of x "class"))
+                           (= op (v/kw "invoke")) (member-class x)
+                           (and (= op (v/kw "host-call")) (= "toInstant" (v/string (col/field-of x "method")))) "java.time.Instant"
+                           :else "")]
+            (when (= op (v/kw "const")) (return-from :done (do)))
+            (when (and (!= name "") (prov/pending? name) (not (own-class? name))) (gc/publish! (wanted) (col/cons (v/text name) (load (wanted)))))
+            (let [ps (col/pairs x)]
+              (for [i (range 0 (v/length x))]
+                (provide-for! (v/at ps (+ 1 (* 2 i)))))))
+          (v/is? x v/VECTOR)
+          (for [i (range 0 (v/length x))] (provide-for! (vec/nth x i)))
+          :else (do))))
+; Compile-time effects establish names, imports, macros and metadata, and
+; set compiler flags such as *unchecked-math* for the rest of the file.
+; The other top-level calls of the program, such as the body of a script, are
+; emitted only. A library runs completely, as with the JVM's compile, since
+; its macros can need what such a call did, like an entry in a registry.
 (defn compile-effect? [(ir u64)] (-> bool)
   (let [op (col/field-of ir "op") fn (col/field-of ir "fn") name (v/string (col/field-of fn "name"))]
     (or (= op (v/kw "def")) (= op (v/kw "defmacro"))
+        (and (= op (v/kw "set-var")) (= "clojure.core" (v/string (col/field-of (col/field-of ir "the-var") "ns"))))
         (and (= op (v/kw "invoke")) (= "clojure.core" (v/string (col/field-of fn "ns")))
              (or (= name "require") (= name "use") (= name "in-ns") (= name "alias")
                  (= name "refer") (= name "refer-clojure") (= name "refer-clojure-register!") (= name "__import") (= name "load")
@@ -29,17 +78,60 @@
                  (= name "register-record-type!") (= name "register-inline-method") (= name "register-inline-protocol!")
                  (= name "register-method") (= name "defmulti-setup")
                  (= name "derive") (= name "defmethod-setup") (= name "extend") (= name "extend!"))))))
+;;; Whether running a form defines a Var, as in (let [...] (defn ...)) or
+;;; defonce. Macros of later forms can need that Var. The body of a
+;;; function does not run with the form.
+(defn defines? [(x u64)] (-> bool)
+  (block :done
+    (cond
+      (v/is? x v/VECTOR)
+      (for [i (range 0 (v/length x))] (when (defines? (vec/nth x i)) (return-from :done true)))
+      (v/is? x v/MAP)
+      (let [op (col/field-of x "op")]
+        (when (or (= op (v/kw "def")) (= op (v/kw "defmacro"))) (return-from :done true))
+        (unless (or (= op 0) (= op (v/kw "fn")) (= op (v/kw "const")) (= op (v/kw "quote")) (= op (v/kw "var")))
+          (let [pairs (col/pairs x)]
+            (for [i (range 0 (v/length x))]
+              (when (defines? (v/at pairs (+ 1 (* 2 i)))) (return-from :done true))))))
+      :else (do))
+    false))
+;;; The namespaces named jolt.* are written for Jolt itself, where the sum
+;;; or product of two integers is never out of range. Their + is +', and so
+;;; on, as *unchecked-math* makes it unchecked-add elsewhere.
+(defn promotes [] (-> (ptr bool)) (p/alloc-thread-local bool false))
+(defn promoting [(name String)] (-> String)
+  (cond (= name "+") "+'" (= name "-") "-'" (= name "*") "*'" (= name "inc") "inc'" (= name "dec") "dec'" :else ""))
+(defn promote [(x u64)] (-> u64)
+  (cond (v/is? x v/MAP)
+        (let [op (col/field-of x "op")]
+          (if (= op (v/kw "const")) x
+            (let [name (if (and (= op (v/kw "var")) (= "clojure.core" (v/string (col/field-of x "ns"))))
+                         (promoting (v/string (col/field-of x "name"))) "")]
+              (if (!= name "") (col/field! x "name" (v/intern name))
+                (let [ps (col/pairs x) (mut out) x]
+                  (for [i (range 0 (v/length x))]
+                    (let [old (v/at ps (+ 1 (* 2 i))) new (promote old)]
+                      (when (!= old new) (set! out (col/assoc out (v/at ps (* 2 i)) new)))))
+                  out)))))
+        (v/is? x v/VECTOR)
+        (let [n (v/length x) buf (v/buffer n) (mut same) true]
+          (for [i (range 0 n)]
+            (let [old (vec/nth x i) new (promote old)]
+              (when (!= old new) (set! same false)) (v/append! buf new)))
+          (if same x (v/with-meta (vec/from-buffer buf) (v/meta x))))
+        :else x))
 (defn single! [(form u64)] (-> u64)
   (block :end
-    (let [tree (forms/analyze form)
+    (let [raw (forms/analyze form) tree (if (and (load (promotes)) (!= raw v/FAIL)) (promote raw) raw)
           ir (if (= tree v/FAIL) v/FAIL (inv/one (reg/value (reg/find-var "jolt.passes.numeric" "annotate")) tree))]
-      (when (= ir v/FAIL) (return-from :end v/FAIL))
+      (when (= ir v/FAIL) (return-from :end (if (= raw v/FAIL) (diag/analysis!) ir)))
+      (when (!= 0 (load (im/active))) (provide-for! ir))
       (when (load (trace)) (eprintln "{}" (pr/text ir)))
       (let [f (lower/compile! ir) unit (load (im/active))]
         (when (= v/FAIL f) (return-from :end f))
         (when (!= 0 unit)
           (v/append! (v/c unit) f)
-          (unless (compile-effect? ir) (return-from :end 0)))
+          (unless (or (= v/TRUE (v/d unit)) (compile-effect? ir) (defines? ir)) (return-from :end 0)))
         (inv/zero f)))))
 ;;; A top-level do is a sequence of compilation units. A macro, namespace
 ;;; declaration or protocol in an earlier unit is visible to later ones.
@@ -50,6 +142,11 @@
                                    (load (reg/column)) (col/field-of pos "column")] false)]
         (if (= v/FAIL (reg/push-frame! frame)) v/FAIL
             (let [r (evaluate! form)] (reg/pop-frame!) r))))))
+; A part without a position of its own, such as what a macro makes, is where
+; the whole form is.
+(defn placed [(part u64) (whole u64)] (-> u64)
+  (let [pos (if (and (col/seq? part) (= 0 (forms/position part))) (forms/position whole) 0)]
+    (if (= pos 0) part (v/with-meta part (forms/merge (col/dissoc pos (v/kw "file")) (v/meta part))))))
 (defn evaluate! [(form u64)] (-> u64)
   (block :done
     (let [expanded (if (col/seq? form) (forms/expand (reg/active) form) form)]
@@ -58,7 +155,7 @@
         (let [(mut s) (col/next expanded) (mut v) (: 0 u64)]
           (while (!= s 0)
             (when (= s v/FAIL) (return-from :done v/FAIL))
-            (set! v (form! (col/first-of s)))
+            (set! v (form! (placed (col/first-of s) form)))
             (when (= v v/FAIL) (return-from :done v/FAIL))
             (set! s (col/next-of s))) v)
         (single! expanded)))))
@@ -70,7 +167,7 @@
       (set! (.defer-records r) true)
       (set! form (rdr/one! (mut r)))
       (while (!= v/END form)
-        (when (= form v/FAIL) (return-from :end v/FAIL))
+        (when (= form v/FAIL) (return-from :end (diag/reading! file (.line r) (.col r) (= (.i r) (len s)))))
         (set! answer (form! form))
         (when (= answer v/FAIL)
           (return-from :end (if loading (diag/execution! (forms/position form) false) v/FAIL)))
@@ -80,6 +177,8 @@
             (println "{}" (v/string s))))
         (set! form (rdr/one! (mut r)))) answer)))
 (defn slurp [(path String)] (-> u64)
+  (if (cp/location? path) (cp/text-at path) (read-text path)))
+(defn read-text [(path String)] (-> u64)
   (match (fs/read-file (gc/byte-allocator) path)
     (Ok [b] (v/text (cast String b)))
     (Err [_] (v/error! "java.io.FileNotFoundException" path))))
@@ -89,39 +188,77 @@
       (for [f (v/view (v/c unit))]
         (set! answer (inv/zero f))
         (when (= answer v/FAIL) (return-from :done v/FAIL))) answer)))
+; A source file can set! these compiler flags for itself. Each load gets
+; its own binding, so the change ends with the file.
+(defn loader-frame [(path u64)] (-> u64) (named-frame path (if (= 0 path) (v/intern "NO_SOURCE_FILE") (v/intern (paths/basename (v/string path))))))
+(defn named-frame [(path u64) (name u64)] (-> u64)
+  (col/from-pairs [(reg/find-var "clojure.core" "*file*") path
+                   (reg/find-var "clojure.core" "*source-path*") name
+                   (reg/find-var "clojure.core" "*warn-on-reflection*") (reg/core "*warn-on-reflection*")
+                   (reg/find-var "clojure.core" "*unchecked-math*") (reg/core "*unchecked-math*")] false))
+;;; The path of a namespace's source below its root, which is what *file* and
+;;; the metadata of its Vars have, so that io/resource finds it. NAME is that
+;;; of the namespace, and what is no namespace has the whole path.
+(defn resource-path [(name u64) (path u64)] (-> u64)
+  (if (or (= 0 name) (= 0 path)) path
+    (let [s (v/string path) ext (cond (utf/ends? s ".clj") ".clj" (utf/ends? s ".cljc") ".cljc" :else "")
+          (mut own) (utf/builder)]
+      (for [c (v/string name)] (push! (mut own) (cond (= c 46) (: 47 u8) (= c 45) (: 95 u8) :else c)))
+      (push-str! (mut own) ext)
+      (let [n (len (as-str own)) start (- (len s) n)]
+        (if (and (!= ext "") (> start 0) (= 47 (byte-at s (- start 1))) (utf/ends? s (as-str own))) (v/finish! (mut own)) path)))))
 (defn unit! [(name u64) (path u64) (loaded u64)] (-> u64)
-  (let [vr (reg/find-var "clojure.core" "*file*") old (load (im/active))]
-    (if (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) vr path))) v/FAIL
+  (let [old (load (im/active)) dialect (load (promotes))]
+    (if (= v/FAIL (reg/push-frame! (loader-frame (resource-path name path)))) v/FAIL
         (do
+          (store! (promotes) (and (!= name 0) (utf/starts? (v/string name) "jolt.")))
           (when (load (im/recording)) (store! (im/active) (im/new-unit! name path)))
           (let [result (if (!= 0 loaded) (execute! loaded)
                            (let [s (slurp (v/string path))]
-                             (if (= s v/FAIL) s (source! (v/string s) path false))))]
+                             (if (= s v/FAIL) s (source! (v/string s) (resource-path name path) false))))]
+            (store! (promotes) dialect)
             (store! (im/active) old) (reg/pop-frame!) result)))))
-(defn file! [(path u64)] (-> u64)
+; Loading a file, string or reader uses a fresh *ns* binding. Declarations
+; survive the load, but neither in-ns nor set! can leak into the caller.
+(defn own-namespace [(frame u64)] (-> u64)
+  (col/assoc frame (reg/find-var "clojure.core" "*ns*") (load (reg/current))))
+(defn file! [(path u64)] (-> u64) (part! path path))
+;;; Load a file that the program knows as SHOWN.
+(defn part! [(path u64) (shown u64)] (-> u64)
   (let [input (slurp (v/string path))]
     (if (= input v/FAIL) input
-        (let [f (reg/find-var "clojure.core" "*file*")]
-          (reg/push-frame! (col/assoc (col/map-new) f path))
-          (let [val (source! (v/string input) path false)] (reg/pop-frame!) val)))))
-; Loading a string or reader uses a fresh *ns* binding. Declarations
-; survive the load, but neither in-ns nor set! can leak into the caller.
+        (if (= v/FAIL (reg/push-frame! (own-namespace (loader-frame shown)))) v/FAIL
+          (let [val (source! (v/string input) shown false)] (reg/pop-frame!) val)))))
 (defn load-source! [(s u64)] (-> u64)
-  (let [path (v/intern "NO_SOURCE_FILE")
-        bindings (col/from-pairs [(reg/find-var "clojure.core" "*ns*") (load (reg/current))
-                                  (reg/find-var "clojure.core" "*file*") v/NIL
-                                  (reg/find-var "clojure.core" "*source-path*") path] false)]
-    (if (= v/FAIL (reg/push-frame! bindings)) v/FAIL
+  (let []
+    (if (= v/FAIL (reg/push-frame! (own-namespace (loader-frame v/NIL)))) v/FAIL
         (let [answer (read-forms! (v/string s) 0 false true)] (reg/pop-frame!) answer))))
+;;; Compiler.load: evaluate what a reader has as if it came from the file
+;;; PATH, whose errors call it NAME. As for a file, the namespace and the
+;;; flags of the compiler that the source sets are its own.
+(defn compiler-load :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) path (if (= n 3) (arg xs 1) (v/intern "NO_SOURCE_PATH")) name (if (= n 3) (arg xs 2) (v/intern "NO_SOURCE_FILE"))]
+    (if (not (or (= n 1) (= n 3))) (v/arity! n "Compiler.load")
+      (let [s (input/drain! (arg xs 0) false) old (load (im/active))]
+        (cond (= s v/FAIL) s
+              (= v/FAIL (reg/push-frame! (own-namespace (named-frame path name)))) v/FAIL
+              :else (do (store! (im/active) 0)
+                        (let [answer (read-forms! (v/string s) path false true)]
+                          (store! (im/active) old) (reg/pop-frame!) answer)))))))
+; While an executable is being built, a macro can evaluate code of its own.
+; Run that code now, and keep its forms out of the unit being recorded.
+(defn detached! [(name String) (x u64)] (-> u64)
+  (let [old (load (im/active))]
+    (store! (im/active) 0)
+    (let [answer (cond (= name "eval") (form! x) (= name "load-file") (file! x) :else (load-source! x))]
+      (store! (im/active) old) answer)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0)]
     (cond
-      (= name "eval") (form! x)
-      (= name "load-string") (load-source! x)
-      (= name "load-file") (file! x)
+      (or (= name "eval") (= name "load-string") (= name "load-file")) (detached! name x)
       (= name "slurp") (if (v/is? x v/READER) (input/drain! x false) (slurp (v/string x)))
       (= name "load-reader") (let [s (input/drain! x false)]
-                              (if (= s v/FAIL) s (load-source! s)))
+                              (if (= s v/FAIL) s (detached! name s)))
       (= name "in-ns") (reg/enter! (v/string x))
       (= name "ns-name") (if (v/is? x v/NS) (v/a x) (v/illegal! "Expected namespace"))
       (= name "the-ns") (let [ns (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x)))]
@@ -131,4 +268,6 @@
   (im/init!)
   (rdr/init!)
   (forms/init!)
-  (bind/core! "eval load-string load-file slurp load-reader in-ns ns-name the-ns" (fnptr-of op)))
+  (bind/parallel-core! "slurp in-ns ns-name the-ns" (fnptr-of op))
+  (bind/host! "compiler-load" (fnptr-of compiler-load))
+  (bind/core! "eval load-string load-file load-reader" (fnptr-of op)))

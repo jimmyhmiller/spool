@@ -1,6 +1,13 @@
 ;;; Channel operations use one registration for each alternative, sharing
-;;; one request. Committing an alternative removes every other registration
-;;; before publishing the result. Pending puts survive a subsequent close.
+;;; one request. Pending puts survive a subsequent close.
+;;;
+;;; A channel belongs to the thread that has the monitor of its buffer. A
+;;; monitor, since transducers and foreign handlers run inside and can come
+;;; back to the channel. Nobody enters the monitor of a second channel
+;;; meanwhile. What channels share are requests, whose state decides which
+;;; of them serves a request: it has to claim it. Registrations in other
+;;; channels stay behind until the owner of the request removes them, or
+;;; until someone comes across them there.
 (module clj.ports)
 (import "clj.fibers" :as fib)
 (import "clj.async-dispatch" :as dispatch)
@@ -19,6 +26,7 @@
 (import "clj.utf" :as utf)
 (import "clj.invoke" :as inv)
 (import "clj.bind" :as bind :use [arg opname])
+(import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (extern arc4random_uniform :cc (cc/NativeCc::C) [u32] (-> u32))
@@ -30,8 +38,16 @@
 (defstruct Channel
   [(buffer u64) (puts u64) (takes u64) (xf u64) (handler u64) (completion u64) (owed u64) (closed bool) (pumping bool)])
 (defstruct Request
-  [(registrations u64) (fiber u64) (callback u64) (handler u64) (result u64) (error u64)
-   (claimed bool) (ready bool) (inline bool) (parked bool) (alt bool)])
+  [(state i64) (registrations u64) (fiber u64) (callback u64) (handler u64) (result u64) (error u64)
+   (inline bool) (alt bool) (interruptible bool)])
+;;; A request is open until it is claimed by a channel and then done, or
+;;; canceled. One that is held is about to be claimed, together with
+;;; another, or to be open again.
+(const OPEN 0)
+(const HELD 1)
+(const CLAIMED 2)
+(const FINISHED 3)
+(const CANCELED 4)
 (defn state [(x u64)] (-> (ptr Channel)) (p/cast (ptr Channel) (v/d x)))
 (defn channel? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT) (= "clojure.core.async.impl.channels.ManyToManyChannel" (ty/cls-name (v/a x)))))
@@ -47,7 +63,7 @@
   (v/small (v/length (v/a (v/d (load argv))))))
 (defn buffer [(k i64) (size i64)] (-> u64)
   (let [name (cond (= k FIXED) "FixedBuffer" (= k DROP) "DroppingBuffer" (= k SLIDE) "SlidingBuffer" :else "PromiseBuffer")]
-    (obj/make (v/string (v/join "clojure.core.async.impl.buffers." name))
+    (obj/parallel (v/string (v/join "clojure.core.async.impl.buffers." name))
       (v/make v/BOX k (w/queue) (v/small size) 0 0) "size count" (bind/address (fnptr-of buffer-op)))))
 (defn put-buffer! [(s (ptr Channel)) (value u64)] (-> void)
   (let [q (items s) k (kind s)]
@@ -78,67 +94,99 @@
         b (cond (buffer? buf) buf (= buf 0) (buffer FIXED 0)
                 (v/is? buf v/LONG) (buffer FIXED (if (> (v/number buf) 0) (v/number buf) 0))
                 :else (v/illegal! "Expected buffer or size"))
-        x (obj/make "clojure.core.async.impl.channels.ManyToManyChannel" raw "close closed" (bind/address (fnptr-of chan-op)))]
+        x (obj/parallel "clojure.core.async.impl.channels.ManyToManyChannel" raw "close closed" (bind/address (fnptr-of chan-op)))]
     (set! (.buffer s) b) (set! (.puts s) (w/queue)) (set! (.takes s) (w/queue)) (set! (.handler s) handler)
     (when (and (!= b v/FAIL) (!= 0 xf))
-      (set! (.xf s) (inv/one xf (bind/builtin (bind/address (fnptr-of add-rf)) "buffer-add!" x))))
+      (set! (.xf s) (inv/one xf (bind/parallel (bind/address (fnptr-of add-rf)) "buffer-add!" x))))
     (if (or (= b v/FAIL) (= v/FAIL (.xf s))) v/FAIL x)))
 (defn request [(callback u64) (handler u64) (alt bool)] (-> (ptr Request))
   (let [r (p/cast (ptr Request) (gc/allocate (sizeof Request) false))]
     (set! (.callback r) callback) (set! (.handler r) handler) (set! (.alt r) alt) r))
 (defn req [(node u64)] (-> (ptr Request)) (p/cast (ptr Request) (v/meta node)))
-(defn register! [(q u64) (r (ptr Request)) (value u64)] (-> u64)
+(defn status [(r (ptr Request))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.state r))))
+(defn finished? [(r (ptr Request))] (-> bool) (= FINISHED (atomic/read (status r))))
+; Change an open request to another state. FALSE if it is not open any more.
+(defn change! [(r (ptr Request)) (to i64)] (-> bool)
+  (let [(mut seen) (atomic/cas (status r) OPEN to)]
+    (while (= HELD seen) (sched/relax!) (set! seen (atomic/cas (status r) OPEN to)))
+    (= OPEN seen)))
+(defn set-status! [(r (ptr Request)) (k i64)] (-> void) (atomic/store (status r) k) (do))
+(defn cancel! [(r (ptr Request))] (-> bool) (or (change! r CANCELED) (= CANCELED (atomic/read (status r)))))
+(defn cancel :cc (cc/NativeCc::C) [(raw u64) (java bool)] (-> void)
+  (let [r (p/cast (ptr Request) raw)] (when (or (not java) (.interruptible r)) (cancel! r) (do))))
+(defn register! [(x u64) (q u64) (r (ptr Request)) (value u64)] (-> u64)
   (let [node (w/add! q value)]
     (v/put-a! node q) (v/set-meta! node (p/cast u64 r))
-    (set! (.registrations r) (v/two v/BOX node (.registrations r))) node))
+    (set! (.registrations r) (v/make v/BOX 0 node (.registrations r) x 0)) node))
+; Only with the monitor of the channel.
 (defn remove! [(node u64)] (-> void)
   (when (!= 0 (v/a node)) (w/remove! (v/a node) node) (v/put-a! node 0)))
+; Only for the owner of the request, once it is not open any more.
 (defn detach! [(r (ptr Request))] (-> void)
   (while (!= 0 (.registrations r))
-    (let [link (.registrations r)]
-      (remove! (v/a link)) (set! (.registrations r) (v/b link)))))
-(defn cancel :cc (cc/NativeCc::C) [(raw u64)] (-> void)
-  (let [r (p/cast (ptr Request) raw)]
-    (unless (.claimed r) (detach! r))))
-(defn arm! [(r (ptr Request)) (intr bool)] (-> void)
-  (set! (.parked r) true)
-  (let [f (fib/current)]
-    (when (!= 0 f)
-      (set! (.fiber r) f) (fib/arm! f (p/cast u64 r) intr (fnptr-of cancel)))))
+    (let [link (.registrations r) node (v/a link)]
+      (when (!= 0 (v/a node))
+        (let [b (.buffer (state (v/c link)))]
+          (mon/enter! b) (remove! node) (mon/exit! b) (do)))
+      (set! (.registrations r) (v/b link)))))
 (defn port-var [(nm String)] (-> u64) (dispatch/var "clojure.core.async.impl.protocols" nm))
-(defn claim! [(r (ptr Request))] (-> bool)
-  (if (.claimed r) false
-    (let [cb (if (= 0 (.handler r)) (.callback r) (inv/one (port-var "__claim-handler") (.handler r)))]
-      (set! (.claimed r) true) (detach! r)
-      (cond (= cb v/FAIL) (do (set! (.error r) (v/take-error!)) false)
-            (and (!= 0 (.handler r)) (= cb 0)) false
-            :else (do (set! (.callback r) cb) true)))))
-(defn claim-pair! [(p (ptr Request)) (t (ptr Request))] (-> bool)
-  (let [ph (.handler p) th (.handler t)]
-    (cond (or (.claimed p) (.claimed t)) false
-          (and (= 0 ph) (= 0 th)) (and (claim! p) (claim! t))
-          :else
-          (let [r (inv/two (port-var "__claim-handler-pair") ph th)]
-            (cond (= r v/FAIL)
-                  (do (set! (.error p) (v/take-error!)) (set! (.error t) (.error p))
-                      (detach! p) (detach! t) false)
-                  (= r (v/kw "putter")) (do (detach! p) false)
-                  (= r (v/kw "taker")) (do (detach! t) false)
-                  :else
-                  (do (when (!= 0 ph) (set! (.callback p) (vec/nth r 0)))
-                      (when (!= 0 th) (set! (.callback t) (vec/nth r 1)))
-                      (set! (.claimed p) true) (set! (.claimed t) true)
-                      (detach! p) (detach! t) true))))))
-(defn finish! [(r (ptr Request)) (x u64) (value u64)] (-> void)
-  (let [result (if (.alt r) (vec/from [value x]) value)]
-    (set! (.result r) result) (set! (.ready r) true)
-    (when (.parked r)
-      (when (!= 0 (.fiber r)) (fib/disarm! (.fiber r)))
-      (if (= 0 (.callback r))
-          (if (= 0 (.fiber r)) (sched/signal!) (fib/wake! (.fiber r)))
+;;; A foreign handler has failed. This concerns the thread that is sending
+;;; the request. If that waits already, the error is merely reported.
+(defn fault! [(r (ptr Request)) (mine u64)] (-> void)
+  (let [ex (v/take-error!)]
+    (if (= mine (p/cast u64 r)) (set! (.error r) ex) (dispatch/error! ex))))
+; The callback of a foreign handler, or 0 if it has been served.
+(defn commit! [(r (ptr Request)) (mine u64)] (-> u64)
+  (let [cb (inv/one (port-var "__claim-handler") (.handler r))]
+    (if (= cb v/FAIL) (do (fault! r mine) 0) cb)))
+;;; Claim the request of a registration, which is removed in any case.
+(defn claim! [(node u64) (mine u64)] (-> bool)
+  (let [r (req node) cb (if (= 0 (.handler r)) (.callback r) (commit! r mine))
+        ok (and (or (= 0 (.handler r)) (!= 0 cb)) (change! r CLAIMED))]
+    (when ok (set! (.callback r) cb))
+    (remove! node) ok))
+;;; Claim a put and a take, or remove those that are out of date. Of two
+;;; requests, hold the one with the lower address first: a thread which
+;;; holds one only ever waits for one further up.
+(defn claim-natives! [(p u64) (t u64)] (-> bool)
+  (let [first (if (< (v/meta p) (v/meta t)) p t) second (if (= first p) t p)]
+    (cond (not (change! (req first) HELD)) (do (remove! first) false)
+          (not (change! (req second) CLAIMED)) (do (set-status! (req first) OPEN) (remove! second) false)
+          :else (do (set-status! (req first) CLAIMED) true))))
+(defn claim-mixed! [(native u64) (foreign u64) (mine u64)] (-> bool)
+  (let [n (req native) f (req foreign)]
+    (if (not (change! n HELD)) (do (remove! native) false)
+      (let [cb (commit! f mine)]
+        (set-status! n (if (= cb 0) OPEN CLAIMED))
+        (if (= cb 0) (do (remove! foreign) false)
+          (do (set! (.callback f) cb) (set-status! f CLAIMED) true))))))
+(defn claim-foreign! [(p u64) (t u64) (mine u64)] (-> bool)
+  (let [r (inv/two (port-var "__claim-handler-pair") (.handler (req p)) (.handler (req t)))]
+    (cond (= r v/FAIL) (do (fault! (if (= mine (v/meta t)) (req t) (req p)) mine) (remove! p) (remove! t) false)
+          (= r (v/kw "putter")) (do (remove! p) false)
+          (= r (v/kw "taker")) (do (remove! t) false)
+          :else (do (set! (.callback (req p)) (vec/nth r 0)) (set! (.callback (req t)) (vec/nth r 1))
+                    (set-status! (req p) CLAIMED) (set-status! (req t) CLAIMED) true))))
+(defn claim-pair! [(p u64) (t u64) (mine u64)] (-> bool)
+  (let [ph (.handler (req p)) th (.handler (req t))
+        ok (cond (and (= 0 ph) (= 0 th)) (claim-natives! p t)
+                 (= 0 ph) (claim-mixed! p t mine)
+                 (= 0 th) (claim-mixed! t p mine)
+                 :else (claim-foreign! p t mine))]
+    (when ok (remove! p) (remove! t)) ok))
+;;; Publish the result of a claimed request. The thread that is sending it
+;;; looks for itself. Others may be asleep.
+(defn finish! [(r (ptr Request)) (x u64) (value u64) (mine u64)] (-> void)
+  (let [callback (.callback r) fiber (.fiber r)]
+    (set! (.result r) (if (.alt r) (vec/from [value x]) value))
+    (set-status! r FINISHED)
+    (cond (= mine (p/cast u64 r)) (do)
+          (!= 0 callback)
           (let [s (state x)]
             (when (= 0 (.owed s)) (set! (.owed s) (v/buffer 4)))
-            (v/append! (.owed s) (p/cast u64 r)))))))
+            (v/append! (.owed s) (p/cast u64 r)) (do))
+          (!= 0 fiber) (fib/wake! fiber)
+          :else (sched/signal! (p/cast u64 r)))))
 ;;; Run callbacks in commitment order. A user executor or callback can
 ;;; immediately re-enter this channel, so take the batch before unlocking.
 (defn unlock! [(s (ptr Channel))] (-> void)
@@ -155,21 +203,22 @@
     (and (!= (p/cast u64 a) (p/cast u64 b))
          (or (= 0 (.handler a)) (= 0 (.handler b))
              (= v/FALSE (inv/two (port-var "__same-handler-lock?") (.handler a) (.handler b)))))))
-(defn match! [(x u64) (s (ptr Channel))] (-> bool)
+; Serve a put and a take together. FALSE if no two of them can be.
+(defn match! [(x u64) (s (ptr Channel)) (mine u64)] (-> bool)
   (block :done
     (let [(mut p) (v/a (.puts s))]
       (while (!= 0 p)
         (let [(mut t) (v/a (.takes s))]
           (while (!= 0 t)
             (when (compatible? p t)
-              (let [put (req p) take (req t)]
-                (when (claim-pair! put take)
-                  (finish! put x v/TRUE) (finish! take x (v/d p)))
+              (let [put (req p) take (req t) value (v/d p)]
+                (when (claim-pair! p t mine)
+                  (finish! put x v/TRUE mine) (finish! take x value mine))
                 (return-from :done true)))
             (set! t (v/c t))))
         (set! p (v/c p))))
     false))
-(defn pump! [(x u64)] (-> void)
+(defn pump! [(x u64) (mine u64)] (-> void)
   (let [s (state x)]
     (unless (.pumping s)
       (set! (.pumping s) true)
@@ -177,25 +226,24 @@
         (let [p (v/a (.puts s)) t (v/a (.takes s))]
           (cond
             (and (!= 0 t) (> (stored s) 0))
-            (let [take (req t)] (when (claim! take) (finish! take x (take-buffer! s))))
+            (let [take (req t)] (when (claim! t mine) (finish! take x (take-buffer! s) mine)))
             (and (!= 0 p) (room? s))
-            (let [put (req p)]
-              (when (claim! put)
-                (if (= 0 (.xf s)) (put-buffer! s (v/d p))
-                  (when (= v/FAIL (transform! x (v/d p) false))
-                    (set! (.error put) (v/take-error!))))
-                (finish! put x v/TRUE)))
-            (and (!= 0 p) (!= 0 t) (= 0 (capacity s)) (match! x s)) (do)
+            (let [put (req p) value (v/d p)]
+              (when (claim! p mine)
+                (if (= 0 (.xf s)) (put-buffer! s value)
+                  (when (= v/FAIL (transform! x value false)) (fault! put mine)))
+                (finish! put x v/TRUE mine)))
+            (and (!= 0 p) (!= 0 t) (= 0 (capacity s)) (match! x s mine)) (do)
             (and (.closed s) (= 0 p) (!= 0 (.xf s)))
             (when (= v/FAIL (transform! x 0 true)) (dispatch/error! (v/take-error!)))
             (and (.closed s) (!= 0 t))
-            (let [take (req t)] (when (claim! take) (finish! take x 0)))
+            (let [take (req t)] (when (claim! t mine) (finish! take x 0 mine)))
             :else (break))))
       (set! (.pumping s) false))))
 (defn close! [(x u64)] (-> u64)
   (let [s (state x)]
     (mon/enter! (.buffer s))
-    (set! (.closed s) true) (pump! x)
+    (set! (.closed s) true) (pump! x 0)
     (unlock! s) 0))
 (defn chan-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (load argv)] (if (= "closed" (opname self)) (v/boolean (.closed (state x))) (close! x))))
@@ -207,46 +255,76 @@
   (let [(mut node) (v/a q)]
     (while (!= node 0)
       (let [after (v/c node) r (req node)]
-        (when (and (!= 0 (.handler r)) (= v/FALSE (inv/one (port-var "active?") (.handler r)))) (detach! r))
+        (when (or (!= OPEN (atomic/read (status r)))
+                  (and (!= 0 (.handler r)) (= v/FALSE (inv/one (port-var "active?") (.handler r))))) (remove! node))
         (set! node after)))))
+;;; Try an operation, and leave it in the channel if it has to wait. The
+;;; result is ABSENT then.
 (defn submit! [(x u64) (r (ptr Request)) (write bool) (value u64) (park bool)] (-> u64)
   (block :done
     (when (and write (= value 0)) (return-from :done (v/illegal! "Can't put nil on channel")))
     (unless (channel? x) (return-from :done (v/type-error! "Expected a channel")))
-    (let [s (state x) q (if write (.puts s) (.takes s))]
+    (let [s (state x) q (if write (.puts s) (.takes s)) mine (p/cast u64 r)]
       (mon/enter! (.buffer s))
-      (unless (.claimed r)
-        (if (and write (.closed s)) (when (claim! r) (finish! r x v/FALSE))
-          (let [node (register! q r value)]
-            (pump! x)
-            (when (!= 0 (v/a node))
-              (unless park (remove! node))
-              (when (> (v/length q) LIMIT)
-                (cleanup! q)
-                (when (> (v/length q) LIMIT)
-                  (detach! r) (overflow! write) (set! (.error r) (v/take-error!))))))))
-      (unlock! s))
-    (cond (!= 0 (.error r)) (v/raise! (.error r))
-          (.ready r) (.result r) :else v/ABSENT)))
-(defn await! [(r (ptr Request)) (interruptible bool)] (-> u64)
+      (let [node (register! x q r value)]
+        (if (and write (.closed s))
+            (when (claim! node mine) (finish! r x v/FALSE mine))
+            (pump! x mine))
+        (when (!= 0 (v/a node))
+          (unless park (remove! node))
+          (when (> (v/length q) LIMIT)
+            (cleanup! q)
+            (when (and (> (v/length q) LIMIT) (cancel! r))
+              (remove! node) (overflow! write) (set! (.error r) (v/take-error!))))))
+      ; Afterwards, others can finish the request, and run its callback.
+      (let [done (finished? r)]
+        (unlock! s)
+        (cond (!= 0 (.error r)) (v/raise! (.error r))
+              done (.result r) :else v/ABSENT)))))
+;;; Waiting for a request that has been submitted.
+(defn urged? [(r (ptr Request))] (-> bool)
+  (or (sched/interrupted?) (and (.interruptible r) (th/interrupted? (th/self)))))
+(defn give-up! [(r (ptr Request))] (-> u64)
+  (detach! r) (when (.interruptible r) (th/check-interrupt!) (do)) (th/interrupted!))
+(defn idle? [(r (ptr Request)) (stubborn bool)] (-> bool)
+  (and (not (finished? r)) (or stubborn (not (or (urged? r) (= CANCELED (atomic/read (status r))))))))
+;;; Whether the request is claimed but not finished yet. One that is held
+;;; does not count, since it can be open again without any wakeup.
+(defn under-way? [(r (ptr Request))] (-> bool) (= CLAIMED (atomic/read (status r))))
+(defn rest! [(r (ptr Request)) (stubborn bool)] (-> void)
+  (cond (= 0 (.fiber r)) (th/await-when! (p/cast u64 r) sched/FOREVER (idle? r stubborn))
+        (sched/pinned?) (sched/relax!)
+        :else (do (sched/arm!) (when (or (idle? r stubborn) (not (sched/disarm!))) (sched/pause! sched/DIRECT)))))
+(defn watch! [(r (ptr Request))] (-> void)
+  (when (!= 0 (.fiber r)) (fib/register-wait! (.fiber r) (p/cast u64 r) (fnptr-of cancel))))
+(defn await! [(r (ptr Request))] (-> u64)
   (block :done
-    (when (sched/pinned?) (detach! r) (return-from :done (th/pinned!)))
-    (arm! r interruptible)
-    (while (not (.ready r))
-      (when (and (not (.claimed r)) (or (sched/interrupted?) (and interruptible (th/check-interrupt!))))
-        (when (!= 0 (.fiber r)) (fib/disarm! (.fiber r)))
-        (detach! r) (return-from :done (th/interrupted!)))
-      (if (= 0 (.fiber r)) (th/await! sched/FOREVER) (sched/pause! sched/DIRECT)))
+    ; A fiber that cannot pause only waits for what is already under way.
+    (when (and (sched/pinned?) (cancel! r)) (detach! r) (return-from :done (th/pinned!)))
+    (watch! r)
+    (let [(mut stubborn) (sched/pinned?)]
+      (while (not (finished? r))
+        (if (idle? r stubborn) (rest! r stubborn)
+          (when (not (finished? r))
+            (when (cancel! r)
+              (when (!= 0 (.fiber r)) (fib/end-wait! (.fiber r)))
+              (return-from :done (give-up! r)))
+            (set! stubborn true)))))
+    (when (!= 0 (.fiber r)) (fib/end-wait! (.fiber r)))
+    (detach! r)
     (if (= 0 (.error r)) (.result r) (v/raise! (.error r)))))
+; The request of a thread or a fiber that is going to wait for it.
+(defn waiting [(alt bool) (interruptible bool)] (-> (ptr Request))
+  (let [r (request 0 0 alt)] (set! (.fiber r) (fib/current)) (set! (.interruptible r) interruptible) r))
 (defn blocking! [(x u64) (write bool) (value u64) (interruptible bool)] (-> u64)
   (if (not (channel? x))
     (if write (inv/two (dispatch/var (dispatch/ns) "__custom-put!!") x value)
               (inv/one (dispatch/var (dispatch/ns) "__custom-take!!") x))
-    (let [r (request 0 0 false) result (submit! x r write value true)]
-      (if (= v/ABSENT result) (await! r interruptible) result))))
+    (let [r (waiting false interruptible) result (submit! x r write value true)]
+      (if (= v/ABSENT result) (await! r) result))))
 (defn alts! [(ports u64) (priority bool) (interruptible bool) (otherwise bool)] (-> u64)
   (block :done
-    (let [ops (col/collect ports) r (request 0 0 true)]
+    (let [ops (col/collect ports) r (waiting true interruptible)]
       (when (= ops v/FAIL) (return-from :done v/FAIL))
       (for [op (v/view ops)]
         (when (and (vec/vector? op) (or (< (v/length op) 2) (= 0 (vec/nth op 1))))
@@ -264,7 +342,7 @@
               result (submit! x r write (if write (vec/nth op 1) 0) (not otherwise))]
           (unless (= v/ABSENT result)
             (detach! r) (return-from :done result))))
-      (if otherwise 0 (await! r interruptible)))))
+      (if otherwise 0 (await! r)))))
 (defn callback! [(xs (slice u64)) (write bool) (raw bool) (handler bool)] (-> u64)
   (block :done
     (let [x (arg xs 0) i (if write 2 1) f (arg xs i)]
@@ -278,8 +356,7 @@
         (set! (.inline r) on-caller)
         (let [result (submit! x r write (if write (arg xs 1) 0) (v/truth? park))]
           (cond (= v/FAIL result) v/FAIL
-                (= v/ABSENT result)
-                (do (set! (.parked r) true) (if (and write (not raw)) v/TRUE 0))
+                (= v/ABSENT result) (if (and write (not raw)) v/TRUE 0)
                 raw (v/one v/REDUCED result)
                 (and (!= f 0) (= v/FAIL (if on-caller (inv/one f result) (dispatch/callback! f result)))) v/FAIL
                 write result :else 0))))))
@@ -303,7 +380,7 @@
       (= nm "timeout")
       (let [ms (ub/integer x false) c (chan 0 0 0)]
         (if (or (= v/FAIL ms) (= v/FAIL (dispatch/later! (sched/ms (v/number ms))
-                                         (bind/builtin (bind/address (fnptr-of timed-close)) "timeout" c))))
+                                         (bind/parallel (bind/address (fnptr-of timed-close)) "timeout" c))))
             v/FAIL c))
       (= nm "__do-alts") (alts! x (v/truth? y) (v/truth? z) (v/truth? (arg xs 3)))
       (or (= nm "offer!") (= nm "__offer!") (= nm "__poll!"))
@@ -314,4 +391,4 @@
       (or (= nm "__port-put!") (= nm "__port-take!")) (callback! xs (= nm "__port-put!") true false)
       :else (bind/unimplemented! "Unknown channel operation " nm))))
 (defn init! [] (-> void)
-  (bind/install! (dispatch/ns) "chan promise-chan chan? buffer dropping-buffer sliding-buffer __promise-buffer unblocking-buffer? close! <! <!! >! >!! timeout __port-put! __port-take! __port-put-handler! __port-take-handler! put! take! offer! __poll! __offer! __do-alts" (bind/address (fnptr-of op))))
+  (bind/define! (dispatch/ns) "chan promise-chan chan? buffer dropping-buffer sliding-buffer __promise-buffer unblocking-buffer? close! <! <!! >! >!! timeout __port-put! __port-take! __port-put-handler! __port-take-handler! put! take! offer! __poll! __offer! __do-alts" (bind/address (fnptr-of op)) true))
