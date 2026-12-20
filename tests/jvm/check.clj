@@ -83,6 +83,9 @@
   (assert (identical? (.-token x) (.-token y)))
   (.increment y)
   (assert (= [0 1] [(.-number x) (.-number y)]))
+  (assert (= 6 (set! (.-number x) 6)))
+  (.increment x)
+  (assert (= 7 (.-number x)))
   (assert (= (str "fixture.Example$Identity@" (Integer/toHexString (.hashCode x)))
              (.toString x))))
 (let [view (Example/sequential)]
