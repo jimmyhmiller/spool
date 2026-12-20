@@ -23,7 +23,7 @@ ifneq ($(words $(wildcard $(kernel))),$(words $(kernel)))
 endif
 build/kernel.data: build/stage0 bootstrap/jolt.ir
 	./build/stage0 --emit-kernel build/kernel
-$(kernel): build/kernel.data ;
+$(kernel): | build/kernel.data ;
 build/clj: $(kernel) build/kernel.data build/libclj.a tools/link-image
 	tools/link-image $@ cli
 seed:

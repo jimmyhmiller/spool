@@ -26,9 +26,9 @@
 (import "coil.cancellation" :as cancellation)
 
 (defn cstr [(x u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string x))))
-(defn link! [(name String) (prefix String)] (-> u64)
+(defn link! [(name String) (prefix String) (jit bool)] (-> u64)
   (let [grace (match (time/Duration::millis 100) (Ok [x] x) (Err [_] (panic "invalid duration")))
-        cmd (v/string (ns/home "tools/link-image")) argv [name "app" prefix (v/string (linked))]
+        cmd (v/string (ns/home "tools/link-image")) argv [name "app" prefix (v/string (linked)) (if jit "jit" "no-jit")]
         settings (process/RunOptions::new cmd argv "" 1048576 1048576 (None) (p/cast (ptr cancellation/Cancellation) 0) grace)
         result (p/alloc-stack process/RunResult)]
     (match (process/run (alloc/malloc-allocator) result settings)
@@ -40,11 +40,11 @@
               message (v/text (cast String (.stderr result)))]
           (process/RunResult::free (alloc/malloc-allocator) result)
           (if ok 0 (v/error! "java.io.IOException" (v/string message))))))))
-(defn emit! [(name String) (entry u64)] (-> u64)
+(defn emit! [(name String) (entry u64) (jit bool)] (-> u64)
   (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX")]
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
         (let [path (v/qualified (v/string dir) "app")
-              result (if (or (= v/FAIL (im/app! entry (v/string path))) (= v/FAIL (pack! (v/join (v/string path) ".jar")))) v/FAIL (link! name (v/string path)))]
+              result (if (or (= v/FAIL (im/app! entry (v/string path))) (= v/FAIL (pack! (v/join (v/string path) ".jar")))) v/FAIL (link! name (v/string path) jit))]
           (libc/unlink (cstr (v/join (v/string path) ".code")))
           (libc/unlink (cstr (v/join (v/string path) ".compact")))
           (libc/unlink (cstr (v/join (v/string path) ".data")))
@@ -128,7 +128,7 @@
           (for [x (v/view (load (ns/include)))]
             (v/append! form (col/list-of [(v/symbol "" "quote") (v/symbol "" (v/string x))])))
           (let [r (ev/evaluate! (col/list-of (v/view form)))] (store! (im/active) old) r)))))
-(defn compile! [(entry String) (script String) (name String)] (-> u64)
+(defn compile! [(entry String) (script String) (name String) (jit bool)] (-> u64)
   (block :done
     (let [key (v/text entry)]
       (when (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) (reg/find-var "clojure.core" "*compile-files*") v/TRUE)))
@@ -144,16 +144,17 @@
         (when (= val v/FAIL) (return-from :done v/FAIL))
         (when (and (= script "") (= v/UNBOUND (reg/value (reg/find-var entry "-main"))))
           (return-from :done (v/illegal! (v/string (v/join "No -main in " entry)))))
-        (emit! name key)))))
+        (emit! name key jit)))))
 (defn build! [(argv u64)] (-> u64)
   (block :done
-    (let [(mut entry) "" (mut script) "" (mut output) "" (mut i) 0]
+    (let [(mut entry) "" (mut script) "" (mut output) "" (mut jit) true (mut i) 0]
       (while (< i (v/length argv))
         (let [arg (v/string (v/item argv i)) next (if (< (+ i 1) (v/length argv)) (v/string (v/item argv (+ i 1))) "")]
           (set! i (+ i 1))
           (cond
             (or (= arg "-m") (= arg "--main")) (do (set! entry next) (set! i (+ i 1)))
             (or (= arg "-o") (= arg "--output")) (do (set! output next) (set! i (+ i 1)))
+            (= arg "--no-jit") (set! jit false)
             (= arg "--include")
             (do (when (= next "") (return-from :done (v/illegal! "--include needs the name of a namespace")))
                 (v/append! (load (ns/include)) (v/text next)) (set! i (+ i 1)))
@@ -161,7 +162,7 @@
             (return-from :done (v/illegal! (v/string (v/join "Unknown build option: " arg))))
             (= script "") (set! script arg)
             :else (return-from :done (v/illegal! "Only one source file may be compiled as a script")))))
-      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) [--include NS]... -o OUTPUT")
+      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) [--include NS]... [--no-jit] -o OUTPUT")
             (and (!= script "") (= output script)) (v/illegal! "Output must differ from the source file")
-            (and (= script "") (= output "")) (compile! entry script entry)
-            :else (compile! entry script (if (= output "") "app" output))))))
+            (and (= script "") (= output "")) (compile! entry script entry jit)
+            :else (compile! entry script (if (= output "") "app" output) jit)))))
