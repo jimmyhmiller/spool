@@ -3,6 +3,7 @@
 (module clj.charset)
 (import "clj.objects" :as obj)
 (import "clj.types" :as ty)
+(import "clj.print" :as pr)
 (import "coil.string" :use [StringBuilder format!])
 (import "clj.bytes" :as bs)
 (import "clj.arrays" :as ar)
@@ -263,10 +264,36 @@
       (v/type-error! "Expected Charset")))
 (defn coder [(cs u64) (encode bool)] (-> u64)
   (v/make v/CODER (if encode 1 0) cs (v/intern "REPORT") (v/intern "REPORT") (v/text "�")))
+; canEncode tests for representability, independent of any configured
+; substitution policy. A single UTF-16 surrogate is never a character.
+(defn can-encode [(cs u64) (x u64)] (-> u64)
+  (block :done
+    (when (= x 0) (return-from :done (v/error! "java.lang.NullPointerException" "input")))
+    (let [k (v/length cs) limit (cond (= k ASCII) 128 (= k LATIN1) 256 :else 1114112)]
+      (cond (v/is? x v/CHAR)
+            (let [c (v/code x)]
+              (when (or (>= c limit) (and (>= c 55296) (< c 57344))) (return-from :done v/FALSE))
+              (unless (= k EXT) (return-from :done v/TRUE)))
+            (or (v/is? x v/STR) (ty/isa? (ty/of x) "java.lang.CharSequence")) (do)
+            :else (return-from :done (v/type-error! "Expected character or CharSequence")))
+      (let [text (if (v/is? x v/STR) x (pr/string x))]
+        (when (= text v/FAIL) (return-from :done v/FAIL))
+        (when (= k EXT)
+          (when (= v/FAIL (via-icu text cs true true))
+            (let [e (load (v/pending))]
+              (when (or (= (v/string (v/a e)) "java.nio.charset.UnmappableCharacterException")
+                        (= (v/string (v/a e)) "java.nio.charset.MalformedInputException"))
+                (v/take-error!) (return-from :done v/FALSE))
+              (return-from :done v/FAIL))))
+        (for [r (runes (v/string text))]
+          (let [c (p/cast i64 (.value r))]
+            (when (or (>= c limit) (and (>= c 55296) (< c 57344))) (return-from :done v/FALSE))))
+        v/TRUE))))
 (defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)
   (let [y (arg xs 0)]
     (cond (v/is? x v/CODER)
           (cond (= nm "charset") (v/a x)
+                (and (= nm "canEncode") (= 1 (v/length x)) (= 1 (len xs))) (can-encode (v/a x) y)
                 (= nm "malformedInputAction") (action (v/string (v/b x)))
                 (= nm "unmappableCharacterAction") (action (v/string (v/c x)))
                 (or (= nm "onMalformedInput") (= nm "onUnmappableCharacter"))

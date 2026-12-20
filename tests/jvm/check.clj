@@ -9,6 +9,16 @@
 (assert (= #'fixture.callbacks/callback
            (.findInternedVar (find-ns 'fixture.callbacks) 'callback)))
 (assert (nil? (.findInternedVar (find-ns 'fixture.callbacks) 'map)))
+(let [us (.newEncoder java.nio.charset.StandardCharsets/US_ASCII)
+      utf (.newEncoder java.nio.charset.StandardCharsets/UTF_8)
+      latin (.newEncoder java.nio.charset.StandardCharsets/ISO_8859_1)]
+  (assert (.canEncode us \a))
+  (assert (not (.canEncode us \é)))
+  (assert (not (.canEncode us "résumé")))
+  (assert (.canEncode latin "résumé"))
+  (assert (not (.canEncode latin "λ")))
+  (assert (.canEncode utf "λ🙂"))
+  (assert (not (.canEncode utf (char 0xd800)))))
 (let [abc (.getBytes "abc" "UTF-8")
       sha1 (java.security.MessageDigest/getInstance "SHA-1")
       expected [-87 -103 62 54 71 6 -127 106 -70 62 37 113 120 80 -62 108 -100 -48 -40 -99]]
