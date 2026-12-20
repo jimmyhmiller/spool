@@ -2,14 +2,12 @@
   "Core-owned aggregator for the base java.time API — the portable value types
   that compute from epoch arithmetic alone and need no OS timezone database or
   locale data: Instant, LocalDate/LocalTime/LocalDateTime, Duration, Period,
-  Year/YearMonth/MonthDay, and the Month/DayOfWeek/Chrono* enums. Autoloaded on
-  first java.time.* use (see host/chez/java/host-static.ss), so date-free programs
-  pay nothing and a program that touches these gets them with no dependency.
+  Year/YearMonth/MonthDay, and the Month/DayOfWeek/Chrono* enums. Loaded on
+  first use by the Java class providers in src/compiler/namespace.coil.
 
-  Everything that formats or names a zone lives in the jolt-lang/time library,
-  which owns the single implementation of DateTimeFormatter, ZoneOffset/ZoneId,
-  ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale, and the
-  tick API. Core does not carry a second copy of any of those (RFC 0008)."
+  Coil also supplies lazy providers for UTC instant formatters, fixed offsets
+  and locale defaults. Programs using jolt-lang/time get its full providers
+  for patterns, localized formatting, named zones and the tick API."
   (:require [jolt.time.enums]
             [jolt.time.local]
             [jolt.time.amount]

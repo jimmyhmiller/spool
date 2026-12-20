@@ -43,10 +43,8 @@
     (throw (date-time-exception (str "Invalid value for " field " (valid values " lo " - " hi "): " v))))
   v)
 
-;; LocalDate.of's checks: the year, the month and the day each against its
-;; field, then the day against the month (LocalDate.create).
-(defn check-date [y m d]
-  (check-field "Year" -999999999 999999999 y)
+;; LocalDate and Instant share calendar rules but have different year ranges.
+(defn check-month-day [y m d]
   (check-field "MonthOfYear" 1 12 m)
   (when-not (and (<= 1 d) (<= d 31))
     (throw (date-time-exception (str "Invalid value for DayOfMonth (valid values 1 - 28/31): " d))))
@@ -55,6 +53,10 @@
             (if (= d 29)
               (str "Invalid date 'February 29' as '" y "' is not a leap year")
               (str "Invalid date '" (nth month-names (dec m)) " " d "'"))))))
+
+(defn check-date [y m d]
+  (check-field "Year" -999999999 999999999 y)
+  (check-month-day y m d))
 
 ;; LocalTime.of's checks, field by field.
 (defn check-time [h m s n]

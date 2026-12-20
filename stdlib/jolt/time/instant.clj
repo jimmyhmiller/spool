@@ -11,7 +11,15 @@
 
 (def ^:private nps u/nanos-per-sec)
 
-(defn instant [nanos] (impl/value :jolt.time/instant {:nanos nanos}))
+;; Instant allows one extra year at either end of the LocalDate range so
+;; that any local date-time can be converted to UTC at any legal offset.
+(def ^:private min-nanos (* (impl/days-from-civil -1000000000 1 1) u/nanos-per-day))
+(def ^:private max-nanos (dec (* (impl/days-from-civil 1000000001 1 1) u/nanos-per-day)))
+
+(defn instant [nanos]
+  (when-not (<= min-nanos nanos max-nanos)
+    (throw (jolt.host/throwable "java.time.DateTimeException" "Instant exceeds minimum or maximum instant")))
+  (impl/value :jolt.time/instant {:nanos nanos}))
 (defn inst-nanos [x] (impl/field x :nanos))
 (defn inst? [x] (= :jolt.time/instant (impl/type-of x)))
 
@@ -22,56 +30,80 @@
   (if (inst? o) (inst-nanos o)
     (try (* (.toEpochMilli o) 1000000) (catch Throwable _ (inst-nanos o)))))
 
-(defn- iso-instant-str [en]
-  (let [secs (u/floor-div en nps) nano (u/floor-mod en nps)
-        ed (u/floor-div secs 86400) sod (u/floor-mod secs 86400)]
+(defn- fraction [nano digits]
+  (cond
+    (= digits :groups) (when (pos? nano) (str "." (u/frac-digits nano)))
+    (= digits -1) (when (pos? nano)
+                    (loop [n nano width 9]
+                      (if (zero? (rem n 10))
+                        (recur (quot n 10) (dec width))
+                        (str "." (u/frac-fixed nano width)))))
+    (pos? digits) (str "." (u/frac-fixed nano digits))))
+
+(defn format-epoch
+  "UTC text for Instant.toString and DateTimeFormatterBuilder.appendInstant.
+  Use :groups for ISO's 0/3/6/9 digits, -1 for minimal or 0..9 for fixed width."
+  [secs nano digits]
+  (let [ed (u/floor-div secs 86400) sod (u/floor-mod secs 86400)]
     (str (l/iso-date-str ed) "T"
          (u/pad2 (quot sod 3600)) ":" (u/pad2 (mod (quot sod 60) 60)) ":" (u/pad2 (mod sod 60))
-         (cond (zero? nano) ""
-               (zero? (mod nano 1000000)) (str "." (u/frac-fixed nano 3))
-               (zero? (mod nano 1000)) (str "." (u/frac-fixed nano 6))
-               :else (str "." (u/frac-fixed nano 9)))
-         "Z")))
+         (fraction nano digits) "Z")))
+
+(defn- iso-instant-str [en]
+  (format-epoch (u/floor-div en nps) (u/floor-mod en nps) :groups))
 
 (defn- scan-offset
-  "ISO_INSTANT's offset from index i, read leniently as the JDK reads it: Z, or
-  +HH then optional minutes then optional seconds, all with ':' or all without.
-  A minute or second past 59 is left unread. [offset-seconds end]."
-  [s i]
+  "ISO_INSTANT uses Z or a signed HH:mm with optional :ss."
+  [s i ignore-case]
   (cond
-    (u/char-at? s i \Z) [0 (inc i)]
-    (not (and (< i (count s)) (#{\+ \-} (nth s i)))) (u/parse-fail-at s i)
+    (or (= \Z (get s i)) (and ignore-case (= \z (get s i)))) [0 (inc i)]
+    (not (#{\+ \-} (get s i))) (u/parse-fail-at s i)
     :else
     (let [h (or (u/two-digits s (inc i)) (u/parse-fail-at s i))
-          colon (u/char-at? s (+ i 3) \:)
-          sep (if colon 1 0)
-          field (fn [j] (when (or (not colon) (u/char-at? s j \:))
-                          (when-let [v (u/two-digits s (+ j sep))] (when (<= v 59) v))))
-          mpos (+ i 3)
-          m (field mpos)
-          spos (+ mpos sep 2)
-          sec (when m (field spos))]
+          field (fn [j] (when (= \: (get s j))
+                          (when-let [v (u/two-digits s (inc j))] (when (<= v 59) v))))
+          m (or (field (+ i 3)) (u/parse-fail-at s i))
+          sec (field (+ i 6))]
       (when (> h 23)
         (throw (u/parse-exception (str "Text '" s "' could not be parsed: Value out of range: Hour[0-23], Minute[0-59], Second[0-59]"))))
-      [(* (if (= \- (nth s i)) -1 1) (+ (* h 3600) (* (or m 0) 60) (or sec 0)))
-       (cond sec (+ spos sep 2) m spos :else mpos)])))
+      [(* (if (= \- (nth s i)) -1 1) (+ (* h 3600) (* m 60) (or sec 0)))
+       (+ i (if sec 9 6))])))
+
+(defn scan-instant
+  "Read one appendInstant component. Return seconds, nanos, leap-second flag
+  and the position following the UTC marker or offset."
+  [s start digits ignore-case]
+  (let [[y mo d e1] (u/scan-iso-date s start)
+        _ (when (and (zero? y) (= \- (get s start))) (u/parse-fail-at s start))
+        _ (when-not (or (= \T (get s e1)) (and ignore-case (= \t (get s e1))))
+            (u/parse-fail-at s e1))
+        [h mi sec nano e2] (u/scan-iso-time s (inc e1) true)
+        dot (+ e1 9)
+        _ (when (and (number? digits) (>= digits 0))
+            (cond
+              (zero? digits) (throw (u/parse-exception
+                                      (str "Text '" s "' could not be parsed: Maximum width must be from 1 to 9 inclusive but was 0")))
+              (= e2 dot) (u/parse-fail-at s dot)
+              (< e2 (+ dot 1 digits)) (u/parse-fail-at s (inc dot))
+              (> e2 (+ dot 1 digits)) (u/parse-fail-at s (+ dot 1 digits))))
+        [off end] (scan-offset s e2 ignore-case)
+        midnight (and (= h 24) (= mi 0) (= sec 0) (= nano 0))
+        leap (and (= h 23) (= mi 59) (= sec 60))
+        hour (if midnight 0 h)
+        second (if leap 59 sec)]
+    (try (u/check-month-day y mo d) (u/check-time hour mi second nano)
+         (catch java.time.DateTimeException _ (u/parse-fail-at s start)))
+    (when-not (<= -64800 off 64800) (u/parse-fail-at s start))
+    [(+ (* (impl/days-from-civil y mo d) 86400) (if midnight 86400 0)
+        (* hour 3600) (* mi 60) second (- off))
+     nano leap end]))
 
 (defn parse-iso-instant [s]
-  (let [[y mo d e1] (u/scan-iso-date s 0)
-        _ (when-not (u/char-at? s e1 \T) (u/parse-fail-at s e1))
-        [h mi sec nano e2] (u/scan-iso-time s (inc e1) true)
-        [off e3] (scan-offset s e2)]
-    (u/parse-end! s e3)
-    ;; ISO_INSTANT reads 24:00:00 as the next midnight and 23:59:60 as :59; any
-    ;; other field out of range, offset past 18 hours included, fails at index 0
-    (let [[h sec day] (cond (and (= h 24) (= mi 0) (= sec 0) (= nano 0)) [0 0 1]
-                            (and (= h 23) (= mi 59) (= sec 60)) [23 59 0]
-                            :else [h sec 0])]
-      (try (u/check-date y mo d) (u/check-time h mi sec nano)
-           (catch java.time.DateTimeException _ (u/parse-fail-at s 0)))
-      (when-not (<= (* -18 3600) off (* 18 3600)) (u/parse-fail-at s 0))
-      (- (+ (* (+ (impl/days-from-civil y mo d) day) u/nanos-per-day) (u/hmsn->nano h mi sec nano))
-         (* off nps)))))
+  (let [[seconds nano _ end] (scan-instant s 0 :groups true)
+        nanos (+ (* seconds nps) nano)]
+    (u/parse-end! s end)
+    (when-not (<= min-nanos nanos max-nanos) (u/parse-fail-at s 0))
+    nanos))
 
 (defn- unit-nanos [unit]
   (let [nm (u/upper (if (and (impl/jt? unit) (= :jolt.time/chrono-unit (impl/type-of unit)))
@@ -120,7 +152,8 @@
    "ofEpochMilli" (fn [ms] (instant (* (u/->long ms) 1000000)))
    "ofEpochSecond" (fn ([s] (instant (* (u/->long s) nps)))
                        ([s nano] (instant (+ (* (u/->long s) nps) (u/->long nano)))))
-   "parse"        (fn [s & _] (instant (parse-iso-instant (str s))))
+   "parse"        (fn [s] (when (nil? s) (throw (NullPointerException. "text")))
+                            (instant (parse-iso-instant (str s))))
    ;; the JDK reads INSTANT_SECONDS and NANO_OF_SECOND: a local date/time has
    ;; no instant, so it is the DateTimeException with get's miss as the cause
    "from"         (fn [t] (cond
@@ -131,8 +164,8 @@
                                              (.get t java.time.temporal.ChronoField/NANO_OF_SECOND)))
                                  (catch java.time.DateTimeException e (l/from-dte! "Instant" t e)))))
    "EPOCH"        (instant 0)
-   "MIN"          (instant (* (impl/days-from-civil -999999999 1 1) 86400 nps))
-   "MAX"          (instant (+ (* (impl/days-from-civil 999999999 12 31) 86400 nps) (* 86399 nps) 999999999))})
+   "MIN"          (instant min-nanos)
+   "MAX"          (instant max-nanos)})
 
 ;; wire Instant into the generic temporal machinery
 (t/register-plus-nanos! :jolt.time/instant (fn [x nanos] (instant (+ (inst-nanos x) nanos))))
@@ -148,9 +181,9 @@
               "MICRO_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000)
               (t/unsupported-field! f))))
 
-;; the deferred LocalDateTime.toInstant (UTC): now that Instant exists
+;; Resolve the local date-time at its actual offset without a millisecond round trip.
 (__register-class-methods! :jolt.time/local-date-time
-  {"toInstant" (fn [x & _] (instant (* (l/ldt->ms x) 1000000)))})
+  {"toInstant" (fn [x offset] (instant (+ (* (.toEpochSecond x offset) nps) (.getNano x))))})
 
 (a/register-nanos! :jolt.time/instant inst-nanos)
 

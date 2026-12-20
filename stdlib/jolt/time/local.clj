@@ -310,7 +310,7 @@
    "getNano"       (fn [x] (lt-nano (ldt-nod x)))
    "toLocalDate"   (fn [x] (ldt-date x))
    "toLocalTime"   (fn [x] (ldt-time x))
-   "toEpochSecond" (fn [x & _] (ldt->epoch-second x))
+   "toEpochSecond" (fn [x offset] (- (ldt->epoch-second x) (.getTotalSeconds offset)))
    "plusDays"      (fn [x n] (local-dt (+ (ldt-epoch-day x) (u/->long n)) (ldt-nod x)))
    "minusDays"     (fn [x n] (local-dt (- (ldt-epoch-day x) (u/->long n)) (ldt-nod x)))
    "plusWeeks"     (fn [x n] (local-dt (+ (ldt-epoch-day x) (* 7 (u/->long n))) (ldt-nod x)))
@@ -349,9 +349,12 @@
                 ([y mo d h mi] (local-dt (ed-checked y mo d) (nod-of-checked h mi 0 0)))
                 ([y mo d h mi s] (local-dt (ed-checked y mo d) (nod-of-checked h mi s 0)))
                 ([y mo d h mi s nano] (local-dt (ed-checked y mo d) (nod-of-checked h mi s nano))))
-   "ofEpochSecond" (fn [secs nano _off]
-                     (let [es (u/->long secs)]
-                       (local-dt (u/floor-div es 86400) (+ (* (u/floor-mod es 86400) nps) (u/->long nano)))))
+   "ofEpochSecond" (fn [secs nano offset]
+                     (let [es (+ (u/->long secs) (.getTotalSeconds offset))
+                           day (u/floor-div es 86400)
+                           n (u/check-field "NanoOfSecond" 0 999999999 (u/->long nano))]
+                       (u/check-field "EpochDay" -365243219162 365241780471 day)
+                       (local-dt day (+ (* (u/floor-mod es 86400) nps) n))))
    ;; the JDK's LocalDate.from then LocalTime.from, the first miss as the cause
    "from"    (fn [x] (cond (ldt? x) x
                            (nil? x) (from-dte! "LocalDateTime" x)
