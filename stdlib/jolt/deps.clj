@@ -298,15 +298,13 @@
                (find-file root source?)))))
 
 ;; --- coordinate skips + normalization ----------------------------------------
-;; There is no ClojureScript compiler, so clojurescript (and the closure/rhino
-;; toolchain it drags in) is dead weight a cljc library declares only for its
-;; :cljs branch. Clojure itself is built in. A Maven release of it still
-;; resolves, for what comes with it: clojure.spec.alpha and
-;; clojure.core.specs.alpha are artifacts that it depends on, and tools look up
-;; resources such as clojure/core.clj. The loader takes no namespace from its
-;; jar (see src/compiler/namespace.coil).
-(defn- intrinsic-dep? [lib spec]
-  (or (= lib 'org.clojure/clojurescript)
+;; A .cljc library can declare ClojureScript for its :cljs branch. Keep
+;; that toolchain off the transitive path, but honor an explicit dependency
+;; on the compiler and the Clojure namespaces in its jar.
+;; Clojure is built in. Resolve a named Maven release for its spec dependencies
+;; and resources such as clojure/core.clj.
+(defn- skip-dep? [lib spec scope]
+  (or (and (= scope :transitive) (= lib 'org.clojure/clojurescript))
       (and (= lib 'org.clojure/clojure) (not (:mvn/version spec)))))
 
 (defn- maven-jar-path [lib version]
@@ -335,11 +333,11 @@
   and obsolete :jolt/module coords, absolutize :local/root against the
   declaring project's dir. A nil coordinate survives (an alias's :default-deps
   may fill it during expansion)."
-  [deps base-dir]
+  [deps base-dir scope]
   (into []
         (mapcat (fn [[lib spec]]
                   (cond
-                    (intrinsic-dep? lib spec) nil
+                    (skip-dep? lib spec scope) nil
                     (:jolt/module spec)
                     (do (info "skipping janet dependency " lib " (:jolt/module is obsolete on Chez)") nil)
                     :else [[lib (absolutize-local spec base-dir)]])))
@@ -520,12 +518,12 @@
 (defn- children-of [{:keys [root manifest edn pom deps]}]
   (cond
     (nil? root) []
-    (= manifest :deps-edn) (filter-deps (:deps edn) root)
-    (and (= manifest :mvn) deps) (filter-deps deps root)
+    (= manifest :deps-edn) (filter-deps (:deps edn) root :transitive)
+    (and (= manifest :mvn) deps) (filter-deps deps root :transitive)
     ;; the pom.xml the jar packages, when no effective POM could be built
     ;; from a .pom beside it: a jar: path, which raw-pom-deps-from reads out
     ;; of the archive and answers nil for when the jar holds none
-    (and (= manifest :mvn) pom) (filter-deps (raw-pom-deps-from pom) root)
+    (and (= manifest :mvn) pom) (filter-deps (raw-pom-deps-from pom) root :transitive)
     :else []))
 
 (defmethod ext/coord-deps :mvn [lib coord] (children-of (mvn-info lib coord)))
@@ -694,7 +692,7 @@
    (binding [*procure-memo* (or *procure-memo* (atom {}))
              *unresolvable* (or *unresolvable* (atom []))
              *jvm-deps* (if (contains? opts :jvm-deps?) (boolean jvm-deps?) *jvm-deps*)]
-     (let [top (filter-deps deps base-dir)
+     (let [top (filter-deps deps base-dir :direct)
            top (if (or (empty? top) (contains? deps 'org.clojure/clojure)) top
                  (if-let [coord (default-clojure)] (conj top ['org.clojure/clojure coord]) top))
            override-deps (absolutize-coords override-deps base-dir)
@@ -824,6 +822,8 @@
        ;; every entry cached without it keeps the key it already has.
        (when (if (contains? opts :jvm-deps?) (:jvm-deps? opts) *jvm-deps*)
          "|jvm-deps")
+       ;; Older entries omitted even a directly requested compiler.
+       (when (contains? deps 'org.clojure/clojurescript) "|direct-cljs")
        "|" runtime-version
        ;; The resolution includes Clojure: the release that a project which
        ;; names none gets, which depends on the local Maven repository.
