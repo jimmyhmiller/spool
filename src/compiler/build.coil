@@ -5,6 +5,7 @@
 (import "clj.collections" :as col)
 (import "clj.value" :as v)
 (import "clj.image" :as im)
+(import "jvm.aot" :as java)
 (import "clj.data-readers" :as tags)
 (import "clj.namespace" :as ns)
 (import "clj.bind" :as bind)
@@ -41,15 +42,18 @@
               message (v/text (cast String (.stderr result)))]
           (process/RunResult::free (alloc/malloc-allocator) result)
           (if ok 0 (v/error! "java.io.IOException" (v/string message))))))))
-(defn emit! [(name String) (entry u64) (jit bool)] (-> u64)
-  (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX")]
+(defn compile! [(entry String) (script String) (name String) (jit bool)] (-> u64)
+  (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX") key (v/text entry)]
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
         (let [path (v/qualified (v/string dir) "app")
-              result (if (or (= v/FAIL (im/app! entry (v/string path))) (= v/FAIL (pack! (v/join (v/string path) ".jar")))) v/FAIL (link! name (v/string path) jit))]
-          (libc/unlink (cstr (v/join (v/string path) ".code")))
-          (libc/unlink (cstr (v/join (v/string path) ".compact")))
-          (libc/unlink (cstr (v/join (v/string path) ".data")))
-          (libc/unlink (cstr (v/join (v/string path) ".symbols")))
+              java-path (v/join (v/string path) ".java")
+              result (if (or (= v/FAIL (record! key script (v/string java-path)))
+                             (= v/FAIL (im/app! key (v/string path)))
+                             (= v/FAIL (pack! (v/join (v/string path) ".jar"))))
+                       v/FAIL (link! name (v/string path) jit))]
+          (for [suffix [".code" ".compact" ".data" ".symbols"]]
+            (libc/unlink (cstr (v/join (v/string path) suffix)))
+            (libc/unlink (cstr (v/join (v/string java-path) suffix))) (do))
           (libc/unlink (cstr (v/join (v/string path) ".jar")))
           (libc/rmdir (cstr dir))
           result))))
@@ -129,15 +133,16 @@
           (for [x (v/view (load (ns/include)))]
             (v/append! form (col/list-of [(v/symbol "" "quote") (v/symbol "" (v/string x))])))
           (let [r (ev/evaluate! (col/list-of (v/view form)))] (store! (im/active) old) r)))))
-(defn compile! [(entry String) (script String) (name String) (jit bool)] (-> u64)
+(defn record! [(key u64) (script String) (java-path String)] (-> u64)
   (block :done
-    (let [key (v/text entry)]
+    (let [entry (v/string key)]
       (when (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) (reg/find-var "clojure.core" "*compile-files*") v/TRUE)))
         (return-from :done v/FAIL))
       (store! (im/recording) true)
       (let [val (tags/compile!) val (if (= val v/FAIL) val (include!))
             val (cond (= val v/FAIL) val (!= script "") (ev/unit! key (v/text script) 0)
                       :else (ns/ensure-lib! (v/symbol "" entry) true))
+            val (if (= val v/FAIL) val (java/build! java-path))
             val (if (= val v/FAIL) val (ev/provide-wanted!)) val (if (= val v/FAIL) val (claims!)) val (if (= val v/FAIL) val (natives!))
             val (if (= val v/FAIL) val (paths!))]
         (store! (im/recording) false)
@@ -145,7 +150,7 @@
         (when (= val v/FAIL) (return-from :done v/FAIL))
         (when (and (= script "") (= v/UNBOUND (reg/value (reg/find-var entry "-main"))))
           (return-from :done (v/illegal! (v/string (v/join "No -main in " entry)))))
-        (emit! name key jit)))))
+        0))))
 (defn build! [(argv u64)] (-> u64)
   (block :done
     (let [(mut entry) "" (mut script) "" (mut output) "" (mut jit) true (mut i) 0]

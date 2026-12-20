@@ -20,4 +20,39 @@ done
 javac --release 21 -g -d classes "$root"/tests/jvm/*.java
 printf '{:paths ["classes"]}\n' > deps.edn
 "$root/build/clj" "$root/tests/jvm/check.clj"
+mkdir -p src/fixture empty
+cp "$root/tests/jvm/native.clj" src/fixture/native.clj
+printf '{:paths ["src" "classes"]}\n' > deps.edn
+"$root/build/clj" build --no-jit -m fixture.native -o fixed
+printf '{:paths ["src" "library.jar"]}\n' > deps.edn
+COIL_CLOJURE_PACK=0 "$root/build/clj" build -m fixture.native -o linked
+mv classes saved-classes
+mv library.jar saved.jar
+mv src saved-src
+for app in fixed linked; do
+    (cd empty && COIL_CLOJURE_TRACE_JAVA=1 "../$app" 'fixture.Example$Indirect') >stdout 2>trace || {
+        cat trace >&2
+        exit 1
+    }
+    test "$(cat stdout)" = 'total=45, true'
+    grep -q '^JVM AOT image:' trace
+    grep -Fq 'JVM AOT link fixture.Example$Indirect ' trace
+    if grep -q '^JVM compile ' trace; then
+        cat trace >&2
+        exit 1
+    fi
+done
+echo 'Native Java applications passed without their source classpath'
+mv saved-classes classes
+printf '{:paths ["classes"]}\n' > deps.edn
 "$root/build/clj" "$root/tests/jvm/reject.clj"
+mkdir malformed
+mv classes/Underflow.class malformed/
+printf '{:paths ["malformed"]}\n' > deps.edn
+printf '(println "unreachable")\n' > invalid.clj
+if "$root/build/clj" build invalid.clj -o rejected >errors 2>&1; then
+    echo 'Native build accepted an invalid class' >&2
+    exit 1
+fi
+grep -q 'VerifyError.*Underflow' errors
+test ! -e rejected

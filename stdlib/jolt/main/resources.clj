@@ -75,14 +75,15 @@
         [".clj" ".cljc" ".jolt"]))
 
 ;; A map from names to what reads them. The first root that has a name wins, as
-;; on a class path, and those of the project come before all others. Nothing
-;; here reads a class of the JVM or the source of a ClojureScript namespace, and
-;; the sources of the namespaces that were compiled are not needed. A name that
-;; stays outside for one of these reasons is in the second map.
+;; on a class path, and those of the project come before all others. Java
+;; classes go in the native image. A program hosting the ClojureScript
+;; compiler also reads library .cljs files as inputs. The second map keeps
+;; track of paths deliberately left out of the resource archive.
 ;;
 ;; A source that the installation supplies, whatever a root has, stays there.
 (defn- choose [opened {:keys [roots project-roots embed-dirs exclude]} compiled]
   (let [compiled (set compiled)
+        cljs? (contains? compiled "cljs/compiler")
         excluded? (excluded-by exclude)
         project? (fn [name] (some #(root-has? opened % name) project-roots))
         own (into {} (mapcat #(root-files opened %)) embed-dirs)]
@@ -90,7 +91,7 @@
       (if-let [[[name open] & more] (seq files)]
         (cond
           (or (contains? in name) (contains? out name)) (recur more in out)
-          (or (str/ends-with? name ".class") (str/ends-with? name ".cljs") (excluded? name)
+          (or (str/ends-with? name ".class") (and (not cljs?) (str/ends-with? name ".cljs")) (excluded? name)
               (source-of? compiled name) (jolt.host/installed-source? name) (project? name))
           (recur more in (assoc out name true))
           :else (recur more (assoc in name open) out))

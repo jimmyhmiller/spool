@@ -1,0 +1,122 @@
+;;; Compile Java bytecode during an application build. Use the classpath
+;;; order, including classes reachable only from reflection or a callback.
+;;; Parsing does not link superclasses or run Java static initializers.
+(module jvm.aot)
+(import "jvm.classfile" :as cf)
+(import "jvm.bridge" :as bridge)
+(import "jvm.image" :as image)
+(import "jvm.loader" :as loader)
+(import "jvm.lower" :as lower)
+(import "clj.image" :as im)
+(import "clj.compact" :as compact)
+(import "clj.namespace" :as ns)
+(import "clj.providers" :as prov)
+(import "clj.classpath" :as cp)
+(import "clj.zip-file" :as zf)
+(import "clj.zip-entry" :as ze)
+(import "clj.paths" :as path)
+(import "clj.bytes" :as bs)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Build [(index (ptr im/Output)) (code (ptr im/Output)) (seen u64)])
+(defn append! [(w (ptr im/Output)) (payload (slice u8))] (-> void)
+  (im/size! w (len payload))
+  (extend! (mut (.stream w)) (data payload) (len payload)) (do))
+(defn emit! [(build (ptr Build)) (name u64) (bytes u64)] (-> u64)
+  (block :done
+    (let [parsed (cf/parse bytes (v/string name)) w (.code build) index (.index build)]
+      (when (= parsed v/FAIL) (return-from :done v/FAIL))
+      ; Each class has its own string dictionary. Its templates can be
+      ; restored in isolation, in whatever order classes are requested.
+      (clear! (mut (.stream w)))
+      (set! (.names w) (v/table))
+      (append! w (slice::new (bs/ptr-of bytes) (v/length bytes)))
+      (let [f (cf/file parsed)]
+        ; Providers referenced only by Java must be recorded before the
+        ; Clojure image is closed. This also covers interfaces and method
+        ; handles, whose declaring classes have CONSTANT_Class entries.
+        (for [i (range 1 (.size f))]
+          (let [c (cf/cp f i)]
+            (when (= (.tag c) 7)
+              (let [class (v/string (.value c))]
+                (when (and (prov/pending? class) (= v/FAIL (prov/install! class)))
+                  (return-from :done v/FAIL))))))
+        (for [raw (v/view (.methods f))]
+          (let [m (cf/member raw)]
+            (when (!= 0 (.code m))
+              (when (= v/FAIL (lower/lower! 0 f m w)) (return-from :done v/FAIL))
+              (when (!= (.bad w) 0) (return-from :done (v/illegal! (v/string (.bad w)))))))))
+      (let [body (slice (.stream w)) (mut packed) (compact/literals body)]
+        (append! index (cast (slice u8) (v/string name)))
+        (append! index (if (and (> (len packed) 0) (< (len packed) (len body))) (slice packed) body))
+        (free! (mut packed)))
+      (v/add! (.seen build) name v/TRUE)
+      0)))
+(defn class! [(build (ptr Build)) (file String)] (-> u64)
+  (block :done
+    (when (or (not (utf/ends? file ".class")) (= file "module-info.class") (utf/starts? file "META-INF/"))
+      (return-from :done 0))
+    (let [name (cf/binary (sub file 0 (- (len file) 6))) s (v/string name)]
+      (when (or (not (bridge/candidate? s)) (not (loader/valid-name? s))
+                (!= 0 (v/lookup (.seen build) s)) (!= file (v/string (v/join (v/string (cf/path s)) ".class"))))
+        (return-from :done 0))
+      ; Use the same resolver as live loading, even when a later classpath
+      ; root is the one in which we first enumerate this path.
+      (let [bytes (loader/bytes s)]
+        (cond (= bytes v/FAIL) v/FAIL (= bytes 0) (v/error! "java.io.FileNotFoundException" file)
+              :else (emit! build name bytes))))))
+(defn directory! [(build (ptr Build)) (dir u64) (prefix String)] (-> u64)
+  (block :done
+    (let [items (path/listing (path/file (v/string dir)) false 0)]
+      (when (= items 0) (return-from :done (v/error! "java.io.IOException" (v/string dir))))
+      (when (= items v/FAIL) (return-from :done v/FAIL))
+      (for [i (range 0 (v/length items))]
+        (let [component (v/string (v/item items i)) path (path/join (v/string dir) component)
+              kind (path/file-kind path false) relative (v/string (v/join prefix component))]
+          (cond (and (= kind 16384) (!= component "META-INF") (loader/valid-name? component)
+                     (not (utf/starts? component ".")))
+                (when (= v/FAIL (directory! build path (v/string (v/join relative "/")))) (return-from :done v/FAIL))
+                (and (utf/ends? component ".class") (path/regular? path))
+                (when (= v/FAIL (class! build relative)) (return-from :done v/FAIL))
+                :else (do))))
+      0)))
+(defn roots! [(build (ptr Build))] (-> u64)
+  (block :done
+    (let [(mut explicit-dot) false]
+      (for [x (v/view (load (ns/project)))] (when (= "." (v/string x)) (set! explicit-dot true)))
+      (for [x (v/view (load (ns/roots)))]
+        (let [root (v/string x)]
+          (cond
+            (not (path/exists? x)) (do)
+            (cp/jar? root)
+            (let [jar (cp/archive root)]
+              (when (= jar v/FAIL) (return-from :done v/FAIL))
+              (for [entry (v/view (.entries (zf/state jar)))]
+                (when (= v/FAIL (class! build (v/string (.name (ze/state entry))))) (return-from :done v/FAIL))))
+            ; The implicit script lookup directory is not a declaration
+            ; to bundle every subdirectory of the current working tree.
+            (and (or (!= root ".") explicit-dot) (path/dir? x))
+            (when (= v/FAIL (directory! build x "")) (return-from :done v/FAIL))
+            :else (do))))
+      0)))
+(defn build! [(prefix String)] (-> u64)
+  (let [(mut index) (im/create) (mut code) (im/create) seen (v/table)
+        (mut job) (Build :index (p/cast (ptr im/Output) (mut index))
+                         :code (p/cast (ptr im/Output) (mut code)) :seen seen)]
+    (im/bytes! (mut index) image/MAGIC)
+    (im/word! (mut index) 0) (im/word! (mut index) 0)
+    (let [compiled (roots! (mut job)) n (v/length seen) methods (len (.entries code))]
+      (im/counts! (mut index) (len image/MAGIC) n)
+      (im/counts! (mut index) (+ 8 (len image/MAGIC)) methods)
+      (let [result (cond (= compiled v/FAIL) v/FAIL (= n 0) 0
+                         (= v/FAIL (im/save! (v/string (v/join prefix ".data")) (slice (.stream index)))) v/FAIL
+                         (= v/FAIL (im/save! (v/string (v/join prefix ".code")) (slice (.code code)))) v/FAIL
+                         (= v/FAIL (im/save-compact! (mut code) prefix)) v/FAIL
+                         :else (im/save! (v/string (v/join prefix ".symbols")) (slice (.symbols code))))]
+        (when (and (!= result v/FAIL) (> n 0) (load (image/tracing)))
+          (eprintln "JVM AOT compiled {} classes, {} methods, {} bytes" n methods (len (.code code))))
+        (im/release! (mut index)) (im/release! (mut code))
+        result))))

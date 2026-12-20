@@ -1,8 +1,8 @@
-;;; Lazy native method compilation and the Clojure -> Java calling convention.
+;;; Native Java method dispatch and the Clojure -> Java calling convention.
 (module jvm.methods)
 (import "jvm.classfile" :as cf)
+(import "jvm.image" :as image)
 (import "jvm.loader" :as l)
-(import "jvm.lower" :as lower)
 (import "jvm.values" :as val)
 (import "jvm.bridge" :as bridge)
 (import "clj.value" :as v)
@@ -25,20 +25,25 @@
 (import "coil.string" :use [format!])
 (import "coil.slice" :use [subslice])
 
-(defn trace [] (-> (ptr bool)) (p/alloc-static bool))
+(defn trace [] (-> (ptr bool)) (image/tracing))
+; Fixed executables can execute linked methods without linking the compiler.
+(defstruct Compiler [(run (fnptr (cc/NativeCc::C) [u64 (ptr cf/File) (ptr cf/Member)] u64))])
+(defn compiler [] (-> (ptr Compiler)) (p/alloc-static Compiler))
 (defn qualified [(cell u64)] (-> u64)
   (let [m (l/info cell) (mut b) (utf/builder)]
     (format! (mut b) "{}.{}{}" (l/name (v/a cell)) (v/string (.name m)) (v/string (.desc m)))
     (v/finish! (mut b))))
 (defn code [(cell u64)] (-> u64)
   (if (!= (v/d cell) 0) (v/d cell)
-    (let [took (sched/take!) owner (v/a cell) m (l/info cell)
+    (let [took (sched/take!) owner (v/a cell) m (l/info cell) run (.run (compiler))
           compiled (cond (!= 0 (v/d cell)) (v/d cell)
                          (= 0 (.code m))
                          (v/error! (if (cf/has? (.flags m) cf/NATIVE) "java.lang.UnsatisfiedLinkError"
                                      "java.lang.AbstractMethodError") (v/string (qualified cell)))
-                         :else (lower/compile! owner (.file (l/class owner)) m))]
-      (when (load (trace)) (eprintln "JVM compile {}" (v/string (qualified cell))))
+                         (= 0 (p/cast u64 (p/cast (ptr i8) run)))
+                         (v/error! "java.lang.LinkageError" (v/string (v/join "No AOT code for " (v/string (qualified cell)))))
+                         :else (do (when (load (trace)) (eprintln "JVM compile {}" (v/string (qualified cell))))
+                                   (run owner (.file (l/class owner)) m)))]
       (when (!= compiled v/FAIL) (v/put-d! cell compiled))
       (sched/drop! took) compiled)))
 (defn invoke [(cell u64) (args (slice u64))] (-> u64)

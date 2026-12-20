@@ -2,6 +2,7 @@
 ;;; Java code. A class owns one initialization cell shared by all its fields.
 (module jvm.loader)
 (import "jvm.classfile" :as cf)
+(import "jvm.image" :as image)
 (import "jvm.bridge" :as bridge)
 (import "clj.value" :as v)
 (import "clj.vector" :as vec)
@@ -72,11 +73,11 @@
 (defn constant [(f (ptr cf/File)) (i i64)] (-> u64)
   (let [c (cf/cp f i)] (if (= 8 (.tag c)) (v/intern (v/string (.value c))) (.value c))))
 ; A member cell holds the declaring class, the class file member, its
-; parameter types and a lazily published native function.
+; parameter types and its native function when available.
 (defn add! [(table u64) (owner u64) (m (ptr cf/Member))] (-> void)
   (let [key (.name m) group (v/lookup table (v/string key))
         all (if (= group 0) (v/add! table key (v/buffer 1)) group)]
-    (v/append! all (v/make v/BOX (.flags m) owner (p/cast u64 m) (.params (.sig m)) 0))))
+    (v/append! all (v/make v/BOX (.flags m) owner (p/cast u64 m) (.params (.sig m)) (.compiled m)))))
 (defn info [(cell u64)] (-> (ptr cf/Member)) (cf/member (v/b cell)))
 (defn find-own [(owner u64) (name String) (descriptor String) (method bool)] (-> u64)
   (block :done
@@ -112,9 +113,9 @@
       (= name "java.util.AbstractSet") (= name "java.util.AbstractList") (= name "java.util.AbstractSequentialList")
       (= name "java.io.InputStream") (= name "java.io.OutputStream")
       (= name "java.io.Reader") (= name "java.io.Writer")))
-(defn prepare! [(f (ptr cf/File))] (-> u64)
+(defn prepare! [(raw u64) (f (ptr cf/File))] (-> u64)
   (block :done
-    (let [raw (gc/allocate (sizeof Class) false) c (class raw) nm (v/string (.name f))
+    (let [c (class raw) nm (v/string (.name f))
           parent (if (= 0 (.parent f)) 0 (resolve! (v/string (.parent f))))
           bases (v/buffer 3) methods (v/table) defaults (v/buffer 4) statics (v/buffer 4)]
       (when (= parent v/FAIL) (return-from :done v/FAIL))
@@ -179,12 +180,13 @@
       (while (!= 0 at)
         (when (= name (v/string (v/a at))) (return-from :done (v/error! "java.lang.ClassCircularityError" name)))
         (set! at (v/b at))))
-    (let [bytes (bytes name)]
-      (when (or (= bytes 0) (= bytes v/FAIL)) (return-from :done bytes))
-      (let [parsed (cf/parse bytes name) stack (load (load-stack))]
+    (let [record (image/find-record name) bytes (if (= record 0) (bytes name) 0)]
+      (when (and (= record 0) (or (= bytes 0) (= bytes v/FAIL))) (return-from :done bytes))
+      (let [raw (gc/allocate (sizeof Class) false)
+            parsed (if (= record 0) (cf/parse bytes name) (image/restore! record raw name)) stack (load (load-stack))]
         (when (= parsed v/FAIL) (return-from :done v/FAIL))
         (store! (load-stack) (v/two v/BOX (.name (cf/file parsed)) stack))
-        (let [owner (prepare! (cf/file parsed))]
+        (let [owner (prepare! raw (cf/file parsed))]
           (store! (load-stack) stack) owner)))))
 (defn resolve [(name String)] (-> u64)
   (let [existing (loaded name)]

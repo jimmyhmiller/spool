@@ -98,6 +98,10 @@ public final class Example extends Base implements Scale {
         public static final int value = read();
         public static int read() { return 42; }
     }
+    // Only named by the command line in the native application test.
+    public static final class Indirect {
+        public static int total(int n) { return sum(n); }
+    }
     public static final class Broken {
         private static int fail() { throw new IllegalArgumentException("bad initializer"); }
         public static final int value = fail();

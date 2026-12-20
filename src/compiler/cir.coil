@@ -226,42 +226,51 @@
               (when (= epoch (v/at live (p/cast i64 (cir/successor f (.block r) (p/cast u32 j)))))
                 (cir/retire! f (.clear r))))))))
     (cir/compact-dead! f)))
-(defn complete! [(g (ptr Gen))] (-> u64)
+; The result is borrowed until the next assembly. The image writer can
+; copy it directly, without allocating an executable JIT page or retaining
+; a stack trace index in the build process for every compiled Java method.
+(defn assemble! [(g (ptr Gen))] (-> (ptr machine/Compiled))
   (let [b (backend) f (.f g)]
+    ; A fully linked application needs no instruction selection
+    ; workspace until it actually compiles a form.
+    (when (= 0 (p/cast u64 (.work b))) (set! (.work b) (machine/work-create)))
+    (unless (= (.out g) (cir/none)) (cir/resize-alloca! f (.out g) (* 8 (.capacity g))))
+    (cir/finish! f)
+    (when (> (len (.reads g)) 0) (last-uses! g))
+    (when (!= 0 (.tally g)) (tier/keep! f (mut (.counts g)) (mut (.sites g)) (.tally g) (.pool g) (.rt g) true (= 0 (len (.reads g)))))
+    ; Top-level initialization runs once. Spend the optimizing
+    ; backend's register allocation time on reusable procedures.
+    (let [out (if (.optimize g)
+               (let [(mut settings) (.settings (.work b))]
+                 (set! (.near settings) 0)
+                 (set! (.optimized b) (+ 1 (.optimized b)))
+                 (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (field b ta)
+                                      0 2 -1 true (field b fresh))
+                 (field b fresh))
+               (do (machine/compile-quick! (.work b) f (field b ta) true)
+                   (field (.work b) out)))]
+      (when (!= (len (.reloc-at out)) 0)
+        (panic "non-PIC output for {}" (v/string (.name g))))
+      (set! (.count b) (+ 1 (.count b)))
+      out)))
+(defn locations [(g (ptr Gen)) (out (ptr machine/Compiled))] (-> u64)
+  (if (and (= 0 (.copies g)) (<= (len (.rows out)) 2)) 0
+    (let [rows (v/buffer (len (.rows out)))]
+      (for [i (range 0 (/ (len (.rows out)) 2))]
+        (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
+        (v/append! rows (v/small (frames/widen (cast i64 (get (.rows out) (+ 1 (* 2 i))))))))
+      (v/two v/BOX rows (if (= 0 (.copies g)) (v/buffer 0) (.copies g))))))
+(defn complete! [(g (ptr Gen))] (-> u64)
+  (let [b (backend)]
     (if (!= (.failed b) 0) v/FAIL
-        (do
-          ; A fully linked application needs no instruction selection
-          ; workspace until it actually compiles a form.
-          (when (= 0 (p/cast u64 (.work b))) (set! (.work b) (machine/work-create)))
-          (unless (= (.out g) (cir/none)) (cir/resize-alloca! f (.out g) (* 8 (.capacity g))))
-          (cir/finish! f)
-          (when (> (len (.reads g)) 0) (last-uses! g))
-          (when (!= 0 (.tally g)) (tier/keep! f (mut (.counts g)) (mut (.sites g)) (.tally g) (.pool g) (.rt g) true (= 0 (len (.reads g)))))
-          ; Top-level initialization runs once. Spend the optimizing
-          ; backend's register allocation time on reusable procedures.
-          (let [out (if (.optimize g)
-                     (let [(mut settings) (.settings (.work b))]
-                       (set! (.near settings) 0)
-                       (set! (.optimized b) (+ 1 (.optimized b)))
-                       (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (field b ta)
-                                            0 2 -1 true (field b fresh))
-                       (field b fresh))
-                     (do (machine/compile-quick! (.work b) f (field b ta) true)
-                         (field (.work b) out)))]
-            (when (!= (len (.reloc-at out)) 0)
-              (panic "non-PIC output for {}" (v/string (.name g))))
-            (set! (.count b) (+ 1 (.count b)))
-            (let [pc (code/place! (.arena b) (.code out) 0) f (frames/register! (v/make v/FN (len (.code out)) pc (.constants g) 0 (.name g)))]
-              (when (load (trace))
-                (eprintln "{} {} {} bytes at {:x}" (if (.optimize g) "optimized" "direct") (v/string (.name g)) (len (.code out)) pc))
-              (when (or (!= 0 (.copies g)) (> (len (.rows out)) 2))
-                (let [rows (v/buffer (len (.rows out)))]
-                  (for [i (range 0 (/ (len (.rows out)) 2))]
-                    (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
-                    (v/append! rows (v/small (frames/widen (cast i64 (get (.rows out) (+ 1 (* 2 i))))))))
-                  (frames/copies! f rows (if (= 0 (.copies g)) (v/buffer 0) (.copies g)) 0)))
-              (when (!= 0 (.tally g)) (tier/attach! (.tally g) f))
-              f))))))
+      (let [out (assemble! g) pc (code/place! (.arena b) (.code out) 0)
+            f (frames/register! (v/make v/FN (len (.code out)) pc (.constants g) 0 (.name g)))
+            m (locations g out)]
+        (when (load (trace))
+          (eprintln "{} {} {} bytes at {:x}" (if (.optimize g) "optimized" "direct") (v/string (.name g)) (len (.code out)) pc))
+        (when (!= m 0) (v/set-meta! (frames/find-frame pc) m) (do))
+        (when (!= 0 (.tally g)) (tier/attach! (.tally g) f))
+        f))))
 (defn iconst [(g (ptr Gen)) (i i64)] (-> u32) (cir/iconst! (.f g) i))
 (defn lit [(g (ptr Gen)) (x u64)] (-> u32)
   (if (v/ptr? x)

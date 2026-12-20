@@ -1,0 +1,54 @@
+;;; An executable contains an index of class names, individually packed
+;;; class records and one PIC text section. Loading the index must not
+;;; create classes, run their initializers or fault in their method bodies.
+(module jvm.image)
+(import "jvm.classfile" :as cf)
+(import "clj.compact" :as compact)
+(import "clj.wire" :as wire)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.bytes" :as bs)
+(import "coil.primitive" :as p)
+
+(const MAGIC "CJA01")
+(defn records [] (-> (ptr u64)) (p/alloc-static u64))
+(defn text [] (-> (ptr (slice u8))) (p/alloc-static (slice u8)))
+(defn tracing [] (-> (ptr bool)) (p/alloc-static bool))
+(defn install! [(data-section (slice u8)) (code (slice u8))] (-> void)
+  (let [(mut in) (wire/input data-section) classes (v/table)]
+    (unless (= MAGIC (cast String (wire/take! (mut in) (len MAGIC))))
+      (panic "incompatible Java image, rebuild the application"))
+    (gc/root! (records))
+    (store! (records) classes)
+    (store! (text) (compact/open! (compact/java) code))
+    (let [n (wire/word! (mut in)) methods (wire/word! (mut in))]
+      (when (load (tracing)) (eprintln "JVM AOT image: {} classes, {} methods" n methods))
+      (for [i (range 0 (p/cast i64 n))]
+        (let [name (v/text (cast String (wire/take! (mut in) (wire/size! (mut in)))))
+              payload (wire/take! (mut in) (wire/size! (mut in)))]
+          (v/add! classes name (v/make v/BOX (len payload) (p/cast u64 (data payload)) 0 0 0)) (do))))
+    (unless (= (wire/remaining (mut in)) 0) (panic "trailing Java image data"))))
+(defn find-record [(name String)] (-> u64)
+  (if (= 0 (load (records))) 0 (v/lookup (load (records)) name)))
+; The original constant pool and descriptors remain authoritative for
+; reflection, field layout and bootstrap methods. Code attributes have
+; already been lowered. The template stream follows class-file order.
+(defn restore! [(record u64) (owner u64) (name String)] (-> u64)
+  (let [packed (slice::new (p/cast (ptr u8) (v/a record)) (v/length record))
+        raw (compact/unpack packed) (mut in) (wire/input raw)
+        bytes (wire/take! (mut in) (wire/size! (mut in)))
+        parsed (cf/parse (bs/from-memory (data bytes) (len bytes)) name)]
+    (when (!= parsed v/FAIL)
+      (set! (.java-owner in) owner)
+      (set! (.image in) (compact/java))
+      (set! (.code in) (load (text)))
+      (for [x (v/view (.methods (cf/file parsed)))]
+        (let [m (cf/member x)]
+          (when (!= 0 (.code m))
+            (let [f (wire/value! (mut in))]
+              (unless (v/is? f v/FN) (panic "missing native method in {}" name))
+              (set! (.compiled m) f)))))
+      (unless (= (wire/remaining (mut in)) 0) (panic "trailing native methods for {}" name))
+      (when (load (tracing)) (eprintln "JVM AOT link {} ({} methods)" name (.functions in))))
+    (compact/release! packed raw)
+    parsed))

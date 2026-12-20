@@ -16,7 +16,7 @@
 (import "coil.fs" :as fs)
 (import "coil.alloc" :use [malloc-allocator])
 
-(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8))
+(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8)) (java-owner u64)
                   (image (ptr compact/Image)) (frames (ptr frames/Index)) (last u64) (functions i64) (refs u64)])
 (defn native! [(in (ptr Input)) (image (ptr compact/Image)) (text (slice u8))] (-> void)
   (let [strings (word! in) functions (word! in) count (word! in)]
@@ -81,8 +81,15 @@
       (set! (.last in) (v/two v/BOX file line)))
     (.last in)))
 (defn linked! [(in (ptr Input)) (offset i64) (id i64) (length i64) (name u64) (pool u64) (copies u64)] (-> u64)
-  (let [idx (.frames in) pc (compact/entry (.image in) offset id (.count idx))]
-    (frames/linked! idx id (v/make v/FN length pc pool 0 name) copies)))
+  ; Classes can load in any order. Register their frames on demand so
+  ; the dense kernel and application indexes have no holes.
+  (if (!= 0 (.java-owner in))
+    (let [im (.image in) pc (compact/entry im offset id (.count im))
+          f (frames/register! (v/make v/FN length pc pool 0 name))]
+      (when (!= 0 copies) (v/set-meta! (frames/find-frame pc) copies) (do))
+      f)
+    (let [idx (.frames in) pc (compact/entry (.image in) offset id (.count idx))]
+      (frames/linked! idx id (v/make v/FN length pc pool 0 name) copies))))
 (defn entry! [(in (ptr Input)) (pool u64) (n i64)] (-> u64)
   (let [kind (byte! in)]
     (if (= kind 0) (link/bridge n)
@@ -108,7 +115,11 @@
       (= op 3) (let [z (unsigned! in) n (p/cast i64 (>> z 1))]
                  (v/integer (if (= 1 (& z 1)) (- -1 n) n)))
       (= op 4) (v/one v/DOUBLE (word! in))
-      (= op 5) (text! in)
+      (= op 5) (let [x (text! in)] (if (= 0 (.java-owner in)) x (v/intern (v/string x))))
+      (= op 33)
+      (let [opcode (p/cast i64 (unsigned! in)) a (value! in) b (value! in)]
+        (when (= 0 (.java-owner in)) (panic "Java instruction outside a class image"))
+        (v/make v/JAVA-SITE opcode (.java-owner in) a b 0))
       (or (= op 6) (= op 7))
       (let [space (v/string (text! in)) name (v/string (text! in))]
         (if (= op 6) (v/keyword space name) (v/symbol space name)))
@@ -154,7 +165,7 @@
       (= op 25) (let [ms (p/cast i64 (word! in)) cls (text! in) ns (value! in)] (v/make v/INSTANT ms 0 cls ns 0))
       :else (panic "unknown value tag {} at {}" op (.i in)))))
 (defn input [(b (slice u8))] (-> Input)
-  (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0)
+  (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0) :java-owner 0
          :image (p/cast (ptr compact/Image) 0) :frames (p/cast (ptr frames/Index) 0) :last 0
          :functions 0 :refs (v/buffer 32)))
 (defn file [(path String)] (-> (slice u8))
