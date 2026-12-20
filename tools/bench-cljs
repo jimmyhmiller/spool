@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Time a single clean ClojureScript build on each runtime. Run make bench-cljs."""
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "tests/cljs"
+WORK = ROOT / "build/bench-cljs"
+NATIVE = ROOT / "build/clj"
+CLJSC = ROOT / "build/cljsc"
+CLIS = {"coil": [str(NATIVE)], "jvm": ["clojure", "-Srepro"]}
+ARGS = ["-co", "{:aot-cache false}", "-t", "node",
+        "-O", "none", "-d", "out", "-o", "demo.js", "-c", "demo.core"]
+ENV = {k: v for k, v in os.environ.items()
+       if not k.startswith(("COIL_CLOJURE_", "JOLT_", "JVM_OPTS", "JAVA_TOOL_OPTIONS",
+                            "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS", "CLJ_JVM_OPTS"))}
+ENV.pop("CLASSPATH", None)
+ENV.update(JOLT_NO_USER_DEPS="1", LC_ALL="C",
+           COIL_CLOJURE_MAX_NATIVE_THREADS="16")
+
+
+def output(cmd, cwd=ROOT, env=ENV):
+    return subprocess.check_output(cmd, cwd=cwd, env=env, text=True, encoding="utf-8",
+                                   timeout=180).strip()
+
+
+def setup(base):
+    projects, paths = {}, {}
+    for runtime, cli in CLIS.items():
+        project = base / runtime
+        project.mkdir()
+        shutil.copyfile(SOURCE / "deps.edn", project / "deps.edn")
+        shutil.copytree(SOURCE / "src", project / "src")
+        projects[runtime] = project
+        # Resolve artifacts and prime the CLI classpath cache outside the timer.
+        entries = output(cli + ["-Spath"], project, dict(ENV, COIL_CLOJURE_HOME=str(ROOT))).split(os.pathsep)
+        paths[runtime] = sorted(str((project / x).resolve()) if x != "src" else x for x in entries)
+    if paths["jvm"] != paths["coil"]:
+        raise ValueError(f"Different classpaths: {paths}")
+    return projects, [Path(x).name for x in paths["coil"]]
+
+
+def measured(cmd, project):
+    timing = project / "time.log"
+    result = subprocess.run(["/usr/bin/time", "-l", "-o", timing, *cmd], cwd=project,
+                            env=ENV, text=True, encoding="utf-8", stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=300)
+    if result.returncode:
+        raise RuntimeError(f"{cmd} exited {result.returncode}\n{result.stdout}")
+    raw = timing.read_text()
+    wall, user, system = map(float, re.search(r"([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys", raw).groups())
+    rss = int(re.search(r"(\d+)\s+maximum resident set size", raw).group(1))
+    metrics = dict(wall_s=wall, user_s=user, system_s=system, cpu_s=round(user + system, 2),
+                   peak_rss_bytes=rss)
+    if result.stdout:
+        print(result.stdout, end="")
+    return metrics
+
+
+def verify(project):
+    for name in ["demo.js", "out/demo/core.js", "out/demo/stats.js", "out/demo/core.js.map",
+                 "out/demo/core.cljs.cache.json", "out/cljs/core.js"]:
+        if not (project / name).stat().st_size:
+            raise ValueError(f"Empty output {name}")
+    actual = output(["node", "demo.js", "native", "cljs"], project)
+    if actual != "native-cljs λ 42":
+        raise ValueError(f"Node returned {actual!r}, expected native-cljs λ 42")
+    files = [p for p in (project / "out").rglob("*") if p.is_file()] + [project / "demo.js"]
+    return (sorted(str(p.relative_to(project)) for p in files),
+            dict(files=len(files), output_bytes=sum(p.stat().st_size for p in files),
+                 js_bytes=sum(p.stat().st_size for p in files if p.suffix == ".js"),
+                 node=actual))
+
+
+def main():
+    if sys.platform != "darwin" or not CLJSC.exists():
+        sys.exit("On macOS, run make bench-cljs to build the native compiler and time both CLIs.")
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK) as path:
+        projects, jars = setup(Path(path))
+        result = dict(machine=output(["sysctl", "-n", "machdep.cpu.brand_string"]),
+                      macos=platform.mac_ver()[0], java=output(["java", "--version"]).splitlines()[0],
+                      node=output(["node", "--version"]), jars=jars, args=ARGS,
+                      compiler_bytes=CLJSC.stat().st_size)
+        commands = {"coil": [str(CLJSC)], "jvm": [*CLIS["jvm"], "-M", "-m", "cljs.main"]}
+        files = {}
+        for rt, command in commands.items():
+            timing = measured(command + ARGS, projects[rt])
+            files[rt], check = verify(projects[rt])
+            result[rt] = {**timing, **check}
+            print(f"{rt:4}  {timing['wall_s']:.2f}s wall  {timing['cpu_s']:.2f}s CPU  "
+                  f"{timing['peak_rss_bytes'] / 2**20:.1f} MiB  {check['node']}", flush=True)
+        if files["coil"] != files["jvm"]:
+            raise ValueError(f"Output files differ: {set(files['coil']) ^ set(files['jvm'])}")
+        target = WORK / "result.json"
+        target.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        print(f"Coil / JVM elapsed time {result['coil']['wall_s'] / result['jvm']['wall_s']:.2f}x")
+        print(target)
+
+
+if __name__ == "__main__":
+    main()

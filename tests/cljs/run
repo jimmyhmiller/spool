@@ -1,17 +1,29 @@
 #!/bin/sh
-# Resolve the published compiler in a fresh project. Disable its shared
-# AOT cache so a previous JVM or native run cannot supply build outputs.
+# Run the native compiler on a fresh project without the original classpath.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-cljs.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 export COIL_CLOJURE_HOME="$root" JOLT_NO_USER_DEPS=1
 unset JOLT_PWD
-cp -R "$root/tests/cljs/deps.edn" "$root/tests/cljs/src" "$work/"
-cd "$work"
+mkdir "$work/compiler" "$work/project"
+cp "$root/tests/cljs/deps.edn" "$work/compiler/"
+cp -R "$root/tests/cljs/src" "$work/project/"
+cd "$work/compiler"
 "$root/build/clj" "$root/tests/cljs-instant.clj"
-"$root/build/clj" -m cljs.main -co '{:aot-cache false}' -t node -O none \
-    -d out -o demo.js -c demo.core
+cd "$work/project"
+unset COIL_CLOJURE_HOME CLASSPATH JOLT_PATH
+# Disable ClojureScript's own shared cache. It is independent of native
+# compilation of the compiler and must not supply the expected outputs.
+COIL_CLOJURE_TRACE_JAVA=1 "$root/build/cljsc" -co '{:aot-cache false}' -t node -O none \
+    -d out -o demo.js -c demo.core 2>trace || { tail -30 trace >&2; exit 1; }
+grep -q '^JVM AOT image:' trace
+grep -Fq 'JVM AOT link com.google.javascript.jscomp.Compiler ' trace
+grep -Fq 'JVM AOT link com.cognitect.transit.TransitFactory ' trace
+if grep -q '^JVM compile ' trace; then
+    echo 'Java code was compiled while running the native compiler' >&2
+    exit 1
+fi
 test -s out/demo/core.js
 test -s out/demo/stats.js
 test -s out/demo/core.js.map

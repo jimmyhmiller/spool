@@ -1,20 +1,23 @@
 # Run Java classes in Coil Clojure
 
-The CLI links Java libraries from the same classpath as Clojure. It compiles
-Java methods to native code in the running process. You can mix class files,
-JARs, Clojure and [Coil namespaces](HOST.md) in one project.
+The CLI links Java libraries from the same classpath as Clojure. The
+`build` command compiles Java methods ahead of time and includes their
+native code in the executable. Interactive CLI commands compile Java
+methods as they are used. You can mix class files, JARs, Clojure and
+[Coil namespaces](HOST.md) in one project.
 
 ## Run ClojureScript
 
-Build the CLI with `make` in the repository root. Set
-`COIL_CLOJURE_HOME` to the absolute path of that directory. These commands use
-the published ClojureScript compiler with its Closure and Transit dependencies.
-They require Node and the compiler artifacts in your Maven cache.
+From the repository root, build the published ClojureScript compiler with
+its Closure and Transit dependencies. You need the artifacts in your Maven
+cache to build the compiler and Node to run the JavaScript.
 
 ```sh
-export COIL_CLOJURE_HOME="$PWD"
-cd tests/cljs
-"$COIL_CLOJURE_HOME/build/clj" -m cljs.main -t node -O none \
+make build/cljsc
+mkdir -p build/demo
+cp -R tests/cljs/src build/demo/
+cd build/demo
+../cljsc -t node -O none \
     -d out -o demo.js -c demo.core
 node demo.js native cljs
 ```
@@ -23,7 +26,15 @@ This prints `native-cljs λ 42`. The project has two ClojureScript namespaces,
 a Clojure macro, and a dependency on `clojure.string`. Run `make test-cljs`
 from the repository root for a fresh temporary project with the shared
 ClojureScript AOT cache disabled. The test checks the emitted modules, source
-map and analysis cache, then runs the Node entry point.
+map and analysis cache, checks that no Java methods were compiled at run
+time, then runs the Node entry point. The compiler can still compile Clojure
+macros supplied by the project.
+
+`make bench-cljs` compares one clean build per runtime on macOS. It checks
+the resolved JARs, emitted file names and Node output. Each timer covers
+the compiler process from launch to exit. Building the compiler, preparing
+dependencies and running Node happen outside the timer. The detailed
+results are written to `build/bench-cljs/result.json`.
 
 ## Call a Java library
 
@@ -47,6 +58,15 @@ Clojure. Run `make test-jvm` to check a Java 8 class directory, a JAR, and
 Java 21 class files. It also checks failures on truncated files, invalid
 branches, stack underflow and an incorrect method return.
 
+## Build an executable
+
+Declare Java directories and JARs in `:paths` or use Maven dependencies.
+Run `build/clj build -m your.ns -o app` from the project. The build
+compiles concrete methods even in classes referenced only by reflection.
+The executable can run without the original Java classpath. Rebuild it
+after changing a dependency. Add `--no-jit` to omit the compiler for
+applications that need no runtime compilation of Clojure or Java.
+
 ## Implementation
 
 - `src/jvm/classfile.coil` reads binary names, constant-pool entries, member
@@ -58,27 +78,32 @@ branches, stack underflow and an incorrect method return.
   use runs the initializer. A recursive reference on that thread can see the
   in-progress class.
 - `lower.coil` turns operand-stack positions and local slots into SSA variables
-  in `native.cir`. The native backend generates the method on first use.
+  in `native.cir`. Both compilation modes share this lowering.
   Calls across the language boundary share the same heap and calling
   convention. The JVM descriptor selects overloads within Java code.
+- `aot.coil` traverses the declared classpath in resolution order. It
+  emits position-independent machine code, class metadata and relocatable
+  method templates. `image.coil` restores each class on demand, reconnects
+  call sites to the new process and leaves class initialization to the
+  first active use. Each process has its own static fields and caches.
 - `runtime.coil`, `methods.coil` and `dynamic.coil` link calls and fields,
   route platform calls to the compatibility layer, and link supported javac
   lambda, method-reference and string-concatenation bootstrap methods.
 
-Set `COIL_CLOJURE_TRACE_JAVA=1` to print method compilations and exceptions,
-including throws later caught by Java code. Use `COIL_CLOJURE_REPORT_MISSING=1`
+Set `COIL_CLOJURE_TRACE_JAVA=1` to print image counts, linked classes, method
+compilations and exceptions, including throws later caught by Java code.
+`JVM AOT link` loads precompiled code. `JVM compile` generates new code.
+Use `COIL_CLOJURE_REPORT_MISSING=1`
 with [the compatibility tools](HOST.md) to investigate a missing platform API.
 
 ## Scope
 
 The reader supports class file versions 45 through 65 (Java 21), excluding
 preview features. The reader and stack analysis are for trusted dependencies. The runtime
-does not implement the JVM security model or a full JVM verifier. Java methods
-require the JIT. A standalone application linked with `--no-jit` cannot
-compile classpath bytecode on demand.
+does not implement the JVM security model or a full JVM verifier.
 
 Support for the Java standard library is bounded by the runtime's native
 implementations. There is no fallback process running a JVM. JNI, arbitrary
 bootstrap methods and legacy `jsr` / `ret` subroutines are unsupported.
-An unsupported class format, method or platform dependency may surface on
-first use because compilation is lazy.
+Application builds check class formats and bytecode up front. A missing
+platform dependency can surface on first use.
