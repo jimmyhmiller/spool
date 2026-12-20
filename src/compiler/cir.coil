@@ -179,6 +179,13 @@
     (set! (.capacity g) 1)))
 (defn release! [(g (ptr Gen))] (-> void)
   (push! (mut (.functions (backend))) (.f g))
+  (free-lists! g))
+; A batch can have hundreds of generators. Keeping all their high-water
+; marks in the runtime's small pool would retain the largest graphs.
+(defn discard! [(g (ptr Gen))] (-> void)
+  (tier/release! (.f g))
+  (free-lists! g))
+(defn free-lists! [(g (ptr Gen))] (-> void)
   (free! (mut (.locals g)))
   (free! (mut (.captures g)))
   (free! (mut (.shapes g)))
@@ -226,33 +233,41 @@
               (when (= epoch (v/at live (p/cast i64 (cir/successor f (.block r) (p/cast u32 j)))))
                 (cir/retire! f (.clear r))))))))
     (cir/compact-dead! f)))
-; The result is borrowed until the next assembly. The image writer can
-; copy it directly, without allocating an executable JIT page or retaining
-; a stack trace index in the build process for every compiled Java method.
-(defn assemble! [(g (ptr Gen))] (-> (ptr machine/Compiled))
-  (let [b (backend) f (.f g)]
-    ; A fully linked application needs no instruction selection
-    ; workspace until it actually compiles a form.
+(defn workspace! [] (-> (ptr machine/Work))
+  ; A linked application only needs a workspace when it compiles a form.
+  (let [b (backend)]
     (when (= 0 (p/cast u64 (.work b))) (set! (.work b) (machine/work-create)))
+    (.work b)))
+(defn finish! [(g (ptr Gen))] (-> void)
+  (let [f (.f g)]
     (unless (= (.out g) (cir/none)) (cir/resize-alloca! f (.out g) (* 8 (.capacity g))))
     (cir/finish! f)
     (when (> (len (.reads g)) 0) (last-uses! g))
-    (when (!= 0 (.tally g)) (tier/keep! f (mut (.counts g)) (mut (.sites g)) (.tally g) (.pool g) (.rt g) true (= 0 (len (.reads g)))))
-    ; Top-level initialization runs once. Spend the optimizing
-    ; backend's register allocation time on reusable procedures.
-    (let [out (if (.optimize g)
-               (let [(mut settings) (.settings (.work b))]
-                 (set! (.near settings) 0)
-                 (set! (.optimized b) (+ 1 (.optimized b)))
-                 (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (field b ta)
-                                      0 2 -1 true (field b fresh))
-                 (field b fresh))
-               (do (machine/compile-quick! (.work b) f (field b ta) true)
-                   (field (.work b) out)))]
-      (when (!= (len (.reloc-at out)) 0)
-        (panic "non-PIC output for {}" (v/string (.name g))))
-      (set! (.count b) (+ 1 (.count b)))
-      out)))
+    (when (!= 0 (.tally g)) (tier/keep! f (mut (.counts g)) (mut (.sites g)) (.tally g) (.pool g) (.rt g) true (= 0 (len (.reads g)))))))
+; Each compiling thread owns its pass state and scratch arena. The output
+; stays valid across calls until the caller reuses that particular slot.
+(defn optimize! [(work (ptr machine/Work)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (out (ptr machine/Compiled))] (-> void)
+  (let [(mut settings) (.settings work)]
+    (set! (.near settings) 0)
+    (machine/compile-using! (p/cast (ptr machine/Module) 0) settings f ta 0 2 -1 true out
+                            (machine/optimized! work) (field work arena))))
+(defn assembled! [(g (ptr Gen)) (out (ptr machine/Compiled))] (-> void)
+  (let [b (backend)]
+    (when (!= (len (.reloc-at out)) 0)
+      (panic "non-PIC output for {}" (v/string (.name g))))
+    (when (.optimize g) (set! (.optimized b) (+ 1 (.optimized b))))
+    (set! (.count b) (+ 1 (.count b)))))
+; The result is borrowed until the next assembly on this thread.
+(defn assemble! [(g (ptr Gen))] (-> (ptr machine/Compiled))
+  (finish! g)
+  ; Top-level initialization runs once. Spend the optimizing backend's
+  ; register allocation time on reusable procedures.
+  (let [b (backend) work (workspace!) f (.f g)
+        out (if (.optimize g)
+              (do (optimize! work (field b ta) f (field b fresh)) (field b fresh))
+              (do (machine/compile-quick! work f (field b ta) true) (field work out)))]
+    (assembled! g out)
+    out))
 (defn locations [(g (ptr Gen)) (out (ptr machine/Compiled))] (-> u64)
   (if (and (= 0 (.copies g)) (<= (len (.rows out)) 2)) 0
     (let [rows (v/buffer (len (.rows out)))]

@@ -20,4 +20,10 @@
   (let [cls (Class/forName class-name)
         sum (.getMethod cls "total" (into-array Class [Integer/TYPE]))]
     (assert (= 45 (.invoke sum nil (object-array [(int 10)])))))
+  (let [cls (Class/forName "fixture.Many")
+        params (into-array Class [Integer/TYPE])
+        args (object-array [(int 7)])]
+    (doseq [i (range 1100)]
+      (let [method (.getMethod cls (str "m" i) params)]
+        (assert (= (+ 7 i) (.invoke method nil args))))))
   (println (Example/concat "total" (Example/sum 10) true)))

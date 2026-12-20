@@ -3,6 +3,7 @@
 ;;; Parsing does not link superclasses or run Java static initializers.
 (module jvm.aot)
 (import "jvm.classfile" :as cf)
+(import "jvm.codegen" :as cg)
 (import "jvm.bridge" :as bridge)
 (import "jvm.image" :as image)
 (import "jvm.loader" :as loader)
@@ -18,22 +19,49 @@
 (import "clj.bytes" :as bs)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
-(import "coil.primitive" :as p)
-(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p :use [zeroed])
 
-(defstruct Build [(index (ptr im/Output)) (code (ptr im/Output)) (seen u64)])
+(defstruct Build [(index (ptr im/Output)) (code (ptr im/Output)) (seen u64)
+                  (batch cg/Batch) (classes u64) (current u64) (size i64)])
 (defn append! [(w (ptr im/Output)) (payload (slice u8))] (-> void)
   (im/size! w (len payload))
   (extend! (mut (.stream w)) (data payload) (len payload)) (do))
+(defn pack! [(build (ptr Build))] (-> void)
+  (when (!= 0 (.current build))
+    (let [index (.index build) body (slice (.stream (.code build))) (mut packed) (compact/literals body)]
+      (append! index (cast (slice u8) (v/string (.current build))))
+      (append! index (if (and (> (len packed) 0) (< (len packed) (len body))) (slice packed) body))
+      (free! (mut packed)))))
+; Emit in classpath and declaration order. A class starts at a method
+; index, possibly the same as the following class if it has no code.
+; Its stream can stay open across batches, even for very large classes.
+(defn flush! [(build (ptr Build))] (-> u64)
+  (block :done
+    (let [b (field build batch) w (.code build) classes (.classes build)
+          n (v/length (.methods b)) (mut next) 0]
+      (cg/run! b)
+      (for [i (range 0 (+ n 1))]
+        (while (and (< next (v/length classes)) (= i (v/length (v/item classes next))))
+          (let [item (v/item classes next) bytes (v/b item)]
+            (pack! build)
+            (set! (.current build) (v/a item))
+            (clear! (mut (.stream w)))
+            (set! (.names w) (v/table))
+            (append! w (slice::new (bs/ptr-of bytes) (v/length bytes)))
+            (set! next (+ next 1))))
+        (when (< i n)
+          (cg/write! b i w)
+          (when (!= (.bad w) 0) (return-from :done (v/illegal! (v/string (.bad w)))))))
+      (cg/clear-methods! b)
+      (v/clear! (v/a classes) 0 (v/length classes))
+      (v/set-length! classes 0)
+      (set! (.size build) 0)
+      0)))
 (defn emit! [(build (ptr Build)) (name u64) (bytes u64)] (-> u64)
   (block :done
-    (let [parsed (cf/parse bytes (v/string name)) w (.code build) index (.index build)]
+    (let [parsed (cf/parse bytes (v/string name)) methods (.methods (.batch build)) classes (.classes build)]
       (when (= parsed v/FAIL) (return-from :done v/FAIL))
-      ; Each class has its own string dictionary. Its templates can be
-      ; restored in isolation, in whatever order classes are requested.
-      (clear! (mut (.stream w)))
-      (set! (.names w) (v/table))
-      (append! w (slice::new (bs/ptr-of bytes) (v/length bytes)))
+      (v/append! classes (v/make v/BOX (v/length methods) name bytes 0 0))
       (let [f (cf/file parsed)]
         ; Providers referenced only by Java must be recorded before the
         ; Clojure image is closed. This also covers interfaces and method
@@ -47,12 +75,14 @@
         (for [raw (v/view (.methods f))]
           (let [m (cf/member raw)]
             (when (!= 0 (.code m))
-              (when (= v/FAIL (lower/lower! 0 f m w)) (return-from :done v/FAIL))
-              (when (!= (.bad w) 0) (return-from :done (v/illegal! (v/string (.bad w)))))))))
-      (let [body (slice (.stream w)) (mut packed) (compact/literals body)]
-        (append! index (cast (slice u8) (v/string name)))
-        (append! index (if (and (> (len packed) 0) (< (len packed) (len body))) (slice packed) body))
-        (free! (mut packed)))
+              (let [g (lower/lower! 0 f m true)]
+                (when (= g v/FAIL) (return-from :done v/FAIL))
+                (v/append! methods g)
+                (set! (.size build) (+ (.size build) (v/length (.code m))))
+                (when (or (>= (v/length methods) cg/CAPACITY) (>= (.size build) 49152))
+                  (when (= v/FAIL (flush! build)) (return-from :done v/FAIL))))))))
+      (when (>= (v/length classes) cg/CAPACITY)
+        (when (= v/FAIL (flush! build)) (return-from :done v/FAIL)))
       (v/add! (.seen build) name v/TRUE)
       0)))
 (defn class! [(build (ptr Build)) (file String)] (-> u64)
@@ -104,11 +134,18 @@
       0)))
 (defn build! [(prefix String)] (-> u64)
   (let [(mut index) (im/create) (mut code) (im/create) seen (v/table)
-        (mut job) (Build :index (p/cast (ptr im/Output) (mut index))
-                         :code (p/cast (ptr im/Output) (mut code)) :seen seen)]
+        (mut job) (zeroed Build)]
+    (set! (.index job) (p/cast (ptr im/Output) (mut index)))
+    (set! (.code job) (p/cast (ptr im/Output) (mut code)))
+    (set! (.seen job) seen)
+    (set! (.classes job) (v/buffer cg/CAPACITY))
+    (cg/init! (mut (.batch job)))
     (im/bytes! (mut index) image/MAGIC)
     (im/word! (mut index) 0) (im/word! (mut index) 0)
-    (let [compiled (roots! (mut job)) n (v/length seen) methods (len (.entries code))]
+    (let [compiled (if (= v/FAIL (roots! (mut job))) v/FAIL (flush! (mut job)))
+          n (v/length seen) methods (len (.entries code))]
+      (cg/release! (mut (.batch job)))
+      (when (!= compiled v/FAIL) (pack! (mut job)))
       (im/counts! (mut index) (len image/MAGIC) n)
       (im/counts! (mut index) (+ 8 (len image/MAGIC)) methods)
       (let [result (cond (= compiled v/FAIL) v/FAIL (= n 0) 0

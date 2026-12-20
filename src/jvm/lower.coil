@@ -6,7 +6,6 @@
 (import "jvm.bytecode" :as bc :use [Plan Instruction between?])
 (import "jvm.verify" :as verify)
 (import "clj.cir" :as e :use [Gen])
-(import "clj.image" :as im)
 (import "clj.heap" :as gc)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
@@ -191,32 +190,29 @@
         (set! (.pc x) (.next q))))
     (unless (= (.handler g) (cir/none)) (e/at! g (.handler g)) (e/ret! g (e/lit g v/FAIL)))))
 (defn compile! :cc (cc/NativeCc::C) [(owner u64) (file (ptr cf/File)) (method (ptr cf/Member))] (-> u64)
-  (lower! owner file method (p/cast (ptr im/Output) 0)))
-(defn save! [(g (ptr Gen)) (image (ptr im/Output))] (-> u64)
-  (if (!= 0 (.failed (e/backend))) v/FAIL
-    (let [out (e/assemble! g)
-          f (v/make v/FN (len (.code out)) (p/cast u64 (.data (.code out))) (.constants g) 0 (.name g))]
-      (im/write-template! image f (e/locations g out))
-      0)))
-(defn lower! [(owner u64) (file (ptr cf/File)) (method (ptr cf/Member)) (image (ptr im/Output))] (-> u64)
+  (lower! owner file method false))
+; Ahead of time, hand the finished CIR and its rooted constants to the
+; image builder. A live class needs its executable entry immediately.
+(defn lower! [(owner u64) (file (ptr cf/File)) (method (ptr cf/Member)) (aot bool)] (-> u64)
   (block :done
     (let [p (bc/decode file method)]
       (verify/verify! p)
       (unless (bc/ok? p) (return-from :done (bc/error! p)))
-      (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen))
+      (let [(mut gen) (zeroed Gen)
             (mut ctx) (zeroed Emit) x (p/cast (ptr Emit) (mut ctx))
             label (v/join (v/string (v/join (v/string (.name file)) ".")) (v/string (.name method)))
             src (if (= 0 (.source file)) (.name file) (.source file)) b (e/backend)]
         (gc/defer!)
-        (set! (.failed b) 0)
-        (set! (.g x) g) (set! (.plan x) p) (set! (.owner x) owner)
-        (e/begin! g (p/cast (ptr Gen) 0) label)
-        ; Spend register-allocation time at build time, just as for the
-        ; reusable Clojure procedures in the application image.
-        (set! (.optimize g) (!= 0 (p/cast u64 image)))
-        (v/set-meta! (.constants g) (v/two v/BOX src (v/small 1)))
-        (body! x)
-        (let [out (if (= 0 (p/cast u64 image)) (e/complete! g) (save! g image))]
-          (e/release! g)
-          (gc/resume!)
-          (if (= out v/FAIL) (v/error! "java.lang.LinkageError" (v/string (.failed b))) out))))))
+        (let [g (if aot (p/cast (ptr Gen) (gc/allocate (sizeof Gen) false)) (p/cast (ptr Gen) (mut gen)))]
+          (set! (.failed b) 0)
+          (set! (.g x) g) (set! (.plan x) p) (set! (.owner x) owner)
+          (e/begin! g (p/cast (ptr Gen) 0) label)
+          (set! (.optimize g) aot)
+          (v/set-meta! (.constants g) (v/two v/BOX src (v/small 1)))
+          (body! x)
+          (let [out (cond (!= 0 (.failed b)) v/FAIL
+                          aot (do (e/finish! g) (p/cast u64 g))
+                          :else (e/complete! g))]
+            (when (or (not aot) (= out v/FAIL)) (e/release! g))
+            (gc/resume!)
+            (if (= out v/FAIL) (v/error! "java.lang.LinkageError" (v/string (.failed b))) out)))))))
