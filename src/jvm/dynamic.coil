@@ -1,0 +1,143 @@
+;;; The two invokedynamic protocols emitted by javac. A linked lambda site
+;;; has a synthetic class implementing the target interface and a method
+;;; handle. Each instance retains only its captured arguments.
+(module jvm.dynamic)
+(import "jvm.methods" :as method)
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.runtime" :as rt)
+(import "jvm.values" :as val)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "clj.print" :as pr)
+(import "clj.collections" :as col)
+(import "clj.bind" :as bind)
+(import "clj.jvm-install" :as jvm)
+(import "clj.scheduler" :as sched)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format! StringBuilder])
+
+(defstruct Factory [(cl u64) (kind i64) (target (ptr cf/Constant))
+                    (specialized (ptr cf/Signature)) (sam (ptr cf/Signature)) (singleton u64)])
+(defn factory [(raw u64)] (-> (ptr Factory)) (p/cast (ptr Factory) raw))
+(defn failed! [(msg String)] (-> u64) (v/error! "java.lang.BootstrapMethodError" msg))
+(defn constant [(file (ptr cf/File)) (args u64) (i i64)] (-> (ptr cf/Constant))
+  (cf/cp file (if (and (>= i 0) (< i (v/length args))) (v/number (v/item args i)) 0)))
+(defn instance [(raw u64) (captured u64)] (-> u64)
+  (v/make v/OBJECT 0 (.cl (factory raw)) (col/map-new) 0 (v/two v/BOX raw captured)))
+(defn apply-handle [(f (ptr Factory)) (args u64)] (-> u64)
+  (block :done
+    (let [kind (.kind f) target (.target f) params (.params (.sig target))
+          static (= kind 6) ctor (= kind 8) values (v/buffer (+ 1 (v/length args)))]
+      (unless (= (v/length args) (+ (v/length params) (if (or static ctor) 0 1)))
+        (return-from :done (failed! "Lambda target arity mismatch")))
+      (cond ctor (let [name (v/string (.owner target)) owner (l/resolve name)]
+                   (when (= owner v/FAIL) (return-from :done v/FAIL))
+                   (let [x (if (= owner 0) (ty/named name) (method/allocate owner))]
+                     (when (= x v/FAIL) (return-from :done v/FAIL))
+                     (v/append! values x)))
+            (not static) (v/append! values (v/item args 0))
+            :else (do))
+      (for [i (range 0 (v/length params))]
+        (let [type (v/string (vec/nth params i)) x (v/item args (+ i (if (or static ctor) 0 1)))
+              converted (val/input type (jvm/checked type x))]
+          (when (= converted v/FAIL) (return-from :done v/FAIL))
+          (v/append! values converted)))
+      (let [op (cond (= kind 5) 182 static 184 (= kind 9) 185 :else 183)
+            result (rt/dispatch op target (v/view values))]
+        (if (or ctor (= result v/FAIL)) result (val/output (v/string (.result (.sig target))) result))))))
+(defn invoke :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [state (v/d (load argv)) captured (v/b state) f (factory (v/a state))
+          types (.params (.specialized f)) result-type (v/string (.result (.sam f)))
+          args (v/buffer (+ n (v/length captured)))]
+      (unless (= (- n 1) (v/length types)) (return-from :done (v/arity! (- n 1) (bind/opname self))))
+      (for [a (v/view captured)] (v/append! args a))
+      (for [i (range 0 (v/length types))]
+        (let [x (jvm/checked (v/string (vec/nth types i)) (load (index argv (+ 1 i))))]
+          (when (= x v/FAIL) (return-from :done v/FAIL))
+          (v/append! args x)))
+      (jvm/checked result-type (apply-handle f args)))))
+(defn alt-interfaces! [(file (ptr cf/File)) (spec u64) (bases u64)] (-> u64)
+  (block :done
+    (let [fl (constant file spec 4) (mut pos) 5]
+      (unless (= (.tag fl) 3) (return-from :done (failed! "Expected metafactory flags")))
+      (let [flags (v/number (.value fl))]
+        (when (cf/has? flags 1) (v/append! bases (v/intern "java.io.Serializable")))
+        (for [flag [2 4]]
+          (when (cf/has? flags flag)
+            (let [count (constant file spec pos)]
+              (set! pos (+ pos 1))
+              (unless (= (.tag count) 3) (return-from :done (failed! "Expected metafactory argument count")))
+              (for [i (range 0 (v/number (.value count)))]
+                (let [c (constant file spec pos)]
+                  (set! pos (+ pos 1))
+                  (unless (= (.tag c) (if (= flag 2) 7 16)) (return-from :done (failed! "Invalid metafactory argument")))
+                  (when (= flag 2) (v/append! bases (.value c))))))))
+        (if (or (> flags 7) (!= pos (v/length spec))) (failed! "Unknown metafactory options") 0)))))
+(defn link! [(site u64) (file (ptr cf/File)) (r (ptr cf/Constant)) (spec u64) (alt bool)] (-> u64)
+  (block :done
+    (when (!= (v/d site) 0) (return-from :done (v/d site)))
+    (let [raw (gc/allocate (sizeof Factory) false) f (factory raw) handle (constant file spec 2)
+          sam (constant file spec 1) specialized (constant file spec 3)
+          iface (.result (.sig r)) bases (v/buffer 3) table (v/table) (mut text) (utf/builder)]
+      (unless (and (= (.tag handle) 15) (>= (.left handle) 5) (= 16 (.tag sam)) (= 16 (.tag specialized)))
+        (return-from :done (failed! "Invalid lambda bootstrap arguments")))
+      (set! (.kind f) (.left handle))
+      (set! (.target f) (cf/cp file (.right handle)))
+      (set! (.sam f) (cf/signature (.value sam) true))
+      (set! (.specialized f) (cf/signature (.value specialized) true))
+      (when (or (= 0 (p/cast u64 (.sam f))) (= 0 (p/cast u64 (.specialized f)))
+                (!= (v/length (.params (.sam f))) (v/length (.params (.specialized f)))))
+        (return-from :done (failed! "Invalid lambda method types")))
+      (v/append! bases (v/intern "java.lang.Object")) (v/append! bases iface)
+      (when (and alt (= v/FAIL (alt-interfaces! file spec bases))) (return-from :done v/FAIL))
+      (when (= v/FAIL (l/resolve (v/string iface))) (return-from :done v/FAIL))
+      (format! (mut text) "{}$$Lambda${}" (v/string (.name file)) (v/number (v/b site)))
+      (set! (.cl f) (ty/named (v/string (v/finish! (mut text)))))
+      (ty/bases! (.cl f) (vec/from-buffer bases))
+      (v/add! table (.name r) (bind/parallel (bind/address (fnptr-of invoke)) (v/string (.name r)) 0))
+      (ty/methods! (.cl f) table)
+      (when (= 0 (v/length (.params (.sig r)))) (set! (.singleton f) (instance raw (v/buffer 0))))
+      (v/put-d! site raw) raw)))
+(defn lambda [(site u64) (file (ptr cf/File)) (r (ptr cf/Constant)) (spec u64) (alt bool) (args (slice u64))] (-> u64)
+  (let [raw (if (!= 0 (v/d site)) (v/d site)
+              (let [took (sched/take!) linked (link! site file r spec alt)] (sched/drop! took) linked))]
+    (cond (= raw v/FAIL) v/FAIL (= 0 (len args)) (.singleton (factory raw))
+          :else (instance raw (val/args-out (.params (.sig r)) args)))))
+(defn append! [(out (mut StringBuilder)) (value u64)] (-> u64)
+  (let [s (if (= value 0) 0 (pr/string value))]
+    (if (= s v/FAIL) v/FAIL (do (push-str! (mut out) (if (= s 0) "null" (v/string s))) 0))))
+(defn concat [(file (ptr cf/File)) (r (ptr cf/Constant)) (spec u64) (recipe bool) (args (slice u64))] (-> u64)
+  (block :done
+    (let [values (val/args-out (.params (.sig r)) args) (mut out) (utf/builder) (mut i) 0 (mut j) 2]
+      (if recipe
+        (let [pattern (constant file spec 1)]
+          (unless (= 8 (.tag pattern)) (return-from :done (failed! "Expected a string concat recipe")))
+          (for [ch (v/string (.value pattern))]
+            (cond (= ch 1)
+                  (do (when (>= i (len args)) (return-from :done (failed! "Missing concat argument")))
+                      (when (= v/FAIL (append! (mut out) (v/item values i))) (return-from :done v/FAIL))
+                      (set! i (+ 1 i)))
+                  (= ch 2)
+                  (let [c (constant file spec j)]
+                    (unless (and (>= (.tag c) 3) (<= (.tag c) 8)) (return-from :done (failed! "Invalid concat constant")))
+                    (when (= v/FAIL (append! (mut out) (if (= 7 (.tag c)) (ty/named (v/string (.value c))) (.value c))))
+                      (return-from :done v/FAIL))
+                    (set! j (+ 1 j)))
+                  :else (push! (mut out) ch)))
+          (when (or (!= i (len args)) (!= j (v/length spec))) (return-from :done (failed! "Wrong concat arity"))))
+        (for [x (v/view values)] (when (= v/FAIL (append! (mut out) x)) (return-from :done v/FAIL))))
+      (v/finish! (mut out)))))
+(defn dynamic [(site u64) (file (ptr cf/File)) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+  (let [spec (v/item (.bootstraps file) (.left r)) entry (cf/cp file (.right (constant file spec 0)))
+        owner (v/string (.owner entry)) name (v/string (.name entry))]
+    (cond (and (= owner "java.lang.invoke.LambdaMetafactory") (or (= name "metafactory") (= name "altMetafactory")))
+          (lambda site file r spec (= name "altMetafactory") args)
+          (and (= owner "java.lang.invoke.StringConcatFactory") (or (= name "makeConcat") (= name "makeConcatWithConstants")))
+          (concat file r spec (= name "makeConcatWithConstants") args)
+          :else (rt/problem! "java.lang.BootstrapMethodError" entry))))

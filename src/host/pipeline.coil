@@ -10,6 +10,8 @@
 (import "clj.maps" :as maps)
 (import "clj.format" :as fmt)
 (import "clj.objects" :as obj)
+(import "clj.functional" :as fi)
+(import "clj.enums" :as enums)
 (import "clj.lists" :as jl)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
@@ -289,6 +291,33 @@
 (defn collector [(nm String) (args (slice u64))] (-> u64)
   (v/make v/OBJECT 0 (ty/named "java.util.stream.Collector") (col/map-new) 0
           (v/make v/BOX 0 (v/intern nm) (arg args 0) (arg args 1) (arg args 2))))
+(defn part :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (opname self) state (v/d (load argv))]
+    (if (!= n 1) (v/arity! (- n 1) name)
+      (v/item state (cond (= name "supplier") 0 (= name "accumulator") 1 (= name "combiner") 2
+                          (= name "finisher") 3 :else 4)))))
+(defn collector-of [(args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) identity (= 4 n) state (v/buffer 5) flags (v/buffer 3)
+          class "java.util.stream.Collectors$CollectorImpl" kind "java.util.stream.Collector$Characteristics"]
+      (unless (or identity (= n 5)) (return-from :done (v/arity! n "Collector.of")))
+      (for [x args] (when (= 0 x) (return-from :done (jl/npe!))))
+      (for [i (range 0 (- n 1))] (v/append! state (get args i)))
+      (when identity
+        (v/append! state (fi/static "Function" "identity" []))
+        (v/append! flags (enums/constant kind "IDENTITY_FINISH")))
+      (let [xs (get args (- n 1))]
+        (unless (v/is? xs v/ARRAY) (return-from :done (v/type-error! "Expected Collector.Characteristics[]")))
+        (for [i (range 0 (v/length xs))]
+          (let [x (v/item xs i)]
+            (when (= x 0) (return-from :done (jl/npe!)))
+            (unless (ty/isa? (ty/of x) kind) (return-from :done (v/type-error! "Expected Collector.Characteristics")))
+            (v/append! flags x))))
+      (let [chars (maps/new "java.util.Collections$UnmodifiableSet" (| maps/SET maps/READONLY) flags)]
+        (when (= chars v/FAIL) (return-from :done v/FAIL))
+        (v/append! state chars))
+      (obj/parents! class "java.util.stream.Collector")
+      (obj/parallel class state "supplier accumulator combiner finisher characteristics" (bind/address (fnptr-of part))))))
 ;;; The elements go into one container, so that nothing is left to combine.
 (defn accumulate! [(pull u64) (supplier u64) (accumulator u64)] (-> u64)
   (block :done
@@ -376,6 +405,7 @@
       (or (= cl "Optional") (= cl "OptionalInt") (= cl "OptionalLong") (= cl "OptionalDouble"))
       (cond (= nm "empty") (optional kind 0) (= nm "ofNullable") (optional kind a)
             (= nm "of") (if (= 0 a) (jl/npe!) (optional kind a)) :else v/ABSENT)
+      (and (= cl "Collector") (= nm "of")) (collector-of args)
       (= cl "Collectors")
       (if (or (= nm "joining") (= nm "counting") (= nm "toSet") (= nm "toList") (= nm "toUnmodifiableList")
               (= nm "toUnmodifiableSet") (= nm "partitioningBy") (= nm "groupingBy") (= nm "toMap"))

@@ -25,5 +25,13 @@
   (assert (= 49 (Example/arrays (int-array [2 7 1]))))
   (assert (= 14 (Example/divide 3)))
   (assert (= -1 (Example/divide 0)))
+  (assert (= 42 (Example/captured 12 30)))
+  (assert (= 42 (Example/refs 4 5)))
+  (assert (neg? (Example/byLength "longer" "a")))
+  (assert (pos? (Example/byLength "bc" "ab")))
+  (assert (= "test=42, true" (Example/concat "test" 42 true)))
+  (let [values (into-array String ["a" "b" "c"])]
+    (assert (= "c" (Example/collect values)))
+    (assert (= 3 (Example/identity values))))
   (assert (= "from Java" (try (Example/fail) nil (catch IllegalArgumentException e (.getMessage e))))))
 (println "Java bytecode checks passed")

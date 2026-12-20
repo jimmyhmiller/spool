@@ -1,5 +1,14 @@
 package fixture;
 
+import java.util.Comparator;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collector;
+import java.util.function.IntFunction;
+import java.util.function.IntUnaryOperator;
+import java.util.function.ToIntFunction;
+
 class Base {
     public final int scale;
     Base(int scale) { this.scale = scale; }
@@ -53,4 +62,34 @@ public final class Example extends Base implements Scale {
         catch (ArithmeticException ex) { return -1; }
     }
     public static void fail() { throw new IllegalArgumentException("from Java"); }
+    public static int captured(int delta, int x) {
+        IntUnaryOperator plus = n -> n + delta;
+        return plus.applyAsInt(x);
+    }
+    public static int refs(int factor, int x) {
+        IntFunction<Example> ctor = Example::new;
+        Example example = ctor.apply(factor);
+        IntUnaryOperator bound = example::apply;
+        ToIntFunction<Example> unbound = e -> e.apply(x);
+        return bound.applyAsInt(x) + unbound.applyAsInt(example);
+    }
+    public static int byLength(String a, String b) {
+        Comparator<String> comparator = Comparator.comparingInt(String::length)
+                .reversed().thenComparing(Comparator.naturalOrder());
+        return comparator.compare(a, b);
+    }
+    public static String concat(String key, int n, boolean found) {
+        return key + "=" + n + ", " + found;
+    }
+    public static String collect(String[] values) {
+        Collector<String, List<String>, String> collector = Collector.of(ArrayList::new, List::add,
+                (a, b) -> { a.addAll(b); return a; }, a -> a.get(a.size() - 1));
+        return Arrays.stream(values).collect(collector);
+    }
+    public static int identity(String[] values) {
+        Collector<String, List<String>, List<String>> c = Collector.of(ArrayList::new, List::add,
+                (a, b) -> { a.addAll(b); return a; }, Collector.Characteristics.UNORDERED);
+        if (!c.characteristics().contains(Collector.Characteristics.IDENTITY_FINISH)) return -1;
+        return Arrays.stream(values).collect(c).size();
+    }
 }
