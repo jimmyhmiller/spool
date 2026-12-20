@@ -57,6 +57,10 @@ test-host: build/clj
 test-jvm: build/clj
 	tests/jvm/run
 
+.PHONY: test-cljs
+test-cljs: build/clj
+	tests/cljs/run
+
 .PHONY: bench
 bench: build/clj
 	JOLT_ROOT="$(JOLT_ROOT)" tools/bench $(ARGS)
