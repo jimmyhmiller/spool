@@ -60,6 +60,16 @@ public final class Example extends Base implements Scale {
         return ref.get() == x && ref.enqueue() && queue.poll() == ref && queue.poll() == null;
     }
     public static int initialized;
+    public static int lazyCount;
+    public static final class Lazy {
+        static { ++lazyCount; }
+        public static final int value = read();
+        public static int read() { return 42; }
+    }
+    public static final class Broken {
+        private static int fail() { throw new IllegalArgumentException("bad initializer"); }
+        public static final int value = fail();
+    }
     private static final int amount = initial();
     private static int initial() { ++initialized; return 42; }
 

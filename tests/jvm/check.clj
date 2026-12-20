@@ -41,6 +41,18 @@
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
 (assert (Example/referenceIdentity (Object.)))
+(let [loader (.getClassLoader Example)
+      cl (Class/forName "fixture.Example$Lazy" false loader)]
+  (assert (zero? Example/lazyCount))
+  (assert (identical? cl (Class/forName "fixture.Example$Lazy" true loader)))
+  (assert (= 42 fixture.Example$Lazy/value))
+  (assert (= 1 Example/lazyCount))
+  (assert (= "bad initializer"
+             (try (Class/forName "fixture.Example$Broken" true loader)
+                  (catch ExceptionInInitializerError e (.getMessage (.getCause e))))))
+  (assert (= :failed
+             (try (Class/forName "fixture.Example$Broken" true loader)
+                  (catch NoClassDefFoundError _ :failed)))))
 (let [m (java.util.IdentityHashMap.)
       s (java.util.Collections/newSetFromMap m)
       a (String. "same")
