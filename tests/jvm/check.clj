@@ -6,6 +6,7 @@
 
 (ns user
   (:import [fixture Example Example$Direction]))
+(assert (Example/exerciseSites))
 (assert (= #'fixture.callbacks/callback
            (.findInternedVar (find-ns 'fixture.callbacks) 'callback)))
 (assert (nil? (.findInternedVar (find-ns 'fixture.callbacks) 'map)))

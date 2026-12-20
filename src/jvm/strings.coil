@@ -1,0 +1,107 @@
+;;; JVM indices are UTF-16 code units. The Clojure runtime keeps strings
+;;; in UTF-8 and counts code points, so use the Java view at this boundary.
+(module jvm.strings)
+(import "jvm.classfile" :as cf)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.characters" :as ch)
+(import "clj.java-string" :as js)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+
+; The view is a per-thread, non-root cache. Like clj.utf's index table
+; it becomes invalid on any collection, including address reuse. Repeated
+; charAt on a non-ASCII source file should not rescan prefixes of the file.
+(defstruct View [(text u64) (cycle i64) (units i64) (data (ptr u16))])
+(defstruct Cache [(rows (array View 32))])
+(defn views [] (-> (ptr Cache)) (p/alloc-thread-local Cache))
+; Java strings can contain isolated surrogate code units, for example
+; after substring splits a pair. utf/decode preserves them as three
+; bytes. A Unicode scalar iterator would replace each invalid byte.
+(defn widen [(x u64)] (-> View)
+  (let [s (v/string x) n (len s) out (p/cast (ptr u16) (gc/bytes! (* 2 (+ n 1))))
+        (mut i) 0 (mut j) 0]
+    (while (< i n)
+      (let [lead (get s i)
+            surrogate (and (= lead 237) (< (+ i 2) n)
+                           (= 160 (& (get s (+ i 1)) 224)) (= 128 (& (get s (+ i 2)) 192)))
+            cp (cond (< lead 128) (cast i64 lead)
+                     surrogate (+ 0xd000 (+ (<< (cast i64 (& (get s (+ i 1)) 63)) 6)
+                                             (cast i64 (& (get s (+ i 2)) 63))))
+                     :else (cast i64 (.value (rune-at s i))))]
+        (when (> cp 65535)
+          (store! (index out j) (p/cast u16 (+ 55296 (>> (- cp 65536) 10)))) (set! j (+ j 1)))
+        (store! (index out j) (p/cast u16 (if (> cp 65535) (+ 56320 (& 1023 cp)) cp)))
+        (set! j (+ j 1))
+        (set! i (cond (< lead 128) (+ i 1) surrogate (+ i 3) :else (next-boundary s i)))))
+    (View :text x :cycle (gc/cycles) :units j :data out)))
+(defn view [(x u64)] (-> View)
+  (let [i (cast i64 (& (^ (>> x 4) (>> x 11)) 31))
+        row (index (p/cast (ptr View) (views)) i)]
+    (unless (and (= x (.text row)) (= (gc/cycles) (.cycle row)))
+      (store! row (widen x)))
+    (load row)))
+(defn size [(x u64)] (-> i64) (if (utf/ascii? x) (v/length x) (.units (view x))))
+(defn char-at [(x u64) (i i64)] (-> u64)
+  (if (utf/ascii? x)
+    (if (and (>= i 0) (< i (v/length x))) (v/small (cast i64 (get (v/string x) i))) (ch/bounds! i (v/length x) true))
+    (let [s (view x)]
+      (if (and (>= i 0) (< i (.units s))) (v/small (ch/unit (.data s) i)) (ch/bounds! i (.units s) true)))))
+(defn part [(x u64) (start i64) (end i64)] (-> u64)
+  (if (utf/ascii? x) (utf/part x start end)
+    (let [s (view x)]
+      (cond (or (< start 0) (> end (.units s)) (< end start)) (utf/range! start end (.units s) true)
+            (and (= start 0) (= end (.units s))) x
+            :else (utf/decode (index (.data s) start) (- end start))))))
+(defn matches? [(source (ptr u16)) (i i64) (pattern (ptr u16)) (n i64)] (-> bool)
+  (block :done
+    (for [j (range 0 n)]
+      (unless (= (ch/unit source (+ i j)) (ch/unit pattern j)) (return-from :done false)))
+    true))
+(defn search [(x u64) (needle u64) (from i64) (last bool)] (-> u64)
+  (block :done
+    (when (and (v/small? needle) (or (< (v/number needle) 0) (> (v/number needle) 1114111)))
+      (return-from :done (v/small -1)))
+    (unless (or (v/small? needle) (v/is? needle v/STR)) (return-from :done v/ABSENT))
+    (let [pattern (if (v/small? needle) (utf/single (v/number needle)) needle)]
+      (when (= (v/length pattern) 0)
+        (return-from :done (v/small (min (size x) (max (if last -1 0) from)))))
+      (when (utf/ascii? x)
+        (return-from :done (v/small (utf/search (v/string x) (v/string pattern) from last))))
+      (let [s (view x) pat (view pattern) limit (- (.units s) (.units pat))
+            (mut i) (if last (min from limit) (max 0 from)) step (if last -1 1)]
+        (while (and (>= i 0) (<= i limit))
+          (when (matches? (.data s) i (.data pat) (.units pat)) (return-from :done (v/small i)))
+          (set! i (+ i step)))
+        (v/small -1)))))
+
+; The remaining entries share Clojure's guarded string intrinsics.
+(const LENGTH 0)
+(const CHAR-AT 1)
+(const PART 2)
+(const INDEX 3)
+(const LAST 4)
+(const HOST 5)
+(defn method-id [(r (ptr cf/Constant)) (n i64)] (-> i64)
+  (let [owner (v/string (.owner r)) nm (v/string (.name r))]
+    (cond
+      (not (or (= owner "java.lang.String") (= owner "java.lang.CharSequence") (= owner "java.lang.Object"))) -1
+      (and (= n 0) (= nm "length")) LENGTH
+      (and (= n 1) (= nm "charAt")) CHAR-AT
+      (and (= nm "substring") (or (= n 1) (= n 2))) PART
+      (and (= nm "subSequence") (= n 2)) PART
+      (and (= nm "indexOf") (or (= n 1) (= n 2))) INDEX
+      (and (= nm "lastIndexOf") (or (= n 1) (= n 2))) LAST
+      :else (let [k (js/method-id nm n)] (if (< k 0) -1 (+ HOST k))))))
+(defn apply [(id i64) (args (slice u64))] (-> u64)
+  (let [x (get args 0) y (if (> (len args) 1) (get args 1) 0)]
+    (cond (or (< id 0) (not (v/is? x v/STR))) v/ABSENT
+          (= id LENGTH) (v/small (size x))
+          (= id CHAR-AT) (char-at x (v/number y))
+          (= id PART) (part x (v/number y) (if (= (len args) 3) (v/number (get args 2)) (size x)))
+          (or (= id INDEX) (= id LAST))
+          (search x y (cond (= (len args) 3) (v/number (get args 2)) (= id LAST) (size x) :else 0) (= id LAST))
+          :else
+          (let [result (js/direct x (- id HOST) (p/cast (ptr u64) y))]
+            (cond (= result v/TRUE) (v/small 1) (= result v/FALSE) (v/small 0) :else result)))))

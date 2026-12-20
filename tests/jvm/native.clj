@@ -3,6 +3,7 @@
   (:import [fixture Example Example$Direction Scale]))
 
 (defn -main [class-name]
+  (assert (Example/exerciseSites))
   (assert (= 1 Example/initialized))
   (assert (zero? Example/lazyCount))
   (assert (= 42 fixture.Example$Lazy/value))

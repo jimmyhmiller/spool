@@ -40,6 +40,50 @@ public final class Example extends Base implements Scale {
     }
     public interface Child extends Scale {}
     public static int run(Scale f, int x) { return f.apply(x); }
+    private static int readScale(Base x) { return x.scale; }
+    private static int callApply(Base x) { return x.apply(2); }
+    private static boolean textAt(CharSequence s) {
+        return s.length() == 4 && s.charAt(1) == '\ud83d' && s.charAt(2) == '\ude42';
+    }
+    private synchronized boolean locked() { return Thread.holdsLock(this); }
+    private static synchronized boolean classLocked() { return Thread.holdsLock(Example.class); }
+
+    // A recursive call can succeed while the initializer that made it
+    // subsequently fails. It must never publish an initialized call site.
+    private static final class Recursive {
+        static {
+            if (readRecursive() == 1) throw new IllegalStateException();
+        }
+        static int read() { return 1; }
+    }
+    private static int readRecursive() { return Recursive.read(); }
+    public static boolean exerciseSites() {
+        Base base = new Base(4);
+        Example child = new Example(3);
+        String text = "a\ud83d\ude42b";
+        if (!textAt(text) || !textAt(new StringBuilder(text))) return false;
+        if (!text.startsWith("a") || text.equals("other") || text.equals(null)) return false;
+        if (text.indexOf('b') != 3 || text.lastIndexOf("b", 2) != -1) return false;
+        if (text.indexOf(0x1f642) != 1 || text.indexOf(0xde42) != 2) return false;
+        if (!text.substring(3).equals("b") || text.subSequence(1, 3).length() != 2) return false;
+        if (text.substring(1, 2).length() != 1 || text.substring(2, 3).charAt(0) != '\ude42') return false;
+        ToIntFunction<String> length = String::length;
+        if (length.applyAsInt(text) != 4) return false;
+        try { textAt(null); return false; } catch (NullPointerException expected) {}
+        try { text.charAt(4); return false; } catch (StringIndexOutOfBoundsException expected) {}
+        for (int i = 0; i < 8; i++) {
+            boolean pickBase = i % 3 == 0;
+            Base x = pickBase ? base : child;
+            if (readScale(x) != (pickBase ? 4 : 3)) return false;
+            if (callApply(x) != (pickBase ? 8 : 7)) return false;
+            if (!child.locked() || !classLocked()) return false;
+        }
+        try { readScale(null); return false; } catch (NullPointerException expected) {}
+        try { callApply(null); return false; } catch (NullPointerException expected) {}
+        try { readRecursive(); return false; } catch (ExceptionInInitializerError expected) {}
+        try { readRecursive(); return false; } catch (NoClassDefFoundError expected) {}
+        return true;
+    }
     public static Map<String,String> defaultMap() {
         final Map<String,String> storage = new LinkedHashMap<>();
         Map<String,String> view = new AbstractMap<String,String>() {

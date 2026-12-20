@@ -10,6 +10,8 @@
 (import "jvm.dynamic" :as dyn)
 (import "jvm.values" :as val)
 (import "clj.value" :as v)
+(import "clj.invoke" :as inv)
+(import "jvm.strings" :as strings)
 (import "clj.hash" :as h)
 (import "clj.print" :as pr)
 (import "clj.types" :as ty)
@@ -95,42 +97,58 @@
         (if (and (= op 184) (= name "valueOf") (v/is? result v/LONG) (>= (val/wrapper owner) 0))
           (val/box (val/wrapper owner) (v/number result) true)
           (val/input (v/string (.result sig)) result))))))
+(defn reference [(site u64)] (-> (ptr cf/Constant))
+  (cf/cp (.file (l/class (v/a site))) (v/number (v/b site))))
 (defn dispatch [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
-  (call-site 0 op r args))
-; A symbolic reference resolves once. A virtual invocation also depends
-; on the receiver class. Keep the first class and fall back to descriptor
-; lookup for a different receiver.
+  (let [text (and (or (= op 182) (= op 185)) (v/is? (get args 0) v/STR))
+        r0 (if text (strings/apply (strings/method-id r (- (len args) 1)) args) v/ABSENT)]
+    (if (= r0 v/ABSENT) (call-site 0 op r args) r0)))
+; Only publish a direct entry after a successful invocation. In particular
+; a call made recursively by <clinit> must not allow another thread to
+; skip initialization. Synchronized methods always take their monitor.
 (defn call-site [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (= op 184) x (if static 0 (get args 0)) name (v/string (.name r)) desc (v/string (.desc r))]
       (when (and (not static) (= x 0)) (return-from :done (val/null!)))
       (let [dynamic (or (= op 182) (= op 185))
-            key (if (and dynamic (v/is? x v/OBJECT)) (v/a x) 0)
-            cached (if (= site 0) 0 (v/d site))]
-        (when (and (!= cached 0) (= key (v/a cached)))
-          (let [result (method/invoke (v/b cached) args)]
-            (return-from :done (if (and (= name "<init>") (!= result v/FAIL)) x result))))
-        (let [owner (if dynamic (l/owner-of x) (l/resolve (v/string (.owner r))))]
-          (when (= owner v/FAIL) (return-from :done v/FAIL))
-          (let [cell (l/lookup owner name desc true)]
-            (cond
-              (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
-              (problem! "java.lang.NoSuchMethodError" r)
-              (= cell 0)
-              (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
-                (sched/drop! took) result)
-              (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
-              :else
-              (do (when (and (= cached 0) (!= site 0)) (v/put-d! site (v/two v/BOX key cell)))
-                  (let [result (method/invoke cell args)]
-                    (if (and (= name "<init>") (!= result v/FAIL)) x result))))))))))
+            owner (if dynamic (l/owner-of x) (l/resolve (v/string (.owner r))))]
+        (when (= owner v/FAIL) (return-from :done v/FAIL))
+        (let [cell (l/lookup owner name desc true)]
+          (cond
+            (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
+            (problem! "java.lang.NoSuchMethodError" r)
+            (= cell 0)
+            (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+              (sched/drop! took) result)
+            (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
+            :else
+            (let [result (method/invoke cell args) init (= name "<init>")]
+              (when (and (!= site 0) (= 0 (v/d site)) (!= result v/FAIL)
+                         (not (cf/has? (v/length cell) cf/SYNCHRONIZED))
+                         (or (not static) (l/initialized? (v/a cell))))
+                (let [key (if dynamic (v/a x) 0)
+                      entry (if (load (method/trace)) 0 (v/d cell))]
+                  (v/put-d! site (v/make v/BOX (if init 1 0) key cell entry 0))))
+              (if (and init (!= result v/FAIL)) x result))))))))
+; Method descriptors and arities are fixed at the call site. Virtual
+; calls guard the actual receiver class. Tracing still sees every throw.
+(defn invoke :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cached (v/settled-d site) op (v/length site) args (slice::new argv n)
+        x (if (= op 184) 0 (load argv))]
+    (if (and (!= 0 cached) (if (= 0 (v/a cached)) (or (= op 184) (!= x 0))
+                             (and (v/is? x v/OBJECT) (= (v/a x) (v/a cached)))))
+      (let [f (v/c cached) result (if (= f 0) (method/invoke (v/b cached) args) (inv/apply f args))]
+        (if (and (= 1 (v/length cached)) (!= result v/FAIL)) x result))
+      (call-site site op (reference site) args))))
+(defn string-call :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [result (strings/apply (v/number (v/c site)) (slice::new argv n))]
+    (if (= result v/ABSENT) (invoke site n argv) result)))
 (defn field-op [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (< op 180) write (or (= op 179) (= op 181)) x (if static 0 (get args 0))
-          name (v/string (.name r)) cl (v/string (.owner r)) cached (v/d site)
+          name (v/string (.name r)) cl (v/string (.owner r))
           value (if write (get args (- (len args) 1)) 0)]
       (when (and (not static) (= x 0)) (return-from :done (val/null!)))
-      (when (!= cached 0) (return-from :done (method/access cached x write value)))
       (let [owner (l/resolve cl)]
         (when (= owner v/FAIL) (return-from :done v/FAIL))
         (let [cell (l/lookup owner name (v/string (.desc r)) false) base (v/base x)]
@@ -145,10 +163,28 @@
             (= cell 0) (problem! "java.lang.NoSuchFieldError" r)
             (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
             :else (do (v/put-d! site cell) (method/access cell x write value))))))))
-(defn class-op [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+; A linked field is shared across subclasses. Bypass the slow receiver
+; check only for the class that was validated by method/access. Static
+; reads use the storage of the declaring class after initialization.
+(defn field :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [cell (v/settled-d site) op (v/length site) write (or (= op 179) (= op 181))
+        x (if (< op 180) 0 (load argv))]
+    (cond
+      (= 0 cell) (field-op site op (reference site) (slice::new argv n))
+      (and (= 180 op) (v/is? x v/OBJECT) (= (v/a x) (v/d cell)))
+      (method/field-value (v/a (v/d x)) (l/info cell))
+      (and (= 178 op) (l/initialized? (v/a cell)))
+      (method/field-value (v/a (.statics (l/class (v/a cell)))) (l/info cell))
+      (and (>= op 180) (= 0 x)) (val/null!)
+      :else (method/access cell x write (if write (load (index argv (- n 1))) 0)))))
+(defn array-op :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (val/array-op (v/length site) (slice::new argv n)))
+(defn class-op [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
-    (let [name (v/string (.value r)) owner (l/resolve name) x (arg args 0)]
+    (let [name (v/string (.value r)) cached (v/settled-d site)
+          owner (if (= 0 cached) (l/resolve name) cached) x (arg args 0)]
       (when (= owner v/FAIL) (return-from :done v/FAIL))
+      (when (and (!= owner 0) (= cached 0)) (v/put-d! site owner))
       (cond (= op 187) (if (= owner 0) (ty/named name) (method/allocate owner))
             (= op 189) (val/allocate (ar/descriptor (ty/named name)) (v/number x))
             (= op 197)
@@ -162,17 +198,14 @@
   (let [op (v/length site) a (v/number (v/b site)) args (slice::new argv n) x (arg args 0)]
     (cond
       (between? op 96 152) (math/compute op x (arg args 1))
-      (or (between? op 46 53) (between? op 79 86) (= op 190)) (val/array-op op args)
       (= op 188) (val/allocate (val/primitive-array a) (v/number x))
       (= op 191) (if (= 0 x) (val/null!) (v/raise! x))
       (= op 194) (monitor/enter! x)
       (= op 195) (monitor/exit! x)
       :else
       (let [owner (v/a site) file (.file (l/class owner)) r (cf/cp file a)]
-        (cond (between? op 178 181) (field-op site op r args)
-              (between? op 182 185) (call-site site op r args)
-              (= op 186) (dyn/dynamic site file r args)
-              (= (.tag r) 7) (class-op op r args)
+        (cond (= op 186) (dyn/dynamic site file r args)
+              (= (.tag r) 7) (class-op site op r args)
               :else (v/error! "java.lang.LinkageError" "Unsupported loadable constant"))))))
 (defn handler :cc (cc/NativeCc::C) [(name u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (load (v/pending))]
@@ -181,5 +214,9 @@
   (val/init!)
   (l/init! (bind/address (fnptr-of method/initialize)) (bind/address (fnptr-of method/virtual)))
   (link/install! link/JAVA (fnptr-of execute))
+  (link/install! link/JAVA-FIELD (fnptr-of field))
+  (link/install! link/JAVA-INVOKE (fnptr-of invoke))
+  (link/install! link/JAVA-ARRAY (fnptr-of array-op))
+  (link/install! link/JAVA-TEXT (fnptr-of string-call))
   (link/install! link/JAVA-CATCH (fnptr-of handler))
   (set! (.invoke (bridge/loader)) (fnptr-of method/request)))

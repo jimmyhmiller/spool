@@ -12,6 +12,7 @@
 (import "clj.utf" :as utf)
 (import "clj.vector" :as vec)
 (import "clj.links" :as link)
+(import "jvm.strings" :as strings)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as op)
 (import "coil.primitive" :as p :use [zeroed])
@@ -95,11 +96,28 @@
               (e/at! g more))))))
     (if (= next (cir/none)) (do (e/checked! g result) (do))
       (do (e/ret! g (e/lit g v/FAIL)) (e/at! g next)))))
+; These operation families are known at lowering time. Go straight to
+; their link slots, without another opcode dispatch for each execution.
+(defn runtime-slot [(k i64)] (-> i64)
+  (cond (between? k 178 181) link/JAVA-FIELD
+        (between? k 182 185) link/JAVA-INVOKE
+        (or (between? k 46 53) (between? k 79 86) (= k 190)) link/JAVA-ARRAY
+        :else link/JAVA))
+; Resolve the same guarded String intrinsics used by Clojure interop.
+; The verifier has consumed invokeinterface's count, so the second
+; operand is available for the method number in both execution modes.
+(defn string-method [(x (ptr Emit)) (q (ptr Instruction))] (-> i64)
+  (if (or (= 182 (.op q)) (= 185 (.op q)))
+    (strings/method-id (cf/cp (.file (.plan x)) (.a q)) (- (.pops q) 1))
+    -1))
 (defn runtime! [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> void)
-  (let [g (.g x) n (.pops q) site (v/make v/JAVA-SITE (.op q) (.owner x) (v/small (.a q)) (v/small (.b q)) 0)]
+  (let [g (.g x) n (.pops q) text (string-method x q)
+        slot (if (< text 0) (runtime-slot (.op q)) link/JAVA-TEXT)
+        second (if (< text 0) (.b q) text)
+        site (v/make v/JAVA-SITE (.op q) (.owner x) (v/small (.a q)) (v/small second) 0)]
     (when (> n (.capacity g)) (set! (.capacity g) n))
     (for [i (range 0 n)] (e/st! g (.out g) (* i 8) (operand x (+ base i))))
-    (let [result (e/raw-call! g link/JAVA (e/lit g site) (e/iconst g n) (.out g))]
+    (let [result (e/raw-call! g slot (e/lit g site) (e/iconst g n) (.out g))]
       (e/clear-args! g n)
       (checked! x result)
       (when (!= 0 (.result q)) (put! x base result))

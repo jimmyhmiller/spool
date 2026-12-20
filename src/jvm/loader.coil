@@ -39,10 +39,13 @@
   (store! (initialize-fn) initialize) (store! (virtual-fn) virtual))
 (defn name [(owner u64)] (-> String) (v/string (.name (.file (class owner)))))
 (defn loaded [(name String)] (-> u64) (v/lookup (load (classes)) name))
+; The interface table belongs to the class handle for its entire lifetime.
+; Its spare b word is the back pointer to the linked class, or nil for
+; classes provided by the host. In particular a different class handle
+; with the same binary name does not inherit this link.
 (defn owner-of [(object u64)] (-> u64)
-  (if (not (v/is? object v/OBJECT)) 0
-    (let [raw (loaded (ty/cls-name (v/a object)))]
-      (if (and (!= raw 0) (= (.handle (class raw)) (v/a object))) raw 0))))
+  (if (and (v/is? object v/OBJECT) (!= 0 (v/a object)))
+    (gc/acquire (mut (.b (v/obj (v/c (v/a object)))))) 0))
 (defn valid-name? [(s String)] (-> bool)
   (block :done
     (let [(mut dot) true]
@@ -166,6 +169,7 @@
             (set! (.enum-info c) row) (enums/register! cl row)))
         (set! (.init c) (v/one v/DELAY (bind/parallel (load (initialize-fn)) "<clinit>" raw)))
         (ty/methods! cl methods)
+        (v/put-b! (v/c cl) raw)
         (v/add! (load (classes)) (.name f) raw)))))
 (defn resolve! [(name String)] (-> u64)
   (block :done
@@ -189,10 +193,11 @@
         (let [owner (prepare! raw (cf/file parsed))]
           (store! (load-stack) stack) owner)))))
 (defn resolve [(name String)] (-> u64)
-  (let [existing (loaded name)]
-    (cond (!= 0 existing) existing
-          (not (bridge/candidate? name)) 0
-          :else (let [took (sched/take!) owner (resolve! name)] (sched/drop! took) owner))))
+  (if (not (bridge/candidate? name)) 0
+    (let [existing (loaded name)]
+      (if (!= 0 existing) existing
+        (let [took (sched/take!) owner (resolve! name)] (sched/drop! took) owner)))))
+(defn initialized? [(owner u64)] (-> bool) (= 2 (v/phase (.init (class owner)))))
 (defn initialize! [(owner u64)] (-> u64)
   (let [cell (.init (class owner))]
     (cond (= 2 (v/phase cell)) 0
