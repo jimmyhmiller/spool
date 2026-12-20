@@ -1,0 +1,310 @@
+;;; The class file reader owns no loader or compiler state. Names in the
+;;; constant pool use binary (dotted) names, descriptors keep their JVM spelling.
+(module jvm.classfile)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.heap" :as gc)
+(import "clj.bytes" :as bs)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(const PUBLIC 1)
+(const PRIVATE 2)
+(const PROTECTED 4)
+(const STATIC 8)
+(const FINAL 16)
+(const SYNCHRONIZED 32)
+(const BRIDGE 64)
+(const VARARGS 128)
+(const NATIVE 256)
+(const INTERFACE 512)
+(const ABSTRACT 1024)
+(const ENUM 16384)
+(defn has? [(flags i64) (bit i64)] (-> bool) (!= 0 (& flags bit)))
+
+(defstruct Signature [(params u64) (result u64) (slots i64)])
+(defstruct Constant [(tag i64) (left i64) (right i64) (value u64)
+                     (owner u64) (name u64) (desc u64) (sig (ptr Signature))])
+(defstruct Catch [(start i64) (end i64) (target i64) (type u64)])
+(defstruct Member [(flags i64) (name u64) (desc u64) (sig (ptr Signature))
+                   (initial i64) (locals i64) (stack i64) (code u64)
+                   (handlers u64) (lines u64) (slot i64)])
+(defstruct File [(major i64) (flags i64) (name u64) (parent u64) (interfaces u64)
+                 (pool (ptr Constant)) (size i64) (fields u64) (methods u64)
+                 (source u64) (bootstraps u64)])
+(defstruct Reader [(bytes u64) (pos i64) (end i64) (error String) (file (ptr File))])
+(defn file [(x u64)] (-> (ptr File)) (p/cast (ptr File) x))
+(defn member [(x u64)] (-> (ptr Member)) (p/cast (ptr Member) x))
+(defn handler [(x u64)] (-> (ptr Catch)) (p/cast (ptr Catch) x))
+(defn bad! [(r (ptr Reader)) (msg String)] (-> void)
+  (when (= "" (.error r)) (set! (.error r) msg)))
+(defn good? [(r (ptr Reader))] (-> bool) (= "" (.error r)))
+(defn take! [(r (ptr Reader)) (n i64)] (-> i64)
+  (let [p (.pos r)]
+    (if (or (< n 0) (> n (- (.end r) p))) (do (bad! r "Truncated class file") -1)
+      (do (set! (.pos r) (+ p n)) p))))
+(defn read! [(r (ptr Reader)) (n i64)] (-> i64)
+  (let [pos (take! r n)]
+    (if (< pos 0) 0 (p/cast i64 (bs/uint (.bytes r) pos n false)))))
+(defn u1 [(r (ptr Reader))] (-> i64) (read! r 1))
+(defn u2 [(r (ptr Reader))] (-> i64) (read! r 2))
+(defn u4 [(r (ptr Reader))] (-> i64) (read! r 4))
+(defn byte [(b u64) (pos i64)] (-> i64) (p/cast i64 (bs/at b pos)))
+(defn string! [(r (ptr Reader))] (-> u64)
+  (block :done
+    (let [n (u2 r) start (take! r n) end (+ start n) b (.bytes r)
+          (mut i) start (mut j) 0]
+      (when (< start 0) (return-from :done 0))
+      (while (and (< i end) (> (byte b i) 0) (< (byte b i) 128)) (set! i (+ i 1)))
+      (when (= i end)
+        (return-from :done (v/text (cast String (slice::new (index (bs/ptr-of b) start) n)))))
+      ; Modified UTF-8 encodes U+0000 as C0 80 and supplementary code
+      ; points as two separately encoded UTF-16 surrogate code units.
+      (let [buf (p/cast (ptr u16) (gc/bytes! (* n 2)))]
+        (set! i start)
+        (while (< i end)
+          (let [first (byte b i)
+                w (cond (= first 0) 0 (< first 128) 1 (< first 192) 0 (< first 224) 2 (< first 240) 3 :else 0)
+                (mut code) (& first (cond (= w 1) 127 (= w 2) 31 :else 15))]
+            (when (or (= w 0) (> (+ i w) end))
+              (bad! r "Invalid modified UTF-8") (return-from :done 0))
+            (for [k (range 1 w)]
+              (let [c (byte b (+ i k))]
+                (when (!= 128 (& c 192)) (bad! r "Invalid UTF-8 continuation") (return-from :done 0))
+                (set! code (| (<< code 6) (& 63 c)))))
+            (when (or (and (= w 2) (!= code 0) (< code 128)) (and (= w 3) (< code 2048)))
+              (bad! r "Overlong UTF-8 encoding") (return-from :done 0))
+            (store! (index buf j) (p/cast u16 code)) (set! j (+ j 1)) (set! i (+ i w))))
+        (utf/decode buf j)))))
+(defn translate [(s String) (from i64) (to i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (for [c s] (push! (mut b) (if (= (p/cast i64 c) from) (p/cast u8 to) c)))
+    (v/finish! (mut b))))
+(defn binary [(s String)] (-> u64) (translate s 47 46))
+(defn path [(s String)] (-> u64) (translate s 46 47))
+(defn wide? [(type u64)] (-> bool) (or (= (v/string type) "long") (= (v/string type) "double")))
+(defn primitive [(c i64)] (-> String)
+  (cond (= c 66) "byte" (= c 67) "char" (= c 68) "double" (= c 70) "float"
+        (= c 73) "int" (= c 74) "long" (= c 83) "short" (= c 90) "boolean" (= c 86) "void" :else ""))
+(defn code [(s String) (i i64)] (-> i64) (if (or (< i 0) (>= i (len s))) -1 (p/cast i64 (get s i))))
+(defn one-type [(s String) (at (ptr i64)) (allow-void bool)] (-> u64)
+  (block :done
+    (let [start (load at) (mut i) start (mut x) (: 0 u64)]
+      (while (= 91 (code s i)) (set! i (+ 1 i)))
+      (when (> (- i start) 255) (return-from :done 0))
+      (if (= (code s i) 76)
+        (let [name (+ i 1)]
+          (set! i name)
+          (while (and (< i (len s)) (!= 59 (code s i)))
+            (when (or (= 46 (code s i)) (= 91 (code s i))) (return-from :done 0))
+            (set! i (+ 1 i)))
+          (when (or (= i name) (= i (len s))) (return-from :done 0))
+          (when (= name (+ 1 start)) (set! x (binary (sub s name i)))))
+        (let [name (primitive (code s i))]
+          (when (or (= "" name) (and (= name "void") (or (not allow-void) (!= start i))))
+            (return-from :done 0))
+          (when (= i start) (set! x (v/intern name)))))
+      (store! at (+ 1 i))
+      (if (= 0 x) (binary (sub s start (+ i 1))) x))))
+(defn signature [(descriptor u64) (method bool)] (-> (ptr Signature))
+  (block :done
+    (let [s (v/string descriptor) (mut pos) 0 params (v/buffer 4)
+          sig (p/cast (ptr Signature) (gc/allocate (sizeof Signature) false))
+          invalid (p/cast (ptr Signature) 0)]
+      (when method
+        (when (!= 40 (code s 0)) (return-from :done invalid))
+        (set! pos 1)
+        (while (!= 41 (code s pos))
+          (let [x (one-type s (mut pos) false)]
+            (when (= x 0) (return-from :done invalid))
+            (set! (.slots sig) (+ (.slots sig) (if (wide? x) 2 1)))
+            (when (> (.slots sig) 255) (return-from :done invalid))
+            (v/append! params x)))
+        (set! pos (+ pos 1)))
+      (set! (.result sig) (one-type s (mut pos) method))
+      (when (or (= 0 (.result sig)) (!= pos (len s))) (return-from :done invalid))
+      (set! (.params sig) (vec/from-buffer params))
+      sig)))
+(defn cp [(f (ptr File)) (i i64)] (-> (ptr Constant))
+  (index (.pool f) (if (and (> i 0) (< i (.size f))) i 0)))
+(defn expect [(r (ptr Reader)) (i i64) (tag i64)] (-> (ptr Constant))
+  (let [c (cp (.file r) i)]
+    (if (= tag (.tag c)) c
+      (do (bad! r "Invalid constant pool reference") (cp (.file r) 0)))))
+(defn text [(r (ptr Reader)) (i i64)] (-> u64) (.value (expect r i 1)))
+(defn class-name [(r (ptr Reader)) (i i64)] (-> u64) (.value (expect r i 7)))
+(defn pool! [(r (ptr Reader))] (-> void)
+  (block :done
+    (let [f (.file r) n (u2 r) (mut i) 1]
+      (when (or (< n 1) (> n (+ 1 (- (.end r) (.pos r)))))
+        (bad! r "Invalid constant pool length") (return-from :done (do)))
+      (set! (.size f) n)
+      (set! (.pool f) (p/cast (ptr Constant) (gc/allocate (* n (sizeof Constant)) false)))
+      (while (and (< i n) (good? r))
+        (let [c (cp f i) t (u1 r)]
+          (set! (.tag c) t)
+          (cond
+            (= t 1) (set! (.value c) (string! r))
+            (= t 3) (set! (.value c) (v/small (p/cast i64 (p/cast i32 (u4 r)))))
+            (= t 4) (set! (.value c) (v/float32 (p/cast u32 (u4 r))))
+            (or (= t 5) (= t 6))
+            (let [x (read! r 8)]
+              (set! (.value c) (if (= t 5) (v/integer x) (v/one v/DOUBLE (p/cast u64 x))))
+              (set! i (+ i 1)) (when (>= i n) (bad! r "Missing reserved long/double slot")))
+            (or (= t 7) (= t 8) (= t 16) (= t 19) (= t 20)) (set! (.left c) (u2 r))
+            (or (and (>= t 9) (<= t 12)) (= t 17) (= t 18))
+            (do (set! (.left c) (u2 r)) (set! (.right c) (u2 r)))
+            (= t 15) (do (set! (.left c) (u1 r)) (set! (.right c) (u2 r)))
+            :else (bad! r "Invalid constant pool tag")))
+        (set! i (+ 1 i)))
+      (unless (good? r) (return-from :done (do)))
+      (for [j (range 1 n)]
+        (let [c (cp f j) t (.tag c)]
+          (cond
+            (= t 7) (set! (.value c) (binary (v/string (text r (.left c)))))
+            (or (= t 8) (= t 16) (= t 19) (= t 20)) (set! (.value c) (text r (.left c)))
+            (= t 12) (do (set! (.name c) (text r (.left c))) (set! (.desc c) (text r (.right c))))
+            :else (do))))
+      (for [j (range 1 n)]
+        (let [c (cp f j) t (.tag c)]
+          (when (or (and (>= t 9) (<= t 11)) (= t 17) (= t 18))
+            (let [nat (expect r (.right c) 12)]
+              (when (< t 17) (set! (.owner c) (class-name r (.left c))))
+              (set! (.name c) (.name nat)) (set! (.desc c) (.desc nat))
+              (set! (.sig c) (signature (.desc nat) (and (!= t 9) (!= t 17))))
+              (when (= 0 (p/cast u64 (.sig c))) (bad! r "Invalid member descriptor"))))
+          (when (= t 15)
+            (let [k (.left c) target (.tag (cp f (.right c)))]
+              (when (or (< k 1) (> k 9) (if (<= k 4) (!= target 9)
+                        (if (= k 9) (!= target 11) (not (or (= target 10) (and (= target 11) (or (= k 6) (= k 7))))))))
+                (bad! r "Invalid method handle")))))))))
+
+;;; Each attribute has its own length limit. Unrecognized debugging and
+;;; annotation attributes can be skipped without interpreting their contents.
+(defn attribute! [(r (ptr Reader))] (-> String)
+  (let [name (text r (u2 r)) n (u4 r)]
+    (if (> n (- (.end r) (.pos r))) (bad! r "Truncated attribute")
+      (set! (.end r) (+ (.pos r) n)))
+    (v/string name)))
+(defn finish-attribute! [(r (ptr Reader)) (end i64)] (-> void)
+  (when (!= (.pos r) (.end r)) (bad! r "Incorrect attribute length"))
+  (set! (.end r) end))
+(defn code! [(r (ptr Reader)) (m (ptr Member))] (-> void)
+  (block :done
+    (set! (.stack m) (u2 r)) (set! (.locals m) (u2 r))
+    (let [n (u4 r) start (take! r n)]
+      (when (or (< start 0) (= n 0) (> n 65535) (!= (.code m) 0))
+        (bad! r "Invalid Code attribute") (return-from :done (do)))
+      (set! (.code m) (bs/from-memory (index (bs/ptr-of (.bytes r)) start) n))
+      (let [k (u2 r)]
+        (when (> k 0) (set! (.handlers m) (v/buffer k)))
+        (for [i (range 0 k)]
+          (let [h (handler (gc/allocate (sizeof Catch) false)) lo (u2 r) hi (u2 r) dest (u2 r) type (u2 r)]
+            (when (or (>= lo hi) (> hi n) (>= dest n))
+              (bad! r "Invalid exception handler range") (return-from :done (do)))
+            (set! (.start h) lo) (set! (.end h) hi) (set! (.target h) dest)
+            (unless (= 0 type) (set! (.type h) (class-name r type)))
+            (v/append! (.handlers m) (p/cast u64 h)))))
+      (let [k (u2 r)]
+        (for [i (range 0 k)]
+          (unless (good? r) (return-from :done (do)))
+          (let [end (.end r) name (attribute! r)]
+            (if (= name "LineNumberTable")
+              (let [count (u2 r)]
+                (when (= 0 (.lines m)) (set! (.lines m) (v/buffer count)))
+                (for [j (range 0 count)]
+                  (let [pc (u2 r) line (u2 r)]
+                    (when (>= pc n) (bad! r "Invalid line number offset") (return-from :done (do)))
+                    (v/append! (.lines m) (v/small (| (<< pc 16) line))))))
+              (set! (.pos r) (.end r)))
+            (finish-attribute! r end)))))))
+(defn members! [(r (ptr Reader)) (methods bool)] (-> u64)
+  (block :done
+    (let [n (u2 r) list (v/buffer n) names (v/table)]
+      (for [i (range 0 n)]
+        (unless (good? r) (return-from :done 0))
+        (let [m (member (gc/allocate (sizeof Member) false)) flags (u2 r)
+              name (text r (u2 r)) desc (text r (u2 r)) sig (signature desc methods)
+              key (v/join (v/string (v/join (v/string name) ":")) (v/string desc))]
+          (when (or (= 0 name) (= 0 (v/length name)) (= 0 (p/cast u64 sig)))
+            (bad! r "Invalid member signature") (return-from :done 0))
+          (when (!= 0 (v/lookup names (v/string key)))
+            (bad! r "Duplicate member") (return-from :done 0))
+          (v/add! names key v/TRUE)
+          (set! (.name m) name) (set! (.desc m) desc) (set! (.flags m) flags) (set! (.sig m) sig)
+          (let [k (u2 r)]
+            (for [j (range 0 k)]
+              (unless (good? r) (return-from :done 0))
+              (let [end (.end r) attr (attribute! r)]
+                (cond
+                  (and methods (= attr "Code")) (code! r m)
+                  (and (not methods) (= attr "ConstantValue"))
+                  (let [idx (u2 r) tag (.tag (cp (.file r) idx))]
+                    (unless (or (and (>= tag 3) (<= tag 6)) (= tag 8)) (bad! r "Invalid ConstantValue"))
+                    (set! (.initial m) idx))
+                  :else (set! (.pos r) (.end r)))
+                (finish-attribute! r end))))
+          (when methods
+            (when (= (!= 0 (.code m)) (has? flags (| NATIVE ABSTRACT))) (bad! r "Unexpected or missing Code attribute"))
+            (when (and (!= 0 (.code m)) (< (.locals m) (+ (.slots sig) (if (has? flags STATIC) 0 1))))
+              (bad! r "Arguments do not fit in local variables")))
+          (v/append! list (p/cast u64 m))))
+      list)))
+(defn bootstraps! [(r (ptr Reader))] (-> void)
+  (block :done
+    (let [n (u2 r) table (v/buffer n)]
+      (for [i (range 0 n)]
+        (let [method (u2 r) k (u2 r) args (v/buffer (+ 1 k))]
+          (expect r method 15)
+          (v/append! args (v/small method))
+          (for [j (range 0 k)]
+            (let [id (u2 r)]
+              (when (= 0 (.tag (cp (.file r) id)))
+                (bad! r "Invalid bootstrap argument") (return-from :done (do)))
+              (v/append! args (v/small id))))
+          (v/append! table args)))
+      (set! (.bootstraps (.file r)) table))))
+(defn read-file! [(r (ptr Reader))] (-> void)
+  (block :done
+    (let [f (.file r) magic (u4 r) minor (u2 r) major (u2 r)]
+      (when (!= 0xcafebabe magic) (bad! r "Invalid class file magic") (return-from :done (do)))
+      (when (or (< major 45) (> major 65) (and (>= major 56) (!= minor 0)))
+        (bad! r "Unsupported class file version") (return-from :done (do)))
+      (set! (.major f) major)
+      (pool! r)
+      (unless (good? r) (return-from :done (do)))
+      (set! (.flags f) (u2 r))
+      (set! (.name f) (class-name r (u2 r)))
+      (let [parent (u2 r) n (u2 r) faces (v/buffer n)]
+        (unless (= parent 0) (set! (.parent f) (class-name r parent)))
+        (for [i (range 0 n)] (v/append! faces (class-name r (u2 r))))
+        (set! (.interfaces f) faces))
+      (set! (.fields f) (members! r false))
+      (set! (.methods f) (members! r true))
+      (let [n (u2 r)]
+        (for [i (range 0 n)]
+          (unless (good? r) (return-from :done (do)))
+          (let [end (.end r) name (attribute! r)]
+            (cond (= name "SourceFile") (set! (.source f) (text r (u2 r)))
+                  (= name "BootstrapMethods") (bootstraps! r)
+                  :else (set! (.pos r) (.end r)))
+            (finish-attribute! r end))))
+      (when (!= (.pos r) (.end r)) (bad! r "Trailing bytes in class file"))
+      (for [i (range 1 (.size f))]
+        (let [c (cp f i)]
+          (when (and (or (= 17 (.tag c)) (= 18 (.tag c)))
+                     (or (= 0 (.bootstraps f)) (>= (.left c) (v/length (.bootstraps f)))))
+            (bad! r "Invalid bootstrap method index")))))))
+(defn parse [(bytes u64) (expected String)] (-> u64)
+  (let [raw (gc/allocate (sizeof File) false) f (file raw)
+        (mut cursor) (Reader :bytes bytes :pos 0 :end (v/length bytes) :error "" :file f)]
+    (read-file! (mut cursor))
+    (cond (!= "" (.error cursor))
+          (let [(mut b) (utf/builder)]
+            (format! (mut b) "{} at byte {} of {}" (.error cursor) (.pos cursor) expected)
+            (v/error! (if (= (.error cursor) "Unsupported class file version")
+                        "java.lang.UnsupportedClassVersionError" "java.lang.ClassFormatError") (v/string (v/finish! (mut b)))))
+          (and (!= expected "") (!= expected (v/string (.name f))))
+          (v/error! "java.lang.NoClassDefFoundError" (v/string (v/join "Class name does not match " expected)))
+          :else raw)))

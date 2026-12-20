@@ -1,0 +1,206 @@
+;;; Frame inference for lowering. Each Java value occupies one CIR variable.
+;;; Longs and doubles count twice towards max_stack and in the locals array.
+;;; A new object carries its allocation PC up to its constructor call.
+(module jvm.verify)
+(import "jvm.classfile" :as cf)
+(import "jvm.bytecode" :as bc :use [Frame Plan Instruction between?])
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(const INT 1)
+(const LONG 2)
+(const FLOAT 3)
+(const DOUBLE 4)
+(const REF 5)
+(const NEW 6)
+(defn kind [(type u64)] (-> i64)
+  (let [s (v/string type)]
+    (cond (= s "void") 0 (= s "long") LONG (= s "double") DOUBLE (= s "float") FLOAT
+          (or (= s "int") (= s "boolean") (= s "byte") (= s "short") (= s "char")) INT :else REF)))
+(defn width [(type i64)] (-> i64) (if (or (= type LONG) (= type DOUBLE)) 2 1))
+(defstruct Check [(p (ptr Plan)) (q (ptr Instruction)) (frame Frame)
+                  (locals i64) (limit i64) (work u64) (scratch (array i64 4))])
+(defn fail! [(c (ptr Check)) (why String)] (-> void) (bc/fail! (.p c) why))
+(defn slot [(f (ptr Frame)) (i i64)] (-> i64) (load (index (.slots f) i)))
+(defn put! [(f (ptr Frame)) (i i64) (t i64)] (-> void) (store! (index (.slots f) i) t))
+(defn operands [(c (ptr Check))] (-> (ptr Frame)) (field c frame))
+(defn push-type! [(c (ptr Check)) (t i64)] (-> void)
+  (let [f (operands c) n (+ (.words f) (width t))]
+    (if (> n (.limit c)) (fail! c "Operand stack overflow")
+      (do (put! f (+ (.locals c) (.depth f)) t)
+          (set! (.depth f) (+ 1 (.depth f))) (set! (.words f) n)))))
+(defn output! [(c (ptr Check)) (type i64)] (-> void)
+  (when (!= 0 type) (push-type! c type) (set! (.result (.q c)) type)))
+(defn pop-type! [(c (ptr Check)) (expected i64)] (-> i64)
+  (let [f (operands c)]
+    (if (= 0 (.depth f)) (do (fail! c "Operand stack underflow") 0)
+      (let [d (- (.depth f) 1) t (slot f (+ (.locals c) d))]
+        (unless (or (= expected 0) (= t expected) (and (= expected NEW) (>= t REF)))
+          (fail! c "Unexpected operand type"))
+        (set! (.words f) (- (.words f) (width t))) (set! (.depth f) d)
+        (set! (.pops (.q c)) (+ 1 (.pops (.q c)))) t))))
+(defn local! [(c (ptr Check)) (i i64) (t i64)] (-> void)
+  (let [f (operands c)]
+    (if (> (+ i (width t)) (.locals c)) (fail! c "Local variable index out of range")
+      (do (when (and (> i 0) (= (width (slot f (- i 1))) 2)) (put! f (- i 1) 0))
+          (put! f i t) (when (= 2 (width t)) (put! f (+ i 1) 0))))))
+(defn local-type [(c (ptr Check)) (i i64) (expected i64)] (-> i64)
+  (if (>= i (.locals c)) (do (fail! c "Local variable index out of range") 0)
+    (let [t (slot (operands c) i)]
+      (unless (or (= t expected) (and (= expected REF) (>= t NEW))) (fail! c "Invalid local variable type")) t)))
+(defn queue! [(c (ptr Check)) (to i64)] (-> void)
+  (let [q (bc/at (.p c) to)]
+    (unless (.queued q) (set! (.queued q) true) (v/append! (.work c) (v/small to)))))
+(defn merge! [(c (ptr Check)) (dest i64) (exception bool)] (-> void)
+  (block :done
+    (when (or (< dest 0) (>= dest (.size (.p c)))) (fail! c "Control flows past method end") (return-from :done (do)))
+    (let [q (bc/at (.p c) dest) f (operands c) n (.locals c)
+          depth (if exception 1 (.depth f)) words (if exception 1 (.words f))
+          size (+ n depth) (mut changed) false]
+      (when (> words (.limit c)) (fail! c "Invalid handler stack") (return-from :done (do)))
+      (if (= 0 (p/cast u64 (.entry q)))
+        (let [entry (p/cast (ptr Frame) (gc/allocate (sizeof Frame) false))]
+          (set! (.entry q) entry) (set! (.depth entry) depth) (set! (.words entry) words)
+          (set! (.slots entry) (p/cast (ptr i64) (gc/bytes! (* size 8))))
+          (for [i (range 0 size)] (put! entry i (if (and exception (= i n)) REF (slot f i))))
+          (set! changed true))
+        (let [entry (.entry q)]
+          (unless (and (= depth (.depth entry)) (= words (.words entry)))
+            (fail! c "Inconsistent stack height at branch target") (return-from :done (do)))
+          (for [i (range 0 size)]
+            (let [old (slot entry i) new (if (and exception (= i n)) REF (slot f i))]
+              (when (!= old new)
+                (if (>= i n) (fail! c "Inconsistent stack types at branch target")
+                  (when (!= old 0) (put! entry i 0) (set! changed true))))))))
+      (when changed (queue! c dest)))))
+; Pop one or two JVM words, rejecting a split category-2 value.
+(defn group! [(c (ptr Check)) (words i64) (at i64)] (-> i64)
+  (let [(mut i) at (mut left) words]
+    (while (> left 0)
+      (let [t (pop-type! c 0)]
+        (set! (index (mut (.scratch c)) i) t)
+        (set! i (+ i 1)) (set! left (- left (width t)))))
+    (unless (= left 0) (fail! c "Illegal stack manipulation")) (- i at)))
+(defn copy-back! [(c (ptr Check)) (n i64)] (-> void)
+  (for [i (range 0 n)] (push-type! c (get (.scratch c) (- (- n 1) i)))))
+(defn shuffle! [(c (ptr Check)) (op i64)] (-> void)
+  (cond
+    (or (= op 87) (= op 88)) (do (group! c (- op 86) 0) (do))
+    (= op 95)
+    (do (group! c 1 0) (group! c 1 1) (push-type! c (get (.scratch c) 0)) (push-type! c (get (.scratch c) 1)))
+    :else
+    (let [a (group! c (if (< op 92) 1 2) 0)
+          b (group! c (if (< op 92) (- op 89) (- op 92)) a)]
+      (set! (.a (.q c)) a) (set! (.b (.q c)) b)
+      (copy-back! c a) (copy-back! c (+ a b)))))
+(defn initialize! [(c (ptr Check)) (token i64) (name u64)] (-> void)
+  (when (>= token NEW)
+    (let [p (.p c) q (.q c) alloc (bc/at p (- token NEW)) aliases (v/buffer 2)
+          f (operands c)]
+      (when (!= (v/string name) (v/string (.value (cf/cp (.file p) (.a alloc)))))
+        (fail! c "Constructor does not match allocation"))
+      (for [i (range 0 (+ (.locals c) (.depth f)))]
+        (when (= token (slot f i)) (put! f i REF) (v/append! aliases (v/small i))))
+      (set! (.aliases q) aliases))))
+(defn invoke! [(c (ptr Check)) (op i64) (member (ptr cf/Constant))] (-> void)
+  (let [sig (.sig member) params (.params sig) n (v/length params)]
+    (for [i (range 0 n)] (pop-type! c (kind (vec/nth params (- (- n 1) i)))) (do))
+    (when (and (!= op 184) (!= op 186))
+      (if (and (= op 183) (= "<init>" (v/string (.name member))))
+        (initialize! c (pop-type! c NEW) (.owner member))
+        (do (pop-type! c REF) (do))))
+    (output! c (kind (.result sig)))))
+(defn array-kind [(i i64)] (-> i64) (if (< i 5) (+ i 1) INT))
+(defn cast-from [(op i64)] (-> i64) (if (< op 145) (+ INT (/ (- op 133) 3)) INT))
+(defn cast-to [(op i64)] (-> i64)
+  (let [from (cast-from op) n (+ INT (% (- op 133) 3))]
+    (if (>= op 145) INT (if (>= n from) (+ 1 n) n))))
+(defn constant-kind [(x (ptr cf/Constant))] (-> i64)
+  (let [tag (.tag x)] (cond (= tag 3) INT (= tag 4) FLOAT (= tag 5) LONG (= tag 6) DOUBLE
+                           (= tag 17) (kind (.result (.sig x))) :else REF)))
+(defn step! [(c (ptr Check))] (-> void)
+  (let [q (.q c) op (.op q) a (.a q) p (.p c) f (.file p)]
+    (set! (.depth q) (.depth (operands c))) (set! (.pops q) 0) (set! (.result q) 0)
+    (cond
+      (= op 0) (do)
+      (= op 1) (output! c REF)
+      (or (between? op 2 8) (= op 16) (= op 17)) (output! c INT)
+      (between? op 9 15) (output! c (cond (<= op 10) LONG (<= op 13) FLOAT :else DOUBLE))
+      (between? op 18 20) (output! c (constant-kind (cf/cp f a)))
+      (between? op 21 25) (output! c (local-type c a (- op 20)))
+      (between? op 46 53) (do (pop-type! c INT) (pop-type! c REF) (output! c (array-kind (- op 46))))
+      (between? op 54 58) (local! c a (pop-type! c (if (= op 58) NEW (- op 53))))
+      (between? op 79 86) (do (pop-type! c (array-kind (- op 79))) (pop-type! c INT) (pop-type! c REF) (do))
+      (between? op 87 95) (shuffle! c op)
+      (between? op 96 119) (let [t (+ 1 (& op 3))]
+                            (pop-type! c t) (when (< op 116) (pop-type! c t) (do)) (output! c t))
+      (between? op 120 131) (let [t (+ 1 (& op 1))]
+                             (pop-type! c (if (< op 126) INT t)) (pop-type! c t) (output! c t))
+      (= op 132) (do (local-type c a INT) (do))
+      (between? op 133 147) (do (pop-type! c (cast-from op)) (output! c (cast-to op)))
+      (between? op 148 152) (let [t (cond (= op 148) LONG (<= op 150) FLOAT :else DOUBLE)]
+                             (pop-type! c t) (pop-type! c t) (output! c INT))
+      (between? op 153 164) (do (pop-type! c INT) (when (> op 158) (pop-type! c INT) (do)))
+      (or (= op 165) (= op 166)) (do (pop-type! c REF) (pop-type! c REF) (do))
+      (= op 167) (do)
+      (bc/switch? op) (do (pop-type! c INT) (do))
+      (between? op 172 177)
+      (let [t (kind (.result (.sig (.method p))))]
+        (unless (= t (if (= op 177) 0 (- op 171))) (fail! c "Incorrect return type"))
+        (when (!= 0 t) (pop-type! c t) (do)))
+      (between? op 178 181)
+      (let [t (kind (.result (.sig (cf/cp f a)))) read? (or (= op 178) (= op 180))]
+        (unless read? (pop-type! c t) (do))
+        (when (>= op 180) (pop-type! c REF) (do))
+        (when read? (output! c t)))
+      (between? op 182 186) (invoke! c op (cf/cp f a))
+      (= op 187) (output! c (+ NEW (.pc p)))
+      (or (= op 188) (= op 189)) (do (pop-type! c INT) (output! c REF))
+      (or (= op 190) (= op 193)) (do (pop-type! c REF) (output! c INT))
+      (= op 192) (do (pop-type! c REF) (output! c REF))
+      (or (= op 191) (= op 194) (= op 195) (= op 198) (= op 199)) (do (pop-type! c REF) (do))
+      (= op 197) (do (for [j (range 0 (.b q))] (pop-type! c INT) (do)) (output! c REF))
+      :else (fail! c "Unknown instruction"))))
+
+
+(defn block! [(c (ptr Check)) (start i64)] (-> void)
+  (block :done
+    (let [p (.p c) f (operands c) first (bc/at p start) entry (.entry first)
+          handlers (.handlers (.method p))]
+      (set! (.queued first) false)
+      (set! (.depth f) (.depth entry)) (set! (.words f) (.words entry))
+      (for [i (range 0 (+ (.locals c) (.depth f)))] (put! f i (slot entry i)))
+      (set! (.pc p) start)
+      (while (bc/ok? p)
+        (let [pc (.pc p) q (bc/at p pc) op (.op q) next (.next q)]
+          (when (!= 0 handlers)
+            (for [raw (v/view handlers)]
+              (let [h (cf/handler raw)]
+                (when (and (>= pc (.start h)) (< pc (.end h)))
+                  (merge! c (.target h) true)))))
+          (set! (.q c) q) (step! c)
+          (unless (bc/ok? p) (return-from :done (do)))
+          (when (or (bc/conditional? op) (= op 167) (bc/switch? op)) (merge! c (.a q) false))
+          (when (bc/switch? op)
+            (for [i (range 0 (/ (v/length (.cases q)) 2))]
+              (merge! c (v/number (v/item (.cases q) (+ 1 (* 2 i)))) false)))
+          (when (bc/exits? op) (return-from :done (do)))
+          (when (or (>= next (.size p)) (.leader (bc/at p next)))
+            (merge! c next false) (return-from :done (do)))
+          (set! (.pc p) next))))))
+(defn verify! [(p (ptr Plan))] (-> void)
+  (when (bc/ok? p)
+    (let [m (.method p) params (.params (.sig m))
+          c (p/cast (ptr Check) (gc/allocate (sizeof Check) false))
+          work (v/buffer 8) (mut offset) 0 (mut i) 0]
+      (set! (.p c) p) (set! (.work c) work) (set! (.pc p) 0)
+      (set! (.locals c) (.locals m)) (set! (.limit c) (.stack m))
+      (set! (.slots (operands c)) (p/cast (ptr i64) (gc/bytes! (* 8 (+ (.locals m) (.stack m))))))
+      (unless (cf/has? (.flags m) cf/STATIC) (local! c 0 REF) (set! offset 1))
+      (for [j (range 0 (v/length params))]
+        (let [t (kind (vec/nth params j))]
+          (local! c offset t) (set! offset (+ offset (width t)))))
+      (merge! c 0 false)
+      (while (and (< i (v/length work)) (bc/ok? p))
+        (block! c (v/number (v/item work i))) (set! i (+ i 1))))))
