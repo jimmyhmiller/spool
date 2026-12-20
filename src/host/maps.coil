@@ -269,7 +269,7 @@
           (not (has? x (| LINKED ORDERED))) (col/dict-seq b mode)
           :else (let [buf (v/b (root x)) out (v/buffer (v/length buf))]
           (for [i (range 0 (v/length buf))]
-            (let [k (v/item buf (if (has? x REVERSED) (- (- (v/length buf) i) 1) i)) val (col/lookup b k 0)]
+            (let [k (v/item buf (if (has? x REVERSED) (- (- (v/length buf) i) 1) i)) val (if (= mode 1) 0 (col/lookup b k 0))]
               (v/append! out (cond (= mode 1) k (= mode 2) val :else (vec/entry k val)))))
           (col/seq out))))
 (defn as-text [(x u64)] (-> u64)
@@ -758,6 +758,7 @@
           (when (= r v/FAIL) (return-from :done r))
           (cond (has? x CONCURRENT)
                 (when (and replace (= v/FAIL (replace-from! x k (vec/nth e 1) r fn))) (return-from :done v/FAIL))
+                (has? x COPY) (do)
                 (!= prev (v/length cell)) (return-from :done (jl/cme!))
                 replace (when (= v/FAIL (write! x k r false v/ABSENT)) (return-from :done v/FAIL))
                 :else (do)))
@@ -922,6 +923,26 @@
       (let [k (col/key-object (v/at ps (* 2 i))) v (v/at ps (+ 1 (* 2 i)))]
         (set! result (p/iadd result (if (has? x IDENTITY) (^ (h/identity k) (h/identity v)) (^ (hc/hash k) (hc/hash v)))))))
     (v/small (p/cast i64 (p/cast i32 result)))))
+;;; CopyOnWriteArraySet has a persistent set and its insertion order.
+;;; A hashCode, equals or predicate callback can release the scheduler's
+;;; object lock. Serialize writers with the private state monitor and
+;;; publish both parts together after the last callback. Readers continue
+;;; to see the previous snapshot during a bulk edit.
+(defn copy-update! [(x u64) (nm String) (xs (slice u64))] (-> u64)
+  (let [cell (root x)]
+    (if (= v/FAIL (mon/enter! cell)) v/FAIL
+      (let [generation (v/length cell) order (v/b cell)
+            staged (v/two v/BOX (v/a cell) (jl/range-copy order 0 (v/length order)))
+            copy (v/clone x)]
+        (v/put-d! copy (v/make v/BOX (flags x) staged 0 0 0))
+        (let [result (update! copy nm xs)
+              reentered (!= generation (v/length cell))]
+          (when (and (!= result v/FAIL) (not reentered) (!= 0 (v/length staged)))
+            (v/put-a! cell (v/a staged)) (v/put-b! cell (v/b staged)) (bump! cell))
+          (cond (= v/FAIL (mon/exit! cell)) v/FAIL
+                (= result v/FAIL) v/FAIL
+                reentered (jl/cme!)
+                :else result))))))
 (defn map-method [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)
         ; Only these two need the parts of a split map in one map.
@@ -974,6 +995,7 @@
       (enum-collection (v/d (root x)) set x)
       (and (= nm "clone") (has? x SORTED)) (sorted-ctor set x (has? x SKIP))
       (= nm "clone") (new (ty/cls-name (v/a x)) (flags x) x)
+      (has? x COPY) (copy-update! x nm xs)
       :else (update! x nm xs))))
 ;;; Change a ConcurrentHashMap for one key. This takes the lock of the cell
 ;;; or of a part itself, and notices collisions.

@@ -11,6 +11,32 @@
     (.countDown gate) (mapv deref fs)))
 (def slow-compare (reify Comparator (compare [_ a b] (let [x (reduce + (range 3))] (compare [a x] [b x])))))
 (deftype K [n] Object (hashCode [_] (int (rem n 7))) (equals [_ o] (and (instance? K o) (= n (.-n ^K o)))))
+;; Force a hand-off during a key callback. Neither writer may lose the
+;; other's successful insertion. A bulk edit must publish as one snapshot.
+(deftype BlockingKey [^CountDownLatch entered ^CountDownLatch release]
+  Object
+  (hashCode [_]
+    (.countDown entered)
+    (when-not (.await release 5 TimeUnit/SECONDS) (throw (ex-info "Key callback timed out" {})))
+    99))
+(let [s (CopyOnWriteArraySet. (range 24)) entered (CountDownLatch. 1) release (CountDownLatch. 1)
+      key (BlockingKey. entered release) a (future (.addAll s [30 key]))]
+  (check "key callback started" true (.await entered 5 TimeUnit/SECONDS))
+  (let [snapshot (.size s) b (future (.add s 50))]
+    (try (deref b 150 :waiting) (finally (.countDown release)))
+    (check "copy on write bulk snapshot" 24 snapshot)
+    (check "copy on write writers" [true true] [@a @b])
+    (check "copy on write membership" [27 27 true true true]
+           [(.size s) (count (seq s)) (.contains s 30) (.contains s key) (.contains s 50)])))
+(let [s (CopyOnWriteArraySet. [1 2 3]) visited (atom [])]
+  (check "failed bulk operation" :failed
+         (try (.removeIf s (reify Predicate
+                             (test [_ k] (if (= 2 k) (throw (ex-info "stop" {})) true))))
+              (catch clojure.lang.ExceptionInfo _ :failed)))
+  (check "failed bulk operation preserves snapshot" [1 2 3] (vec s))
+  (.forEach s (reify java.util.function.Consumer
+                (accept [_ k] (swap! visited conj k) (.add s (+ 10 k)))))
+  (check "copy on write traversal" [[1 2 3] [1 2 3 11 12 13]] [@visited (vec s)]))
 (defn drained [^java.util.Queue q] (loop [out []] (let [x (.poll q)] (if (nil? x) out (recur (conj out x))))))
 (def N 1500)
 (def all (range (* 8 N)))
