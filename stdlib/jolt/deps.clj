@@ -85,11 +85,8 @@
 ;; jolt already did this for GIT deps (a tag that does not exist throws); Maven
 ;; was the outlier.
 ;;
-;; Note what is NOT affected: a jar that downloaded fine and simply carries no
-;; jolt-loadable source is a quiet leaf — on the roots for the resources it may
-;; package, its own deps unwalked. That is a different condition — the artifact
-;; resolved — and plenty of JVM-only jars are declared transitively. Only a
-;; failure to OBTAIN the artifact is fatal.
+;; A resolved jar can contain Clojure, compiled Java classes or just resources.
+;; Only failure to obtain the artifact is fatal.
 ;;
 ;; Collected rather than thrown at the first failure, so the message names every
 ;; unresolvable dep at once the way tools.deps' does, instead of making you fix
@@ -124,15 +121,12 @@
                           {:type :jolt.deps/git-not-cached :lib lib :url url :sha sha}))))))
 
 ;; --- maven cache ------------------------------------------------------------
-;; jolt has no JVM, but a Clojure library's Maven JAR carries its .clj/.cljc/.cljs
-;; SOURCE (Clojure ships source, not just bytecode). So a :mvn/version coordinate
+;; A library's Maven JAR can carry Clojure source and JVM classes. A :mvn/version coordinate
 ;; resolves by fetching the JAR (Clojars, then Central) and putting the jar
 ;; itself on the source roots: the loader reads a namespace or a resource out
 ;; of it through its central directory, as the JVM reads a jar on the
 ;; classpath, and nothing is extracted (jolt issue #1005). Its pom.xml, read
-;; the same way, supplies the transitive deps. A JAR of pure Java classes has no
-;; source to run, but the resources it packages are still readable through it,
-;; so it stays on the roots as a leaf.
+;; the same way, supplies the transitive deps needed by both languages.
 ;;
 ;; JARs live at their standard path in the local Maven repository
 ;; (~/.m2/repository), so they are shared with JVM Clojure/tools.deps in both
@@ -284,13 +278,7 @@
          (not (jolt.host/directory? root)))))
 
 (defn- has-clj-source?
-  "Does the tree hold any jolt-loadable source (.clj/.cljc)? A Maven JAR that is
-  pure-Java (closure-compiler) or ClojureScript-only (cljs.java-time) has none,
-  so nothing in it can be required. It still belongs on the roots — a jar can
-  carry RESOURCES and nothing else, which is exactly what Cognitect's aws
-  endpoints data is, and io/resource has to find them. What it does not get is
-  a WALK: with no source of ours to load, the deps it declares are its
-  publisher's own JVM/cljs toolchain, and jolt has no JVM to run them on."
+  "Does this jar contain Clojure source? Used by source-only resolution."
   [root]
   (let [source? #(or (str/ends-with? % ".clj") (str/ends-with? % ".cljc"))]
     (boolean (if (jar-root? root)
@@ -368,9 +356,8 @@
       (let [v (f)] (swap! *procure-memo* assoc k v) v))
     (f)))
 
-;; True when the caller runs JVM bytecode itself and asked for source-less Maven
-;; jars to be walked too. resolve-deps binds it for the length of one resolution.
-(def ^:private ^:dynamic *jvm-deps* nil)
+;; Class files are executable inputs. Follow their dependencies by default.
+(def ^:private ^:dynamic *jvm-deps* true)
 
 (defn- effective-pom-deps
   "Build a Maven dependency map from Grenadine's effective POM model. Parent
@@ -463,11 +450,7 @@
       (let [root (ensure-maven lib (:mvn/version coord))]
         (cond
           (nil? root) {:root nil :manifest :none}
-          ;; a Maven dep with no jolt-loadable source is a LEAF: the jar
-          ;; stays on the roots so io/resource can read whatever it packages,
-          ;; but with no source of ours in it, the deps it declares are cljs/JVM
-          ;; tooling — no :deps and no :pom here is what stops the walk. A caller
-          ;; with its own JVM (:jvm-deps?) gets the walk instead, through :else.
+          ;; Source-only callers still need the jar for io/resource.
           (and (not *jvm-deps*) (not (has-clj-source? root))) {:root root :manifest :mvn}
           ;; :pom is the fallback children-of reaches for when the effective POM
           ;; can't be built — not every jar carries one, and the ones that do
@@ -680,10 +663,9 @@
   (top-level or transitive); :default-deps supplies one where a dependent left
   the coordinate nil. With :trace? the result also carries the expansion
   :trace — {:log [node …] :vmap version-map}, the tools.deps trace shape, which
-  dep-tree-lines renders and trace-edn-string writes out. With :jvm-deps?, a
-  Maven jar with no Clojure source has its POM deps walked like any other, for a
-  caller that runs JVM bytecode itself. A nested call that doesn't pass the key
-  inherits the outer value."
+  dep-tree-lines renders and trace-edn-string writes out. With :jvm-deps? false,
+  jars with no Clojure source are leaves. A nested call that doesn't pass
+  the key inherits the outer value."
   ([deps base-dir] (resolve-deps deps base-dir nil))
   ([deps base-dir {:keys [override-deps default-deps trace? graph? jvm-deps?] :as opts}]
    ;; A nested resolve-deps inherits the outer atom, so the summary is printed

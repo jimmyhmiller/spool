@@ -20,6 +20,13 @@ class Base {
 }
 
 public final class Example extends Base implements Scale {
+    public interface Child extends Scale {}
+    public static int run(Scale f, int x) { return f.apply(x); }
+    public static boolean referenceIdentity(Object x) {
+        java.lang.ref.ReferenceQueue<Object> queue = new java.lang.ref.ReferenceQueue<>();
+        java.lang.ref.WeakReference<Object> ref = new java.lang.ref.WeakReference<Object>(x, queue) {};
+        return ref.get() == x && ref.enqueue() && queue.poll() == ref && queue.poll() == null;
+    }
     public static int initialized;
     private static final int amount = initial();
     private static int initial() { ++initialized; return 42; }

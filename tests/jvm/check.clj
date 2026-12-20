@@ -1,4 +1,16 @@
-(import '(fixture Example Example$Direction))
+(ns fixture.callbacks
+  (:import [fixture Example$Child]))
+(defn callback []
+  (reify Example$Child
+    (apply [_ x] (inc x))))
+
+(ns user
+  (:import [fixture Example Example$Direction]))
+(let [f (fixture.callbacks/callback)]
+  (assert (instance? fixture.Scale f))
+  (assert (= 42 (Example/run f 41))))
+(assert (Example/referenceIdentity (Object.)))
+(assert (= java.math.BigInteger (class (java.math.BigInteger/valueOf 42))))
 (let [loader (.getClassLoader Example)]
   (try
     (.setDefaultAssertionStatus loader false)

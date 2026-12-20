@@ -1,6 +1,7 @@
 ;;; Class identity is separate from its name. Redefining a type installs a
 ;;; fresh descriptor. Existing instances keep their fields and method table.
 (module clj.types)
+(import "jvm.bridge" :as bytecode)
 (import "clj.strings" :as strings)
 (import "clj.utf" :as utf)
 (import "coil.string" :use [format!])
@@ -81,6 +82,7 @@
 (defn variant [(x u64) (t i64)] (-> i64)
   (cond
     (= t v/LONG) (if (v/small? x) 0 (v/length x))
+    (= t v/BIGINT) (v/length x)
     (= t v/MAP) (cond (!= 0 (v/c x)) 2 (!= 0 (v/b x)) 1 :else 0)
     (or (= t v/VECTOR) (= t v/SET)) (if (= 0 (v/c x)) 0 1)
     (or (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) (if (= 0 (v/length x)) 0 1)
@@ -100,7 +102,7 @@
                        :else "java.lang.Long")
     (= t v/BOOL) "java.lang.Boolean"
     (= t v/CHAR) "java.lang.Character" (= t v/DOUBLE) "java.lang.Double"
-    (= t v/FLOAT) "java.lang.Float" (= t v/BIGINT) "clojure.lang.BigInt"
+    (= t v/FLOAT) "java.lang.Float" (= t v/BIGINT) (if (= i 1) "java.math.BigInteger" "clojure.lang.BigInt")
     (= t v/RATIO) "clojure.lang.Ratio" (= t v/DECIMAL) "java.math.BigDecimal"
     (= t v/STR) "java.lang.String" (= t v/KEY) "clojure.lang.Keyword"
     (= t v/SYM) "clojure.lang.Symbol" (= t v/CLASS) "java.lang.Class"
@@ -147,7 +149,7 @@
 ;;; How many variants a tag has, or 0 if it does not determine the variant.
 (defn variants [(t i64)] (-> i64)
   (cond (or (= t v/LONG) (= t v/SEQ) (= t v/NODE-SEQ) (= t v/TRANSIENT)) 4 (or (= t v/MAP) (= t v/TREE-SEQ)) 3
-        (or (= t v/VECTOR) (= t v/SET) (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) 2
+        (or (= t v/BIGINT) (= t v/VECTOR) (= t v/SET) (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) 2
         (or (= t v/OBJECT) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
             (= t v/INSTANT) (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER) (= t v/WRITER)) 0
         :else 1))
@@ -858,15 +860,20 @@
 ;;; What the instances of a reify form share: the class, and the method table
 ;;; without its functions, with the places where these go.
 (defn reify-shape [(names u64) (ps u64) (key u64)] (-> u64)
-  (let [cl (new-class! key (vec/empty)) n (col/count names) (mut cap) 2 places (v/buffer n)]
+  (block :done
+   (let [cl (new-class! key (vec/empty)) n (col/count names) (mut cap) 2 places (v/buffer n)]
     (bases! cl (vec/from [(v/intern "java.lang.Object")]))
-    (for [i (range 0 (col/count ps))] (add-interface! cl (col/nth ps i 0)))
+    (for [i (range 0 (col/count ps))]
+      (let [name (col/nth ps i 0) s (v/string name)]
+        (when (and (qualified? name) (= v/FAIL (bytecode/request bytecode/LOAD s "" [])))
+          (return-from :done v/FAIL))
+        (add-interface! cl name)))
     (add-interface! cl (v/intern "clojure.lang.IObj"))
     (while (<= (* 2 cap) (* 3 n)) (set! cap (* 2 cap)))
     (let [entries (v/slots (* 2 cap))]
       (for [i (range 0 n)] (v/insert! entries (col/nth names i 0) v/NIL) (do))
       (for [i (range 0 n)] (v/append! places (v/small (+ 1 (v/slot entries (v/string (col/nth names i 0)))))))
-      (v/make v/BOX n cl entries places (v/layout entries)))))
+      (v/make v/BOX n cl entries places (v/layout entries))))))
 ; The method table and its entries follow the object. The word before the
 ; entries has their size, as if they were allocated by themselves.
 (defn reified :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)

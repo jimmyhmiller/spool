@@ -141,7 +141,14 @@
           :else (bit-op op bits a b))))
 (defn static [(cl String) (op String) (entry String) (xs (slice u64))] (-> u64)
   (let [n (len xs) bits (width cl) x (arg xs 0) y (arg xs 1)]
-    (cond (= 0 bits) v/ABSENT
+    (cond (= cl "BigInteger")
+          (cond (and (= op "valueOf") (= n 1)) (as-big-integer (ub/integer x false))
+                (= op "ZERO") (as-big-integer (v/small 0))
+                (= op "ONE") (as-big-integer (v/small 1))
+                (= op "TWO") (as-big-integer (v/small 2))
+                (= op "TEN") (as-big-integer (v/small 10))
+                :else v/ABSENT)
+          (= 0 bits) v/ABSENT
           (= op "MAX_VALUE") (v/integer (p/cast i64 (- (top bits) 1)))
           (= op "MIN_VALUE") (v/integer (signed (top bits) bits))
           (= op "SIZE") (v/small bits) (= op "BYTES") (v/small (/ bits 8))
@@ -166,8 +173,11 @@
                   (= op "valueOf") a
                   :else (integer-op op bits (v/number a) (v/number b)))))))
 
-;;; Like Jolt, BigInteger uses the ordinary exact integer representation,
-;;; narrowing to a machine integer whenever the result fits.
+;;; Share the exact arithmetic payload, retaining BigInteger's Java class
+;;; separately from clojure.lang.BigInt, even when the value fits in a long.
+(defn as-big-integer [(x u64)] (-> u64)
+  (if (or (= x v/FAIL) (and (v/is? x v/BIGINT) (= 1 (v/length x)))) x
+    (let [out (num/integer (num/big x) true)] (v/set-length! out 1) out)))
 (defn decode-bytes [(a u64) (sign i64) (signed bool) (off i64) (n i64)] (-> u64)
   (block :done
     (when (or (< off 0) (< n 0) (> off (- (v/length a) n)))
@@ -198,6 +208,8 @@
       (let [r (num/parse-int (if (utf/ascii? x) s (v/string (v/finish! (mut out)))) base false)]
         (if (= r 0) (number-error! s base) r)))))
 (defn big-integer [(args (slice u64))] (-> u64)
+  (as-big-integer (parse-big-integer args)))
+(defn parse-big-integer [(args (slice u64))] (-> u64)
   (let [x (arg args 0) y (arg args 1) n (len args) signed (v/is? x v/ARRAY)
         a (if signed x y) i (if signed 1 2)]
     (cond (= x 0) (ub/npe! "Cannot read null magnitude")
@@ -227,11 +239,11 @@
           (let [r (num/int-value y)] (num/radix-text x (if (and (>= r 2) (<= r 36)) r 10)))
           (and (= n 1) (or (= name "shiftLeft") (= name "shiftRight")))
           (if (not (num/int? y)) (v/type-error! "Expected integer shift distance")
-              (let [d (num/int-value y)] (shift (num/big x) (if (= name "shiftLeft") d (- 0 d)))))
+              (let [d (num/int-value y)] (as-big-integer (shift (num/big x) (if (= name "shiftLeft") d (- 0 d))))))
           (!= n 0) v/ABSENT
           (= name "signum") (v/small (num/cmp x (v/small 0)))
-          (= name "negate") (num/integer (b/negate (num/big x)) false)
-          (= name "abs") (let [a (num/big x)] (if (.neg a) (num/integer (b/negate a) false) x))
+          (= name "negate") (as-big-integer (num/integer (b/negate (num/big x)) false))
+          (= name "abs") (let [a (num/big x)] (as-big-integer (if (.neg a) (num/integer (b/negate a) false) x)))
           (= name "bitLength") (let [a (num/big x) mag (if (.neg a) (b/add a (b/from-i64 1)) a)]
                                  (v/small (b/bit-length (.mag mag))))
           :else v/ABSENT)))
