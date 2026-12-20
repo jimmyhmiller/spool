@@ -120,10 +120,63 @@
 (defn abstract-items [(x u64) (map bool)] (-> u64)
   (let [xs (if map (obj/invoke x "entrySet" []) (obj/invoke x "iterator" []))]
     (if (= xs v/FAIL) v/FAIL (if map (col/seq xs) (col/iterator-seq xs)))))
+; AbstractSequentialList delegates even indexed operations to the
+; subclass's live list iterator. Mutations must reach its backing list.
+(defn sequential [(x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) a (arg args 0) b (arg args 1)
+          append (and (or (= name "add") (= name "addAll")) (= n 1))
+          remove-object (and (= name "remove") (not (v/small? a)))
+          pos (cond append (obj/invoke x "size" []) (or (= n 0) remove-object) (v/small 0) :else a)]
+      (unless (cond (or (= name "listIterator") (= name "iterator") (= name "clear")) (= n 0)
+                    (or (= name "add") (= name "addAll")) (or (= n 1) (= n 2))
+                    (= name "set") (= n 2) :else (= n 1))
+        (return-from :done (missing! name)))
+      (when (= pos v/FAIL) (return-from :done v/FAIL))
+      (let [it (obj/invoke x "listIterator" [pos])]
+        (when (= it v/FAIL) (return-from :done v/FAIL))
+        (cond
+          (or (= name "iterator") (= name "listIterator")) it
+          (= name "add")
+          (if (= (bridge/member it "add" [(if append a b)]) v/FAIL) v/FAIL (if append v/TRUE 0))
+          (= name "addAll")
+          (let [items (col/collect (if append a b))]
+            (when (= items v/FAIL) (return-from :done v/FAIL))
+            (for [item (v/view items)]
+              (when (= v/FAIL (bridge/member it "add" [item])) (return-from :done v/FAIL)))
+            (v/boolean (> (v/length items) 0)))
+          (or remove-object (= name "clear"))
+          (do (while true
+                (let [more (bridge/member it "hasNext" [])]
+                  (when (= more v/FAIL) (return-from :done v/FAIL))
+                  (unless (v/truth? more) (break)))
+                (let [item (bridge/member it "next" [])]
+                  (when (= item v/FAIL) (return-from :done v/FAIL))
+                  (when (or (not remove-object) (col/equal? a item))
+                    (when (= (bridge/member it "remove" []) v/FAIL) (return-from :done v/FAIL))
+                    (when remove-object (return-from :done v/TRUE)))))
+              (if remove-object v/FALSE 0))
+          :else
+          (let [more (bridge/member it "hasNext" [])]
+            (when (= more v/FAIL) (return-from :done v/FAIL))
+            (unless (v/truth? more) (return-from :done (v/error! "java.lang.IndexOutOfBoundsException" "Invalid list index")))
+            (let [old (bridge/member it "next" [])]
+              (cond (= old v/FAIL) v/FAIL
+                    (and (= name "set") (= v/FAIL (bridge/member it "set" [b]))) v/FAIL
+                    (and (= name "remove") (= v/FAIL (bridge/member it "remove" []))) v/FAIL
+                    :else old))))))))
+(defn abstract-list? [(kind String)] (-> bool)
+  (or (= kind "AbstractList") (= kind "AbstractSequentialList")))
 (defn abstract-collection [(x u64) (kind String) (name String) (args (slice u64))] (-> u64)
   (block :done
     (let [list (= kind "AbstractList") map (= kind "AbstractMap") set (= kind "AbstractSet")]
       (cond
+        (and (not map) (= name "isEmpty")) (let [size (obj/invoke x "size" [])]
+                                            (if (= size v/FAIL) size (v/boolean (= (v/number size) 0))))
+        (and (= kind "AbstractSequentialList")
+             (or (= name "iterator") (= name "listIterator") (= name "get") (= name "set")
+                 (= name "add") (= name "addAll") (= name "remove") (= name "clear")))
+        (sequential x name args)
         (and list (= name "iterator")) (obj/cursor (bind/parallel (bind/address (fnptr-of pull-index)) "get" (v/one v/BOX x)))
         (or (= name "iterator") (= name "entrySet") (and list (= name "get")) (and (not map) (= name "size"))) (missing! name)
         (= name "seq") (abstract-items x map)
@@ -140,7 +193,7 @@
     (cond
       (!= delegate 0) (bridge/member delegate name args)
       (or (= kind "Reader") (= kind "Writer") (= kind "InputStream") (= kind "OutputStream")) (abstract-io x kind name args)
-      (or (= kind "AbstractList") (= kind "AbstractMap") (= kind "AbstractSet") (= kind "AbstractCollection"))
+      (or (abstract-list? kind) (= kind "AbstractMap") (= kind "AbstractSet") (= kind "AbstractCollection"))
       (abstract-collection x kind name args)
       :else (missing! name))))
 (defn forward :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -157,7 +210,7 @@
   (cond (v/is? base v/OBJECT) (do (v/set-length! x (v/length base)) (v/put-d! x (v/d base)))
         (= name "TimerTask") (timers/init-task! x)
         (= name "RecursiveTask") (fj/init-task! x true) (= name "RecursiveAction") (fj/init-task! x false)
-        (= name "AbstractList") (v/set-length! x v/JLIST) (= name "AbstractMap") (v/set-length! x v/JMAP)
+        (abstract-list? name) (v/set-length! x v/JLIST) (= name "AbstractMap") (v/set-length! x v/JMAP)
         (= name "AbstractSet") (v/set-length! x v/JSET) (= name "AbstractCollection") (v/set-length! x v/JCOLLECTION)
         :else (do)))
 ; The methods of the superclass. Those of a user's type can change later.
@@ -193,9 +246,9 @@
           (= name "OutputStream") (install! cl "write flush close")
           (= name "Reader") (install! cl "read ready mark markSupported reset close skip transferTo")
           :else (install! cl "write append flush close"))
-    (or (= name "AbstractList") (= name "AbstractSet") (= name "AbstractCollection") (= name "AbstractMap"))
+    (or (abstract-list? name) (= name "AbstractSet") (= name "AbstractCollection") (= name "AbstractMap"))
     (do (install! cl "seq size count isEmpty contains containsAll iterator toString toArray add clear remove hashCode forEach")
-        (cond (= name "AbstractList") (install! cl "get set indexOf lastIndexOf subList listIterator")
+        (cond (abstract-list? name) (install! cl "get set addAll indexOf lastIndexOf subList listIterator")
               (= name "AbstractSet") (install! cl "snapshot valAt")
               (= name "AbstractMap") (install! cl "entrySet keySet values get put containsKey containsValue valAt snapshot")
               :else (do)))

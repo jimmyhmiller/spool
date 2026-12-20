@@ -41,6 +41,14 @@
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
 (assert (Example/referenceIdentity (Object.)))
+(let [view (Example/sequential)]
+  (assert (instance? java.util.List view))
+  (assert (= ["c"] (vec view)))
+  (.add view "d")
+  (assert (= "c" (.next (.listIterator view))))
+  (assert (= ["c" "d"] (vec view)))
+  (.clear view)
+  (assert (empty? view)))
 (assert (= java.math.BigInteger (class (java.math.BigInteger/valueOf 42))))
 (let [loader (.getClassLoader Example)]
   (let [url (.getResource loader "fixture/Messages.properties")
@@ -66,6 +74,7 @@
       up Example$Direction/UP]
   (assert (= 1 Example/initialized))
   (assert (= 3 (.-scale instance)))
+  (assert (= "example" (.description instance)))
   (assert (= 7 (.apply instance 2)))
   (assert (= 22 (Example/invokeInterface instance)))
   (assert (= 42 (Example/switchEnum up)))

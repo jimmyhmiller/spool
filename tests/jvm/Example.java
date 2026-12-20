@@ -3,9 +3,11 @@ package fixture;
 import java.util.Comparator;
 import java.util.ArrayList;
 import java.util.AbstractMap;
+import java.util.AbstractSequentialList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collector;
@@ -17,11 +19,30 @@ class Base {
     public final int scale;
     Base(int scale) { this.scale = scale; }
     public int apply(int x) { return x * scale; }
+    public Object description() { return "base"; }
 }
 
 public final class Example extends Base implements Scale {
+    @Override public String description() { return "example"; }
     public interface Child extends Scale {}
     public static int run(Scale f, int x) { return f.apply(x); }
+    public static List<String> sequential() {
+        final List<String> storage = new ArrayList<>();
+        List<String> view = new AbstractSequentialList<String>() {
+            public int size() { return storage.size(); }
+            public ListIterator<String> listIterator(int i) {
+                return storage.listIterator(i);
+            }
+        };
+        view.add("a");
+        view.add(0, "b");
+        view.set(1, "c");
+        if (!view.get(1).equals("c") || !view.listIterator().next().equals("b"))
+            throw new AssertionError();
+        view.remove(0);
+        if (!storage.get(0).equals("c")) throw new AssertionError();
+        return view;
+    }
     public static boolean referenceIdentity(Object x) {
         java.lang.ref.ReferenceQueue<Object> queue = new java.lang.ref.ReferenceQueue<>();
         java.lang.ref.WeakReference<Object> ref = new java.lang.ref.WeakReference<Object>(x, queue) {};
