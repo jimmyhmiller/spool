@@ -56,7 +56,7 @@
 (defstruct Heap
   [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (lists (array (ptr Page) 70)) (lock u32)
    (image-pages i64) (image-bytes i64) (image-payload i64) (remembered (ArrayList u64))
-   (room i64) (limit i64) (bytes i64) (live i64) (payload i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
+   (room i64) (explicit-room bool) (limit i64) (bytes i64) (live i64) (payload i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
    (weak (ArrayList Weak)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
 
@@ -67,15 +67,18 @@
     (when (= -1 (p/cast i64 addr)) (panic "could not reserve {} bytes" size))
     (p/cast u64 addr)))
 
-;;; How much may be allocated between two collections, at the least. A cycle
-;;; traces all live objects, so more room makes collections cheaper, and the
-;;; process larger by as much.
+;;; A cycle traces the working set. The permanent image is outside it.
+;;; Size headroom for a small application by what survives collection,
+;;; using the physical memory budget as a ceiling on speculative growth.
 (const MIB 1048576)
+(const START-ROOM 8)
 (const LEAST-ROOM 16)
 (const MOST-ROOM 128)
 (const ROOM-LIMIT 4096)
 (defn room! [(mib i64)] (-> void)
-  (let [s (state)] (set! (.room s) (* mib MIB)) (when (= 0 (.cycles s)) (set! (.limit s) (.room s)))))
+  (let [s (state)]
+    (set! (.explicit-room s) true) (set! (.room s) (* mib MIB))
+    (when (= 0 (.cycles s)) (set! (.limit s) (.room s)))))
 ; A 128th of the physical memory, within bounds.
 (defn default-room [] (-> i64)
   (let [(mut size) 0 (mut width) (p/cast isize 8)]
@@ -95,7 +98,7 @@
     (set! (.cleanup s) (ArrayList::new [Cleanup] (malloc-allocator)))
     (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
     (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
-    (room! (default-room))))
+    (set! (.room s) (* MIB (default-room))) (set! (.limit s) (.room s))))
 (defn lock! [] (-> void) (os_unfair_lock_lock (p/cast (ptr u32) (mut (.lock (state))))))
 (defn unlock! [] (-> void) (os_unfair_lock_unlock (p/cast (ptr u32) (mut (.lock (state))))))
 (defn cache :inline (Always) [] (-> (ptr Cache)) (p/cast (ptr Cache) (sched/cache)))
@@ -249,16 +252,19 @@ ret i64 0") (do))
       (set! node (.next (p/cast (ptr sched/Thread) node))))))
 (defn clear-lists! [(s (ptr Heap))] (-> void)
   (for [b (range 0 (+ 1 MAX-BIN))] (store! (list-at s b) (p/cast (ptr Page) 0))))
+(defn next-limit! [(s (ptr Heap))] (-> void)
+  (let [room (.room s) live (.live s) working (- live (.image-bytes s))
+        headroom (if (or (.explicit-room s) (= 0 (.image-pages s)))
+                   (max (max room live) (min (* 2 room) (* 12 working)))
+                   (max working (min room (max (* START-ROOM MIB) (* 8 working)))))]
+    (set! (.limit s) (+ live headroom))))
 (defn reclaim! [(s (ptr Heap))] (-> void)
   (set! (.cursor s) (.image-pages s))
   (clear-lists! s)
   (each-page! s (fnptr-of sort-page!))
   (set! (.freed s) (- (.total s) (.payload s)))
   (set! (.bytes s) (.live s))
-  ; Give a large live graph room for several updates before tracing it
-  ; again. The sealed image does not contribute to the tracing cost.
-  (let [room (.room s) live (.live s) working (- live (.image-bytes s))]
-    (set! (.limit s) (+ live (max (max room live) (min (* 2 room) (* 12 working))))))
+  (next-limit! s)
   (set! (.cycles s) (+ 1 (.cycles s))))
 ;;; Only non-allocating operations on external resources belong here. The
 ;;; list never marks an object. Release runs after tracing and before sweep,
@@ -416,6 +422,7 @@ ret i64 0") (do))
     (set! (.image-pages s) (.pages s))
     (set! (.image-bytes s) (.bytes s))
     (set! (.image-payload s) (.payload s))
+    (unless (.explicit-room s) (next-limit! s))
     (store! (boundary) (base s (.pages s)))))
 ; With the heap lock held.
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)

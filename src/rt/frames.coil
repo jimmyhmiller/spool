@@ -2,12 +2,47 @@
 ;;; nothing for tracing. Capture resolves return addresses only on request,
 ;;; for both the executable image and dynamically emitted procedures.
 (module clj.frames)
+(import "clj.compact" :as compact)
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (extern backtrace :cc (cc/NativeCc::C) [(ptr u64) i32] (-> i32))
+;;; The compiler already knows the order of all instructions in an
+;;; image. Store one sorted range per entry, sharing the source location
+;;; with its constant pool. Construct a printable frame only on lookup.
+(defstruct Range [(start u64) (end u64) (name u64) (location u64) (copies u64)])
+(defstruct Index [(start u64) (end u64) (count i64) (rows u64)])
+(defn kernel [] (-> (ptr Index)) (p/alloc-static Index))
+(defn application [] (-> (ptr Index)) (p/alloc-static Index))
+(defn reserve! [(idx (ptr Index)) (code (slice u8)) (count i64)] (-> void)
+  (let [start (p/cast u64 (data code))]
+    (gc/root! (mut (.rows idx)))
+    (set! (.start idx) start) (set! (.end idx) (+ start (cast u64 (len code))))
+    (set! (.count idx) count)
+    (set! (.rows idx) (gc/values! (* count (sizeof Range))))))
+(defn row [(idx (ptr Index)) (i i64)] (-> (ptr Range))
+  (index (p/cast (ptr Range) (.rows idx)) i))
+(defn linked! [(idx (ptr Index)) (i i64) (f u64) (copies u64)] (-> u64)
+  (when (or (< i 0) (>= i (.count idx))) (panic "invalid native frame index"))
+  (let [pc (compact/original (v/a f)) r (row idx i)]
+    (store! r (Range :start pc :end (+ pc (cast u64 (v/length f))) :name (v/d f)
+                     :location (v/meta (v/b f)) :copies copies))) f)
+(defn linked-frame [(idx (ptr Index)) (pc u64)] (-> u64)
+  (block :found
+    (let [(mut lo) 0 (mut hi) (.count idx)]
+      (while (< lo hi)
+        (let [mid (/ (+ lo hi) 2) r (row idx mid)]
+          (cond (< pc (.start r)) (set! hi mid)
+                (>= pc (.end r)) (set! lo (+ mid 1))
+                :else
+                (let [pos (.location r) size (cast i64 (- (.end r) (.start r)))
+                      entry (v/make v/BOX size (.start r) (.name r) (v/a pos) (v/b pos))]
+                  (v/set-meta! entry (.copies r))
+                  (return-from :found entry)))))
+      0)))
+;;; New JIT code has no fixed extent and uses a page index instead.
 (const SIZE 2048)
 (defn pages [] (-> (ptr u64)) (p/alloc-static u64))
 (defn bucket [(page u64)] (-> i64) (p/cast i64 (& page 2047)))
@@ -22,9 +57,13 @@
             (v/append! chain entry)))
       (set! page (+ 1 page))))
   f)
-(defn find-frame [(pc u64)] (-> u64)
+(defn find-frame [(address u64)] (-> u64)
   (block :done
-    (let [chain (v/at (load (pages)) (bucket (>> pc 12)))]
+    (let [pc (compact/original address) chain (v/at (load (pages)) (bucket (>> pc 12)))]
+      (when (and (>= pc (.start (kernel))) (< pc (.end (kernel))))
+        (return-from :done (linked-frame (kernel) pc)))
+      (when (and (>= pc (.start (application))) (< pc (.end (application))))
+        (return-from :done (linked-frame (application) pc)))
       (when (!= chain 0)
         (for [entry (v/view chain)]
           (when (and (>= pc (v/a entry)) (< (- pc (v/a entry)) (p/cast u64 (v/length entry))))

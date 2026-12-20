@@ -4,6 +4,7 @@
 (import "coil.string" :use [format!])
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
 (import "clj.registry" :as reg)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.types" :as ty)
@@ -14,7 +15,27 @@
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 
-(defn methods [] (-> (ptr u64)) (p/alloc-static u64))
+(defn method-index [] (-> (ptr u64)) (p/alloc-static u64))
+(defn descriptors [] (-> (ptr wire/Input)) (p/alloc-static wire/Input))
+; A compiled application can run without resolving an overload at all.
+; Keep the end of the linked host stream and its string dictionary for
+; the first query. No reader sees a partially populated index.
+(defn methods [] (-> (ptr u64))
+  (let [cell (method-index)]
+    (when (= 0 (gc/acquire cell)) (load-methods! cell))
+    cell))
+(defn load-methods! :inline (Never) [(cell (ptr u64))] (-> void)
+  (let [took (sched/take!)]
+    (when (= 0 (load cell))
+      (let [in (descriptors) tab (v/table)]
+        (while (wire/more! in)
+          (let [nm (wire/text! in) cls (wire/text! in) static (wire/value! in)
+                params (wire/value! in) ret (wire/value! in)
+                old (v/lookup tab (v/string nm)) buf (if (= old 0) (v/add! tab nm (v/buffer 2)) old)]
+            (v/append! buf (v/make v/METHOD 0 cls static params ret))))
+        (gc/publish! cell tab)
+        (set! (.strings in) 0) (set! (.refs in) 0)))
+    (sched/drop! took)))
 (defn entries [] (-> (ptr u64)) (p/alloc-static u64))
 (defn hints [] (-> (ptr u64)) (p/alloc-static u64))
 (defn constructors [] (-> (ptr u64)) (p/alloc-static u64))
@@ -192,11 +213,9 @@
           (v/add! (load (ty/classes)) (v/intern (ty/bare nm)) cl))))
     ; The exported graph omits Object for some direct subclasses.
     (v/add! (v/c (ty/named "java.lang.Enum")) (v/intern "java.lang.Object") v/TRUE)
-    (gc/root! (methods)) (store! (methods) (v/table))
-    (while (wire/more! (mut in))
-      (let [nm (wire/text! (mut in)) cls (wire/text! (mut in)) static (wire/value! (mut in))
-            params (wire/value! (mut in)) ret (wire/value! (mut in)) tab (load (methods))
-            old (v/lookup tab (v/string nm)) buf (if (= old 0) (v/add! tab nm (v/buffer 2)) old)]
-        (v/append! buf (v/make v/METHOD 0 cls static params ret)))))
+    (gc/root! (method-index))
+    (store! (descriptors) in)
+    (gc/root! (mut (.strings (descriptors))))
+    (gc/root! (mut (.refs (descriptors)))))
   (bind/parallel-core! "bases" (fnptr-of op))
   (bind/parallel-host! "resolve-class-hint class-bases class-supers method-return-class method-param-classes method-sig-registered? method-overload-entry method-instance-overload-entry" (fnptr-of op)))

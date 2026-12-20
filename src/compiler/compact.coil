@@ -1,0 +1,194 @@
+;;; The native text in an application is position independent. Keep the
+;;; initializers together, then group the remaining procedures at function
+;;; boundaries. A group becomes executable on its first call. The unmodified
+;;; text and symbol table remain available for builds with debugger symbols.
+(module clj.compact)
+(import "clj.code" :as code)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+
+(extern compression_encode_buffer :cc (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i32] (-> i64))
+(extern compression_decode_buffer :cc (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i32] (-> i64))
+(extern coil_image_adapter :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
+(extern os_unfair_lock_lock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+(extern os_unfair_lock_unlock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+
+(const MAGIC 0x31504c43) ; CLP1
+(const LZFSE 0x801)
+(const BLOCK 65536)
+; A direct arm64 B has a signed 26-bit word displacement. Larger images
+; use ordinary linked text instead of truncating a displacement.
+(const RANGE 134217728)
+(defn number! [(out (ptr (ArrayList u8))) (x i64)] (-> void)
+  (let [(mut n) (cast u32 x)]
+    (extend! out (p/cast (ptr u8) (mut n)) 4) (do)))
+(defn block! [(out (ptr (ArrayList u8))) (tmp (ptr (ArrayList u8))) (src (ptr u8)) (n i64)] (-> void)
+  (when (< (len (load tmp)) n) (extend-zeroed! tmp n))
+  (let [size (compression_encode_buffer (.data tmp) n src n (p/cast (ptr u8) 0) LZFSE)
+        raw (or (= size 0) (= size n)) bytes (if raw n size)]
+    (number! out bytes)
+    (extend! out (if raw src (.data tmp)) bytes)
+    (while (!= 0 (& (len (load out)) 3)) (push! out 0))))
+;;; Header, sorted cold instruction offsets with a final sentinel, one
+;;; startup block, then (exclusive end index, block) pairs.
+(defn encode [(text (slice u8)) (entries (slice i64))] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))
+        (mut tmp) (ArrayList::new [u8] (malloc-allocator))
+        n (len entries) size (len text) (mut first) 0]
+    (when (and (> size 0) (< (+ size (* 8 n)) (- RANGE 64)))
+      (number! (mut out) MAGIC) (number! (mut out) n)
+      (for [x entries] (number! (mut out) x))
+      (number! (mut out) size)
+      (block! (mut out) (mut tmp) (data text) (if (= n 0) size (get entries 0)))
+      (while (< first n)
+        (let [base (get entries first) (mut end) (+ first 1)]
+          (while (and (< end n) (< (- (get entries end) base) BLOCK)) (set! end (+ end 1)))
+          (number! (mut out) end)
+          (block! (mut out) (mut tmp) (index (data text) base) (- (if (= end n) size (get entries end)) base))
+          (set! first end))))
+    (free! (mut tmp)) out))
+
+(defstruct Chunk [(first i64) (end i64) (src (ptr u8)) (bytes i64) (ready bool)])
+; The adapter calls the function in the first word. The two images live
+; for the entire process and contain no pointers into the managed heap.
+(defstruct Image
+  [(resolve u64) (lock u32) (offsets (ptr u32)) (count i64) (base u64) (stubs u64)
+   (groups (ArrayList Chunk))])
+(defn kernel [] (-> (ptr Image)) (p/alloc-static Image))
+(defn application [] (-> (ptr Image)) (p/alloc-static Image))
+(defn offset [(im (ptr Image)) (i i64)] (-> i64) (cast i64 (load (index (.offsets im) i))))
+(defn body [(im (ptr Image)) (i i64)] (-> u64) (+ (.base im) (cast u64 (offset im i))))
+(defn stub [(im (ptr Image)) (i i64)] (-> u64) (+ (.stubs im) (cast u64 (* i 8))))
+(defn slot [(im (ptr Image)) (pc u64)] (-> i64) (p/cast i64 (>> (- pc (.stubs im)) 3)))
+; Debug information always describes the original instructions. A stub
+; is also a stable identity for guards and copies of a closure.
+(defn original [(pc u64)] (-> u64)
+  (cond (and (>= pc (.stubs (kernel))) (< pc (stub (kernel) (.count (kernel)))))
+        (body (kernel) (slot (kernel) pc))
+        (and (>= pc (.stubs (application))) (< pc (stub (application) (.count (application)))))
+        (body (application) (slot (application) pc))
+        :else pc))
+; A compiler may capture a linked template. Serialize its body, never the
+; branch table used to reach it in this particular process.
+(defn materialize [(pc u64)] (-> u64)
+  (cond (and (>= pc (.stubs (kernel))) (< pc (stub (kernel) (.count (kernel)))))
+        (resolve (kernel) pc)
+        (and (>= pc (.stubs (application))) (< pc (stub (application) (.count (application)))))
+        (resolve (application) pc)
+        :else pc))
+(defn entry [(im (ptr Image)) (at i64) (id i64) (count i64)] (-> u64)
+  (if (or (= 0 (.count im)) (< at (offset im 0))) (+ (.base im) (cast u64 at))
+    (let [i (- id (- count (.count im)))]
+      (unless (and (>= i 0) (< i (.count im)) (= at (offset im i))) (panic "invalid native entry"))
+      (stub im i))))
+
+(defn branch! [(pc u64) (dest u64)] (-> void)
+  (let [words (>> (p/cast i64 (p/isub dest pc)) 2)]
+    (store! (p/cast (ptr u32) pc) (| 0x14000000 (& (p/cast u32 words) 0x03ffffff)))))
+(defn decode! [(dest u64) (n i64) (chunk (ptr Chunk))] (-> void)
+  (let [out (p/cast (ptr u8) dest) src (.src chunk) size (.bytes chunk)]
+    (if (= n size)
+      (do (c/memcpy (p/cast (ptr i8) out) (p/cast (ptr i8) src) (cast isize n)) (do))
+      (unless (= n (compression_decode_buffer out n src size (p/cast (ptr u8) 0) LZFSE))
+        (panic "invalid compressed native code")))))
+;;; First use may race on different threads. Nothing under this lock can
+;;; allocate Clojure values, call user code, or wait for the runtime lock.
+;;; Flush the bodies before publishing branches to them. Old branches that
+;;; are still in flight simply find a ready group under the same lock.
+(defn load-group! [(im (ptr Image)) (k i64)] (-> void)
+  (let [g (index (.data (.groups im)) k)]
+    (unless (.ready g)
+      (let [first (.first g) end (.end g) start (body im first) n (- (offset im end) (offset im first))]
+        (code/writing! true)
+        (decode! start n g)
+        (code/writing! false)
+        (code/sys_icache_invalidate (p/cast (ptr u8) start) n)
+        (code/writing! true)
+        (for [i (range first end)] (branch! (+ (stub im i) 4) (body im i)))
+        (code/writing! false)
+        (code/sys_icache_invalidate (p/cast (ptr u8) (stub im first)) (* 8 (- end first)))
+        (set! (.ready g) true)))))
+(defn resolve :cc (cc/NativeCc::C) [(im (ptr Image)) (pc u64)] (-> u64)
+  (let [i (slot im pc) (mut lo) 0 (mut hi) (len (.groups im))]
+    (os_unfair_lock_lock (mut (.lock im)))
+    (while (< lo hi)
+      (let [mid (/ (+ lo hi) 2)]
+        (if (<= (.end (get (.groups im) mid)) i) (set! lo (+ mid 1)) (set! hi mid))))
+    (when (>= lo (len (.groups im))) (panic "invalid native call"))
+    (load-group! im lo)
+    (os_unfair_lock_unlock (mut (.lock im)))
+    (body im i)))
+(defn read32 [(bytes (slice u8)) (at i64)] (-> i64)
+  (when (> (+ at 4) (len bytes)) (panic "truncated native directory"))
+  (cast i64 (load (p/cast (ptr u32) (index (data bytes) at)))))
+(defn read-block [(bytes (slice u8)) (at (ptr i64)) (first i64) (end i64) (size i64)] (-> Chunk)
+  (let [n (read32 bytes (load at)) start (+ (load at) 4) next (+ start (code/round-up n 4))]
+    (when (or (> next (len bytes)) (> n size) (and (= n 0) (> size 0))) (panic "invalid native block"))
+    (store! at next)
+    (Chunk :first first :end end :src (index (data bytes) start) :bytes n :ready false)))
+(defn open! [(im (ptr Image)) (bytes (slice u8))] (-> (slice u8))
+  (block :done
+    (unless (and (>= (len bytes) 4) (= MAGIC (read32 bytes 0)))
+      (set! (.base im) (p/cast u64 (data bytes)))
+      (return-from :done bytes))
+    (let [n (read32 bytes 4) size (read32 bytes (+ 8 (* 4 n))) aligned (code/round-up size 16)
+          (mut at) (+ 12 (* n 4)) (mut first) 0 a (code/arena-new)]
+      (when (or (= size 0) (>= (+ aligned (* 8 n) 32) RANGE)) (panic "native image too large"))
+      (set! (.count im) n)
+      (set! (.offsets im) (p/cast (ptr u32) (index (data bytes) 8)))
+      (for [i (range 0 n)]
+        (let [off (offset im i)]
+          (unless (and (= 0 (& off 3)) (< off (offset im (+ i 1)))) (panic "invalid native directory"))))
+      (set! (.groups im) (ArrayList::new [Chunk] (malloc-allocator)))
+      (let [warm (offset im 0) (mut initial) (read-block bytes (mut at) 0 0 warm)]
+        (while (< first n)
+          (let [end (read32 bytes at)]
+            (set! at (+ at 4))
+            (when (or (<= end first) (> end n)) (panic "invalid native block boundary"))
+            (push! (mut (.groups im)) (read-block bytes (mut at) first end (- (offset im end) (offset im first))))
+            (set! first end)))
+        (when (!= at (len bytes)) (panic "trailing native code"))
+        ; Reserve address space for every body. Only the startup block and
+        ; the compact entry table are resident before the first call.
+        (code/new-chunk! a (+ aligned (* 8 n) 32))
+        (set! (.base im) (p/cast u64 (.chunk a)))
+        (set! (.stubs im) (+ (.base im) (cast u64 aligned)))
+        (set! (.resolve im) (p/cast u64 (p/cast (ptr i8) (fnptr-of resolve))))
+        (let [adapter (stub im n)]
+          (code/writing! true)
+          (when (> warm 0) (decode! (.base im) warm (mut initial)))
+          (coil_image_adapter (p/cast (ptr u8) adapter) (p/cast u64 im))
+          (for [i (range 0 n)]
+            (let [pc (stub im i)]
+              (store! (p/cast (ptr u32) pc) 0x10000010) ; adr x16, .
+              (branch! (+ pc 4) adapter)))
+          (code/writing! false)
+          (code/sys_icache_invalidate (.chunk a) warm)
+          (code/sys_icache_invalidate (p/cast (ptr u8) (.stubs im)) (+ 32 (* 8 n))))
+        (slice::new (.chunk a) size)))))
+
+;;; Literal streams only need their expanded bytes during deserialization.
+;;; Release them as soon as wire has made the runtime objects.
+(const DATA 0x31444c43) ; CLD1
+(extern malloc :cc (cc/NativeCc::C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(defn literals [(bytes (slice u8))] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator)) n (len bytes)]
+    (when (and (> n 4096) (<= n 0xffffffff))
+      (let [(mut tmp) (ArrayList::new [u8] (malloc-allocator))]
+        (number! (mut out) DATA) (number! (mut out) n)
+        (block! (mut out) (mut tmp) (data bytes) n)
+        (free! (mut tmp))))
+    out))
+(defn unpack [(bytes (slice u8))] (-> (slice u8))
+  (if (or (< (len bytes) 4) (!= DATA (read32 bytes 0))) bytes
+    (let [n (read32 bytes 4) (mut at) 8 (mut chunk) (read-block bytes (mut at) 0 0 n)
+          ptr (malloc (cast u64 n))]
+      (when (or (!= at (len bytes)) (= 0 (p/cast u64 ptr))) (panic "cannot load image literals"))
+      (decode! (p/cast u64 ptr) n (mut chunk))
+      (slice::new (p/cast (ptr u8) ptr) n))))
+(defn release! [(bytes (slice u8)) (decoded (slice u8))] (-> void)
+  (when (!= (p/cast u64 (data bytes)) (p/cast u64 (data decoded))) (free (p/cast (ptr i8) (data decoded)))))

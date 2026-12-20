@@ -1,40 +1,56 @@
 #!/bin/sh
-# Link immutable literal streams into __const, and position independent
-# functions into the executable text section. The only assembly glue is the
-# process ABI: argc and argv arrive in x0, x1. Pass the section table in x2.
+# Link immutable literal streams and position-independent native code.
+# argc and argv arrive in x0 and x1. Pass the section table in x2.
 set -eu
 target=$1
 mode=$2
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-ln -s "$root/bootstrap/character.bin" "$dir/characters"
-ln -s "$root/bootstrap/host.ir" "$dir/host"
+text_image() {
+  if [ -z "${COIL_CLOJURE_SYMBOLS:-}" ] && [ "${COIL_CLOJURE_PACK:-1}" != 0 ] && [ -s "$1.compact" ]; then
+    ln -s "$1.compact" "$dir/$2.code"
+    echo '.section __TEXT,__const'
+  else
+    ln -s "$1.code" "$dir/$2.code"
+    echo '.text'
+  fi
+}
+kernel_section=.text
+app_section=.text
 if [ "$mode" != stage0 ]; then
+  ln -s "$root/build/kernel.characters" "$dir/characters"
+  ln -s "$root/build/kernel.host" "$dir/host"
   ln -s "$root/build/kernel.data" "$dir/kernel.data"
-  ln -s "$root/build/kernel.code" "$dir/kernel.code"
+  kernel_section=$(text_image "$root/build/kernel" kernel)
 else
+  ln -s "$root/bootstrap/character.bin" "$dir/characters"
+  ln -s "$root/bootstrap/host.ir" "$dir/host"
   touch "$dir/kernel.data" "$dir/kernel.code"
 fi
+entry=_coil_clojure_main
 if [ "$mode" = app ]; then
+  entry=_coil_clojure_app
   ln -s "$3.data" "$dir/app.data"
-  ln -s "$3.code" "$dir/app.code"
+  app_section=$(text_image "$3" app)
   ln -s "$3.jar" "$dir/resources"
 else
   touch "$dir/app.data" "$dir/app.code" "$dir/resources"
 fi
-cat >"$dir/image.s" <<'ASM'
+cat >"$dir/image.s" <<ASM
 .text
 .p2align 4
 .globl _main
 _main:
   adrp x2, Lsections@PAGE
   add x2, x2, Lsections@PAGEOFF
-  b _coil_clojure_main
+  b $entry
+$kernel_section
 .p2align 4
 Lkernel_text:
 .incbin "kernel.code"
 Lkernel_text_end:
+$app_section
 .p2align 4
 Lapp_text:
 .incbin "app.code"
@@ -45,9 +61,11 @@ Lapp_text_end:
 Lhost:
 .incbin "host"
 Lhost_end:
+.p2align 2
 Lkernel_data:
 .incbin "kernel.data"
 Lkernel_data_end:
+.p2align 2
 Lapp_data:
 .incbin "app.data"
 Lapp_data_end:
@@ -91,4 +109,7 @@ if [ -n "$natives" ]; then
 else
   set --
 fi
-/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" "$@" -licucore -lz -o "$target"
+if [ "$mode" = app ] && [ -z "${COIL_CLOJURE_SYMBOLS:-}" ]; then
+  set -- -Wl,-x "$@"
+fi
+/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" "$@" -licucore -lz -lcompression -o "$target"

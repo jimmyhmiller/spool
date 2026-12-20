@@ -1,6 +1,7 @@
 ;;; The bootstrap format is a stream of typed Clojure forms. References
 ;;; share text and relocatable templates. Lengths are unsigned LEB128.
 (module clj.wire)
+(import "clj.compact" :as compact)
 (import "clj.frames" :as frames)
 (import "clj.value" :as v)
 (import "clj.uuid" :as uuid)
@@ -15,7 +16,18 @@
 (import "coil.fs" :as fs)
 (import "coil.alloc" :use [malloc-allocator])
 
-(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8)) (functions i64) (refs u64)])
+(defstruct Input [(bytes (slice u8)) (i i64) (strings u64) (code (slice u8))
+                  (image (ptr compact/Image)) (frames (ptr frames/Index)) (last u64) (functions i64) (refs u64)])
+(defn native! [(in (ptr Input)) (image (ptr compact/Image)) (text (slice u8))] (-> void)
+  (let [strings (word! in) functions (word! in) count (word! in)]
+    (when (or (> strings (cast u64 (remaining in))) (> functions (cast u64 (remaining in)))
+              (> count (cast u64 (remaining in))))
+      (panic "invalid native image dictionary"))
+    (set! (.strings in) (v/buffer (cast i64 strings)))
+    (set! (.refs in) (v/buffer (cast i64 functions)))
+    (set! (.image in) image) (set! (.code in) (compact/open! image text))
+    (set! (.frames in) (if (= (p/cast u64 image) (p/cast u64 (compact/kernel))) (frames/kernel) (frames/application)))
+    (frames/reserve! (.frames in) (.code in) (cast i64 count))))
 (defn remaining [(in (ptr Input))] (-> i64) (- (len (.bytes in)) (.i in)))
 (defn byte! [(in (ptr Input))] (-> u64)
   (when (<= (remaining in) 0) (panic "unexpected end of input at byte {}" (.i in)))
@@ -63,14 +75,32 @@
         (v/append! copies (v/make v/BOX place 0 name file line))))
     (v/two v/BOX rows copies)))
 ; The entry of a function for N arguments in registers. See image/entry!.
+(defn location [(in (ptr Input)) (file u64) (line u64)] (-> u64)
+  (let [prev (.last in)]
+    (unless (and (!= prev 0) (= file (v/a prev)) (= line (v/b prev)))
+      (set! (.last in) (v/two v/BOX file line)))
+    (.last in)))
+(defn linked! [(in (ptr Input)) (offset i64) (id i64) (length i64) (name u64) (pool u64) (copies u64)] (-> u64)
+  (let [idx (.frames in) pc (compact/entry (.image in) offset id (.count idx))]
+    (frames/linked! idx id (v/make v/FN length pc pool 0 name) copies)))
 (defn entry! [(in (ptr Input)) (pool u64) (n i64)] (-> u64)
   (let [kind (byte! in)]
     (if (= kind 0) (link/bridge n)
-      (let [offset (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in)) name (text! in)]
+      (let [offset (p/cast i64 (unsigned! in)) id (p/cast i64 (unsigned! in))
+            length (p/cast i64 (unsigned! in)) name (text! in)]
         (inside! in offset length)
-        (let [f (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name))]
-          (when (= kind 2) (let [m (copied! in)] (frames/copies! f (v/a m) (v/b m) 0) (do)))
-          f)))))
+        (linked! in offset id length name pool (if (= kind 2) (copied! in) 0))))))
+; Literal constructors copy their input. The common short maps and
+; vectors only need a scratch area for the duration of the call.
+(defn collection! :inline (Never) [(in (ptr Input)) (op u64)] (-> u64)
+  (let [n (size! in) count (if (= op 10) (* 2 n) n)
+        (mut short) (zeroed (array u64 12))
+        buf (if (<= count 12) (p/cast (ptr u64) (mut short)) (v/raw (v/slots count)))
+        xs (slice::new buf count)]
+    (for [i (range 0 count)] (store! (index buf i) (value! in)))
+    (let [x (cond (= op 9) (vec/from xs) (= op 10) (coll/from-pairs xs true)
+                  (= op 11) (coll/from-set xs true) :else (coll/list-of xs))]
+      (when (= x v/FAIL) (panic "invalid collection at byte {}" (.i in))) x)))
 (defn value! [(in (ptr Input))] (-> u64)
   (let [op (byte! in)]
     (cond
@@ -83,13 +113,7 @@
       (let [space (v/string (text! in)) name (v/string (text! in))]
         (if (= op 6) (v/keyword space name) (v/symbol space name)))
       (= op 8) (v/character (p/cast i64 (unsigned! in)))
-      (and (>= op 9) (<= op 12))
-      (let [n (size! in) count (if (= op 10) (* 2 n) n)
-            buf (v/slots count) xs (slice::new (v/raw buf) count)]
-        (for [i (range 0 count)] (v/put! buf i (value! in)))
-        (let [x (cond (= op 9) (vec/from xs) (= op 10) (coll/from-pairs xs true)
-                      (= op 11) (coll/from-set xs true) :else (coll/list-of xs))]
-          (when (= x v/FAIL) (panic "invalid collection at byte {}" (.i in))) x))
+      (and (>= op 9) (<= op 12)) (collection! in op)
       (= op 13) (let [m (value! in) x (value! in)]
                   (when (or (not (v/ptr? x)) (v/is? x v/STR)) (panic "invalid metadata"))
                   (v/with-meta x m))
@@ -101,22 +125,21 @@
       (let [idx (p/cast i64 (unsigned! in))]
         (when (or (< idx 0) (>= idx (.functions in))) (panic "invalid native template reference"))
         (v/item (.refs in) idx))
-      (= op 31)
-      (let [m (copied! in) f (value! in)] (frames/copies! f (v/a m) (v/b m) 0) f)
-      (or (= op 16) (= op 27))
-      (let [offset (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in))
+      (or (= op 31) (= op 32))
+      (let [copies (if (= op 31) (let [m (copied! in)]
+                                   (unless (= (byte! in) 32) (panic "expected native function after copies")) m) 0)
+            offset (p/cast i64 (unsigned! in)) id (p/cast i64 (unsigned! in)) length (p/cast i64 (unsigned! in))
             name (text! in) rest (unsigned! in) arity (unsigned! in)
-            file (if (= op 27) (value! in) 0) line (if (= op 27) (value! in) 0)
-            pool (v/buffer 16)]
+            file (value! in) line (value! in) n (size! in)
+            pool (v/buffer (+ n (+ 1 link/BRIDGES)))]
         (inside! in offset length)
         (v/append! pool (load (link/entries)))
-        (v/set-meta! pool (v/two v/BOX file line))
+        (v/set-meta! pool (location in file line))
         (for [i (range 0 link/BRIDGES)] (v/append! pool (entry! in pool i)))
-        (let [n (size! in)]
-          (for [i (range 0 n)] (v/append! pool (value! in))))
+        (for [i (range 0 n)] (v/append! pool (value! in)))
         (v/put-c! pool rest) (v/put-d! pool arity)
         (set! (.functions in) (+ 1 (.functions in)))
-        (let [f (frames/register! (v/make v/FN length (p/cast u64 (index (data (.code in)) offset)) pool 0 name))]
+        (let [f (linked! in offset id length name pool copies)]
           (v/append! (.refs in) f) f))
       (= op 17) (let [ns (text! in) name (text! in)] (reg/declare! (v/string ns) (v/string name)))
       (= op 18) (ty/named (v/string (text! in)))
@@ -130,7 +153,10 @@
       (= op 26) (let [hi (word! in) lo (word! in)] (uuid/create hi lo))
       (= op 25) (let [ms (p/cast i64 (word! in)) cls (text! in) ns (value! in)] (v/make v/INSTANT ms 0 cls ns 0))
       :else (panic "unknown value tag {} at {}" op (.i in)))))
-(defn input [(b (slice u8))] (-> Input) (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0) :functions 0 :refs (v/buffer 32)))
+(defn input [(b (slice u8))] (-> Input)
+  (Input :bytes b :i 0 :strings (v/buffer 256) :code (subslice b 0 0)
+         :image (p/cast (ptr compact/Image) 0) :frames (p/cast (ptr frames/Index) 0) :last 0
+         :functions 0 :refs (v/buffer 32)))
 (defn file [(path String)] (-> (slice u8))
   (match (fs/read-file (malloc-allocator) path)
     (Ok [b] b)

@@ -6,6 +6,7 @@
 (import "clj.bootstrap" :as boot)
 (import "clj.cli" :as cli)
 (import "clj.image" :as im)
+(import "clj.compact" :as compact)
 (import "clj.value" :as v)
 (import "coil.args" :as args)
 (import "coil.cc" :as cc)
@@ -14,16 +15,28 @@
 (defn section [(ptr (ptr u64)) (i i64)] (-> (slice u8))
   (let [at (index ptr (* i 2))]
     (slice::new (p/cast (ptr u8) (load at)) (p/cast i64 (load (index at 1))))))
-(defn entry :cc (cc/NativeCc::C) [(argc i32) (argv (ptr (ptr i8))) (image (ptr u64))] (-> i32)
+(defn start! [(argc i32) (argv (ptr (ptr i8))) (image (ptr u64))] (-> void)
   (args/init! argc argv)
   (v/start!)
-  (boot/start! (section image 0) (section image 5))
-  (let [data (section image 1) code (section image 2)]
-    (if (= (len data) 0)
-        (do (when (!= (args/nth 1) "--emit-kernel") (panic "stage zero requires --emit-kernel"))
-            (when (= v/FAIL (im/kernel! (boot/compile-kernel!) (args/nth 2))) (boot/failure! -1 0 0)))
-        (do (boot/execute! (im/kernel data code))
-            (let [app (section image 3)] (when (= v/FAIL (if (= 0 (len app)) (cli/run!) (cli/app! app (section image 4) (section image 6)))) (boot/failure! -1 0 0))))))
+  ; The host descriptor stream and Unicode tables are accessed lazily
+  ; for the lifetime of the process.
+  (boot/start! (compact/unpack (section image 0)) (compact/unpack (section image 5))))
+(defn finish! [(result u64)] (-> i32)
+  (when (= result v/FAIL) (boot/failure! -1 0 0))
   (pool/finish!)
   (shutdown/exit! 0))
-(export-c [entry :as "coil_clojure_main"])
+; Separate linker roots let an application keep eval and dynamic loading
+; without also shipping the CLI, dependency resolver and image writer.
+(defn app :cc (cc/NativeCc::C) [(argc i32) (argv (ptr (ptr i8))) (image (ptr u64))] (-> i32)
+  (start! argc argv image)
+  (boot/execute! (im/kernel (section image 1) (section image 2)))
+  (finish! (cli/app! (section image 3) (section image 4) (section image 6))))
+(defn entry :cc (cc/NativeCc::C) [(argc i32) (argv (ptr (ptr i8))) (image (ptr u64))] (-> i32)
+  (start! argc argv image)
+  (let [data (section image 1)]
+    (if (= (len data) 0)
+        (do (when (!= (args/nth 1) "--emit-kernel") (panic "stage zero requires --emit-kernel"))
+            (finish! (im/kernel! (boot/compile-kernel!) (args/nth 2) (section image 0) (section image 5))))
+        (do (boot/execute! (im/kernel data (section image 2)))
+            (finish! (cli/run!))))))
+(export-c [entry :as "coil_clojure_main"] [app :as "coil_clojure_app"])
