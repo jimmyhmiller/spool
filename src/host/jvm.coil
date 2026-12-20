@@ -1,0 +1,288 @@
+;;; Link JVM declarations from either language. Single native methods have
+;;; their own checked ABI entry. Clojure bodies and overload sets share the
+;;; same conversion and selection logic, also used by reflection.
+(module clj.jvm-install)
+(import "clj.declarations" :as decl)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.providers" :as prov)
+(import "clj.natives" :as native)
+(import "clj.signatures" :as sig)
+(import "clj.unbox" :as ub)
+(import "clj.numeric" :as num)
+(import "clj.invoke" :as inv)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.bind" :as bind)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+(import "coil.string" :use [from-cstr])
+
+(defn checked [(tag String) (x u64)] (-> u64)
+  (cond (= x v/FAIL) x (= tag "void") 0
+        (= tag "boolean") (if (v/is? x v/BOOL) x (v/type-error! "Expected a boolean"))
+        (or (= tag "short") (= tag "byte"))
+        (let [n (ub/integer x true) i (if (= n v/FAIL) 0 (v/number n)) bound (if (= tag "byte") 128 32768)]
+          (if (or (>= i bound) (< i (- 0 bound))) (num/arithmetic! "integer overflow") n))
+        :else (ub/param tag x)))
+(defn apply-method [(s u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [params (v/c s) method (= (v/length s) decl/METHOD) skip (if method 1 0)
+          f (decl/implementation s) n (len args)]
+      (unless (= n (+ (v/length params) skip)) (return-from :done (v/arity! n (v/string (decl/name s)))))
+      (when (and method (or (= 0 (get args 0)) (not (ty/isa? (ty/of (get args 0)) (v/string (v/a s))))))
+        (return-from :done (v/illegal! "Object is not an instance of the declaring class")))
+      (when (v/is? f v/BUILTIN) (return-from :done (inv/apply f args)))
+      (let [xs (v/buffer n)]
+        (when method (v/append! xs (get args 0)) (do))
+        (for [i (range 0 (v/length params))]
+          (let [arg (checked (v/string (vec/nth params i)) (get args (+ i skip)))]
+            (when (= arg v/FAIL) (return-from :done v/FAIL))
+            (v/append! xs arg)))
+        (checked (v/string (v/d s)) (inv/apply f (v/view xs)))))))
+;;; A Clojure integer is a long by default. Prefer an exact type, then
+;;; widening, then checked narrowing. Break reference ties by assignability.
+(defn cost [(tag String) (x u64)] (-> i64)
+  (cond (not (ty/primitive? tag))
+        (cond (= x 0) 1 (= tag (ty/cls-name (ty/of x))) 0 (ub/reference? tag x) 3 :else -1)
+        (= tag "boolean") (if (v/is? x v/BOOL) 0 -1)
+        (= tag "char") (if (v/is? x v/CHAR) 0 -1)
+        (not (num/number? x)) -1
+        (or (and (= tag "long") (v/is? x v/LONG)) (and (= tag "double") (v/is? x v/DOUBLE))
+            (and (= tag "float") (v/is? x v/FLOAT))) 0
+        (= tag "double") 1 (= tag "float") 2
+        (num/float? x) 5 (= tag "int") 2 (= tag "long") 1 (= tag "short") 3 :else 4))
+(defn int-width [(tag String)] (-> i64)
+  (cond (= tag "byte") 1 (= tag "short") 2 (= tag "int") 3 (= tag "long") 4 :else 0))
+(defn score [(types u64) (args (slice u64)) (hints u64)] (-> i64)
+  (block :done
+    (when (!= (v/length types) (len args)) (return-from :done -1))
+    (let [(mut total) 0]
+      (for [i (range 0 (len args))]
+        (let [tag (v/string (vec/nth types i)) hint (if (= hints 0) 0 (vec/nth hints i))
+              rank (if (= hint 0) (cost tag (get args i))
+                     (let [target (int-width tag) from (int-width (v/string hint))]
+                       (cond (= target 0) (cost tag (get args i))
+                             (>= target from) (- target from) :else (+ 4 (- from target)))))]
+          (when (< rank 0) (return-from :done -1))
+          (set! total (+ total rank))))
+      total)))
+(defn select [(all u64) (args (slice u64)) (hints u64)] (-> u64)
+  (let [(mut best) (: 0 u64) (mut points) 0 (mut tied) false]
+    (for [s (v/view all)]
+      (let [rank (score (v/c s) args hints)]
+        (when (>= rank 0)
+          (cond (or (= best 0) (< rank points) (and (= rank points) (sig/narrower? (v/c s) (v/c best))))
+                (do (set! best s) (set! points rank) (set! tied false))
+                (and (= rank points) (not (sig/narrower? (v/c best) (v/c s)))) (set! tied true)
+                :else (do)))))
+    (if tied (v/illegal! (v/string (v/join "Ambiguous JVM overload: " (v/string (v/qualified (v/string (v/a best)) (v/string (decl/name best))))))) best)))
+(defn dispatch :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [all (v/c self) first (v/item all 0) skip (if (= (v/length first) decl/METHOD) 1 0) args (slice::new argv n)]
+    (if (< n skip) (v/arity! n (v/string (decl/name first)))
+      (let [s (if (= 1 (v/length all)) first (select all (subslice args skip n) 0))]
+        (cond (= s v/FAIL) s (= s 0) (ub/missing! (v/string (decl/name first)) (- n skip) (v/string (v/a first)))
+              :else (apply-method s args))))))
+(defn construct [(desc u64) (args (slice u64))] (-> u64)
+  (let [name (v/string (vec/nth desc 0)) g (decl/group name)
+        f (if (= g 0) 0 (v/lookup (v/d g) "<init>"))]
+    (cond (= f 0) (v/error! "java.lang.NoSuchMethodError" name)
+          (= (v/c f) 0) (inv/apply f args)
+          :else (let [s (select (v/c f) args (vec/nth desc 1))]
+                  (cond (= s v/FAIL) s (= s 0) (ub/missing! "<init>" (len args) name)
+                        :else (apply-method s args))))))
+(defn callable [(all u64)] (-> u64)
+  (let [first (v/item all 0) f (decl/implementation first)]
+    (if (and (= (v/length all) 1) (v/is? f v/BUILTIN)) f
+      (bind/parallel (bind/address (fnptr-of dispatch)) (v/string (decl/name first)) all))))
+;;; A descriptor chosen from a type hint still dispatches virtually. Look
+;;; it up in the current generation, so a reload can replace its body.
+(defn virtual :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [s (v/c self) member (v/string (decl/name s)) owner (v/string (v/a s))]
+      (when (or (= n 0) (= 0 (load argv)))
+        (return-from :done (v/error! "java.lang.NullPointerException" "Cannot invoke method on nil")))
+      (let [cl (ty/of (load argv)) class (ty/cls-name cl)
+            override (if (= class owner) 0 (decl/exact class member (v/c s) decl/METHOD))
+            target (if (!= override 0) override (decl/exact owner member (v/c s) decl/METHOD))]
+        (cond (not (ty/isa? cl owner)) (v/type-error! "Object is not an instance of the declaring class")
+              (or (= target 0) (!= (v/string (v/d target)) (v/string (v/d s))))
+              (v/error! "java.lang.NoSuchMethodError" (v/string (decl/entry s)))
+              :else (apply-method target (slice::new argv n)))))))
+;;; A declaration can add one overload to a class that already has
+;;; methods. Unmatched calls must continue to the other implementations.
+(defn extension [(x u64) (method String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [entries (decl/extra method)]
+      (when (or (= x 0) (= entries 0)) (return-from :done 0))
+      (let [cl (ty/of x) (mut best) (: 0 u64)]
+        (for [s (v/view entries)]
+          (when (and (= (v/length s) decl/METHOD) (ty/isa? cl (v/string (v/a s)))
+                     (>= (score (v/c s) args 0) 0)
+                     (or (= best 0) (ty/isa? (ty/named (v/string (v/a s))) (v/string best))))
+            (set! best (v/a s))))
+        (let [g (if (= best 0) 0 (decl/group (v/string best)))]
+          (if (= g 0) 0 (v/lookup (v/d g) method)))))))
+(defn accepts? [(cell u64) (args (slice u64))] (-> bool)
+  (block :done
+    (when (or (= cell v/FAIL) (= (v/b cell) 0)) (return-from :done true))
+    (for [s (v/view (v/b cell))]
+      (when (>= (score (v/c s) args 0) 0) (return-from :done true)))
+    false))
+;;; An entry selected by the analyzer takes precedence over runtime
+;;; selection, e.g. for (long) and (int) overloads of the same arity.
+(defn specialized [(cell u64) (entry String)] (-> u64)
+  (block :done
+    (when (and (!= cell 0) (!= cell v/FAIL) (!= 0 (v/b cell)) (utf/starts? entry "("))
+      (for [s (v/view (v/b cell))]
+        (when (= entry (v/string (decl/descriptor s)))
+          (let [one (v/buffer 1)] (v/append! one s) (return-from :done (v/one v/BOX (callable one)))))))
+    cell))
+;;; Static initializers can call the class's own constructor or refer to
+;;; other fields. A delay publishes their result (or exception) once and
+;;; detects recursive initialization. Preserve it across unrelated loads.
+(defn initialize-field :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [s (v/c self)]
+    (checked (v/string (v/d s)) (inv/zero (decl/implementation s)))))
+(defn field-cell [(s u64)] (-> u64)
+  (let [name (v/string (decl/name s)) owner (v/string (v/a s))
+        prev (decl/exact owner name (v/c s) decl/FIELD)]
+    (if (and (!= 0 prev) (= (decl/implementation prev) (decl/implementation s))
+             (= (v/string (v/d prev)) (v/string (v/d s))))
+      (decl/static-cell owner name)
+      (let [init (bind/parallel (bind/address (fnptr-of initialize-field)) name s)]
+        (v/make v/BOX decl/FIELD (v/one v/DELAY init) 0 0 0)))))
+(defn link! [(g u64)] (-> u64)
+  (block :done
+    (for [s (v/view (v/b g))]
+      (let [nm (decl/name s) name (v/string nm) kind (v/length s) static (v/truth? (v/b s)) to (if static (v/c g) (v/d g))]
+        (when (and static (prov/direct? (v/string (v/a s)) name))
+          (return-from :done (v/illegal! (v/string (v/join "Compiler intrinsic cannot be redeclared: " name)))))
+        (when (= 0 (v/lookup to name))
+          (let [all (v/buffer 2)]
+            (for [m (v/view (v/b g))]
+              (when (and (= kind (v/length m)) (= name (v/string (decl/name m)))) (v/append! all m) (do)))
+            (let [entry (if (= kind decl/FIELD) (field-cell s)
+                           (let [f (callable all)] (if static (v/two v/BOX f all) f)))]
+              (v/add! to nm entry) (do))))))
+    0))
+(defn declare-class! [(class u64) (g u64)] (-> void)
+  (let [spec (v/a g) name (v/string class) old (decl/group name)
+        same (and (!= old 0) (col/equal? (v/a old) spec))]
+    (for [s (v/view (v/b g))]
+      (when (= decl/METHOD (v/length s))
+        (let [nm (v/string (decl/entry s))]
+          (reg/root! "jolt.host" nm (bind/parallel (bind/address (fnptr-of virtual)) nm s)) (do))))
+    (if (= spec 0) (do (ty/named name) (do))
+      (let [names (vec/nth spec 2) tags (vec/nth spec 3) faces (vec/nth spec 4) keys (v/buffer (v/length names))]
+        (for [i (range 0 (v/length names))] (v/append! keys (v/kw (v/string (vec/nth names i)))) (do))
+        ; Imports made before a library's lazy installer ran may already
+        ; refer to this Class. Complete it without breaking its identity.
+        (let [cl (ty/named name)]
+          (unless same
+            (v/put-d! cl (ty/layout (vec/from-buffer keys) tags 0))
+            (v/set-length! cl ty/DECLARED)
+            (v/put-c! (v/meta (v/d cl)) (v/symbol "" (ty/cls-name cl)))
+            (v/set-meta! cl (col/field! (col/map-new) "field-tags" tags))
+            (ty/bases! cl (vec/from [(v/intern "java.lang.Object") (v/intern "clojure.lang.IType")]))
+            (for [i (range 0 (v/length faces))] (ty/add-interface! cl (vec/nth faces i))))
+          (ty/methods! cl (v/d g)))))))
+(defn install! [(source u64) (items u64)] (-> u64)
+  (block :done
+    (when (and (v/is? items v/VECTOR) (= (v/length items) 0)
+               (= 0 (v/lookup (v/a (decl/current)) (v/string source))))
+      (return-from :done 0))
+    (let [r (decl/prepare source items)]
+      (when (= r v/FAIL) (return-from :done v/FAIL))
+      ; A compiled Coil function reads slots by position. Preserve the
+      ; layout of live instances, including ones held across a reload.
+      (let [old (v/b (decl/current))]
+        (for [i (range 0 (v/rows old))]
+          (let [name (v/item old (* i 2)) g (v/item old (+ 1 (* i 2)))]
+            (when (and (!= name 0) (!= 0 (v/a g)))
+              (let [next (v/lookup (v/b r) (v/string name))]
+                (when (or (= next 0) (not (col/equal? (v/a next) (v/a g))))
+                  (return-from :done (v/illegal! (v/string (v/join "Restart to change the layout of " (v/string name)))))))))))
+      (let [classes (v/b r)]
+        (for [i (range 0 (v/rows classes))]
+          (let [name (v/item classes (* 2 i)) g (v/item classes (+ 1 (* 2 i)))]
+            (when (!= 0 name)
+              (let [old (v/lookup (load (ty/classes)) (v/string name))]
+                (when (and (!= (v/a g) 0) (or (native/native? (v/string name))
+                            (and (!= old 0) (!= 0 (v/d old)) (!= ty/DECLARED (v/length old)))))
+                  (return-from :done (v/illegal! (v/string (v/join "Class already defined: " (v/string name)))))))
+              (when (= v/FAIL (link! g)) (return-from :done v/FAIL)))))
+        (for [i (range 0 (v/rows classes))]
+          (let [name (v/item classes (* 2 i))]
+            (when (!= 0 name) (declare-class! name (v/item classes (+ 1 (* 2 i)))))))
+        (gc/publish! (decl/registry) r)
+        (prov/forget!)
+        0))))
+(defn describe [(s u64)] (-> u64)
+    (col/from-pairs [(v/kw "class") (v/a s) (v/kw "name") (decl/name s)
+                     (v/kw "kind") (v/kw (decl/kind s))
+                     (v/kw "parameters") (v/c s) (v/kw "return") (v/d s)
+                     (v/kw "descriptor") (decl/descriptor s) (v/kw "source") (decl/source s)] false))
+(defn members [(name String)] (-> u64)
+  (let [classes (v/b (decl/current)) out (v/buffer 8)]
+    (for [i (range 0 (v/rows classes))]
+      (let [class (v/item classes (* 2 i))]
+        (when (and (!= class 0) (or (= name "") (= name (v/string class))))
+          (for [s (v/view (decl/public-members class (v/item classes (+ 1 (* 2 i)))))] (v/append! out (describe s)) (do)))))
+    (vec/from-buffer out)))
+(defn instance [(class u64) (fields u64)] (-> u64)
+  (block :done
+    (let [cl (v/lookup (load (ty/classes)) (v/string class))]
+      (unless (and (!= cl 0) (= ty/DECLARED (v/length cl)))
+        (return-from :done (v/error! "java.lang.NoClassDefFoundError" (v/string class))))
+      (let [tags (col/field-of (v/meta cl) "field-tags") n (v/length tags) args (v/buffer n)]
+        (unless (and (v/is? fields v/VECTOR) (= n (v/length fields)))
+          (return-from :done (v/illegal! "Constructor must supply a vector of the declared fields")))
+        (for [i (range 0 n)]
+          (let [x (checked (v/string (vec/nth tags i)) (vec/nth fields i))]
+            (when (= x v/FAIL) (return-from :done x))
+            (v/append! args x)))
+        (ty/create cl (v/view args))))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (bind/opname self) xs (slice::new argv n) x (bind/arg xs 0)]
+    (cond (= op "jvm-missing") (if (= 0 (load (decl/misses))) (vec/empty) (vec/from-buffer (reg/each (load (decl/misses)))))
+          (= op "jvm-members") (if (> n 1) (v/arity! n op) (members (if (v/is? x v/CLASS) (ty/cls-name x) (v/string x))))
+          (= op "jvm-object") (if (= n 2) (instance x (get xs 1)) (v/arity! n op))
+          (= n 1) (install! (v/intern (reg/active)) x)
+          (= n 2) (install! (v/qualified (reg/active) (v/string x)) (get xs 1))
+          :else (v/arity! n op))))
+;;; Make builds runtime/compat with the same compiler driver as require.
+;;; The bootstrap has no reader or image yet, so receive the declarations
+;;; as a terminated array (see tools/coil-module, builtins).
+(defstruct Member [(source (ptr i8)) (kind (ptr i8)) (cls (ptr i8)) (member (ptr i8))
+                   (result (ptr i8)) (names (ptr i8)) (types (ptr i8)) (entry u64)])
+(extern coil_clj_builtins :cc (cc/NativeCc::C) [] (-> (ptr Member)))
+(defn words [(s String) (skip bool)] (-> u64)
+  (let [buf (v/buffer 2) (mut drop) skip]
+    (for [part (split s " ")]
+      (when (!= part "")
+        (if drop (set! drop false) (do (v/append! buf (v/intern part)) (do)))))
+    (vec/from-buffer buf)))
+(defn builtins! [] (-> void)
+  (let [(mut at) (coil_clj_builtins)]
+    (while (!= 0 (p/cast u64 (.source at)))
+      (let [source (from-cstr (.source at)) rows (v/buffer 4)]
+        (while (and (!= 0 (p/cast u64 (.source at))) (= source (from-cstr (.source at))))
+          (let [kind (from-cstr (.kind at)) class (v/intern (from-cstr (.cls at))) member (from-cstr (.member at))
+                result (from-cstr (.result at)) params (words (from-cstr (.types at)) (= kind "method"))]
+            (v/append! rows
+              (if (= kind "class") (vec/from [(v/kw "class") class (words (from-cstr (.names at)) false) params (words result false)])
+                (let [f (bind/parallel (.entry at) member 0)]
+                  (vec/from [(v/kw kind) class (v/intern member) params (v/intern result) f]))))
+            (set! at (index at 1))))
+        (when (= v/FAIL (install! (v/intern source) (vec/from-buffer rows)))
+          (panic "Invalid built-in JVM declarations for {}: {}" source (v/string (v/b (v/take-error!)))))))))
+(defn init! [] (-> void)
+  (decl/init!)
+  (builtins!)
+  (bind/host! "define-jvm! jvm-members jvm-missing" (fnptr-of op))
+  (bind/parallel-host! "jvm-object" (fnptr-of op)))

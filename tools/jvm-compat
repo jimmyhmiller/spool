@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""JVM API catalog and source templates for build/clj compat."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CACHE = Path(os.environ.get("COIL_CLOJURE_CACHE", Path.home() / "Library/Caches/coil-clojure"))
+PROJECT = hashlib.sha256(os.fsencode(Path.cwd())).hexdigest()
+REPORT = CACHE / "compat" / (PROJECT + ".txt")
+PRIMITIVES = dict(zip("ZBCSIJFDV", ("boolean", "byte", "char", "short", "int", "long", "float", "double", "void")))
+COIL = dict(zip(PRIMITIVES.values(), ("bool", "i8", "u16", "i16", "i32", "i64", "f32", "f64", "void")))
+COIL.update({"java.lang.Object": "clj/Value", "java.lang.String": "String",
+             "clojure.lang.IPersistentVector": "clj/Vector", "clojure.lang.IPersistentMap": "clj/Map",
+             "clojure.lang.Keyword": "clj/Keyword", "clojure.lang.IFn": "clj/Fn"})
+
+
+def type_at(desc, pos):
+    start = pos
+    while desc[pos] == "[":
+        pos += 1
+    if desc[pos] == "L":
+        end = desc.index(";", pos) + 1
+        name = desc[pos+1:end-1].replace("/", ".")
+    else:
+        end, name = pos + 1, PRIMITIVES[desc[pos]]
+    return (desc[start:end].replace("/", ".") if pos != start else name), end
+
+
+def types(desc):
+    params, pos = [], 0
+    if desc.startswith("("):
+        pos = 1
+        while desc[pos] != ")":
+            tag, pos = type_at(desc, pos)
+            params.append(tag)
+        pos += 1
+    ret, end = type_at(desc, pos)
+    if end != len(desc):
+        raise ValueError(f"Invalid JVM descriptor {desc}")
+    return params, ret
+
+
+def catalog(cls):
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*", cls):
+        raise ValueError(f"Expected a binary class name, got {cls!r}")
+    home = os.environ.get("JAVA_HOME")
+    javap = Path(home) / "bin/javap" if home else shutil.which("javap")
+    if not javap:
+        raise ValueError("Set JAVA_HOME to a JDK with javap to read JVM signatures")
+    proc = subprocess.run([javap, "-public", "-s", cls], capture_output=True, text=True)
+    if proc.returncode:
+        raise ValueError(proc.stderr.strip() or f"javap failed for {cls}")
+    # Only the name and modifiers come from the human-readable declaration.
+    # Erasure, arrays, parameter types and return types come from descriptors.
+    declaration = ""
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("public "):
+            declaration = line
+        if not line.startswith("descriptor:"):
+            continue
+        desc = line.split()[1]
+        header = declaration.split("(", 1)[0].rstrip(";").split()
+        name, static = header[-1], "static" in header
+        if name == cls:
+            name, kind = "<init>", "constructor"
+        elif desc.startswith("("):
+            kind = "static" if static else "method"
+        else:
+            kind = "field" if static else "instance-field"
+        params, result = types(desc)
+        yield dict(kind=kind, name=name, descriptor=desc, parameters=params, result=result)
+
+
+def tag(t, coil, owner=None):
+    if coil:
+        if owner == t:
+            return t.rsplit(".", 1)[-1]
+        return COIL.get(t, 'clj/Value "' + t + '"')
+    return '"' + t + '"' if t.startswith("[") else t
+
+
+def param(name, t, coil, owner=None):
+    ty = tag(t, coil, owner)
+    return f"({name} {ty})" if coil else f"^{ty} {name}"
+
+
+def template(cls, r, coil, inside):
+    name, kind = r["name"], r["kind"]
+    owner = cls if inside else None
+    args = [param(f"arg{i}", t, coil, owner) for i, t in enumerate(r["parameters"])]
+    if kind == "method":
+        args.insert(0, param("self", cls, coil, owner) if coil else "this")
+    ret = tag(r["result"], coil, owner)
+    label = f'{cls}/{name} {r["descriptor"]}'
+    head = (kind + " " + name) if inside else ("jvm/def" + kind + " " + cls + "/" + name)
+    vector = "[" + " ".join(args) + "]"
+    if kind == "constructor":
+        signature = "constructor " + vector
+    elif kind == "field":
+        if coil and " " in ret:
+            ret = f"({ret})"
+        signature = f"{head} {ret}"
+    else:
+        signature = head + " " + vector + (f" (-> {ret})" if coil else " " + ret)
+    # Deliberately no placeholder value or executable stub.
+    pad = "  " if inside else ""
+    return f"{pad};; {label}\n{pad}({signature}\n{pad}  ;; Supply the implementation here.\n{pad})"
+
+
+def generate(cls, rows, coil, inside):
+    ns = "compat." + cls
+    if coil:
+        print(f'(module {ns})\n(import "clj" :as clj)\n(import "clj.jvm" :as jvm)\n')
+    else:
+        print(f"(ns {ns} (:require [clj.jvm :as jvm]))\n")
+    if inside:
+        fields = [param(r["name"], r["result"], coil, cls) for r in rows if r["kind"] == "instance-field"]
+        print(f"(jvm/defclass {cls} [{' '.join(fields)}]")
+    print("\n\n".join(template(cls, row, coil, inside) for row in rows if row["kind"] != "instance-field"))
+    if inside:
+        print(")")
+
+
+def record():
+    rows = sorted(set(line for line in sys.stdin if len(line.rstrip("\n").split("\t")) == 4))
+    REPORT.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=REPORT.parent, delete=False) as tmp:
+        tmp.writelines(rows)
+    os.replace(tmp.name, REPORT)
+
+
+def missing(args):
+    lines = REPORT.read_text().splitlines() if REPORT.is_file() else []
+    result = []
+    for line in lines:
+        kind, cls, member, n = line.split("\t")
+        target = "new" if kind == "constructor" else member
+        if args.target and args.target not in (cls, f"{cls}/{member}", f"{cls}/{target}"):
+            continue
+        if args.arity is not None and args.arity != int(n):
+            continue
+        result.append(dict(kind=kind, name=member, owner=cls, arity=int(n)))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif not result:
+        print("No failed JVM lookups recorded for this project.")
+    else:
+        print("Failed lookups from the most recent run with misses (class, member and argument count)")
+        for row in result:
+            name = row["name"] if row["kind"] != "constructor" else "new"
+            target = f'{row["owner"]}/{name}'
+            print(f'{row["kind"]} {target}  {row["arity"]} args')
+            print(f'  clj compat generate {target} --arity {row["arity"]} --coil')
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="clj compat", description=__doc__,
+        epilog="Use --require NAMESPACE to include declarations installed by a library.")
+    parser.add_argument("command", choices=["missing", "members", "catalog", "generate", "check"])
+    parser.add_argument("target", nargs="?", help="package.Class or package.Class/member")
+    parser.add_argument("--descriptor", help="select a JVM descriptor exactly")
+    parser.add_argument("--arity", type=int, help="number of arguments, excluding the receiver")
+    parser.add_argument("--class", dest="as_class", action="store_true", help="generate a new class with its constructors")
+    parser.add_argument("--json", action="store_true", help="print data as JSON")
+    lang = parser.add_mutually_exclusive_group()
+    lang.add_argument("--coil", action="store_true", help="generate Coil (default)")
+    lang.add_argument("--clj", "--clojure", action="store_true", help="generate Clojure")
+    args = parser.parse_args(sys.argv[1:] or ["--help"])
+    if args.arity is not None and args.arity < 0:
+        parser.error("--arity must be nonnegative")
+    if args.command == "missing":
+        if args.descriptor:
+            parser.error("missing records arities only. Use --arity")
+        return missing(args)
+    cls, _, member = (args.target or "").partition("/")
+    if member == "new":
+        member = "<init>"
+    registered = {}
+    for line in sys.stdin:
+        owner, kind, name, desc, source = line.rstrip("\n").split("\t")
+        if ((not cls or cls == owner) and (not member or name == member)
+                and (not args.descriptor or args.descriptor == desc)
+                and (args.arity is None or len(types(desc)[0]) == args.arity)):
+            registered[owner, kind, name, desc] = source
+    if args.command == "members":
+        rows = [dict(owner=c, kind=k, name=n, descriptor=d, source=s)
+                for (c, k, n, d), s in sorted(registered.items())]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print('{kind} {owner}/{name} {descriptor}  {source}'.format(**r))
+        return
+    if not cls:
+        parser.error("give a class name, for example java.lang.Long")
+    all_rows = list(catalog(cls))
+    selected = [r for r in all_rows if (not member or r["name"] == member)
+                and (not args.descriptor or r["descriptor"] == args.descriptor)
+                and (args.arity is None or len(r["parameters"]) == args.arity)]
+    if args.command == "check":
+        if not registered:
+            parser.error("no registered declarations to check. Load a namespace with --require")
+        exact = {(cls, r["kind"], r["name"], r["descriptor"]) for r in all_rows}
+        wrong = sorted(set(registered) - exact)
+        if wrong:
+            raise ValueError("\n".join(f"No public JDK signature for {k} {c}/{n} {d}" for c, k, n, d in wrong))
+        count = len(registered)
+        if args.json:
+            print(json.dumps(dict(owner=cls, matched=count)))
+        else:
+            verb = "declaration matches" if count == 1 else "declarations match"
+            print(f"{count} {verb} the JDK for {cls}.")
+        return
+    if not selected:
+        raise ValueError(f"No matching public JDK declaration for {args.target}")
+    for r in selected:
+        r["source"] = registered.get((cls, r["kind"], r["name"], r["descriptor"]))
+    if args.json:
+        print(json.dumps(selected, indent=2))
+    elif args.command == "generate":
+        inside = args.as_class or member == "<init>" or any(r["kind"] == "instance-field" for r in selected if member)
+        fields = [r for r in all_rows if r["kind"] == "instance-field"]
+        if inside:
+            rows = fields + [r for r in selected if r["kind"] != "instance-field"]
+        else:
+            rows = [r for r in selected if r["kind"] not in ("instance-field", "constructor")]
+        if not rows:
+            raise ValueError("No standalone members. Add --class for constructors and instance fields.")
+        generate(cls, rows, not args.clj, inside)
+    else:
+        for r in selected:
+            print(f'{r["kind"]} {cls}/{r["name"]} {r["descriptor"]}  {r["source"] or ""}'.rstrip())
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["--input"]:
+            sys.stdin = open(sys.argv[2], encoding="utf-8")
+            del sys.argv[1:3]
+        record() if sys.argv[1:] == ["record"] else main()
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

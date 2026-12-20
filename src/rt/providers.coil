@@ -5,6 +5,7 @@
 ;;; A class has the same members under its full and its simple name. Its
 ;;; entry has the full name in the b word, or nil if nobody has told it yet.
 (module clj.providers)
+(import "clj.declarations" :as decl)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
 (import "clj.natives" :as native)
@@ -52,8 +53,13 @@
     (when (or (= other 0) (= short name) (= 0 (v/b other)) (= (v/string (v/b other)) name))
       (v/add! table (v/intern short) x) (do))))
 (defn static-cell [(name String) (member String)] (-> u64)
-  (let [members (by-name (load (statics)) name)] (if (= members 0) 0 (v/lookup members member))))
-(defn constructor [(name String)] (-> u64) (by-name (load (constructors)) name))
+  (let [own (decl/static-cell name member)]
+    (if (!= own 0) own (v/lookup (by-name (load (statics)) name) member))))
+(defn constructor [(name String)] (-> u64)
+  ; A lazy installer can define an entire class on first use. Its caller
+  ; has already done the class lookup, so return the constructor here too.
+  (let [g (decl/group name) f (if (= g 0) 0 (v/lookup (v/d g) "<init>"))]
+    (if (!= f 0) (v/one v/BOX f) (by-name (load (constructors)) name))))
 
 ;;; A provider has the name of the namespace that installs its classes, the
 ;;; coordinate of the library or nil, a delay that loads it, and the
@@ -220,10 +226,12 @@
 
 ; A registered member that is a function is a method.
 (defn method? [(x u64)] (-> bool) (or (v/is? x v/FN) (v/is? x v/BUILTIN)))
+(defn static-value [(cell u64)] (-> u64)
+  (if (= decl/FIELD (v/length cell)) (col/delay! (v/a cell)) (v/a cell)))
 (defn call [(cell u64) (name String) (member String) (xs (slice u64))] (-> u64)
   (let [x (v/a cell)]
     (cond (method? x) (inv/apply x xs)
-          (= 0 (len xs)) x
+          (= 0 (len xs)) (static-value cell)
           :else (v/illegal! (v/string (v/join (v/string (v/qualified name member)) " is a static field; it takes no arguments"))))))
 ; Why there is no such class or member.
 (defn missing! [(name String) (what String)] (-> u64)

@@ -1,0 +1,194 @@
+;;; These macros run in Coil. The build driver sees only the interface
+;;; records they emit. It never parses or rewrites function bodies.
+(module clj.emit)
+(import "clj.bridge" :as abi)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.meta" :as meta)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.string" :use [StringBuilder format format!])
+
+(defn env [(key String)] (-> String)
+  (match (os/get-env (malloc-allocator) key)
+    (Ok [value] (match value (Some [s] s) (None [] ""))) (Err [_] "")))
+;;; Use the compiler's resolved input paths, including indirect imports.
+(defn dependencies [(program Code)] (-> void)
+  (when (!= "" (env "COIL_CLJ_SOURCE"))
+    (for [m program]
+      (when (> (len m) 1)
+        (let [file (p/code-str (p/code-file (p/code-nth m 1)))]
+          (when (and (> (len file) 0) (= 47 (get file 0)))
+            (println "@coil-input\t{}\t{}" (p/code-str (p/code-nth m 0)) file)))))))
+(meta/register-checker dependencies)
+(defn bare [(ty Code)] (-> String)
+  (let [s (p/code-str ty) (mut i) (len s)]
+    (while (and (> i 0) (!= (get s (- i 1)) 47)) (set! i (- i 1)))
+    (sub s i (len s))))
+(defn local-class? [(s String)] (-> bool)
+  (and (> (len s) 0) (>= (get s 0) 65) (<= (get s 0) 90)
+       (not (or (= s "Value") (= s "String") (= s "Map") (= s "Vector") (= s "Keyword") (= s "Fn")))))
+(defn tag [(ty Code) (own String)] (-> String)
+  (let [s (bare ty)]
+    (cond (= s "i64") "long" (= s "i32") "int" (= s "i16") "short" (= s "i8") "byte"
+          (= s "u16") "char" (= s "f64") "double" (= s "f32") "float" (= s "bool") "boolean"
+          (= s "void") "void" (= s "Value") "java.lang.Object"
+          (= s "String") "java.lang.String"
+          (= s "Vector") "clojure.lang.IPersistentVector" (= s "Map") "clojure.lang.IPersistentMap"
+          (= s "Keyword") "clojure.lang.Keyword" (= s "Fn") "clojure.lang.IFn"
+          (and (!= own "") (= s (short-name own))) own
+          (local-class? s) (format (malloc-allocator) "{}.{}" (env "COIL_CLJ_PACKAGE") s)
+          :else (do (p/report ty (format (malloc-allocator) "Unsupported Clojure boundary type {}" s)) ""))))
+(defn short-name [(s String)] (-> String)
+  (let [(mut i) (len s)]
+    (while (and (> i 0) (!= (get s (- i 1)) 46)) (set! i (- i 1)))
+    (sub s i (len s))))
+(defn helper [(ty Code) (suffix String)] (-> Code)
+  (p/datum->syntax ty (format (malloc-allocator) "{}__clj_{}" (bare ty) suffix)))
+(defn typed [(pair Code)] (-> Code)
+  (unless (and (p/code-list? pair) (or (= (len pair) 2) (= (len pair) 3))
+               (p/code-sym? (p/code-nth pair 0)) (p/code-sym? (p/code-nth pair 1)))
+    (p/report pair "Expected (name Type) or (name clj/Value \"java.lang.ClassName\")"))
+  (p/code-nth pair 1))
+(defn class-name [(pair Code) (own String)] (-> String)
+  (let [ty (typed pair)]
+    (if (= 3 (len pair))
+      (do (unless (and (= (bare ty) "Value") (p/code-string? (p/code-nth pair 2)))
+            (p/report pair "A JVM class hint goes after clj/Value as a string"))
+          (p/code-str (p/code-nth pair 2)))
+      (tag ty own))))
+(defn parameters [(args Code) (own String)] (-> String)
+  (let [(mut text) (StringBuilder::new (malloc-allocator))]
+    (for [pair args]
+      (let [t (class-name pair own)]
+        (when (= t "void") (p/report pair "A parameter cannot have type void"))
+        (format! (mut text) "\t{}\t{}" (p/code-str (p/code-nth pair 0)) t)))
+    (as-str text)))
+(defn unbox [(pair Code) (x Code) (own String)] (-> Code)
+  (let [ty (typed pair) s (bare ty) name (class-name pair own)]
+    (cond (= s "i64") `(abi/to-int ~x 64)
+          (= s "i32") `(p/cast i32 (abi/to-int ~x 32))
+          (= s "i16") `(p/cast i16 (abi/to-int ~x 16))
+          (= s "i8") `(p/cast i8 (abi/to-int ~x 8))
+          (= s "u16") `(p/cast u16 (abi/to-char ~x))
+          (= s "bool") `(!= (abi/to-bool ~x) 0)
+          (= s "f64") `(abi/to-real ~x 64)
+          (= s "f32") `(p/cast f32 (abi/to-real ~x 32))
+          (= (p/code-str ty) "String") `(abi/as-text ~x)
+          (local-class? s) `(~(helper ty "read") ~x)
+          (and (= s "Value") (= name "java.lang.Object")) `(~ty :raw ~x)
+          (= s "Value") `(let [raw ~x] (~ty :raw (if (= raw 0) 0 (abi/check raw ~name))))
+          :else `(~ty :raw (abi/check ~x ~name)))))
+(defn box [(pair Code) (x Code) (own String)] (-> Code)
+  (let [ty (typed pair) s (bare ty)]
+    (cond (= s "i64") `(abi/integer ~x)
+          (or (= s "i32") (= s "i16") (= s "i8")) `(abi/integer (p/cast i64 ~x))
+          (= s "u16") `(abi/character (p/cast i64 ~x))
+          (= s "f64") `(abi/real ~x 64)
+          (= s "f32") `(abi/real (p/cast f64 ~x) 32)
+          (= s "bool") `(abi/boolean (if ~x 1 0))
+          (= (p/code-str ty) "String") `(abi/from-text ~x)
+          (= s "void") `(do ~x (: 0 u64))
+          (local-class? s) `(~(helper ty "write") ~x)
+          (= (len pair) 3) `(let [raw (.raw ~x)] (if (= raw 0) 0 (abi/check raw ~(class-name pair own))))
+          :else `(.raw ~x))))
+(defn exporting? [(site Code)] (-> bool)
+  (let [path (env "COIL_CLJ_SOURCE")]
+    (and (!= path "") (= path (p/code-str (p/code-file site))))))
+(defn ident [(site Code)] (-> String)
+  (format (malloc-allocator) "coil_clj_entry_{}_{}_{}" (env "COIL_CLJ_ID") (p/code-line site) (p/code-col site)))
+(defn callable [(kind String) (site Code) (class String) (member String) (args Code) (ret Code) (body Code) (own String)] (-> Code)
+  (unless (p/code-vector? args) (p/report args "Expected a vector of typed parameters"))
+  (when (= 0 (len body)) (p/report site "A Clojure or JVM declaration needs an implementation"))
+  (let [symbol (ident site) arity (len args) rt (typed ret) result (class-name ret own)
+        f (if (= kind "fn") site (p/datum->syntax site (format (malloc-allocator) "{}_body" symbol)))
+        entry (p/datum->syntax site symbol) (mut params) (p/code-list-new) (mut bindings) (p/code-list-new)
+        (mut vars) (p/code-list-new) raw (p/fresh-identifier "args")]
+    (unless (= (p/code-str (p/code-nth ret 0)) "->") (p/report ret "Expected (-> Type)"))
+    (for [i (range 0 arity)]
+      (let [pair (p/code-nth args i) ty (typed pair) name (p/code-nth pair 0) arg (p/fresh-identifier "arg")]
+        (push! (mut params) `(~name ~ty))
+        (push! (mut bindings) arg)
+        (push! (mut bindings) (unbox pair `(load (index ~raw ~i)) own))
+        (push! (mut vars) arg)))
+    (let [definition `(defn ~f [~@params] (-> ~rt) ~@body)]
+      (if (not (exporting? site)) definition
+        (let [invoke (box ret `(~f ~@vars) own)]
+          (println "@coil-clj\t{}\t{}\t{}\t{}\t{}\t{}{}" kind symbol (p/code-line site) class member result (parameters args own))
+          `(do ~definition
+              (defn ~entry :cc (cc/NativeCc::C) [(self u64) (argc i64) (~raw (ptr u64))] (-> u64)
+                (if (!= argc ~arity) (abi/arity self argc)
+                  (let [~@bindings]
+                    (if (!= 0 (abi/failed)) abi/FAIL
+                      (let [result ~invoke] (if (!= 0 (abi/failed)) abi/FAIL result))))))
+              (export-c [~entry :as ~symbol])))))))
+(defn function [(name Code) (args Code) (ret Code) (body Code)] (-> Code)
+  (callable "fn" name "" (p/code-str name) args ret body ""))
+(defn field-type [(ty Code)] (-> Code)
+  (if (p/code-list? ty) `(-> ~@ty) `(-> ~ty)))
+
+;;; A JVM member outside a class has an explicit binary name. Instance
+;;; methods receive the object first. It is not a descriptor parameter.
+(defn member [(kind String) (name Code) (args Code) (ret Code) (body Code)] (-> Code)
+  (let [s (p/code-str name) (mut i) 0]
+    (while (and (< i (len s)) (!= (get s i) 47)) (set! i (+ i 1)))
+    (when (or (= i 0) (>= (+ i 1) (len s))) (p/report name "Expected package.Class/member"))
+    (when (and (= kind "method") (= (len args) 0)) (p/report args "An instance method needs a receiver"))
+    (callable kind name (sub s 0 i) (sub s (+ i 1) (len s)) args ret body "")))
+
+;;; A plain Coil struct in user code. At a Clojure boundary unpack the
+;;; fields into the struct, or create a GC-visible instance from the result.
+(defn structure [(ty Code) (fields Code) (class String)] (-> Code)
+  (let [(mut defs) (p/code-list-new) (mut reads) (p/code-list-new) (mut writes) (p/code-list-new)
+        value (p/fresh-identifier "value") obj (p/fresh-identifier "object")]
+    (for [i (range 0 (len fields))]
+      (let [pair (p/code-nth fields i) t (typed pair) key (p/code-nth pair 0)]
+        (push! (mut defs) `(~key ~t))
+        (push! (mut reads) `(store! (field (mut ~value) ~key) ~(unbox pair `(abi/slot ~obj ~i) class)))
+        (push! (mut writes) (box pair `(load (field ~value ~key)) class))))
+    `(do (defstruct ~ty [~@defs])
+         (defn ~(helper ty "read") [(raw u64)] (-> ~ty)
+           (let [~obj (abi/check raw ~class) (mut ~value) (zeroed ~ty)]
+             ~@reads ~value))
+         (defn ~(helper ty "write") [(~value ~ty)] (-> u64)
+           (abi/create ~class [~@writes])))))
+(defn default-ctor [(name Code) (ty Code) (class String) (fields Code)] (-> Code)
+  (let [(mut init) (p/code-list-new) out (p/fresh-identifier "result")]
+    (for [pair fields]
+      (let [key (p/code-nth pair 0)]
+        (push! (mut init) `(store! (field (mut ~out) ~key) ~key))))
+    (callable "constructor" name class "<init>" fields `(-> ~ty)
+              `((let [(mut ~out) (zeroed ~ty)] ~@init ~out)) class)))
+(defn class-form [(name Code) (fields Code) (forms Code) (qualified bool)] (-> Code)
+  (unless (p/code-vector? fields) (p/report fields "Expected a vector of typed fields"))
+  (let [s (p/code-str name) ns (env "COIL_CLJ_PACKAGE")
+        class (if qualified s (format (malloc-allocator) "{}.{}" ns s))
+        ty (if qualified (p/datum->syntax name (short-name s)) name)
+        (mut result) (p/code-list-new) (mut ctor) false (mut faces) (StringBuilder::new (malloc-allocator))]
+    (when (and qualified (= s (short-name s))) (p/report name "Expected the fully qualified class name"))
+    (push! (mut result) (structure ty fields class))
+    (for [form forms]
+      (unless (and (p/code-list? form) (> (len form) 1)) (p/report form "Expected a class member"))
+      (let [site (p/code-nth form 0) kind (p/code-str site) tail (p/code-rest form)]
+        (cond (= kind "implements")
+              (for [face tail] (format! (mut faces) "{} " (p/code-str face)))
+              (= kind "constructor")
+              (do (set! ctor true)
+                  (push! (mut result) (callable kind site class "<init>" (p/code-nth tail 0) `(-> ~ty) (p/code-rest tail) class)))
+              (= kind "field")
+              (do (when (< (len tail) 3) (p/report form "Expected field name, type and initializer"))
+                  (let [key (p/code-nth tail 0) t (p/code-nth tail 1)]
+                    (push! (mut result) (callable kind key class (p/code-str key) `[] (field-type t)
+                                                 (p/code-rest (p/code-rest tail)) class))))
+              (or (= kind "method") (= kind "static"))
+              (do (when (< (len tail) 4) (p/report form "Expected member name, parameters, return type and body"))
+                  (let [key (p/code-nth tail 0) args (p/code-nth tail 1) ret (p/code-nth tail 2)]
+                    (when (and (= kind "method") (or (= 0 (len args)) (!= (bare (typed (p/code-nth args 0))) (bare ty))))
+                      (p/report args "The first parameter must be the class receiver"))
+                    (push! (mut result) (callable kind key class (p/code-str key) args ret
+                                                 (p/code-rest (p/code-rest (p/code-rest tail))) class))))
+              :else (do (p/report site "Expected constructor, method, static, field or implements") (do)))))
+    (unless ctor (push! (mut result) (default-ctor name ty class fields)))
+    (when (exporting? name)
+      (println "@coil-clj\tclass\t-\t{}\t{}\t{}\t{}{}" (p/code-line name) class (short-name class) (as-str faces) (parameters fields class)))
+    `(do ~@result)))

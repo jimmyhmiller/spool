@@ -1,0 +1,94 @@
+;;; C entry points used by sdk/bridge.coil. A Coil function executes on a
+;;; registered Clojure thread. Preserve the first pending exception until
+;;; its generated entry returns FAIL to the caller.
+(module clj.coil-api)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.core" :as core)
+(import "clj.invoke" :as inv)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.numeric" :as num)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defn pending? [] (-> bool) (!= 0 (load (v/pending))))
+(defn failed :cc (cc/NativeCc::C) [] (-> i64) (if (pending?) 1 0))
+(defn arity :cc (cc/NativeCc::C) [(self u64) (n i64)] (-> u64) (v/arity! n (v/string (v/b self))))
+(defn expect :cc (cc/NativeCc::C) [(x u64) (tag (ptr String))] (-> u64)
+  (let [name (load tag)]
+    (cond (pending?) v/FAIL
+          (= x 0) (err/cast-error! x name)
+          (cond (= name "clojure.lang.IPersistentVector") (vec/vector? x)
+                (= name "clojure.lang.IPersistentMap") (or (v/is? x v/MAP) (v/is? x v/RECORD))
+                (= name "clojure.lang.Keyword") (v/is? x v/KEY)
+                (= name "clojure.lang.IFn") (core/ifn? x)
+                (= name "java.lang.String") (v/is? x v/STR)
+                :else (ub/reference? name x)) x
+          :else (err/cast-error! x name))))
+(defn to-int :cc (cc/NativeCc::C) [(x u64) (bits i64)] (-> i64)
+  (if (pending?) 0
+    (let [n (if (v/is? x v/LONG) x (ub/integer x false)) i (if (= n v/FAIL) 0 (v/number n))]
+      (if (or (= bits 64) (= i (>> (<< i (- 64 bits)) (- 64 bits)))) i
+        (do (num/arithmetic! "integer overflow") 0)))))
+(defn to-real :cc (cc/NativeCc::C) [(x u64) (bits i64)] (-> f64)
+  (cond (pending?) 0.0
+        (and (= bits 64) (num/number? x)) (num/real x)
+        :else (let [z (ub/param (if (= bits 32) "float" "double") x)] (if (= z v/FAIL) 0.0 (num/real z)))))
+(defn to-bool :cc (cc/NativeCc::C) [(x u64)] (-> i64)
+  (cond (or (pending?) (= x v/FALSE)) 0 (= x v/TRUE) 1
+        :else (do (err/cast-error! x "java.lang.Boolean") 0)))
+(defn to-char :cc (cc/NativeCc::C) [(x u64)] (-> i64)
+  (cond (or (pending?) (= v/FAIL (ub/char x))) 0
+        (> (v/code x) 65535) (do (v/illegal! "Expected a UTF-16 code unit") 0)
+        :else (v/code x)))
+(defn to-text :cc (cc/NativeCc::C) [(x u64) (out (ptr String))] (-> void)
+  (unless (pending?)
+    (if (v/is? x v/STR) (store! out (v/string x)) (do (err/cast-error! x "java.lang.String") (do)))))
+(defn integer :cc (cc/NativeCc::C) [(x i64)] (-> u64) (v/integer x))
+(defn real :cc (cc/NativeCc::C) [(x f64) (bits i64)] (-> u64)
+  (if (= bits 64) (v/floating x) (v/one v/FLOAT (v/bits x))))
+(defn boolean :cc (cc/NativeCc::C) [(x i64)] (-> u64) (v/boolean (!= 0 x)))
+(defn character :cc (cc/NativeCc::C) [(x i64)] (-> u64) (v/character x))
+(defn text :cc (cc/NativeCc::C) [(s (ptr String))] (-> u64) (v/text (load s)))
+(defn keyword :cc (cc/NativeCc::C) [(s (ptr String))] (-> u64) (v/named v/KEY (load s)))
+(defn size :cc (cc/NativeCc::C) [(x u64)] (-> i64) (if (pending?) 0 (col/count x)))
+(defn nth :cc (cc/NativeCc::C) [(xs u64) (i i64)] (-> u64)
+  (cond (pending?) v/FAIL
+        (or (< i 0) (>= i (v/length xs))) (v/error! "java.lang.IndexOutOfBoundsException" "")
+        :else (vec/nth xs i)))
+(defn vector :cc (cc/NativeCc::C) [] (-> u64) (vec/empty))
+(defn conj :cc (cc/NativeCc::C) [(xs u64) (x u64)] (-> u64)
+  (cond (pending?) v/FAIL (not (vec/vector? xs)) (err/cast-error! xs "clojure.lang.IPersistentVector")
+        :else (vec/conj xs x)))
+(defn empty-map :cc (cc/NativeCc::C) [] (-> u64) (col/map-new))
+(defn assoc :cc (cc/NativeCc::C) [(m u64) (k u64) (x u64)] (-> u64)
+  (if (pending?) v/FAIL (col/assoc m k x)))
+(defn lookup :cc (cc/NativeCc::C) [(m u64) (k u64) (d u64)] (-> u64)
+  (if (pending?) v/FAIL (col/lookup m k d)))
+(defn invoke :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
+  (if (pending?) v/FAIL (inv/invoke f n args)))
+(defn raise :cc (cc/NativeCc::C) [(class (ptr String)) (msg (ptr String))] (-> u64)
+  (if (pending?) v/FAIL (v/error! (load class) (load msg))))
+(defn object :cc (cc/NativeCc::C) [(name (ptr String)) (n i64) (args (ptr u64))] (-> u64)
+  (let [cl (v/lookup (load (ty/classes)) (load name))]
+    (cond (pending?) v/FAIL
+          (or (= cl 0) (= 0 (v/d cl))) (v/error! "java.lang.NoClassDefFoundError" (load name))
+          :else (ty/create cl (slice::new args n)))))
+(defn slot :cc (cc/NativeCc::C) [(x u64) (i i64)] (-> u64)
+  (cond (pending?) v/FAIL
+        (or (not (v/is? x v/OBJECT)) (= (v/d (v/a x)) 0) (< i 0) (>= i (v/length (v/d (v/a x)))))
+        (v/illegal! "Invalid field in Coil class")
+        :else (v/at (v/d x) i)))
+
+(export-c [failed :as "coil_clj_v1_failed"] [arity :as "coil_clj_v1_arity"] [expect :as "coil_clj_v1_expect"]
+          [to-int :as "coil_clj_v1_to_int"] [to-real :as "coil_clj_v1_to_real"] [to-bool :as "coil_clj_v1_to_bool"]
+          [to-char :as "coil_clj_v1_to_char"] [to-text :as "coil_clj_v1_to_text"]
+          [integer :as "coil_clj_v1_integer"] [real :as "coil_clj_v1_real"] [boolean :as "coil_clj_v1_boolean"]
+          [character :as "coil_clj_v1_character"] [text :as "coil_clj_v1_text"] [keyword :as "coil_clj_v1_keyword"]
+          [size :as "coil_clj_v1_size"] [nth :as "coil_clj_v1_nth"] [vector :as "coil_clj_v1_vector"]
+          [conj :as "coil_clj_v1_conj"] [empty-map :as "coil_clj_v1_map"] [assoc :as "coil_clj_v1_assoc"]
+          [lookup :as "coil_clj_v1_lookup"] [invoke :as "coil_clj_v1_call"] [raise :as "coil_clj_v1_raise"]
+          [object :as "coil_clj_v1_object"] [slot :as "coil_clj_v1_slot"])

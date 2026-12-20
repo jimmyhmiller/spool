@@ -1,0 +1,176 @@
+;;; The shared index of typed JVM declarations. Publish an immutable
+;;; snapshot of the definitions by source, by class, and by method name.
+;;; Updating one namespace must leave previously linked call sites usable
+;;; until the normal class epoch changes.
+(module clj.declarations)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.vector" :as vec)
+(import "clj.collections" :as col)
+(import "clj.utf" :as utf)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder format!])
+
+(const STATIC 1)
+(const METHOD 2)
+(const CTOR 3)
+(const FIELD 4)
+(defn registry [] (-> (ptr u64)) (p/alloc-static u64))
+(defn empty [] (-> u64) (v/make v/BOX 0 (v/table) (v/table) (v/table) 0))
+(defn misses [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [] (-> void)
+  (gc/root! (registry)) (store! (registry) (empty))
+  (gc/root! (misses)))
+;;; The CLI opts in. Keep only the names and arities that failed to
+;;; dispatch, never argument data. Applications do no reporting.
+(defn observe! [(kind String) (class String) (member String) (arity i64)] (-> void)
+  (when (and (!= 0 (load (misses))) (!= class ""))
+    (let [(mut b) (utf/builder)]
+      (format! (mut b) "{}\t{}\t{}\t{}" kind class member arity)
+      (let [key (v/finish! (mut b)) took (sched/take!) t (load (misses))]
+        (when (= 0 (v/lookup t (v/string key)))
+          (v/add! t key (col/from-pairs [(v/kw "class") (v/text class) (v/kw "name") (v/text member)
+                                          (v/kw "kind") (v/kw kind) (v/kw "arity") (v/small arity)] false)) (do))
+        (sched/drop! took)))))
+(defn unsupported? [] (-> bool)
+  (let [e (load (v/pending))]
+    (and (v/is? e v/ERROR)
+         (or (= "java.lang.UnsupportedOperationException" (v/string (v/a e)))
+             (and (= "java.lang.IllegalArgumentException" (v/string (v/a e)))
+                  (utf/starts? (v/string (v/b e)) "No matching method "))))))
+(defn current [] (-> u64) (gc/acquire (registry)))
+(defn group [(name String)] (-> u64)
+  (let [r (current)] (if (= r 0) 0 (v/lookup (v/b r) name))))
+(defn extra [(name String)] (-> u64)
+  (let [r (current)] (if (= r 0) 0 (v/lookup (v/c r) name))))
+(defn rows [(name String)] (-> (slice u64))
+  (let [g (group name)] (if (= g 0) [] (v/view (v/b g)))))
+;;; Same representation the compiler uses for methods in the seed, plus
+;;; their name, body, declaring source, and erased JVM descriptor.
+(defn name [(s u64)] (-> u64) (v/a (v/meta s)))
+(defn implementation [(s u64)] (-> u64) (v/b (v/meta s)))
+(defn source [(s u64)] (-> u64) (v/c (v/meta s)))
+(defn descriptor [(s u64)] (-> u64) (v/d (v/meta s)))
+(defn kind [(s u64)] (-> String)
+  (cond (= METHOD (v/length s)) "method" (= STATIC (v/length s)) "static"
+        (= CTOR (v/length s)) "constructor" (v/truth? (v/b s)) "field" :else "instance-field"))
+;;; The analyzer represents resolved instance calls by a host Var. Use
+;;; a stable, unqualified name so a saved image can resolve it again.
+(defn entry [(s u64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "jvm.{}.{}" (v/string (v/a s)) (v/string (name s)))
+    (for [ch (v/string (descriptor s))]
+      (push! (mut b) (if (= ch 47) (: 46 u8) ch)))
+    (v/finish! (mut b))))
+(defn static-cell [(class String) (member String)] (-> u64)
+  (let [g (group class)] (if (= g 0) 0 (v/lookup (v/c g) member))))
+(defn has? [(class String) (member String)] (-> bool)
+  (block :done
+    (for [s (rows class)]
+      (when (= (v/string (name s)) member) (return-from :done true)))
+    false))
+(defn exact [(class String) (method String) (params u64) (kind i64)] (-> u64)
+  (block :done
+    (for [s (rows class)]
+      (when (and (= (v/length s) kind) (= (v/string (name s)) method) (col/equal? (v/c s) params))
+        (return-from :done s)))
+    0))
+(defn type-code! [(out (mut StringBuilder)) (nm String)] (-> void)
+  (let [code (cond (= nm "long") "J" (= nm "int") "I" (= nm "short") "S" (= nm "byte") "B"
+                   (= nm "double") "D" (= nm "float") "F" (= nm "char") "C" (= nm "boolean") "Z"
+                   (= nm "void") "V" :else "")]
+    (if (!= code "") (push-str! (mut out) code)
+      (let [array (utf/starts? nm "[")]
+        (unless array (push! (mut out) 76))
+        (for [ch nm] (push! (mut out) (if (= ch 46) (: 47 u8) ch)))
+        (unless array (push! (mut out) 59))))))
+(defn spelling [(params u64) (result u64) (kind i64)] (-> u64)
+  (let [(mut s) (utf/builder)]
+    (unless (= kind FIELD)
+      (push! (mut s) 40)
+      (for [i (range 0 (v/length params))] (type-code! (mut s) (v/string (vec/nth params i))))
+      (push! (mut s) 41))
+    (type-code! (mut s) (if (= kind CTOR) "void" (v/string result)))
+    (v/finish! (mut s))))
+;;; Instance fields live in the class layout, outside both call tables.
+;;; Include them when enumerating public JVM declarations for tools.
+(defn public-members [(class u64) (g u64)] (-> u64)
+  (let [spec (v/a g)]
+    (if (= spec 0) (v/b g)
+      (let [fields (vec/nth spec 2) types (vec/nth spec 3) params (vec/empty)
+            out (v/buffer (+ (v/length fields) (v/length (v/b g))))]
+        (for [i (range 0 (v/length fields))]
+          (let [ty (vec/nth types i) s (v/make v/METHOD FIELD class v/FALSE params ty)]
+            (v/set-meta! s (v/make v/BOX 0 (vec/nth fields i) 0 (v/meta g) (spelling params ty FIELD)))
+            (v/append! out s)))
+        (for [s (v/view (v/b g))] (v/append! out s))
+        out))))
+(defn vector-of-names? [(xs u64)] (-> bool)
+  (block :done
+    (unless (v/is? xs v/VECTOR) (return-from :done false))
+    (for [i (range 0 (v/length xs))]
+      (let [x (vec/nth xs i)]
+        (unless (and (v/is? x v/STR) (> (v/length x) 0) (!= "void" (v/string x))) (return-from :done false))))
+    true))
+(defn conflict! [(class u64) (member String) (desc String) (a u64) (b u64)] (-> u64)
+  (let [(mut msg) (utf/builder)]
+    (format! (mut msg) "Duplicate JVM declaration {}/{}{} in {} and {}" (v/string class) member desc (v/string a) (v/string b))
+    (v/illegal! (v/string (v/finish! (mut msg))))))
+(defn add! [(r u64) (owner u64) (row u64)] (-> u64)
+  (block :done
+    (unless (and (v/is? row v/VECTOR) (>= (v/length row) 5)) (return-from :done (v/illegal! "Invalid JVM declaration")))
+    (let [type (vec/nth row 0) class (vec/nth row 1) member (vec/nth row 2) params (vec/nth row 3) rt (vec/nth row 4)
+          kind (cond (= type (v/kw "method")) METHOD (= type (v/kw "static")) STATIC
+                     (= type (v/kw "constructor")) CTOR (= type (v/kw "field")) FIELD :else 0)]
+      (unless (and (v/is? class v/STR) (> (v/length class) 0) (vector-of-names? params))
+        (return-from :done (v/illegal! "Expected a JVM class name and parameter types")))
+      (let [old (v/lookup (v/b r) (v/string class))
+            g (if (!= old 0) old (v/add! (v/b r) class (v/make v/BOX 0 0 (v/buffer 4) (v/table) (v/table))))]
+        (when (= type (v/kw "class"))
+          (when (!= 0 (v/a g)) (return-from :done (conflict! class "<class>" "" (v/meta g) owner)))
+          (unless (and (vector-of-names? member) (= (v/length member) (v/length params)) (vector-of-names? rt))
+            (return-from :done (v/illegal! "Expected class fields, their types, and interfaces")))
+          (let [seen (v/table)]
+            (for [i (range 0 (v/length member))]
+              (let [nm (vec/nth member i)]
+                (when (!= 0 (v/lookup seen (v/string nm))) (return-from :done (v/illegal! (v/string (v/join "Duplicate field " (v/string nm))))))
+                (v/add! seen nm v/TRUE))))
+          (v/put-a! g row) (v/set-meta! g owner) (return-from :done 0))
+        (unless (and (!= kind 0) (= 6 (v/length row)) (v/is? member v/STR) (> (v/length member) 0)
+                     (v/is? rt v/STR) (> (v/length rt) 0))
+          (return-from :done (v/illegal! "Expected JVM member name, result type and implementation")))
+        (let [desc (spelling params rt kind) f (vec/nth row 5)
+              sig (v/make v/METHOD kind class (v/boolean (or (= kind STATIC) (= kind FIELD))) params rt)]
+          (unless (or (v/is? f v/BUILTIN) (v/is? f v/FN))
+            (return-from :done (v/illegal! "A JVM member requires a function")))
+          (when (and (= kind FIELD) (or (= (v/string rt) "void") (!= 0 (v/length params))))
+            (return-from :done (v/illegal! "A field needs a non-void type and no parameters")))
+          (when (and (= kind CTOR) (or (!= (v/string rt) (v/string class)) (!= (v/string member) "<init>")))
+            (return-from :done (v/illegal! "A constructor must return its declaring class")))
+          (for [before (v/view (v/b g))]
+            (when (and (= (v/string (name before)) (v/string member))
+                       (or (= kind FIELD) (= (v/length before) FIELD) (col/equal? params (v/c before))))
+              (return-from :done (conflict! class (v/string member) (v/string desc) (source before) owner))))
+          (v/set-meta! sig (v/make v/BOX 0 member f owner desc))
+          (v/append! (v/b g) sig)
+          (when (or (= kind METHOD) (= kind STATIC))
+            (let [prev (v/lookup (v/c r) (v/string member))]
+              (v/append! (if (= prev 0) (v/add! (v/c r) member (v/buffer 2)) prev) sig) (do)))
+          0)))))
+(defn prepare [(owner u64) (items u64)] (-> u64)
+  (block :done
+    (unless (and (v/is? owner v/STR) (v/is? items v/VECTOR)) (return-from :done (v/illegal! "Expected a source and a vector of JVM declarations")))
+    (let [next (empty) old (v/a (current)) sources (v/a next)]
+      (for [i (range 0 (v/rows old))]
+        (let [k (v/item old (* 2 i))]
+          (when (and (!= k 0) (!= (v/string k) (v/string owner)))
+            (v/add! sources k (v/item old (+ 1 (* 2 i)))) (do))))
+      (v/add! sources owner items)
+      (for [i (range 0 (v/rows sources))]
+        (let [k (v/item sources (* 2 i)) defs (v/item sources (+ 1 (* 2 i)))]
+          (when (!= k 0)
+            (for [j (range 0 (v/length defs))]
+              (when (= v/FAIL (add! next k (vec/nth defs j))) (return-from :done v/FAIL))))))
+      next)))

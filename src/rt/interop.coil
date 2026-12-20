@@ -1,4 +1,6 @@
 (module clj.interop)
+(import "clj.declarations" :as decl)
+(import "clj.jvm-install" :as jvm)
 (import "clj.vars" :as vars)
 (import "clj.core" :as core)
 (import "clj.host-classes" :as ext)
@@ -206,7 +208,8 @@
       (= name "clojure.lang.Cons") (v/two v/CONS x y)
       ; One whose name doesn't say it, after all others as this is slow.
       (ty/isa? (if (= cl 0) (ty/named name) cl) "java.lang.Throwable") (err/construct (if (= cl 0) name (ty/cls-name cl)) xs)
-      :else (prov/missing! name (v/string (v/join "No constructor for " name))))))
+      :else (do (decl/observe! "constructor" name "<init>" (len xs))
+                (prov/missing! name (v/string (v/join "No constructor for " name)))))))
 (defn maker-of [(cl u64) (name String) (short String) (xs (slice u64)) (which (ptr i64))] (-> u64)
   (block :done
     (for [i (range 0 (+ MAKERS 1))]
@@ -277,7 +280,8 @@
       (inv/locked (fnptr-of call-static) f n args))))
 (defn static-ref [(cls u64) (nm u64)] (-> u64)
   (let [own (fields/cell (v/string cls) (v/string nm)) cell (if (= 0 own) (prov/find-static (v/string cls) (v/string nm)) own)]
-    (cond (= cell v/FAIL) cell (!= cell 0) (v/a cell) :else (native-ref cls nm))))
+    (cond (= cell v/FAIL) cell (!= own 0) (v/a own)
+          (!= cell 0) (prov/static-value cell) :else (native-ref cls nm))))
 (defn native-ref [(cls u64) (nm u64)] (-> u64)
   (if (static-value? (v/string cls) (v/string nm)) (static (v/string cls) (v/string nm) [])
       (bind/parallel (bind/address (fnptr-of static-op)) (v/string nm) (v/two v/BOX cls nm))))
@@ -408,12 +412,13 @@
   (let [(mut which) 0] (owner-of name cl member entry xs (mut which))))
 (defn owner-of [(name String) (cl String) (member String) (entry String) (xs (slice u64)) (which (ptr i64))] (-> u64)
   (block :done
-    (let [cell (prov/find-static name member)]
-      (when (!= cell 0)
+    (let [cell (jvm/specialized (prov/find-static name member) entry)]
+      (when (and (!= cell 0) (jvm/accepts? cell xs))
         (store! which LIBRARY)
         (return-from :done (if (= cell v/FAIL) cell (prov/call cell name member xs)))))
     (for [i (range 0 (+ OWNERS 1))]
       (let [r (static-with i name cl member entry xs)]
+        (when (and (= r v/FAIL) (decl/unsupported?)) (decl/observe! "static" name member (len xs)))
         (when (!= r v/ABSENT) (store! which i) (return-from :done r))))
     v/ABSENT))
 (defn static-names [(name String) (cl String) (member String) (entry String) (xs (slice u64))] (-> u64)
@@ -607,8 +612,9 @@
           (and (= n 1) (= nm "equals")) (v/boolean (col/equal? x y))
           :else (let [f (ext/extension x nm)] (if (= f 0) (js/bad-call! x nm n) (ty/call x f args))))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
-  (let [t (v/tag x) m (ty/method x nm) y (arg args 0)
-        date (cond (or (= nm "wait") (= nm "notify") (= nm "notifyAll")) (monitor/member x nm args)
+  (let [t (v/tag x) own (ty/method x nm) m (if (= own 0) (jvm/extension x nm args) own) y (arg args 0)
+        date (cond (!= m 0) v/ABSENT
+                   (or (= nm "wait") (= nm "notify") (= nm "notifyAll")) (monitor/member x nm args)
                    (or (= t v/MATCHER) (= t v/REGEX)) (rx/member x nm args)
                    (= t v/ERROR) (err/member x nm args)
                    (= t v/DECIMAL) (let [r (bd/member x nm args)] (if (= r v/ABSENT) (boxed/member x nm y) r))
@@ -648,7 +654,8 @@
                    (= t v/UUID) (uuid/member x nm y)
                    (or (= t v/INSTANT) (and (>= t v/CALENDAR) (<= t v/DATEFMT))) (dates/member x nm args)
                    :else v/ABSENT)
-        var-result (cond (= t v/VAR) (vars/member x nm args)
+        var-result (cond (!= m 0) v/ABSENT
+                         (= t v/VAR) (vars/member x nm args)
                          (= t v/MULTI) (multi/member x nm args)
                          (= 0 m) (persist/member x nm args) :else v/ABSENT)
         ref-result (if (and (= 0 m) (or (refs/iref? x) (= t v/DELAY) (= t v/REDUCED) (= t v/VOLATILE)))
@@ -779,7 +786,9 @@
               :else (ty/call x value args)))
       (or (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (and (io/stream? x) (= io/TRANSFORM (v/length x))) (js/bad-call! x nm (len args))
-      :else (bind/unimplemented! "Unknown instance member " (v/string (ty/local-name (ty/cls-name (ty/of x)) nm))))))
+      :else (let [class (ty/cls-name (ty/of x))]
+              (decl/observe! "method" class nm (len args))
+              (bind/unimplemented! "Unknown instance member " (v/string (ty/local-name class nm)))))))
 ; The compiler already knows the method name. Carry just that
 ; constant at instance call sites, bypassing reflective IR unpacking.
 (defn invoke-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -843,8 +852,9 @@
     (if (= r 0) v/ABSENT r)))
 ;;; Give a call site the function that a library has registered.
 (defn static-site :cc (cc/NativeCc::C) [(desc u64) (cell i64) (unused (ptr u64))] (-> u64)
-  (let [now (ty/epoch) name (v/string (vec/nth desc 0)) member (v/string (vec/nth desc 1)) found (prov/static-cell name member)]
-    (when (and (!= found 0) (prov/method? (v/a found)) (static-free? name member))
+  (let [now (ty/epoch) name (v/string (vec/nth desc 0)) member (v/string (vec/nth desc 1))
+        found (jvm/specialized (prov/static-cell name member) (v/string (vec/nth desc 2)))]
+    (when (and (!= found 0) (= 0 (v/b found)) (!= decl/FIELD (v/length found)) (prov/method? (v/a found)) (static-free? name member))
       (v/put-b! (p/cast u64 cell) (v/make v/BOX 0 (v/a found) now 0 0)))
     0))
 ;;; The module that has the member is remembered for each call site. Every
@@ -863,8 +873,11 @@
         ; The registrations are read before the table of sites changes, so
         ; an entry that is out of date is in a table which nobody reads.
         (let [cl (ty/bare name) (mut which) 0 r (owner-of name cl member entry xs (mut which))
-              cell (if (= which LIBRARY) (prov/static-cell name member) 0)]
-          (unless (and (= which LIBRARY) (= cell 0))
+              cell (if (= which LIBRARY) (jvm/specialized (prov/static-cell name member) entry) 0)]
+          ; The same dynamic call can hit different overloads, including
+          ; a native implementation, as the argument classes change.
+          (unless (or (and (= which LIBRARY) (= cell 0))
+                      (and (not (utf/starts? entry "(")) (!= 0 (decl/static-cell name member))))
             (v/put! sites i (v/make v/BOX which desc (v/text cl) cell 0))) r)))))
 ;;; What a method name means for a class: an immutable entry with the key of
 ;;; the class, the function to call, the epoch and the name. Call sites
@@ -962,8 +975,8 @@
 (defn cache-constructor :cc (cc/NativeCc::C) [(cell u64) (n i64) (class (ptr u64))] (-> u64)
   (let [key (p/cast u64 class) name (v/string key) now (ty/epoch) cl (ty/resolve (reg/active) name)]
     ; A short name can mean another class in the next namespace.
-    (when (and (!= cl 0) (!= 0 (v/d cl)) (>= (utf/find-byte name 46 0 (len name)) 0) (= n (v/length (v/d cl))))
-      (let [plain (and (!= 1 (v/length cl)) (= 0 (v/b (v/meta (v/d cl)))))
+    (when (and (!= cl 0) (!= 0 (v/d cl)) (!= ty/DECLARED (v/length cl)) (>= (utf/find-byte name 46 0 (len name)) 0) (= n (v/length (v/d cl))))
+      (let [plain (and (= 0 (v/length cl)) (= 0 (v/b (v/meta (v/d cl)))))
             f (v/make v/BUILTIN 0 (bind/address (if plain (fnptr-of make-instance) (fnptr-of make-record))) key cl 0)]
         (v/put-b! cell (v/make v/BOX 0 key f now 0)))))
   0)
@@ -1114,12 +1127,13 @@
 (defn general-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (member-free? (load argv) (v/string method)) (invoke-member method n argv) (locked-member method n argv)))
 (defn new-link :cc (cc/NativeCc::C) [(cl u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (v/is? cl v/VECTOR) (jvm/construct cl (slice::new argv n))
   (let [name (v/string cl)]
     (cond (= name "java.lang.StringBuilder") (js/construct false (slice::new argv n))
           (= name "java.lang.String") (construct name (slice::new argv n))
           (new-remembered? cl) (new-cached cl (slice::new argv n))
           (new-free? name) (new-cached cl (slice::new argv n))
-          :else (locked-new cl n argv))))
+          :else (locked-new cl n argv)))))
 (defn new-remembered? [(key u64)] (-> bool)
   (let [e (v/at (load (makers)) (p/cast i64 (& (^ (>> key 4) (>> key 13)) (: 511 u64))))]
     (and (!= e 0) (= key (v/a e)))))
@@ -1148,7 +1162,7 @@
   (link/quick! "clojure.lang.RT.map/1" (fnptr-of quick-map)) (link/quick! "clojure.lang.RT.set/1" (fnptr-of quick-set))
   (link/quick! "site.deref/1" (fnptr-of cache-deref)) (link/quick! "site.meta/1" (fnptr-of cache-meta)) (dio/init!) (js/init!) (nb/init!) (channels/init!) (archives/init!) (conn/init!) (th/init!) (loaders/init!) (packages/init!) (members/init!) (reflect/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (stamps/init!) (heaps/init!) (completion/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (proc/init!) (pool/init!) (fj/init!) (cf/init!) (ag/init!) (cm/init!)
   (bind/parallel-core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (enums/init!) (maps/init!) (properties/init!) (jl/init!) (obj/init!) (sys/init!) (bd/init!)
-  (locale/init!) (cs/init!) (paths/init!) (fields/init!) (ext/init!)
+  (locale/init!) (cs/init!) (paths/init!) (fields/init!) (ext/init!) (jvm/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
   (gc/root! (makers)) (store! (makers) (v/slots prov/SITES))
   (gc/root! (passed)) (store! (passed) (v/slots PASSED))

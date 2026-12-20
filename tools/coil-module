@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Compile one Coil namespace for the loader and the standalone linker.
+
+Coil's macros describe their public entries. Cache immutable artifacts under
+a digest of the compiler, SDK, options and every source the compiler read.
+"""
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parent.parent
+SDK = ROOT / "sdk"
+CACHE = Path(os.environ.get("COIL_CLOJURE_CACHE", Path.home() / "Library/Caches/coil-clojure")).resolve() / "modules"
+OPTIONS = ["--release", "--emit", "obj", "--single-module", "-q"]
+ARTIFACTS = ("module.o", "module.dylib", "install.clj", "declarations.json")
+
+
+def digest(*values):
+    h = hashlib.sha256()
+    for item in values:
+        data = item.read_bytes() if isinstance(item, Path) else str(item).encode()
+        h.update(len(data).to_bytes(8, "little"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def run(command, **kwargs):
+    process = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    if process.returncode:
+        raise ValueError(process.stderr or process.stdout or f"{command[0]} exited with {process.returncode}")
+    if process.stderr:
+        sys.stderr.write(process.stderr)
+    return process.stdout
+
+
+def compiler():
+    local = ROOT / "build/toolchain/bin/coil"
+    name = os.environ.get("COIL_CLOJURE_COIL") or (str(local) if local.is_file() else "coil")
+    path = shutil.which(name)
+    if not path:
+        raise ValueError("Compiling a .coil namespace requires coil on PATH or COIL_CLOJURE_COIL")
+    return Path(path).resolve()
+
+
+def source_path(path):
+    if not path.startswith("jar:file:"):
+        return Path(path).resolve()
+    archive, entry = map(unquote, path[9:].split("!/", 1))
+    jar = Path(archive)
+    directory = CACHE / ("jar-" + digest(jar))
+    if not directory.exists():
+        with tempfile.TemporaryDirectory(dir=CACHE) as scratch:
+            folder = Path(scratch) / "src"
+            folder.mkdir()
+            with zipfile.ZipFile(jar) as z:
+                for name in z.namelist():
+                    if name.endswith(".coil") and not name.startswith("/") and ".." not in Path(name).parts:
+                        z.extract(name, folder)
+            publish(folder, directory)
+    file = (directory / entry).resolve()
+    if directory not in file.parents:
+        raise ValueError(f"Invalid Coil entry {entry}")
+    return file
+
+
+def publish(folder, dest):
+    try:
+        folder.rename(dest)
+    except OSError as error:
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dest.is_dir():
+            raise
+
+
+def symbol(name):
+    if not re.fullmatch(r"[^\s\[\](){}\"',;`~@^\\/]+", name) or name.startswith(("#", ":")):
+        raise ValueError(f"Invalid Clojure symbol {name!r}")
+    return name
+
+
+def installer(ns, key, records):
+    forms = [f"(ns {symbol(ns)})"]
+    members = []
+    for kind, entry, line, owner, name, result, *pairs in records:
+        params, types = pairs[::2], pairs[1::2]
+        if len(params) != len(types):
+            raise ValueError(f"Bad parameter list for {name}")
+        if kind == "class":
+            members.append(f'[:class {json.dumps(owner)} {json.dumps(params)} {json.dumps(types)} {json.dumps(result.split())}]')
+            continue
+        if not re.fullmatch(r"coil_clj_entry_[a-zA-Z0-9_]+", entry):
+            raise ValueError(f"Invalid native entry for {name}")
+        f = f'(jolt.host/coil-function "{key}" "{entry}" {json.dumps(name)})'
+        if kind == "fn":
+            args = " ".join(map(symbol, params))
+            # The Clojure reader attaches the position of the def form.
+            forms.extend([""] * max(0, int(line) - len(forms) - 1))
+            forms.append(f"(def ^{{:arglists '([{args}]) :coil/params {json.dumps(types)} "
+                         f":coil/return {json.dumps(result)}}} {symbol(name)} {f})")
+        elif kind in ("static", "method", "constructor", "field"):
+            if kind == "method":
+                types = types[1:]
+            members.append(f'[:{kind} {json.dumps(owner)} {json.dumps(name)} {json.dumps(types)} {json.dumps(result)} {f}]')
+        else:
+            raise ValueError(f"Unknown Coil declaration {kind}")
+    # Validate and install the entire set before changing any Var roots.
+    # An empty set also removes the source's previous static extensions.
+    # Keep the first line intact for the reader's source positions.
+    forms[0] += " (jolt.host/define-jvm! [" + " ".join(members) + "])"
+    return "\n".join(forms) + "\n"
+
+
+def build(ns, source, roots):
+    coil = compiler()
+    if not source.is_file():
+        raise ValueError(f"Missing Coil source {source}")
+    if any(("\n" in str(p) or "\t" in str(p)) for p in (source, CACHE, *roots)):
+        raise ValueError("Coil source and cache paths cannot contain tabs or newlines")
+    search = os.pathsep.join(map(str, dict.fromkeys([SDK, *roots])))
+    base = digest(Path(__file__), coil, ns, str(source), search, OPTIONS, platform.machine(), platform.system(),
+                  *sorted(SDK.glob("*.coil")))
+    index = CACHE / (base + ".json")
+
+    # Serialize compilations of one namespace. Other namespaces are
+    # independent. Entries are immutable once the index points to them.
+    with index.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if index.exists():
+            try:
+                files = json.loads(index.read_text())
+            except json.JSONDecodeError:
+                files = []
+            if isinstance(files, list) and str(source) in files and all(Path(f).is_file() for f in files):
+                artifact = CACHE / fingerprint(base, files)
+                if all((artifact / file).is_file() for file in ARTIFACTS):
+                    return artifact
+        for _ in range(3):
+            artifact = compile_source(coil, ns, source, search, base, index)
+            if artifact is not None:
+                return artifact
+        raise ValueError(f"Coil inputs changed repeatedly while compiling {ns}")
+
+
+def fingerprint(base, files):
+    return digest(base, *(item for f in sorted(files) for item in (f, Path(f))))
+
+
+def compile_source(coil, ns, source, search, base, index):
+    with tempfile.TemporaryDirectory(dir=CACHE) as scratch:
+        tmp = Path(scratch)
+        env = dict(os.environ, COIL_NAMESPACE_ROOTS=search, COIL_CLJ_SOURCE=str(source),
+                   COIL_CLJ_ID=base[:24], COIL_CLJ_PACKAGE=ns.replace("-", "_"))
+        started = time.time_ns()
+        output = run([coil, "build", source, *OPTIONS, "-o", tmp / "module.o"], cwd=tmp, env=env)
+        modules, records = {}, {}
+        for line in output.splitlines():
+            if line.startswith("@coil-input\t"):
+                _, module, file = line.split("\t", 2)
+                modules[Path(file).resolve()] = module
+            elif line.startswith("@coil-clj\t"):
+                row = line.split("\t")[1:]
+                records[tuple(row)] = row
+            elif line:
+                print(line, file=sys.stderr)
+        if source not in modules or not records:
+            raise ValueError(f"{source} has no declarations for Clojure. Import \"clj\" and use clj/defn or clj/defclass.")
+        if modules[source] != ns:
+            raise ValueError(f"{source} declares {modules[source]}, expected (module {ns})")
+        files = sorted(map(str, modules))
+        key = fingerprint(base, files)
+        # The complete import graph only becomes known after compilation.
+        # Never label an older object with the digest of a newer source.
+        if any(path.stat().st_ctime_ns > started for path in modules):
+            return None
+        text = installer(ns, key, records.values())
+        (tmp / "install.clj").write_text(text)
+        (tmp / "declarations.json").write_text(json.dumps(list(records.values())))
+        run(["/usr/bin/clang", "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-dead_strip",
+             tmp / "module.o", "-o", tmp / "module.dylib"])
+        artifact = CACHE / key
+        if artifact.is_dir() and not all((artifact / file).is_file() for file in ARTIFACTS):
+            # The exclusive per-module lock also guards repair after a
+            # user deletes just one of the four outputs.
+            with tempfile.TemporaryDirectory(dir=CACHE) as retired:
+                artifact.rename(Path(retired) / "incomplete")
+                tmp.rename(artifact)
+        else:
+            publish(tmp, artifact)
+        with tempfile.NamedTemporaryFile("w", dir=CACHE, delete=False) as f:
+            json.dump(files, f)
+        os.replace(f.name, index)
+        return artifact
+
+
+def builtins(output, sources):
+    """The seed has no Clojure reader yet. Give it a native table of the
+    same names, types and entry pointers that a library installer uses."""
+    root = ROOT / "runtime"
+    objects, decls, rows = [], [], []
+    for src in map(Path, sources):
+        path = src.resolve()
+        ns = ".".join(path.relative_to(root).with_suffix("").parts).replace("_", "-")
+        artifact = build(ns, path, [root])
+        objects.append(artifact / "module.o")
+        for kind, entry, _, cls, method, result, *params in json.loads((artifact / "declarations.json").read_text()):
+            if kind == "fn":
+                raise ValueError(f"{src}: use JVM declarations in runtime modules")
+            if kind == "class":
+                entry = "0"
+            else:
+                decls.append(f"extern Entry {entry};")
+            fields = [ns, kind, cls, method, result, " ".join(params[::2]), " ".join(params[1::2])]
+            rows.append("{" + ", ".join([*(json.dumps(s) for s in fields), entry]) + "}")
+    with tempfile.TemporaryDirectory(dir=CACHE) as scratch:
+        table = Path(scratch) / "table.c"
+        table.write_text("""
+            #include <stdint.h>
+            typedef uint64_t Entry(uint64_t, int64_t, uint64_t *);
+            typedef struct {
+                const char *source, *kind, *cls, *member, *result, *names, *types;
+                Entry *entry;
+            } Member;
+            """ + "\n".join(decls) + """
+            static const Member members[] = {
+            """ + ",\n".join(rows + ["{0}"]) + """
+            };
+            const Member *coil_clj_builtins(void) { return members; }
+        """)
+        run(["/usr/bin/clang", "-r", "-nostdlib", "-o", output, table, *objects])
+
+
+def main(ns, path, search):
+    CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    source = source_path(path)
+    parts = ns.split(".")
+    root = source.parents[len(parts) - 1]
+    folders = [Path(p).resolve() for p in search.splitlines() if p and Path(p).is_dir()]
+    # The CLI also searches ".". Avoid recursively indexing the whole
+    # working directory when the source belongs to a narrower root.
+    roots = [root, *(p for p in folders if p != Path.cwd() and p not in root.parents)]
+    artifact = build(ns, source, roots)
+    print(artifact.name)
+    print(artifact)
+    print((artifact / "install.clj").read_text(), end="")
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1] == "--builtins":
+            CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            builtins(sys.argv[2], sys.argv[3:])
+        else:
+            main(*sys.argv[1:])
+    except (ValueError, OSError, zipfile.BadZipFile) as e:
+        sys.exit(str(e))

@@ -1,5 +1,7 @@
 ;;; Class descriptors and executable, typed reflection objects.
 (module clj.reflect)
+(import "clj.declarations" :as decl)
+(import "clj.jvm-install" :as jvm)
 (import "clj.throwable" :as err)
 (import "clj.value" :as v)
 (import "clj.input" :as input)
@@ -91,9 +93,16 @@
   (cond (= a 0) (v/buffer 0) (v/is? a v/ARRAY) a
         :else (v/illegal! "Expected Object[]")))
 (defn invoke [(d u64) (x u64) (args u64)] (-> u64)
-  (let [cl (v/a d) nm (v/string (v/b d)) kind (v/length d)]
+  (let [cl (v/a d) nm (v/string (v/b d)) kind (v/length d)
+        which (cond (= kind CONSTRUCTOR) decl/CTOR (!= 0 (& (v/d d) 8)) decl/STATIC :else decl/METHOD)
+        entry (decl/exact (ty/cls-name cl) (if (= kind CONSTRUCTOR) "<init>" nm) (v/c d) which)]
     (cond (= args v/FAIL) v/FAIL
           (!= (v/length args) (v/length (v/c d))) (v/illegal! "wrong number of arguments")
+          (!= entry 0)
+          (if (!= which decl/METHOD) (jvm/apply-method entry (v/view args))
+            (let [all (v/buffer (+ 1 (v/length args)))]
+              (v/append! all x) (for [arg (v/view args)] (v/append! all arg))
+              (jvm/apply-method entry (v/view all))))
           (= kind CONSTRUCTOR)
           (bridge/construct cl (v/view args))
           (!= 0 (& (v/d d) 8)) (bridge/static cl nm (v/view args))
@@ -187,7 +196,10 @@
 (defn constructs? [(cl u64)] (-> bool) (utf/starts? (members/line (ty/cls-name cl)) "K;"))
 (defn constructors [(cl u64)] (-> u64)
   (let [b (v/buffer 4) mask (sig/constructor-mask (ty/cls-name cl))]
-    (cond (!= (v/d cl) 0)
+    (cond (= ty/DECLARED (v/length cl))
+          (for [s (decl/rows (ty/cls-name cl))]
+            (when (= decl/CTOR (v/length s)) (v/append! b (descriptor CONSTRUCTOR cl (v/a cl) (v/c s) 1 0)) (do)))
+          (!= (v/d cl) 0)
           (let [n (v/length (v/d cl))] (constructor! b cl n) (when (= (v/length cl) 1) (constructor! b cl (+ n 2))))
           (constructs? cl)
           (for [part (split (members/line (ty/cls-name cl)) "|")]
@@ -216,7 +228,9 @@
   (let [b (v/buffer 4) names (v/d cl) tags (col/field-of (v/meta cl) "field-tags")]
     (when (!= names 0)
       (for [i (range 0 (v/length names))]
-        (v/append! b (descriptor FIELD cl (v/text (v/string (vec/nth names i))) 0 (if (= 1 (v/length cl)) 17 1) (col/nth tags i 0)))))
+        (v/append! b (descriptor FIELD cl (v/text (v/string (vec/nth names i))) 0 (if (!= 0 (v/length cl)) 17 1) (col/nth tags i 0)))))
+    (for [s (decl/rows (ty/cls-name cl))]
+      (when (= (v/length s) decl/FIELD) (v/append! b (descriptor FIELD cl (decl/name s) 0 25 (v/d s))) (do)))
     (for [i (range 0 (v/length (literals cl)))]
       (v/append! b (descriptor FIELD cl (v/join LITERAL (v/string (num/radix-text (v/small i) 10))) 0 25 (v/intern "clojure.lang.Var"))))
     ; The JVM's loader keeps the classes of the functions that it compiled
@@ -288,13 +302,16 @@
   (let [b (v/buffer 8) tab (v/rows-of (v/b cl)) nm (ty/cls-name cl)]
     (for [i (range 0 (v/rows tab))]
       (let [name (v/item tab (* 2 i)) f (v/item tab (+ 1 (* 2 i)))]
-        (when (v/is? f v/FN)
+        (when (and (v/is? f v/FN) (not (decl/has? nm (v/string name))))
           (let [arity (max 0 (- (p/cast i64 (v/d (v/b f))) 1))]
             (v/append! b (descriptor METHOD cl (v/text (v/string name)) (object-params arity) 1 0))))))
     (let [seen (v/table)]
       ; A static field of Java is no method, though it can be listed as one.
       (for [x (v/view (fields cl))] (v/add! seen (v/b (v/d x)) v/TRUE))
       (for [owner (v/view (if declared (let [one (v/buffer 1)] (v/append! one cl) one) (owners cl)))]
+        (for [s (decl/rows (ty/cls-name owner))]
+          (when (or (= (v/length s) decl/METHOD) (= (v/length s) decl/STATIC))
+            (method! b seen cl owner (decl/name s) (v/c s) (if (v/truth? (v/b s)) 9 1) (v/d s))))
         (let [own (v/lookup (by-owner) (ty/cls-name owner))]
           (when (!= own 0)
             (for [i (range 0 (/ (v/length own) 2))]
@@ -355,7 +372,8 @@
         (let [d (v/d m)]
           (when (and (= (v/string name) (v/string (v/b d)))
                      (or field (= (v/length (v/c d)) (if (= params 0) 0 (v/length params))))
-                     (or field (not exact) (same-types? (v/c d) params)))
+                     (or field (same-types? (v/c d) params)
+                         (and (not exact) (not (decl/has? (ty/cls-name (v/a d)) (if (= (v/length d) CONSTRUCTOR) "<init>" (v/string name)))))))
             (return-from :found m)))))
     (v/error! (if field "java.lang.NoSuchFieldException" "java.lang.NoSuchMethodException") (v/string name))))
 (defn component [(nm String)] (-> u64)

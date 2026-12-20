@@ -1,0 +1,87 @@
+;;; A .coil file supplies a normal namespace initializer. While compiling
+;;; it, load the object locally. In an executable the linker supplies the
+;;; same entries by name. Addresses never enter the image stream.
+(module clj.coil-modules)
+(import "clj.value" :as v)
+(import "clj.bind" :as bind)
+(import "clj.registry" :as reg)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.installation" :as installation)
+(import "clj.scheduler" :as sched)
+(import "clj.ffi-library" :as lib)
+(import "clj.ffi-memory" :as mem)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.time" :as time)
+(import "coil.subprocess" :as process)
+(import "coil.cancellation" :as cancellation)
+(import "coil.string" :use [format!])
+
+(defn roots [] (-> (ptr u64)) (p/alloc-static u64))
+(defn modules [] (-> (ptr u64)) (p/alloc-static u64))
+(defn objects [] (-> (ptr u64)) (p/alloc-static u64))
+(defstruct Job [(options process/RunOptions) (output process/RunResult)])
+(defn run :cc (cc/NativeCc::C) [(ptr u64)] (-> i64)
+  (let [job (p/cast (ptr Job) ptr)]
+    (match (process/run (alloc/malloc-allocator) (field job output) (.options job))
+      (Err [_] -1) (Ok [_] 0))))
+(defn tool! [(tool String) (args (slice String))] (-> u64)
+  (let [home (installation/root) cmd (if (= home "") tool (v/string (v/qualified home tool)))
+        grace (match (time/Duration::millis 100) (Ok [x] x) (Err [_] (panic "invalid duration")))
+        job (p/alloc-stack Job) result (field job output)]
+    (set! (.options job) (process/RunOptions::new cmd args "" 16777216 1048576 (None) (p/cast (ptr cancellation/Cancellation) 0) grace))
+    (if (!= 0 (sched/block! (fnptr-of run) (p/cast u64 job)))
+      (v/error! "java.io.IOException" (v/string (v/join "Could not start " cmd)))
+      (let [ok (match (.status result)
+                  (process/ExitStatus::Exited [code] (= code 0))
+                  (process/ExitStatus::Signaled [_] false))
+            truncated (.stdout-truncated result)
+            out (v/text (cast String (.stdout result))) err (v/text (cast String (.stderr result)))]
+        (process/RunResult::free (alloc/malloc-allocator) result)
+        (cond truncated (v/error! "java.io.IOException" "Tool output exceeded the capture limit")
+              ok (do (when (> (v/length err) 0) (eprint "{}" (v/string err))) out)
+              :else (v/error! "java.io.IOException" (v/string (if (= 0 (v/length err)) out err))))))))
+(defn open! [(id u64) (path u64)] (-> u64)
+  (if (!= 0 (v/lookup (load (modules)) (v/string id))) 0
+    ; RTLD_NOW | RTLD_LOCAL | RTLD_FIRST. Retain handles since an old Var
+    ; value may outlive a reload of its namespace.
+    (let [lib-path (v/join (v/string path) "/module.dylib")
+          handle (p/cast u64 (lib/dlopen (lib/cstr lib-path) 262))]
+      (if (= 0 handle)
+        (let [message (p/cast u64 (lib/dlerror))]
+          (v/error! "java.lang.UnsatisfiedLinkError" (v/string (if (= message 0) lib-path (mem/cstring message 0)))))
+        (do (v/add! (load (modules)) id (v/one v/BOX handle)) 0)))))
+(defn source! [(name u64) (path u64) (recording bool)] (-> u64)
+  (let [(mut search) (utf/builder)]
+    (for [root (v/view (load (roots)))] (format! (mut search) "{}\n" (v/string root)))
+    (let [response (tool! "tools/coil-module" [(v/string name) (v/string path) (as-str search)])
+          text (v/string response) end (len text) a (utf/find-byte text 10 0 end) b (utf/find-byte text 10 (+ 1 a) end)]
+      (cond (= response v/FAIL) v/FAIL
+            (or (<= a 0) (<= b a) (>= b end)) (v/illegal! "Incomplete Coil module manifest")
+            :else
+            (let [id (v/text (sub text 0 a)) dir (v/text (sub text (+ a 1) b))]
+              (if (= v/FAIL (open! id dir)) v/FAIL
+                (do (when recording (v/add! (load (objects)) id (v/join (v/string dir) "/module.o")) (do))
+                    (v/text (sub text (+ b 1) end)))))))))
+(defn linked [] (-> u64)
+  (let [(mut flags) (utf/builder) rows (v/rows-of (load (objects)))]
+    (for [i (range 0 (v/rows rows))]
+      (let [path (v/item rows (+ 1 (* i 2)))]
+        (when (!= path 0) (format! (mut flags) "{}\n" (v/string path)))))
+    (v/finish! (mut flags))))
+(defn function :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 3) (v/arity! n "coil-function")
+    (let [id (load argv) sym (load (index argv 1)) name (load (index argv 2))
+          h (v/lookup (load (modules)) (v/string id))]
+      (if (not (and (v/is? sym v/STR) (utf/starts? (v/string sym) "coil_clj_entry_")))
+        (v/illegal! "Invalid Coil function entry")
+        (let [at (lib/symbol (if (= h 0) (p/cast u64 (: -2 i64)) (v/a h)) sym)]
+          (if (= at 0) (v/error! "java.lang.UnsatisfiedLinkError" (v/string sym))
+            (let [f (bind/parallel at (v/string name) 0)]
+              (v/put-d! f (v/intern (reg/active))) f)))))))
+(defn init! [] (-> void)
+  (gc/root! (modules)) (store! (modules) (v/table))
+  (gc/root! (objects)) (store! (objects) (v/table))
+  (bind/host! "coil-function" (fnptr-of function)))

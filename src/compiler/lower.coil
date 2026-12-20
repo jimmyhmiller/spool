@@ -20,6 +20,7 @@
 (import "clj.ffi-layout" :as ffi)
 (import "clj.vector" :as vec)
 (import "clj.types" :as ty)
+(import "clj.declarations" :as decl)
 (import "clj.registry" :as reg)
 (import "clj.links" :as link)
 (import "clj.invoke" :as inv)
@@ -1369,6 +1370,25 @@
     (if (and (= (fld target "op") (v/kw "local")) (= 0 (count (fld node "args"))) (utf/starts? (v/string (fld node "method")) "-"))
       (let [i (e/local-index g (nm target)) slot (if (< i 0) (none) (.local (get (.locals g) i)))]
         (if (= slot (none)) -1 (e/shape-of g slot))) -1)))
+;;; A host-new node has no method entry. Explicit integer casts are
+;;; otherwise indistinguishable after the arguments have been boxed.
+(defn constructor-hints [(node u64) (cl u64)] (-> u64)
+  (block :done
+    (when (or (= cl 0) (!= ty/DECLARED (v/length cl))) (return-from :done 0))
+    (let [xs (fld node "args") n (count xs) (mut matches) 0]
+      (for [s (decl/rows (ty/cls-name cl))]
+        (when (and (= decl/CTOR (v/length s)) (= n (v/length (v/c s)))) (set! matches (+ matches 1))))
+      (when (< matches 2) (return-from :done 0))
+      (let [types (v/buffer n) (mut hinted) false]
+        (for [i (range 0 n)]
+          (let [arg (nth xs i) cast (v/string (fld arg "cast-fn"))
+                tag (cond (or (= cast "jolt-int-cast") (= cast "jolt-unchecked-int")) "int"
+                          (or (= cast "jolt-long-cast") (= cast "jolt-unchecked-long")) "long"
+                          (= cast "jolt-short-cast") "short" (= cast "jolt-byte-cast") "byte"
+                          :else "")]
+            (when (!= tag "") (set! hinted true))
+            (v/append! types (if (= tag "") 0 (v/intern tag)))))
+        (if hinted (vec/from [(v/a cl) (vec/from-buffer types)]) 0)))))
 (defn interop! [(g (ptr Gen)) (node u64) (op u64)] (-> u32)
   (let [(mut items) (args)
         ; Constructors close over the class resolved in the definition
@@ -1386,7 +1406,9 @@
     (host-args! g node (mut items))
     (let [val (cond (e/done? g) (none)
                     (= op (v/kw "host-new"))
-                    (fast/new! g (if (= cl 0) raw (v/a cl)) cl (slice items))
+                    (let [ctor (constructor-hints node cl)]
+                      (if (= ctor 0) (fast/new! g (if (= cl 0) raw (v/a cl)) cl (slice items))
+                        (e/invoke! g link/NEW (e/lit g ctor) (slice items))))
                     (= op (v/kw "host-call"))
                     (let [slot (if (or (<= (len items) 1) (!= 0 (fld node "arg-casts"))) link/MEMBER link/REFLECT-MEMBER)]
                       (if (and (= 2 (len items)) (fast/text-method? (v/string (fld node "method")) (constant-of (nth (fld node "args") 0))))

@@ -1,4 +1,9 @@
 (module clj.cli)
+(import "clj.declarations" :as decl)
+(import "clj.coil-modules" :as coilmod)
+(import "clj.paths" :as paths)
+(import "coil.libc" :as c)
+(import "coil.string" :use [format!])
 (import "clj.image" :as im)
 (import "clj.data-readers" :as tags)
 (import "clj.build" :as build)
@@ -139,6 +144,50 @@
               :else (file! cmd))))))
 (defn file! [(name String)] (-> u64)
   (if (and (> (len name) 0) (= 45 (get name 0))) (v/illegal! (v/string (v/join "Unknown option: " name))) (ev/file! (v/text name))))
+;;; The catalog can be larger than the operating system's argument
+;;; limit. Pass it to the development tool as a private temporary file.
+(defn compat-data! [(argv (slice String)) (input u64)] (-> u64)
+  (let [tmp (paths/temp! 0 (v/intern "coil-jvm") 0 false v/FILE)]
+    (if (= tmp v/FAIL) tmp
+      (let [path (paths/raw tmp) n (+ 2 (len argv)) args (p/cast (ptr String) (gc/bytes! (* n (sizeof String))))
+            saved (im/save! (v/string path) (slice::new (p/cast (ptr u8) (data (v/string input))) (v/length input)))]
+        (store! args "--input") (store! (index args 1) (v/string path))
+        (for [i (range 0 (len argv))] (store! (index args (+ 2 i)) (get argv i)))
+        (let [result (if (= saved v/FAIL) saved (coilmod/tool! "tools/jvm-compat" (slice::new args n)))]
+          (c/unlink (paths/ptr-of path)) result)))))
+(defn compat! [(argv u64)] (-> u64)
+  (block :done
+    (let [n (v/length argv) args (p/cast (ptr String) (gc/bytes! (* (+ n 1) (sizeof String))))
+          (mut count) 0 (mut i) 0 (mut inventory) (utf/builder)]
+      (while (< i n)
+        (if (= (at argv i) "--require")
+          (do (set! i (+ i 1))
+              (when (= n i) (return-from :done (v/illegal! "--require needs a namespace")))
+              (when (= v/FAIL (ns/ensure-lib! (v/symbol "" (at argv i)) false)) (return-from :done v/FAIL)))
+          (do (store! (index args count) (at argv i)) (set! count (+ count 1))))
+        (set! i (+ i 1)))
+      (let [classes (v/b (decl/current))]
+        (for [i (range 0 (v/rows classes))]
+          (let [cls (v/item classes (* i 2))]
+            (when (!= cls 0)
+              (for [s (v/view (decl/public-members cls (v/item classes (+ 1 (* i 2)))))]
+                (format! (mut inventory) "{}\t{}\t{}\t{}\t{}\n" (v/string cls) (decl/kind s) (v/string (decl/name s))
+                         (v/string (decl/descriptor s)) (v/string (decl/source s))))))))
+      (let [out (compat-data! (slice::new args count) (v/finish! (mut inventory)))]
+        (if (= out v/FAIL) out (do (print "{}" (v/string out)) 0))))))
+;;; Persist just the failed lookups from this run. A reporting failure
+;;; must never displace the program's exception or change its exit status.
+(defn record! [(result u64)] (-> u64)
+  (let [t (load (decl/misses))]
+    (when (and (!= t 0) (!= 0 (v/length t)))
+      (let [pending (v/take-error!) (mut text) (utf/builder) rows (v/rows-of t)]
+        (for [i (range 0 (v/rows rows))]
+          (let [key (v/item rows (* 2 i))]
+            (when (!= key 0) (format! (mut text) "{}\n" (v/string key)))))
+        (when (= v/FAIL (compat-data! ["record"] (v/finish! (mut text))))
+          (eprintln "Unable to record JVM lookups: {}" (v/string (v/b (v/take-error!)))))
+        (store! (v/pending) pending)))
+    result))
 (defn command! [(argv u64)] (-> u64)
   (let [cmd (at argv 0)]
     (cond
@@ -147,6 +196,7 @@
       (= cmd "-e") (do (arguments! (from argv 2)) (ev/source! (at argv 1) 0 true))
       (= cmd "-m") (main-ns! (at argv 1) (from argv 2))
       (= cmd "build") (build/build! (from argv 1))
+      (= cmd "compat") (compat! (from argv 1))
       :else (let [result (do (arguments! (from argv 1)) (file! cmd))]
               (when (= "1" (ns/environment "COIL_CLOJURE_STATS")) (report!)) result))))
 (defn usage! [] (-> u64)
@@ -154,9 +204,11 @@
   -e EXPR | FILE [args] | -m NS [args]
   -M[:ALIAS...] [args]         run the main options of aliases
   build (-m NS | FILE) [--include NS]... [--no-jit] -o OUTPUT
+  compat (missing | members | catalog | check | generate) [CLASS[/MEMBER]] [--require NS] [--coil | --clj]
   -Spath | -Stree              print the source roots or the dependencies") 0)
 (defn run! [] (-> u64)
   (setup!)
+  (unless (= "0" (ns/environment "COIL_CLOJURE_REPORT_MISSING")) (store! (decl/misses) (v/table)))
   (let [(mut i) 1]
     (when (= (args/nth i) "--ir") (store! (ev/trace) true) (set! i (+ i 1)))
     (let [cmd (args/nth i)]
@@ -164,4 +216,4 @@
         (= cmd "--stats") (do (gc/collect!) (report!) 0)
         (or (= cmd "") (= cmd "-h") (= cmd "--help")) (usage!)
         :else (let [argv (project! (given i))]
-                (cond (or (= argv v/FAIL) (= argv 0)) argv (= v/FAIL (tags/load!)) v/FAIL :else (command! argv)))))))
+                (cond (or (= argv v/FAIL) (= argv 0)) argv (= v/FAIL (tags/load!)) v/FAIL :else (record! (command! argv))))))))

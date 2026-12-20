@@ -375,8 +375,12 @@
       (let [tags (v/b (v/meta ks)) vals (v/slots n)]
         (for [i (range 0 n)] (v/put! vals i (typed-value tags i (get xs i))))
         (v/typed-object n cl (!= 0 tags) vals)))))
+;;; Records use 1. A declared class has a typed constructor in its own
+;;; method table, which creates instances via create without recursing.
+(const DECLARED 2)
 (defn call-ctor :cc (cc/NativeCc::C) [(target u64) (n i64) (args (ptr u64))] (-> u64)
   (if (and (v/is? target v/CLASS) (!= 0 (v/d target)))
+    (if (= (v/length target) DECLARED) (construct target (slice::new args n))
     (let [keys (v/d target)]
       (if (and (<= n 3) (= 1 (v/length target)) (= n (v/length keys)))
         (let [mask (v/length (v/meta keys))
@@ -386,16 +390,19 @@
             (let [c (load (index args 2)) z (if (= 0 (& mask 4)) c (to-double c))
                   fields [x y z]]
               (v/wide-record 3 target 0 0 (p/cast u64 (data fields))))))
-        (create target (slice::new args n))))
+        (create target (slice::new args n)))))
     (inv/invoke target n args)))
 (defn construct [(cl u64) (xs (slice u64))] (-> u64)
+  (if (= (v/length cl) DECLARED)
+    (let [f (v/lookup (v/b cl) "<init>")]
+      (if (= f 0) (v/error! "java.lang.NoSuchMethodException" (cls-name cl)) (inv/apply f xs)))
   (let [n (v/length (v/d cl))]
     (if (and (= (v/length cl) 1) (= (+ 2 n) (len xs)))
       (let [r (create cl (subslice xs 0 n)) ext (get xs (+ n 1))]
         (cond (and (!= 0 ext) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
               :else (do (when (and (!= 0 ext) (> (v/length ext) 0)) (v/put-b! r ext))
                         (v/set-meta! r (get xs n)))))
-      (create cl xs))))
+      (create cl xs)))))
 (defn from-map [(cl u64) (m u64)] (-> u64)
   (let [ks (v/d cl) n (v/length ks) args (v/buffer (+ 2 n))
         (mut ext) (if (v/is? m v/RECORD) (col/record-map m) m)]
@@ -890,17 +897,6 @@
     (cond
       (or (= name "__deftype-slot") (= name "__deftype-mutable-slot") (= name "__deftype-slot-set!"))
       (field! x y (if (v/is? z v/LONG) (v/number z) -1) (if (= name "__deftype-slot-set!") (arg xs 4) v/ABSENT))
-      (= name "__import")
-      (let [aliases (v/d (load (reg/current))) (mut result) (: 0 u64)]
-        (for [spec xs]
-          (if (v/is? spec v/SYM)
-            (do (set! result (named (v/string spec))) (v/add! aliases (v/intern (bare (v/string spec))) result) (do))
-            (let [ns (v/string (col/first spec)) (mut names) (col/next spec)]
-              (while (and (!= 0 names) (!= v/FAIL names))
-                (let [short (v/string (col/first-of names))]
-                  (set! result (named (v/string (local-name ns short)))) (v/add! aliases (v/intern short) result))
-                (set! names (col/next-of names))))))
-        result)
       (= name "__catch-broad?")
       (let [nm (bare s)]
         (v/boolean (and (not (isa? (of y) "Throwable")) (or (= nm "Throwable") (= nm "Exception") (= nm "RuntimeException")))))
@@ -994,7 +990,7 @@
   (install-classes! "java.util.regex" "Pattern Matcher" false)
   (install-classes! "java.sql" "Timestamp" false)
   (install-classes! "clojure.lang" "LispReader LispReader$ReaderException EdnReader EdnReader$ReaderException Compiler$CompilerException PersistentQueue Var$Unbound Var$TBox IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
-  (bind/core! "__register-instance-check! __import __define-interface make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol!" (fnptr-of op))
+  (bind/core! "__register-instance-check! __define-interface make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol!" (fnptr-of op))
   (bind/parallel-core! "__deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta extenders" (fnptr-of op))
   (bind/parallel-core! "satisfies?" (fnptr-of extends-op)) (bind/parallel-core! "class" (fnptr-of class-op)) (bind/parallel-core! "type" (fnptr-of type-op))
   (bind/parallel-core! "instance-check" (fnptr-of instance-op))

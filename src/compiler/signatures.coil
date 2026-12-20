@@ -1,6 +1,7 @@
 ;;; Native host type information. The data is a snapshot of Jolt's public
 ;;; class graph and method descriptors, with no host procedures or addresses.
 (module clj.signatures)
+(import "clj.declarations" :as decl)
 (import "coil.string" :use [format!])
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
@@ -112,8 +113,7 @@
               (return-from :done false))
             (set! better true))))
       better)))
-(defn candidates [(cls String) (method String) (static bool) (arity i64)] (-> u64)
-  (let [table (v/lookup (load (methods)) method) cl (ty/named cls) cs (v/buffer 2)]
+(defn choices! [(table u64) (cl u64) (cls String) (static bool) (arity i64) (cs u64)] (-> void)
     (when (!= 0 table)
       (for [sig (v/view table)]
         (when (and (= (v/truth? (v/b sig)) static) (= (v/length (v/c sig)) arity)
@@ -124,7 +124,11 @@
                 (when (col/equal? (v/c sig) (v/c old))
                   (set! dup true)
                   (when (ty/isa? (ty/named (v/string (v/a sig))) (v/string (v/a old))) (v/put! (v/a cs) i sig)))))
-            (unless dup (v/append! cs sig))))))
+            (unless dup (v/append! cs sig)))))))
+(defn candidates [(cls String) (method String) (static bool) (arity i64)] (-> u64)
+  (let [cl (ty/named cls) cs (v/buffer 2)]
+    (choices! (v/lookup (load (methods)) method) cl cls static arity cs)
+    (choices! (decl/extra method) cl cls static arity cs)
     cs))
 (defn pick [(cls String) (method String) (static bool) (args u64)] (-> u64)
   (block :done
@@ -147,6 +151,11 @@
       (format! (mut b) "{}/{} reflect {}" cl method (col/count classes))
       (v/lookup (load (entries)) (as-str b)))))
 (defn overload [(sig u64) (method String) (classes u64)] (-> u64)
+  ; Retain the selected descriptor even after boxing the arguments.
+  (cond (= 0 (v/meta sig)) (seed-overload sig method classes)
+        (v/truth? (v/b sig)) (decl/descriptor sig)
+        :else (decl/entry sig)))
+(defn seed-overload [(sig u64) (method String) (classes u64)] (-> u64)
   (let [(mut s) (utf/builder) args (v/c sig)]
     (push-str! (mut s) (v/string (v/a sig))) (push! (mut s) 47) (push-str! (mut s) method)
     (for [i (range 0 (v/length args))] (push! (mut s) 32) (push-str! (mut s) (v/string (vec/nth args i))))

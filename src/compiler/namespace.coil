@@ -1,6 +1,8 @@
 ;;; The namespace registry is shared by the reader, macro expander, compiler
 ;;; and loader. Aliases point to namespace objects, refers to actual Vars.
 (module clj.namespace)
+(import "clj.declarations" :as decl)
+(import "clj.coil-modules" :as coilmod)
 (import "clj.value" :as v)
 (import "clj.refs" :as refs)
 (import "clj.classpath" :as cp)
@@ -35,7 +37,7 @@
             (let [now (refs/current r)]
               (set! open (not (refs/supersede! r now (col/assoc (v/a now) sym sym)))))))
         (do (refs/write! r "ref-set" (col/assoc (loaded) sym sym) []) (do)))))
-(defn roots [] (-> (ptr u64)) (p/alloc-static u64))
+(defn roots [] (-> (ptr u64)) (coilmod/roots))
 ;;; The root with the sources that belong to this runtime.
 (defn library [] (-> (ptr u64)) (p/alloc-static u64))
 (defn environment [(key String)] (-> String)
@@ -97,7 +99,7 @@
     false))
 (defn locate-in [(root String) (path String)] (-> u64)
   (block :found
-    (for [ext [".clj" ".cljc"]]
+    (for [ext [".clj" ".cljc" ".coil"]]
       (let [target (cp/find-in root (v/string (v/join path ext)))]
         (when (!= target 0) (return-from :found target))))
     0))
@@ -386,6 +388,40 @@
                            (v/string (v/join "Unable to resolve component classname: " (v/string prefix))))
                 :else (ty/named (v/string cls))))
         0)))
+;;; A Coil module is the package of its exported classes. Importing a
+;;; class also requires that module, including when it is an image unit.
+;;; A declared library provider keeps its existing lazy-loading behavior.
+(defn import-one! [(aliases u64) (name String)] (-> u64)
+  (block :done
+    (let [short (ty/bare name) prefix (- (len name) (len short)) old (v/lookup (load (ty/classes)) name)]
+      (when (and (> prefix 1) (or (= old 0) (= 0 (v/d old))) (not (prov/pending? name))
+                 (not (or (utf/starts? name "java.") (utf/starts? name "javax.") (utf/starts? name "clojure.lang."))))
+        (let [(mut ns) (utf/builder)]
+          ; As with deftype, a dash in the namespace is an underscore
+          ; in the package part of the JVM binary name.
+          (for [ch (sub name 0 (- prefix 1))] (push! (mut ns) (if (= ch 95) (: 45 u8) ch)))
+          (let [package (as-str ns) unit (im/unit package)
+                path (if (= unit 0) (locate (v/string (file-name package))) (v/b unit))]
+            (when (= path v/FAIL) (return-from :done v/FAIL))
+            (when (and (!= path 0) (utf/ends? (v/string path) ".coil"))
+              (when (= v/FAIL (ensure-lib! (v/symbol "" package) false)) (return-from :done v/FAIL))
+              (when (= 0 (decl/group name))
+                (return-from :done (v/error! "java.lang.ClassNotFoundException" name)))))))
+      (v/add! aliases (v/intern short) (ty/named name)))))
+(defn import-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [aliases (v/d (load (reg/current))) (mut result) (: 0 u64)]
+      (for [spec (slice::new argv n)]
+        (if (v/is? spec v/SYM)
+          (set! result (import-one! aliases (v/string spec)))
+          (let [package (v/string (col/first spec)) (mut names) (col/next spec)]
+            (while (!= names 0)
+              (when (= names v/FAIL) (return-from :done v/FAIL))
+              (set! result (import-one! aliases (v/string (ty/local-name package (v/string (col/first-of names))))))
+              (when (= result v/FAIL) (return-from :done result))
+              (set! names (col/next-of names)))))
+        (when (= result v/FAIL) (return-from :done result)))
+      result)))
 ; A class by its full name or an import. Another namespace can define it.
 (defn class-of [(here String) (name String)] (-> u64)
   (let [cl (ty/resolve here name)]
@@ -527,6 +563,8 @@
     (when (> (v/length (v/b ns)) 0)
       (let [k (v/a ns)] (add-loaded! k)))))
 (defn init! [] (-> void)
+  (coilmod/init!)
+  (bind/core! "__import" (fnptr-of import-op))
   (gc/root! (prov/loading)) (gc/root! (roots))
   (store! (roots) (v/buffer 8)) (gc/root! (replaced)) (store! (replaced) (v/buffer 1)) (gc/root! (project)) (store! (project) (v/buffer 1)) (gc/root! (include)) (store! (include) (v/buffer 1)) (gc/root! (packer))
   (bind/host! "enter-project! bundle-project!" (fnptr-of project-op)) (reg/dynamic! "*loaded-libs*" (refs/make-ref v/REF (col/set-new) []))

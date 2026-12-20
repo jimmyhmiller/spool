@@ -1,0 +1,126 @@
+#!/bin/sh
+# Verify from an isolated project. Artifacts are moved away before running
+# either linked application. A broken require must leave the old code usable.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+clj="$root/build/clj"
+work=$(mktemp -d "${TMPDIR:-/tmp}/coil-clojure-host.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+export COIL_CLOJURE_HOME="$root" COIL_CLOJURE_CACHE="$work/module cache"
+export JOLT_NO_USER_DEPS=1 COIL_CLOJURE_REPORT_MISSING=1
+unset JOLT_PWD
+expect() {
+    wanted=$1
+    shift
+    actual=$("$@") || { echo "Failed: $*" >&2; exit 1; }
+    if [ "$wanted" != "$actual" ]; then
+        printf 'Wrong output for %s\nExpected %s\nGot %s\n' "$*" "$wanted" "$actual" >&2
+        exit 1
+    fi
+}
+fails() {
+    pattern=$1
+    shift
+    if "$@" >"$work/error" 2>&1 || ! grep -Fq "$pattern" "$work/error"; then
+        echo "Expected '$pattern' from $*" >&2
+        cat "$work/error" >&2
+        exit 1
+    fi
+}
+mkdir -p "$work/host project/src" "$work/empty"
+cd "$work/host project"
+cp -R "$root/examples/host/src/" src/
+cp -R "$root/tests/host/src/" src/
+echo '{:paths ["src"]}' > deps.edn
+# Two first loads must share a complete artifact. Losing a single output
+# should cause repair when the namespace is next required.
+fib="(require 'app.math) (println (app.math/fib 10))"
+expect 55 "$clj" -e "$fib" & first=$!
+expect 55 "$clj" -e "$fib" & second=$!
+wait "$first"
+wait "$second"
+set -- "$COIL_CLOJURE_CACHE"/modules/*/module.dylib
+test "$#" -eq 1
+mv "$1" "$work/saved-library.dylib"
+expect "Coil host OK" "$clj" -m host.check
+test -f "$1"
+"$clj" build --no-jit -m host.check -o "$work/check"
+"$clj" build -m host.check -o "$work/with-jit"
+expect "Coil reload OK" "$clj" -m host.reload
+
+cat >src/host/bad.coil <<'EOF'
+(module host.incorrect)
+(import "clj" :as clj)
+(clj/defn answer [] (-> i64) 19)
+EOF
+cat >src/host/duplicate.clj <<'EOF'
+(ns host.duplicate (:require [clj.jvm :as jvm]))
+(jvm/defstatic host.Tools/pick [^long x] String "oops")
+EOF
+fails 'expected (module host.bad)' "$clj" -e "(require 'host.bad)"
+fails 'Duplicate JVM declaration host.Tools/pick(J)' "$clj" -e "(require 'host.fixtures 'host.duplicate)"
+fails 'ClassCastException' "$clj" -e "(require '[clj.jvm :as jvm]) (jvm/deffield demo.Tools/N int \"bad\") (println demo.Tools/N)"
+fails 'Class already defined' "$clj" -e "(require '[clj.jvm :as jvm]) (jvm/defclass java.lang.String [])"
+"$clj" -e '(try (.hostMissing "private") (catch Throwable _ nil))
+           (try (java.util.Objects/checkFromToIndex 0 2 4) (catch Throwable _ nil))' >/dev/null
+"$clj" compat missing java.lang.String --json > "$work/missing.json"
+"$clj" compat missing java.util.Objects --json > "$work/missing-static.json"
+"$clj" compat members host.Tools/pick --require host.fixtures --json > "$work/members.json"
+python3 - "$work" <<'PY'
+import json, sys
+from pathlib import Path
+work = Path(sys.argv[1])
+assert json.loads((work / "missing.json").read_text()) == [
+    dict(kind="method", name="hostMissing", owner="java.lang.String", arity=0)]
+assert json.loads((work / "missing-static.json").read_text()) == [
+    dict(kind="static", name="checkFromToIndex", owner="java.util.Objects", arity=3)]
+rows = json.loads((work / "members.json").read_text())
+assert len(rows) == 3 and {r["kind"] for r in rows} == {"static"}
+assert {r["descriptor"] for r in rows} == {f"({t})Ljava/lang/String;" for t in ("D", "J", "Ljava/lang/String;")}
+PY
+if javap -version >/dev/null 2>&1; then
+    expect '1 declaration matches the JDK for java.lang.Long.' "$clj" compat check java.lang.Long/compare
+    expect '6 declarations match the JDK for java.awt.Point.' "$clj" compat check java.awt.Point --require compat.point
+    if javap -public java.util.Objects | grep -q 'long checkFromToIndex'; then
+        expect '2 declarations match the JDK for java.util.Objects.' "$clj" compat check java.util.Objects --require compat.objects
+    fi
+    cat >src/host/wrong.clj <<'EOF'
+(ns host.wrong (:require [clj.jvm :as jvm]))
+(jvm/defstatic java.lang.String/isEmpty [] boolean true)
+EOF
+    fails 'No public JDK signature for static java.lang.String/isEmpty' "$clj" compat check java.lang.String --require host.wrong
+    # Complete and run actual generated declarations in both languages.
+    mkdir -p src/compat/java/util
+    prefix=src/compat/java/util/Objects
+    for language in coil clj; do
+        "$clj" compat generate java.util.Objects/nonNull --"$language" > "$work/template"
+        if [ "$language" = coil ]; then
+            sed 's/;; Supply the implementation here./(not (clj\/nil? arg0))/' "$work/template" > "$prefix.coil"
+        else
+            sed 's/;; Supply the implementation here./(some? arg0)/' "$work/template" > "$prefix.clj"
+        fi
+        expect '1 declaration matches the JDK for java.util.Objects.' "$clj" compat check java.util.Objects/nonNull --require compat.java.util.Objects
+        expect 'false true' "$clj" -e "(require 'compat.java.util.Objects) (println (java.util.Objects/nonNull nil) (java.util.Objects/nonNull 0))"
+        rm "$prefix.$language"
+    done
+else
+    echo 'Skipping JDK signature and generator checks (javap unavailable)'
+fi
+
+echo '{:paths ["src"] :jolt/provides {compat.point ["java.awt.Point"]}}' > deps.edn
+expect 'Coil provider OK' "$clj" -m host.provider
+expect '2.0' "$clj" -e '(println (.getY (java.awt.Point. 1 2)))'
+"$clj" build --no-jit -m host.provider -o "$work/provider"
+(cd src && /usr/bin/zip -q ../library.jar app/math.coil app/geometry.coil)
+echo '{:paths ["library.jar"]}' > deps.edn
+mv src "$work/unavailable-sources"
+expect '42 5.0' "$clj" -e "(require '[app.math :as m]) (do (import 'app.geometry.Point) nil) (println (m/sum [40 2]) (.length (Point. 3 4)))"
+
+cd "$work/empty"
+mv "$COIL_CLOJURE_CACHE" "$work/unavailable-cache"
+export COIL_CLOJURE_HOME="$work/missing" COIL_CLOJURE_COIL="$work/missing/coil" HOME="$PWD"
+export COIL_CLOJURE_GC_HEADROOM_MB=1
+expect "Coil host OK" "$work/check"
+expect "Coil host OK" "$work/with-jit"
+expect "Coil provider OK" "$work/provider"
+echo "Coil namespaces, callbacks, classes, JVM declarations, reload, providers and linked applications passed"
