@@ -50,6 +50,17 @@
     (same "dirlib/pixel.png" (.getEntryName c))
     (same pixel (bytes-of (.getInputStream c)))
     (same "jolt-embedded-resources.jar" (.getName (.getJarFile c))))
+  (let [a (.openConnection url)
+        b (.openConnection url)]
+    (.setUseCaches a false)
+    (.setUseCaches b false)
+    (with-open [first (.getJarFile a)]
+      (.putValue (.getMainAttributes (.getManifest first)) "Changed" "yes")
+      (.putValue (.getAttributes (.getManifest first) "jarlib.txt") "Sample" "changed"))
+    (with-open [other (.getJarFile b)]
+      (same nil (.getValue (.getMainAttributes (.getManifest other)) "Changed"))
+      (same "original" (.getValue (.getAttributes (.getManifest other) "jarlib.txt") "Sample"))
+      (same pixel (bytes-of (.getInputStream b)))))
   (same :missing (try (.getInputStream (.openConnection (java.net.URL. "jar:file:jolt-embedded-resources.jar!/no"))) 
                       (catch java.io.FileNotFoundException _ :missing))))
 
