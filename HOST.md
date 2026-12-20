@@ -4,6 +4,9 @@
 `clj/defn` becomes a Var. A `clj/defclass` is available through `:import`. To
 supply a JVM name to existing Clojure code, use `clj.jvm` from either language.
 
+For compiled Java libraries, see [Run Java classes in Coil Clojure](JVM.md).
+It covers loading a JAR, calling Java and running the ClojureScript compiler.
+
 ## Run the example
 
 From this repository on Apple Silicon macOS, use the project's Coil compiler,
