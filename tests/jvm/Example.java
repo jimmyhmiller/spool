@@ -8,9 +8,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.ListIterator;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collector;
+import java.util.stream.Collectors;
 import java.util.function.IntFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.function.ToIntFunction;
@@ -161,6 +163,9 @@ public final class Example extends Base implements Scale {
         Collector<String, List<String>, String> collector = Collector.of(ArrayList::new, List::add,
                 (a, b) -> { a.addAll(b); return a; }, a -> a.get(a.size() - 1));
         return Arrays.stream(values).collect(collector);
+    }
+    public static LinkedHashSet<String> unique(String[] values) {
+        return Arrays.stream(values).collect(Collectors.toCollection(LinkedHashSet::new));
     }
     public static int identity(String[] values) {
         Collector<String, List<String>, List<String>> c = Collector.of(ArrayList::new, List::add,

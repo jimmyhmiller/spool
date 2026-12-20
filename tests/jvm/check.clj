@@ -41,6 +41,11 @@
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
 (assert (Example/referenceIdentity (Object.)))
+(assert (= 1 (java.util.Collections/binarySearch [1 3 3 5] 3)))
+(assert (= -3 (java.util.Collections/binarySearch [1 3 5] 4)))
+(assert (= -1 (java.util.Collections/binarySearch [] 4)))
+(let [items (java.util.ArrayList. ["c" "b" "a"])]
+  (assert (= 2 (java.util.Collections/binarySearch items "a" (java.util.Collections/reverseOrder)))))
 (let [loader (.getClassLoader Example)
       cl (Class/forName "fixture.Example$Lazy" false loader)]
   (assert (zero? Example/lazyCount))
@@ -150,6 +155,9 @@
   (assert (neg? (Example/byLength "longer" "a")))
   (assert (pos? (Example/byLength "bc" "ab")))
   (assert (= "test=42, true" (Example/concat "test" 42 true)))
+  (let [unique (Example/unique (into-array String ["b" "a" "b" "c"]))]
+    (assert (instance? java.util.LinkedHashSet unique))
+    (assert (= ["b" "a" "c"] (vec unique))))
   (let [values (into-array String ["a" "b" "c"])]
     (assert (= "c" (Example/collect values)))
     (assert (= 3 (Example/identity values))))
