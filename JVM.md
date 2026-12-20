@@ -23,18 +23,30 @@ node demo.js native cljs
 ```
 
 This prints `native-cljs λ 42`. The project has two ClojureScript namespaces,
-a Clojure macro, and a dependency on `clojure.string`. Run `make test-cljs`
+a Clojure macro, and a dependency on `clojure.string`.
+
+The standalone launcher in `tools/cljs/coil/cljs.clj` computes the default
+externs index and Google dependency list when building the compiler. Both
+come from the pinned JARs embedded in the executable. The project is absent
+from that build. The launcher delegates to `cljs.main`, which still reads
+the user's compiler options, custom externs, macros and source files.
+JavaScript transpilation and output generation run in the compiler process.
+
+Run `make test-cljs`
 from the repository root for a fresh temporary project with the shared
-ClojureScript AOT cache disabled. The test checks the emitted modules, source
-map and analysis cache, checks that no Java methods were compiled at run
-time, then runs the Node entry point. The compiler can still compile Clojure
-macros supplied by the project.
+ClojureScript AOT cache disabled. The test checks the bundled indexes
+against fresh parses, including symbol metadata, and supplies custom
+externs. It checks the emitted modules, source map and analysis cache,
+verifies that no Java methods were compiled at run time, then runs the
+Node entry point.
 
 `make bench-cljs` compares one clean build per runtime on macOS. It checks
-the resolved JARs, emitted file names and Node output. Each timer covers
-the compiler process from launch to exit. Building the compiler, preparing
-dependencies and running Node happen outside the timer. The detailed
-results are written to `build/bench-cljs/result.json`.
+the resolved JARs, emitted file names and Node output. It also compares
+JavaScript bytes and requires identical `cljs.core` and Google library
+files. Each timer covers the CLI process from launch to exit. Building
+the compiler, preparing dependencies, the independent index checks and
+running Node happen outside the timer. See `build/bench-cljs/index.html`
+and `build/bench-cljs/result.json` for the measured pair.
 
 ## Call a Java library
 
@@ -89,6 +101,9 @@ applications that need no runtime compilation of Clojure or Java.
 - `runtime.coil`, `methods.coil` and `dynamic.coil` link calls and fields,
   route platform calls to the compatibility layer, and link supported javac
   lambda, method-reference and string-concatenation bootstrap methods.
+- `strings.coil` handles Java's UTF-16 indexing, including surrogate
+  pairs split by substring. It keeps a per-thread view of non-ASCII text
+  for repeated calls to `charAt`. A GC cycle invalidates these views.
 
 Set `COIL_CLOJURE_TRACE_JAVA=1` to print image counts, linked classes, method
 compilations and exceptions, including throws later caught by Java code.

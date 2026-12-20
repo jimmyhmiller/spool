@@ -4,11 +4,14 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from html import escape
 from pathlib import Path
+from string import Template
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "tests/cljs"
@@ -79,6 +82,52 @@ def verify(project):
                  node=actual))
 
 
+def compare_js(projects, files):
+    scripts = [name for name in files if name.endswith(".js")]
+    different = [name for name in scripts
+                 if (projects["coil"] / name).read_bytes() != (projects["jvm"] / name).read_bytes()]
+    libraries = [name for name in scripts if name.startswith("out/goog/") or name == "out/cljs/core.js"]
+    if not libraries or set(different).intersection(libraries):
+        raise ValueError("The bundled ClojureScript or Google libraries differ")
+    return dict(js_files=len(scripts), identical_js_files=len(scripts) - len(different),
+                identical_library_files=len(libraries), differing_js_files=different)
+
+
+def report(result):
+    coil, jvm = result["coil"], result["jvm"]
+    wall = [coil["wall_s"], jvm["wall_s"]]
+    fastest = "Coil AOT" if wall[0] < wall[1] else "JVM"
+    headline = (f"{fastest} finished {abs(wall[0] - wall[1]):.2f} s sooner"
+                if wall[0] != wall[1] else "Both builds took the same time")
+    metrics = [
+        ("Elapsed time", "wall_s", "{:.2f} s"),
+        ("CPU time", "cpu_s", "{:.2f} s"),
+        ("User CPU", "user_s", "{:.2f} s"),
+        ("System CPU", "system_s", "{:.2f} s"),
+        ("Peak resident memory", "peak_rss_bytes", "{:,} B"),
+        ("Output files", "files", "{:,}"),
+        ("All output", "output_bytes", "{:,} B"),
+        ("JavaScript", "js_bytes", "{:,} B"),
+        ("Node output", "node", "{}"),
+    ]
+    rows = []
+    for label, key, fmt in metrics:
+        cells = "".join(f"<td>{escape(fmt.format(r[key]))}</td>" for r in (coil, jvm))
+        rows.append(f'<tr><th scope="row">{label}</th>{cells}</tr>')
+    template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
+    return template.substitute(
+        headline=headline, coil=f"{wall[0]:.2f}", jvm=f"{wall[1]:.2f}",
+        coil_width=100 * wall[0] / max(wall), jvm_width=100 * wall[1] / max(wall),
+        coil_mem=f"{coil['peak_rss_bytes'] / 2**20:.1f}", jvm_mem=f"{jvm['peak_rss_bytes'] / 2**20:.1f}",
+        rows="\n".join(rows), compiler=f"{result['compiler_bytes']:,}",
+        js_files=result["js_files"], identical=result["identical_js_files"],
+        libraries=result["identical_library_files"],
+        different=escape(", ".join(result["differing_js_files"]) or "None"),
+        machine=escape(result["machine"]), macos=escape(result["macos"]), java=escape(result["java"]),
+        node=escape(result["node"]), args=escape(shlex.join(result["args"])),
+        jars=escape("\n".join(result["jars"])))
+
+
 def main():
     if sys.platform != "darwin" or not CLJSC.exists():
         sys.exit("On macOS, run make bench-cljs to build the native compiler and time both CLIs.")
@@ -99,10 +148,14 @@ def main():
                   f"{timing['peak_rss_bytes'] / 2**20:.1f} MiB  {check['node']}", flush=True)
         if files["coil"] != files["jvm"]:
             raise ValueError(f"Output files differ: {set(files['coil']) ^ set(files['jvm'])}")
+        result.update(compare_js(projects, files["coil"]))
         target = WORK / "result.json"
-        target.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        html = report(result)
+        target.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (WORK / "index.html").write_text(html, encoding="utf-8")
         print(f"Coil / JVM elapsed time {result['coil']['wall_s'] / result['jvm']['wall_s']:.2f}x")
         print(target)
+        print(WORK / "index.html")
 
 
 if __name__ == "__main__":
