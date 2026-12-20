@@ -1,0 +1,165 @@
+;;; Apple arm64 C calling convention. Each binding lays out its arguments
+;;; once. Both directions use the same register and stack locations.
+;;; https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+;;; https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+(module clj.ffi-abi)
+(import "clj.ffi-layout" :as lay)
+(import "clj.ffi-memory" :as mem)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.code" :as code)
+(import "clj.heap" :as gc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+
+; Keep in sync with darwin-arm64.S. First x0-x7, then d0-d7, the hidden
+; result pointer x8 and the address of the first stacked argument.
+(const FP 64)
+(const HIDDEN 128)
+(const STACK 144)
+(extern coil_ffi_invoke :cc (cc/NativeCc::C) [u64 u64 i64] (-> void))
+(extern coil_ffi_stub :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
+
+(defstruct Slot [(kind i64) (size i64) (offset i64) (indirect bool) (spread bool) (extend bool)])
+(defstruct Cursor [(gp i64) (fp i64) (stack i64)])
+(defstruct Signature [(result Slot) (args (ptr Slot)) (n i64) (fixed i64) (stack i64) (words bool)])
+(defn sig [(raw u64)] (-> (ptr Signature)) (p/cast (ptr Signature) raw))
+
+;;; A homogeneous floating-point aggregate has one to four fields after
+;;; flattening nested records, arrays and overlapping union alternatives.
+;;; Its size determines the number of registers, even for a union.
+(defn floating-width [(s (ptr lay/Shape))] (-> i64)
+  (block :done
+    (when (or (= 0 (.size s)) (> (.size s) 32)) (return-from :done 0))
+    (unless (v/is? (.descriptor s) v/VECTOR)
+      (let [k (mem/kind (.type s))]
+        (return-from :done (if (or (= k mem/FLOAT) (= k mem/DOUBLE)) (.size s) 0))))
+    (let [(mut width) 0]
+      (if (= (vec/nth (.descriptor s) 0) (v/kw "array"))
+        (set! width (floating-width (lay/shape (.items s))))
+        (for [i (range 0 (.count s))]
+          (let [w (floating-width (lay/shape (v/at (.items s) i)))]
+            (when (or (= 0 w) (and (!= 0 width) (!= w width))) (return-from :done 0))
+            (set! width w))))
+      (if (<= (.size s) (* width 4)) width 0))))
+
+(defn place! [(s (ptr Slot)) (pnt (ptr Cursor)) (type u64) (tail bool) (result bool)] (-> u64)
+  (block :done
+    (let [k (mem/kind type) rep (mem/representation k) (mut n) (mem/width k)
+          (mut width) (cond (= k mem/FLOAT) 4 (= k mem/DOUBLE) 8 :else 0)]
+      (when (or (< k 0) (and (not result) (= k mem/VOID))) (return-from :done (mem/bad-type! type)))
+      (when (= k mem/STRUCT)
+        (let [raw (lay/layout type)]
+          (when (= raw v/FAIL) (return-from :done raw))
+          (let [shape (lay/shape raw)]
+            (set! n (.size shape))
+            (when (or (<= n 0) (> n (* gc/PAGE gc/PAGES)))
+              (return-from :done (mem/invalid! "Aggregate is too large or empty" "type" type)))
+            (set! width (floating-width shape)))))
+      (set! (.kind s) (if (and tail (= k mem/FLOAT)) mem/DOUBLE k))
+      (set! (.size s) (if (and tail (= k mem/FLOAT)) 8 n))
+      (set! (.indirect s) (and (= width 0) (> n 16)))
+      (when (and result (.indirect s)) (set! (.offset s) HIDDEN) (return-from :done 0))
+      (when (.indirect s) (set! n 8))
+      (let [fp (> width 0) count (if fp (/ n width) (/ (+ n 7) 8))
+            reg (if fp (p/cast (ptr i64) (mut (.fp pnt))) (p/cast (ptr i64) (mut (.gp pnt)))) first (load reg)
+            narrow (or (= rep mem/I8) (= rep mem/I16))]
+        (if (and (not tail) (<= (+ first count) 8))
+          (do (set! (.offset s) (+ (if fp FP 0) (* 8 first)))
+              (set! (.spread s) (and (= width 4) (> count 1)))
+              (set! (.extend s) narrow)
+              (store! reg (+ first count)))
+          ; A failed register allocation exhausts that register bank.
+          ; Darwin packs fixed scalars at their natural alignment. The
+          ; integer aggregate coercion and all varargs use 8-byte slots.
+          (let [words (or tail (and (= k mem/STRUCT) (not fp)))
+                unit (if words 8 (if fp width n))
+                off (lay/align (.stack pnt) unit)]
+            (store! reg 8)
+            (set! (.extend s) (and narrow tail))
+            (set! (.offset s) (+ STACK off))
+            (set! (.stack pnt) (+ off (if words (lay/align n 8) n)))))))
+    0))
+(defn prepare! [(args u64) (ret u64) (fixed i64)] (-> u64)
+  (block :done
+    (let [n (v/length args) raw (gc/allocate (sizeof Signature) false) s (sig raw)
+          (mut pos) (zeroed Cursor) slots (p/cast (ptr Slot) (gc/allocate (* n (sizeof Slot)) true))]
+      (when (= v/FAIL (place! (mut (.result s)) (mut pos) ret false true)) (return-from :done v/FAIL))
+      (set! pos (zeroed Cursor))
+      (set! (.args s) slots) (set! (.n s) n) (set! (.fixed s) fixed)
+      (let [r (.kind (.result s))]
+        (set! (.words s) (and (< fixed 0) (<= n 8) (!= r mem/STRUCT) (!= r mem/DOUBLE)
+                              (!= r mem/FLOAT) (!= r mem/STRING))))
+      (for [i (range 0 n)]
+        (let [a (index slots i)]
+          (when (= v/FAIL (place! a (mut pos) (vec/nth args i) (and (>= fixed 0) (>= i fixed)) false))
+            (return-from :done v/FAIL))
+          (let [k (.kind a)]
+            (unless (or (= k mem/I64) (= k mem/U64) (= k mem/POINTER) (= k mem/I32) (= k mem/U32))
+              (set! (.words s) false)))))
+      (set! (.stack s) (lay/align (.stack pos) 16))
+      raw)))
+
+(defn address [(frame u64) (a (ptr Slot))] (-> u64)
+  (let [off (.offset a)]
+    (if (< off STACK) (+ frame (cast u64 off)) (+ (v/at frame 17) (cast u64 (- off STACK))))))
+(defn widen! [(at u64) (a (ptr Slot))] (-> void)
+  ; A register argument narrower than int is extended by the caller.
+  ; Unsigned arguments already have zeroes in the high bits.
+  (when (.extend a)
+    (let [num (if (= (.size a) 1) (cast i32 (load (p/cast (ptr i8) at))) (cast i32 (load (p/cast (ptr i16) at))))]
+      (store! (p/cast (ptr i32) at) num))))
+(defn copy! [(to u64) (from u64) (n i64)] (-> void)
+  (c/memcpy (mem/ptr to) (mem/ptr from) (cast isize n)) (do))
+;;; A float HFA has a stride of four bytes in memory and eight bytes in
+;;; the register save area. Order the moves to permit in-place conversion.
+(defn spread! [(to u64) (from u64) (a (ptr Slot))] (-> void)
+  (if (.spread a)
+    (let [(mut i) (- (/ (.size a) 4) 1)]
+      (while (>= i 0)
+        (store! (index (p/cast (ptr u64) to) i) (cast u64 (load (index (p/cast (ptr u32) from) i))))
+        (set! i (- i 1))))
+    (when (!= to from) (copy! to from (.size a)))))
+(defn packed [(frame u64) (a (ptr Slot))] (-> u64)
+  (let [at (address frame a)]
+    (when (.spread a)
+      (for [i (range 1 (/ (.size a) 4))]
+        (store! (index (p/cast (ptr u32) at) i) (p/cast u32 (v/at at i)))))
+    (if (.indirect a) (load (p/cast (ptr u64) at)) at)))
+(defn argument! [(frame u64) (a (ptr Slot)) (ptr u64)] (-> void)
+  (let [at (address frame a)]
+    (if (.indirect a)
+      ; C can modify its private copy. Never give it the caller's storage.
+      (let [copy (p/cast u64 (gc/bytes! (.size a)))]
+        (copy! copy ptr (.size a)) (store! (p/cast (ptr u64) at) copy))
+      (spread! at ptr a))))
+(defn invoke! [(entry u64) (frame u64) (stack i64)] (-> void)
+  (coil_ffi_invoke entry frame stack))
+
+;;; Bind and release run under the runtime lock. Each live callback roots
+;;; its slot through the binding. Slots on the free list hold no user data.
+(defstruct Closure [(context u64) (handler u64) (entry u64) (next u64)])
+(defn free-list [] (-> (ptr u64)) (p/alloc-static u64))
+(defn arena [] (-> (ptr (ptr code/Arena))) (p/alloc-static (ptr code/Arena)))
+(defn init! [] (-> void) (gc/root! (free-list)))
+(defn closure [(raw u64)] (-> (ptr Closure)) (p/cast (ptr Closure) raw))
+(defn allocate! [] (-> u64)
+  (let [raw (gc/allocate (sizeof Closure) false) (mut bytes) (zeroed (array u8 32))
+        (mut stub) (ArrayList::new [u8] (malloc-allocator)) src (p/cast (ptr u8) (mut bytes))]
+    (when (= 0 (p/cast u64 (load (arena)))) (store! (arena) (code/arena-new)))
+    (coil_ffi_stub src raw)
+    (extend! (mut stub) src 32)
+    (code/begin-batch! (load (arena)))
+    (set! (.entry (closure raw)) (code/place! (load (arena)) stub 0))
+    (code/end-batch! (load (arena)))
+    (free! (mut stub)) raw))
+(defn callback! [(context u64) (handler (fnptr (cc/NativeCc::C) [u64 u64] void))] (-> u64)
+  (let [head (load (free-list)) raw (if (= 0 head) (allocate!) head) slot (closure raw)]
+    (store! (free-list) (.next slot)) (set! (.next slot) 0)
+    (set! (.context slot) context) (set! (.handler slot) (p/cast u64 (p/cast (ptr i8) handler))) raw))
+(defn release! [(raw u64)] (-> void)
+  (let [slot (closure raw)]
+    (set! (.context slot) 0) (set! (.next slot) (load (free-list))) (store! (free-list) raw)))

@@ -4,7 +4,7 @@
 (module clj.ffi-calls)
 (import "clj.ffi-watch" :as watch)
 (import "clj.ffi-memory" :as mem)
-(import "clj.ffi-layout" :as lay)
+(import "clj.ffi-abi" :as abi)
 (import "clj.ffi-library" :as lib)
 (import "clj.ffi-deferred" :as later)
 (import "clj.scheduler" :as sched)
@@ -23,81 +23,18 @@
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 
-(defstruct Type [(size u64) (align u16) (type u16) (elements u64)])
-(defstruct Cif [(abi i32) (argc u32) (args u64) (result u64) (bytes u32) (flags u32) (fixed u32)])
-(extern ffi_prep_cif :cc (cc/NativeCc::C) [(ptr Cif) i32 u32 u64 u64] (-> i32))
-(extern ffi_prep_cif_var :cc (cc/NativeCc::C) [(ptr Cif) i32 u32 u32 u64 u64] (-> i32))
-(extern ffi_call :cc (cc/NativeCc::C) [(ptr Cif) u64 u64 u64] (-> void))
-(extern ffi_closure_alloc :cc (cc/NativeCc::C) [isize (ptr u64)] (-> u64))
-(extern ffi_closure_free :cc (cc/NativeCc::C) [u64] (-> void))
-(extern ffi_prep_closure_loc :cc (cc/NativeCc::C)
-  [u64 (ptr Cif) (fnptr (cc/NativeCc::C) [(ptr Cif) u64 u64 u64] void) u64 u64] (-> i32))
 (extern __error :cc (cc/NativeCc::C) [] (-> (ptr i32)))
-(const SYSV 1)
-(defstruct Signature
-  [(cif Cif) (types u64) (kinds u64) (result i64) (n i64) (fixed i64)])
 (defstruct Function
   [(signature u64) (symbol u64) (address u64) (spec u64) (cache u64)
    (closure u64) (callback u64) (keep u64) (pointer bool) (capture bool) (blocking bool) (dynamic bool)])
+; A call that can yield or reenter Clojure publishes this record on the
+; scanned stack. Keep both the binding and the original argument storage
+; reachable until C returns, including any strings passed by address.
 (defstruct Call
-  [(cif (ptr Cif)) (entry u64) (out u64) (args u64) (errno i32) (active bool) (error u64) (prior u64) (roots u64)])
+  [(entry u64) (frame u64) (stack i64) (errno i32) (active bool) (error u64) (prior u64)
+   (self u64) (argv (ptr u64))])
 (defn callbacks [] (-> (ptr u64)) (p/alloc-static u64))
-(defn scalars [] (-> (ptr u64)) (p/alloc-static u64))
 (defn fn-of [(raw u64)] (-> (ptr Function)) (p/cast (ptr Function) raw))
-(defn sig [(raw u64)] (-> (ptr Signature)) (p/cast (ptr Signature) raw))
-(defn declaration [(s (ptr Signature))] (-> (ptr Cif)) (p/cast (ptr Cif) (mut (.cif s))))
-(defn abi-type [(raw u64)] (-> (ptr Type)) (p/cast (ptr Type) raw))
-(defn scalar [(k i64)] (-> u64)
-  (let [code (mem/representation k) found (v/at (load (scalars)) code)]
-    (if (!= 0 found) found
-      (let [raw (gc/allocate (sizeof Type) false) t (abi-type raw) width (max 1 (mem/width k))]
-        (set! (.size t) (cast u64 width)) (set! (.align t) (cast u16 width)) (set! (.type t) (cast u16 code))
-        (v/put! (load (scalars)) code raw) raw))))
-(defn aggregate [(s (ptr lay/Shape))] (-> u64)
-  (block :done
-    (unless (v/is? (.descriptor s) v/VECTOR) (return-from :done (scalar (mem/kind (.type s)))))
-    (let [kind (vec/nth (.descriptor s) 0) array (= kind (v/kw "array")) union (= kind (v/kw "union"))
-          n (if union (/ (.size s) (.align s)) (.count s))]
-      (when (or (= n 0) (> n 1000000))
-        (return-from :done (mem/invalid! "Aggregate is too large or empty" "type" (.type s))))
-      (let [raw (gc/allocate (sizeof Type) false) t (abi-type raw) fields (v/slots (+ 1 n))]
-        (set! (.elements t) fields) (set! (.type t) mem/STRUCT)
-        (cond union
-              (let [k (cond (= (.align s) 8) mem/U64 (= (.align s) 4) mem/U32 (= (.align s) 2) mem/U16 :else mem/U8)]
-                (for [i (range 0 n)] (v/put! fields i (scalar k))))
-              array
-              (let [child (aggregate (lay/shape (.items s)))]
-                (when (= child v/FAIL) (return-from :done child))
-                (for [i (range 0 n)] (v/put! fields i child)))
-              :else
-              (for [i (range 0 n)]
-                (let [child (aggregate (lay/shape (v/at (.items s) i)))]
-                  (when (= child v/FAIL) (return-from :done child))
-                  (v/put! fields i child))))
-        raw))))
-(defn type-of [(kind i64) (spec u64)] (-> u64)
-  (cond (< kind 0) (mem/bad-type! spec) (!= kind mem/STRUCT) (scalar kind)
-        :else (let [raw (lay/layout spec)] (if (= v/FAIL raw) raw (aggregate (lay/shape raw))))))
-(defn promote [(k i64)] (-> i64)
-  (cond (= k mem/FLOAT) mem/DOUBLE
-        (or (= k mem/I8) (= k mem/U8) (= k mem/I16) (= k mem/U16) (= k mem/CHAR)) mem/I32
-        :else k))
-(defn prepare! [(args u64) (ret u64) (fixed i64)] (-> u64)
-  (block :done
-    (let [n (v/length args) r (mem/kind ret) rt (type-of r ret)
-          raw (gc/allocate (sizeof Signature) false) s (sig raw)
-          types (v/slots n) kinds (v/slots n)]
-      (when (= v/FAIL rt) (return-from :done rt))
-      (set! (.result s) r) (set! (.types s) types) (set! (.kinds s) kinds) (set! (.n s) n) (set! (.fixed s) fixed)
-      (for [i (range 0 n)]
-        (let [arg (vec/nth args i) k (mem/kind arg)
-              kind (if (and (>= fixed 0) (>= i fixed)) (promote k) k) t (type-of kind arg)]
-          (when (= t v/FAIL) (return-from :done t))
-          (when (= kind mem/VOID) (return-from :done (mem/bad-type! arg)))
-          (v/put! kinds i (cast u64 kind)) (v/put! types i t)))
-      (let [rc (if (< fixed 0) (ffi_prep_cif (declaration s) SYSV (cast u32 n) rt types)
-                    (ffi_prep_cif_var (declaration s) SYSV (cast u32 fixed) (cast u32 n) rt types))]
-        (if (= 0 rc) raw (mem/invalid! "Invalid foreign signature" "argtypes" args))))))
 (defn infer [(x u64)] (-> u64)
   (cond (v/is? x v/STR) (v/intern "string") (and (num/number? x) (not (mem/intptr? x))) (v/intern "double")
         (or (= 0 x) (v/is? x v/BOOL) (mem/intptr? x)) (v/intern "iptr")
@@ -114,7 +51,7 @@
           (set! args (vec/conj args t))))
       (let [hit (col/lookup (.cache f) args 0)]
         (if (!= 0 hit) (v/a hit)
-          (let [took (sched/take!) r (prepare! args (col/field-of spec "rettype") n)]
+          (let [took (sched/take!) r (abi/prepare! args (col/field-of spec "rettype") n)]
             (when (!= v/FAIL r)
               (let [more (col/assoc (.cache f) args (v/one v/BOX r))]
                 (gc/fence!) (set! (.cache f) more)))
@@ -122,7 +59,7 @@
 (defn invoke-native :cc (cc/NativeCc::C) [(raw u64)] (-> i64)
   (let [call (p/cast (ptr Call) raw) e (__error)]
     (store! e (.errno call))
-    (ffi_call (.cif call) (.entry call) (.out call) (.args call))
+    (abi/invoke! (.entry call) (.frame call) (.stack call))
     (set! (.errno call) (load e)) 0))
 (defn entry! [(f (ptr Function)) (p u64)] (-> u64)
   (cond (.pointer f)
@@ -146,74 +83,140 @@
   (cond (or (= 0 x) (and (mem/intptr? x) (= 0 (mem/address x)))) (mem/null!)
         (not (mem/intptr? x)) (mem/invalid! "Expected a struct pointer" "pointer" x)
         :else (mem/address x)))
+; With no callbacks and no other managed thread, a nonblocking call
+; cannot reenter the runtime or race a collection. Keep it on this stack.
+(defn leaf? [] (-> bool)
+  (and (not (sched/multiple?)) (= 0 (v/length (load (callbacks))))))
+(defn run! [(self u64) (argv (ptr u64)) (entry u64) (frame u64) (stack i64)
+             (initial i32) (blocking bool) (err (ptr i32))] (-> u64)
+  (if (and (not blocking) (leaf?))
+    (let [e (__error)]
+      (store! e initial) (abi/invoke! entry frame stack) (store! err (load e)) 0)
+    (let [t (sched/current)
+          (mut call) (Call :entry entry :frame frame :stack stack :errno initial :active (not blocking)
+                           :error 0 :prior (.call t) :self self :argv argv)
+          raw (p/cast u64 (p/cast (ptr Call) (mut call)))]
+      (set! (.call t) raw)
+      (when (.active call) (watch/enter!))
+      (sched/outside! (fnptr-of invoke-native) raw)
+      (set! (.call t) (.prior call))
+      (when (.active call) (watch/leave!))
+      (store! err (.errno call))
+      (if (= 0 (.error call)) 0 (v/raise! (.error call))))))
 (defn invoke-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
-    (let [f (fn-of (v/c self)) xs (slice::new argv n) initial (load (__error)) signature (signature! f xs)]
+    (let [f (fn-of (v/c self)) xs (slice::new argv n) (mut err) (load (__error)) signature (signature! f xs)]
       (when (= signature v/FAIL) (return-from :done signature))
-      (let [s (sig signature) argc (.n s) ret (.result s) indirect (= ret mem/STRUCT)
-            skip (if (.pointer f) 1 0) start (if indirect (+ skip 1) skip)]
+      (let [s (abi/sig signature) argc (.n s) result (p/cast (ptr abi/Slot) (mut (.result s)))
+            ret (.kind result) aggregate (= ret mem/STRUCT)
+            skip (if (.pointer f) 1 0) start (if aggregate (+ skip 1) skip)]
         (when (!= n (+ start argc)) (return-from :done (v/arity! n (v/string (v/b self)))))
-        (let [entry (entry! f (arg xs 0)) dest (if indirect (arg xs skip) 0)
-              out (if indirect (struct-pointer dest) (v/slots 2))
-              args (v/slots argc) cells (v/slots argc) t (sched/current)
-              raw (gc/allocate (sizeof Call) false) call (p/cast (ptr Call) raw)]
+        ; The bridge copies stacked arguments below sp. Check large
+        ; signatures against the current carrier or fiber's stack limit.
+        (when (and (> (.stack s) 0)
+                   (< (p/cast u64 (p/cast (ptr i32) (mut err)))
+                      (+ (.limit (sched/current)) (cast u64 (.stack s)))))
+          (v/overflow!) (return-from :done v/FAIL))
+        (let [entry (entry! f (arg xs 0)) dest (if aggregate (arg xs skip) 0)
+              out (if aggregate (struct-pointer dest) 0) (mut space) (zeroed (array u64 34))
+              frame (if (<= (.stack s) 128) (p/cast u64 (p/cast (ptr u64) (mut space)))
+                        (v/slots (/ (+ abi/STACK (.stack s)) 8)))]
           (when (or (= v/FAIL entry) (= v/FAIL out)) (return-from :done v/FAIL))
-          (set! (.entry call) entry) (set! (.args call) args) (set! (.out call) out) (set! (.errno call) initial)
-          (set! (.cif call) (declaration s)) (set! (.prior call) (.call t))
-          (set! (.roots call) (v/two v/BOX self (v/duplicate (p/cast u64 argv) n n)))
+          (store! (index (v/raw frame) 16) out) (store! (index (v/raw frame) 17) (+ frame (cast u64 abi/STACK)))
           (for [i (range 0 argc)]
-            (let [k (cast i64 (v/at (.kinds s) i)) x (get xs (+ start i))
-                  cell (p/cast u64 (index (v/raw cells) i))]
+            (let [a (index (.args s) i) k (.kind a) x (get xs (+ start i))]
               (if (= k mem/STRUCT)
-                  (let [ptr (struct-pointer x)] (when (= v/FAIL ptr) (return-from :done ptr)) (v/put! args i ptr))
-                  (let [val (if (and (.dynamic f) (>= i (.fixed s)) (or (= x 0) (v/is? x v/BOOL)))
-                               (v/small (if (= x v/TRUE) 1 0)) x)]
-                    (when (= v/FAIL (mem/write! cell k val)) (return-from :done v/FAIL))
-                    (v/put! args i cell)))))
-          (set! (.active call) (not (.blocking f)))
-          (set! (.call t) raw)
-          (when (.active call) (watch/enter!))
-          (sched/outside! (fnptr-of invoke-native) raw)
-          (set! (.call t) (.prior call))
-          (when (.active call) (watch/leave!))
-          (when (!= 0 (.error call)) (return-from :done (v/raise! (.error call))))
-          (let [value (if indirect dest (mem/from-bits ret (v/at out 0)))
-                r (if (and (.capture f) (!= value v/FAIL)) (vec/from [value (v/small (cast i64 (.errno call)))]) value)]
-            (store! (__error) (.errno call)) r))))))
+                (let [ptr (struct-pointer x)]
+                  (when (= v/FAIL ptr) (return-from :done ptr))
+                  (abi/argument! frame a ptr))
+                (let [val (if (and (.dynamic f) (>= i (.fixed s)) (or (= x 0) (v/is? x v/BOOL)))
+                              (v/small (if (= x v/TRUE) 1 0)) x)
+                      addr (abi/address frame a)]
+                  (when (= v/FAIL (mem/write! addr k val)) (return-from :done v/FAIL))
+                  (abi/widen! addr a)))))
+          (when (= v/FAIL (run! self argv entry frame (.stack s) err (.blocking f) (mut err)))
+            (return-from :done v/FAIL))
+          (when (and aggregate (not (.indirect result)))
+            (abi/copy! out (abi/packed frame result) (.size result)))
+          (let [value (if aggregate dest (mem/read (abi/address frame result) ret))
+                r (if (and (.capture f) (!= value v/FAIL)) (vec/from [value (v/small (cast i64 err))]) value)]
+            (store! (__error) err) r))))))
+
+;;; A fixed signature entirely in the integer register bank can call the
+;;; C entry directly. Check the tags before dispatch. Wide numbers, nil,
+;;; first-use symbol resolution, and calls that can reenter use invoke-fn.
+(defn unbox :inline (Always) [(xs (ptr u64)) (i i64)] (-> i64)
+  (>> (p/cast i64 (load (index xs i))) 1))
+(defn words :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [f (fn-of (v/c self)) s (abi/sig (.signature f)) entry (p/cast (ptr i8) (.address f))]
+      (when (or (!= n (.n s)) (= 0 (.address f)) (not (leaf?)))
+        (return-from :done (invoke-fn self n argv)))
+      (for [i (range 0 n)]
+        (unless (v/small? (load (index argv i))) (return-from :done (invoke-fn self n argv))))
+      (let [raw (cond
+              (= n 0) (let [target (p/cast (fnptr (cc/NativeCc::C) [] u64) entry)]
+                       (target))
+              (= n 1) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64] u64) entry)]
+                       (target (unbox argv 0)))
+              (= n 2) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1)))
+              (= n 3) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2)))
+              (= n 4) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2) (unbox argv 3)))
+              (= n 5) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2) (unbox argv 3) (unbox argv 4)))
+              (= n 6) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2) (unbox argv 3) (unbox argv 4) (unbox argv 5)))
+              (= n 7) (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2) (unbox argv 3) (unbox argv 4) (unbox argv 5) (unbox argv 6)))
+              :else (let [target (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 i64 i64 i64 i64] u64) entry)]
+                       (target (unbox argv 0) (unbox argv 1) (unbox argv 2) (unbox argv 3) (unbox argv 4) (unbox argv 5) (unbox argv 6) (unbox argv 7))))
+            ret (.kind (.result s))]
+        (if (= ret mem/I64) (v/integer (p/cast i64 raw)) (mem/from-bits ret raw))))))
+
 ;;; A native library may call on the invoking thread, a different managed
 ;;; thread or a pthread that has never touched the runtime. Publish a root
 ;;; record on first entry and restore the exact suspended state on return.
-(defn callback-body [(f (ptr Function)) (out u64) (args u64)] (-> u64)
+(defn callback-body [(f (ptr Function)) (out u64) (frame u64)] (-> u64)
   (block :done
-    (let [s (sig (.signature f)) ret (.result s) values (v/buffer (+ 1 (.n s)))]
+    (let [s (abi/sig (.signature f)) ret (.kind (.result s)) values (v/buffer (+ 1 (.n s)))]
       (when (= ret mem/STRUCT) (v/append! values (mem/unsigned out)))
       (for [i (range 0 (.n s))]
-        (let [k (cast i64 (v/at (.kinds s) i)) addr (v/at args i)
+        (let [a (index (.args s) i) k (.kind a) addr (abi/packed frame a)
               arg (if (= k mem/STRUCT) (mem/unsigned addr) (mem/read addr k))]
           (when (= arg v/FAIL) (return-from :done arg))
           (v/append! values arg)))
       (let [r (inv/apply (.callback f) (v/view values))]
         (cond (= r v/FAIL) r (or (= ret mem/VOID) (= ret mem/STRUCT)) 0
               :else (do (when (= ret mem/STRING) (set! (.keep f) r)) (mem/write! out ret r)))))))
-(defn callback :cc (cc/NativeCc::C) [(cif (ptr Cif)) (out u64) (args u64) (raw u64)] (-> void)
+(defn callback :cc (cc/NativeCc::C) [(raw u64) (frame u64)] (-> void)
   (let [errno (load (__error)) outside (sched/come-back!)]
     (when outside
       (let [t (th/create 0 (v/text "foreign-callback") (load (th/main-group)) false false)]
         (set! (.owner (sched/current)) t) (set! (.daemon (th/state t)) true) (set! (.status (th/state t)) th/RUNNING)
         (store! (reg/current) (reg/ensure-ns "user"))))
-    (let [t (sched/current) low (.low t) f (fn-of raw) prior (load (v/pending))]
+    (let [t (sched/current) low (.low t) f (fn-of raw) prior (load (v/pending))
+          s (abi/sig (.signature f)) result (p/cast (ptr abi/Slot) (mut (.result s)))
+          (mut registers) (zeroed (array u64 4))
+          out (if (.indirect result) (v/at frame 16) (p/cast u64 (p/cast (ptr u64) (mut registers))))]
       (set! (.low t) 0)
       (store! (v/pending) 0)
       (when (and (!= 0 (.call t)) (.active (p/cast (ptr Call) (.call t)))) (watch/leave!))
       (when (.blocking f) (store! (watch/callbacks) (+ 1 (load (watch/callbacks)))))
       (sched/pin!)
-      (when (= v/FAIL (callback-body f out args))
+      (when (= v/FAIL (callback-body f out frame))
         (let [err (v/take-error!)]
           (when (!= out 0)
-            (c/memset (mem/ptr out) 0 (cast isize (.size (abi-type (.result cif))))))
+            (c/memset (mem/ptr out) 0 (cast isize (.size result))))
           (if (= (.call t) 0)
             (when (= v/FAIL (th/report! (th/current) err (load (th/default-handler)))) (v/take-error!))
             (set! (.error (p/cast (ptr Call) (.call t))) err))))
+      (unless (.indirect result)
+        (let [to (abi/address frame result)]
+          (store! (p/cast (ptr u64) to) 0)
+          (abi/spread! to out result) (abi/widen! to result)))
       (sched/unpin!)
       (when (.blocking f) (store! (watch/callbacks) (- (load (watch/callbacks)) 1)))
       (when (and (!= 0 (.call t)) (.active (p/cast (ptr Call) (.call t)))) (watch/enter!))
@@ -224,20 +227,15 @@
           (sched/go-back!)))
     (store! (__error) errno)))
 (defn callable! [(f (ptr Function))] (-> u64)
-  (let [(mut code) (: 0 u64) closure (ffi_closure_alloc 40 (mut code))]
-    (cond (= 0 closure) (v/error! "java.lang.OutOfMemoryError" "Native closure allocation failed")
-          (!= 0 (ffi_prep_closure_loc closure (declaration (sig (.signature f))) (fnptr-of callback) (p/cast u64 f) code))
-          (do (ffi_closure_free closure) (v/illegal! "Invalid callback signature"))
-          :else
-          (let [key (mem/unsigned code)]
-            (set! (.closure f) closure)
-            (store! (callbacks) (col/assoc (load (callbacks)) key (v/one v/BOX (p/cast u64 f))))
-            key))))
+  (let [raw (abi/callback! (p/cast u64 f) (fnptr-of callback)) key (mem/unsigned (.entry (abi/closure raw)))]
+    (set! (.closure f) raw)
+    (store! (callbacks) (col/assoc (load (callbacks)) key (v/one v/BOX (p/cast u64 f))))
+    key))
 (defn release! [(addr u64)] (-> u64)
   (let [box (col/lookup (load (callbacks)) addr 0)]
     (when (!= 0 box)
       (store! (callbacks) (col/dissoc (load (callbacks)) addr))
-      (ffi_closure_free (.closure (fn-of (v/a box))))) 0))
+      (abi/release! (.closure (fn-of (v/a box))))) 0))
 (defn bind! [(spec u64) (callback u64) (is-callback bool)] (-> u64)
   (block :done
     (let [raw (gc/allocate (sizeof Function) false) f (fn-of raw)
@@ -262,13 +260,16 @@
       (when (and (.dynamic f) (.pointer f))
         (return-from :done (v/illegal! "bare :& is not supported through a function pointer")))
       (if (.dynamic f) (set! (.cache f) (col/map-new))
-          (do (set! (.signature f) (prepare! args ret fixed))
+          (do (set! (.signature f) (abi/prepare! args ret fixed))
               (when (= v/FAIL (.signature f)) (return-from :done v/FAIL))))
       (cond (and is-callback (.blocking f) (= mem/STRING (mem/kind ret)))
             (v/illegal! "jolt.ffi: a :collect-safe callback cannot return :string")
             is-callback (callable! f)
-            :else (bind/parallel (bind/address (fnptr-of invoke-fn))
-                     (if (.pointer f) "pointer-fn" (v/string (.symbol f))) raw)))))
+            :else
+            (let [fast (and (not (.pointer f)) (not (.capture f)) (not (.blocking f))
+                            (not (.dynamic f)) (.words (abi/sig (.signature f))))]
+              (bind/parallel (if fast (bind/address (fnptr-of words)) (bind/address (fnptr-of invoke-fn)))
+                             (if (.pointer f) "pointer-fn" (v/string (.symbol f))) raw))))))
 ;;; Probe the stack argument boundary in the ABI used by this executable.
 ;;; The first eight integer arguments consume x0 through x7.
 (defn probe :cc (cc/NativeCc::C)
@@ -276,13 +277,16 @@
   (+ (+ (+ a h) (cast i64 i)) (+ (cast i64 j) k)))
 (defn stack-args? [] (-> u64)
   (let [long (v/intern "long") types (vec/from [long long long long long long long long (v/intern "int8") (v/intern "int16") long])
-        s (prepare! types long -1) args (v/slots 11) vals (v/slots 11) out (v/slots 2)]
-    (if (= s v/FAIL) v/FAIL
-      (do (for [i (range 0 11)]
-            (v/put! vals i (cast u64 (+ 1 i)))
-            (v/put! args i (p/cast u64 (index (v/raw vals) i))))
-          (ffi_call (declaration (sig s)) (p/cast u64 (p/cast (ptr i8) (fnptr-of probe))) out args)
-          (v/boolean (= 39 (v/at out 0)))))))
+        raw (abi/prepare! types long -1) (mut space) (zeroed (array u64 20))
+        frame (p/cast u64 (p/cast (ptr u64) (mut space)))]
+    (if (= raw v/FAIL) v/FAIL
+      (let [s (abi/sig raw)]
+        (store! (index (v/raw frame) 17) (+ frame (cast u64 abi/STACK)))
+        (for [i (range 0 11)]
+          (let [a (index (.args s) i)]
+            (mem/write! (abi/address frame a) (.kind a) (v/small (+ i 1)))))
+        (abi/invoke! (p/cast u64 (p/cast (ptr i8) (fnptr-of probe))) frame (.stack s))
+        (v/boolean (= 39 (v/at frame 0)))))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond (= name "ffi-fn") (bind! x 0 false)
@@ -293,7 +297,7 @@
           :else (bind/unimplemented! "Unknown foreign call primitive " name))))
 (defn init! [] (-> void)
   (mem/init!) (lib/init!) (watch/init!)
-  (gc/root! (callbacks)) (gc/root! (scalars))
-  (store! (callbacks) (col/map-new)) (store! (scalars) (v/slots 16))
+  (gc/root! (callbacks)) (abi/init!)
+  (store! (callbacks) (col/map-new))
   (bind/host! "ffi-fn ffi-callable" (fnptr-of op))
   (bind/install! "jolt.ffi" "free-callable stack-args-correct? __gc-stall-reporter!" (bind/address (fnptr-of op))))
