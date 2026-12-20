@@ -6,6 +6,27 @@
 
 (ns user
   (:import [fixture Example Example$Direction]))
+(assert (= #'fixture.callbacks/callback
+           (.findInternedVar (find-ns 'fixture.callbacks) 'callback)))
+(assert (nil? (.findInternedVar (find-ns 'fixture.callbacks) 'map)))
+(let [abc (.getBytes "abc" "UTF-8")
+      sha1 (java.security.MessageDigest/getInstance "SHA-1")
+      expected [-87 -103 62 54 71 6 -127 106 -70 62 37 113 120 80 -62 108 -100 -48 -40 -99]]
+  (assert (= 20 (.getDigestLength sha1)))
+  (.update sha1 abc 0 2)
+  (let [other (.clone sha1)]
+    (.update ^java.security.MessageDigest other (byte 99))
+    (assert (= expected (vec (.digest ^java.security.MessageDigest other)))))
+  (.reset sha1)
+  (assert (= expected (vec (.digest sha1 abc))))
+  (let [buf (java.nio.ByteBuffer/wrap abc)
+        out (byte-array 24)]
+    (.update sha1 buf)
+    (assert (zero? (.remaining buf)))
+    (assert (= 20 (.digest sha1 out 2 20)))
+    (assert (= expected (subvec (vec out) 2 22))))
+  (assert (= :unknown (try (java.security.MessageDigest/getInstance "not-an-algorithm")
+                           (catch java.security.NoSuchAlgorithmException _ :unknown)))))
 (let [f (fixture.callbacks/callback)]
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
