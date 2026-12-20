@@ -67,7 +67,7 @@
                         receiver))))))
 (defn native [(op i64) (r (ptr cf/Constant)) (x u64) (args (slice u64))] (-> u64)
   (let [owner (v/string (.owner r)) name (v/string (.name r)) sig (.sig r)
-        xs (v/view (val/args-out (.params sig) args))]
+        xs (if (.convert sig) (v/view (val/args-out (.params sig) args)) args)]
     (if (= name "<init>") (construct owner x xs)
       (let [result (cond (= op 184) (host/static owner name xs)
                          (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
@@ -77,40 +77,55 @@
           (val/box (val/wrapper owner) (v/number result) true)
           (val/input (v/string (.result sig)) result))))))
 (defn dispatch [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+  (call-site 0 op r args))
+; A symbolic reference resolves once. A virtual invocation also depends
+; on the receiver class. Keep the first class and fall back to descriptor
+; lookup for a different receiver.
+(defn call-site [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (= op 184) x (if static 0 (get args 0)) name (v/string (.name r)) desc (v/string (.desc r))]
       (when (and (not static) (= x 0)) (return-from :done (val/null!)))
       (let [dynamic (or (= op 182) (= op 185))
-            owner (if dynamic (l/owner-of x) (l/resolve (v/string (.owner r))))]
-        (when (= owner v/FAIL) (return-from :done v/FAIL))
-        (let [cell (l/lookup owner name desc true)]
-          (cond
-            (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
-            (problem! "java.lang.NoSuchMethodError" r)
-            (= cell 0)
-            (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
-              (sched/drop! took) result)
-            (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
-            :else (let [result (method/invoke cell args)]
-                    (if (and (= name "<init>") (!= result v/FAIL)) x result))))))))
-(defn field-op [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+            key (if (and dynamic (v/is? x v/OBJECT)) (v/a x) 0)
+            cached (if (= site 0) 0 (v/d site))]
+        (when (and (!= cached 0) (= key (v/a cached)))
+          (let [result (method/invoke (v/b cached) args)]
+            (return-from :done (if (and (= name "<init>") (!= result v/FAIL)) x result))))
+        (let [owner (if dynamic (l/owner-of x) (l/resolve (v/string (.owner r))))]
+          (when (= owner v/FAIL) (return-from :done v/FAIL))
+          (let [cell (l/lookup owner name desc true)]
+            (cond
+              (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
+              (problem! "java.lang.NoSuchMethodError" r)
+              (= cell 0)
+              (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+                (sched/drop! took) result)
+              (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
+              :else
+              (do (when (and (= cached 0) (!= site 0)) (v/put-d! site (v/two v/BOX key cell)))
+                  (let [result (method/invoke cell args)]
+                    (if (and (= name "<init>") (!= result v/FAIL)) x result))))))))))
+(defn field-op [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (< op 180) write (or (= op 179) (= op 181)) x (if static 0 (get args 0))
-          name (v/string (.name r)) cl (v/string (.owner r)) owner (l/resolve cl)]
-      (when (= owner v/FAIL) (return-from :done v/FAIL))
+          name (v/string (.name r)) cl (v/string (.owner r)) cached (v/d site)
+          value (if write (get args (- (len args) 1)) 0)]
       (when (and (not static) (= x 0)) (return-from :done (val/null!)))
-      (let [cell (l/lookup owner name (v/string (.desc r)) false) base (v/base x)]
-        (cond
-          (and (= cell 0) (streams/stream? base) (= (v/length base) streams/FILTER)
-               (or (and (= name "in") (v/is? base v/BYTE-IN) (= "Ljava/io/InputStream;" (v/string (.desc r))))
-                   (and (= name "out") (v/is? base v/BYTE-OUT) (= "Ljava/io/OutputStream;" (v/string (.desc r))))))
-          (if write (do (v/put-c! base (get args 1)) 0) (v/c base))
-          (and (= owner 0) (not write))
-          (let [took (sched/take!) result (if static (host/static cl name []) (host/member x name []))]
-            (sched/drop! took) (val/input (v/string (.result (.sig r))) result))
-          (= cell 0) (problem! "java.lang.NoSuchFieldError" r)
-          (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
-          :else (method/access cell x write (if write (get args (- (len args) 1)) 0)))))))
+      (when (!= cached 0) (return-from :done (method/access cached x write value)))
+      (let [owner (l/resolve cl)]
+        (when (= owner v/FAIL) (return-from :done v/FAIL))
+        (let [cell (l/lookup owner name (v/string (.desc r)) false) base (v/base x)]
+          (cond
+            (and (= cell 0) (streams/stream? base) (= (v/length base) streams/FILTER)
+                 (or (and (= name "in") (v/is? base v/BYTE-IN) (= "Ljava/io/InputStream;" (v/string (.desc r))))
+                     (and (= name "out") (v/is? base v/BYTE-OUT) (= "Ljava/io/OutputStream;" (v/string (.desc r))))))
+            (if write (do (v/put-c! base (get args 1)) 0) (v/c base))
+            (and (= owner 0) (not write))
+            (let [took (sched/take!) result (if static (host/static cl name []) (host/member x name []))]
+              (sched/drop! took) (val/input (v/string (.result (.sig r))) result))
+            (= cell 0) (problem! "java.lang.NoSuchFieldError" r)
+            (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
+            :else (do (v/put-d! site cell) (method/access cell x write value))))))))
 (defn class-op [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [name (v/string (.value r)) owner (l/resolve name) x (arg args 0)]
@@ -135,8 +150,8 @@
       (= op 195) (monitor/exit! x)
       :else
       (let [owner (v/a site) file (.file (l/class owner)) r (cf/cp file a)]
-        (cond (between? op 178 181) (field-op op r args)
-              (between? op 182 185) (dispatch op r args)
+        (cond (between? op 178 181) (field-op site op r args)
+              (between? op 182 185) (call-site site op r args)
               (= op 186) (dyn/dynamic site file r args)
               (= (.tag r) 7) (class-op op r args)
               :else (v/error! "java.lang.LinkageError" "Unsupported loadable constant"))))))
