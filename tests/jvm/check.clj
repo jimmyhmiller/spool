@@ -33,6 +33,11 @@
 (assert (Example/referenceIdentity (Object.)))
 (assert (= java.math.BigInteger (class (java.math.BigInteger/valueOf 42))))
 (let [loader (.getClassLoader Example)]
+  (let [url (.getResource loader "fixture/Messages.properties")
+        connection (.openConnection url)]
+    (assert (= (alength (.getBytes (slurp url) "UTF-8"))
+               (.getContentLengthLong connection)))
+    (assert (pos? (.getLastModified connection))))
   (try
     (.setDefaultAssertionStatus loader false)
     (.setPackageAssertionStatus loader "fixture" true)
