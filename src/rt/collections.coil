@@ -554,7 +554,8 @@
                                             (v/intern "iterator-seq") it 0)))))))
 (defn iterable? [(x u64)] (-> bool)
   (and (v/is? x v/OBJECT)
-       (or (!= 0 (v/object-method x "seq")) (!= 0 (v/object-method x "iterator")))))
+       (or (!= 0 (v/object-method x "seq")) (!= 0 (v/object-method x "iterator"))
+           (and (v/implements? x "java.util.Map") (!= 0 (v/object-method x "entrySet"))))))
 (defn character-seq? [(x u64)] (-> bool)
   (or (v/is? x v/STRING-BUILDER) (v/implements? x "java.lang.CharSequence")))
 (defn char-length [(x u64)] (-> i64)
@@ -688,6 +689,8 @@
           (cond (= n -2) v/FAIL (<= n 0) 0 :else (v/make v/SEQ n val 0 v/TRUE 0)))
         (and (= t v/OBJECT) (!= 0 (v/object-method val "iterator")))
         (seq (iterator-seq (inv/one (v/object-method val "iterator") val)))
+        (and (= t v/OBJECT) (v/implements? val "java.util.Map") (!= 0 (v/object-method val "entrySet")))
+        (seq (inv/one (v/object-method val "entrySet") val))
         (= t v/SET) (dict-seq val 1)
         :else (unsupported! "java.lang.IllegalArgumentException" "Don't know how to create ISeq from: " (ty/cls-name (ty/of val)))))))
 ; An exception about the class of a value that an operation is not for.
@@ -700,7 +703,7 @@
     (sub s i (len s))))
 ; Values that count and nth take. The others have a length of their own kind.
 (defn countable? [(x u64)] (-> bool)
-  (or (known-length? x) (seqable? x) (v/is? x v/TRANSIENT) (v/is? x v/BUFFER) (v/is? x v/ITER) (v/flavor? x v/JENTRY)
+  (or (known-length? x) (seqable? x) (v/is? x v/TRANSIENT) (v/is? x v/BUFFER) (v/is? x v/ITER) (map-entry? x)
       (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))))
 (defn first-of [(s u64)] (-> u64)
   (if (or (= s 0) (= s v/FAIL)) s
@@ -800,6 +803,7 @@
       (let [v (tail-of (seq x))] (if (= v 0) (empty-list) v))))
 (defn count [(x u64)] (-> i64)
   (cond (= x 0) 0
+    (and (v/is? x v/OBJECT) (map-entry? x)) 2
     (v/is? x v/STR) (utf/size x)
     (character-seq? x) (char-length x)
     (and (v/is? x v/OBJECT) (!= 0 (v/object-method x "size")))
@@ -854,13 +858,18 @@
         (if (= s v/FAIL) v/FAIL buf))))
 (defn collect [(x u64)] (-> u64)
   (append-all! (v/buffer (if (or (v/is? x v/VECTOR) (v/is? x v/MAP)) (v/length x) 8)) x))
-(defn map-entry? [(x u64)] (-> bool) (or (v/is? x v/ENTRY) (v/flavor? x v/JENTRY)))
+(defn map-entry? [(x u64)] (-> bool)
+  (or (v/is? x v/ENTRY) (v/flavor? x v/JENTRY)
+      (and (v/implements? x "java.util.Map$Entry") (!= 0 (v/object-method x "getKey")) (!= 0 (v/object-method x "getValue")))))
 (defn nth [(x u64) (i i64) (d u64)] (-> u64)
   (cond (< i 0) d
         (= x 0) d
         (vec/vector? x) (vec/get-or x i d)
         (and (v/is? x v/TRANSIENT) (vec/vector? (v/a x))) (transient-get x i d)
         (v/flavor? x v/JENTRY) (cond (= i 0) (v/a (v/d x)) (= i 1) (inv/one (v/object-method x "getValue") x) :else d)
+        (and (v/is? x v/OBJECT) (map-entry? x))
+        (cond (= i 0) (inv/one (v/object-method x "getKey") x)
+              (= i 1) (inv/one (v/object-method x "getValue") x) :else d)
         (or (v/is? x v/ARRAY) (v/is? x v/BUFFER)) (if (< i (v/length x)) (v/item x i) d)
         (v/is? x v/STR) (utf/at x i d)
         (character-seq? x) (let [n (char-length x)] (cond (= n -2) v/FAIL (< i n) (char-at x i) :else d))

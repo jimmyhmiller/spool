@@ -1,4 +1,19 @@
 (import '(fixture Example Example$Direction))
+(let [loader (.getClassLoader Example)]
+  (try
+    (.setDefaultAssertionStatus loader false)
+    (.setPackageAssertionStatus loader "fixture" true)
+    (assert (.desiredAssertionStatus Example))
+    (.setClassAssertionStatus loader "fixture.Example" false)
+    (assert (not (.desiredAssertionStatus Example)))
+    (finally (.clearAssertionStatus loader))))
+(let [messages (java.util.ResourceBundle/getBundle "fixture.Messages" (java.util.Locale. "fr" "CA"))]
+  (assert (= "Héllo" (.getString messages "title")))
+  (assert (= "default text" (.getString messages "default")))
+  (assert (= "continuedline" (.getString messages "alias")))
+  (assert (= "fr" (str (.getLocale messages))))
+  (assert (= "unknown" (try (.getString messages "unknown")
+                             (catch java.util.MissingResourceException e (.getKey e))))))
 (let [instance (Example. 3)
       up Example$Direction/UP]
   (assert (= 1 Example/initialized))
@@ -22,6 +37,15 @@
   (assert (= 5.5 (Example/fractions (float 3.0) 2.0)))
   (assert (= \b (Example/next \a)))
   (assert (true? (Example/flip false)))
+  (assert (= 42 (Example/unbox 41)))
+  (assert (= Integer (class (Example/boxed 1))))
+  (assert (identical? (Example/boxed -1) (Example/boxed -1)))
+  (assert (not (identical? (Example/boxed 1000) (Example/boxed 1000))))
+  (assert (= 42 (Example/firstByte (byte-array [42]))))
+  (let [entry (first (Example/pair "one" "two"))]
+    (assert (= "one" (key entry)))
+    (assert (= "two" (val entry)))
+    (assert (= {"one" "two"} (conj {} entry))))
   (assert (= 49 (Example/arrays (int-array [2 7 1]))))
   (assert (= 14 (Example/divide 3)))
   (assert (= -1 (Example/divide 0)))

@@ -1,22 +1,38 @@
 ;;; JVM operand stacks carry boolean, byte, char and short as integers.
 ;;; Only cross into the host's boxed representation at a host boundary.
 (module jvm.values)
-(import "jvm.classfile" :as cf)
+(import "clj.heap" :as gc)
 (import "clj.value" :as v)
 (import "clj.types" :as ty)
 (import "clj.arrays" :as ar)
 (import "clj.vector" :as vec)
-(import "clj.unbox" :as ub)
 (import "clj.jvm-install" :as jvm)
 (import "clj.utf" :as utf)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
+;;; Keep the Java wrapper type when the value travels through Object,
+;;; including after storage in a generic collection. Primitive operations
+;;; always receive the canonical integer representation.
+(defn cache [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [] (-> void)
+  (gc/root! (cache)) (store! (cache) (v/slots 1024)))
+(defn box [(kind i64) (n i64) (reuse bool)] (-> u64)
+  (if (or (not reuse) (< n -128) (> n 127)) (v/make v/LONG kind (p/cast u64 n) 0 0 0)
+    (let [i (+ (* 256 kind) (+ n 128)) table (load (cache)) old (v/at table i)]
+      (if (!= old 0) old
+        (let [value (v/make v/LONG kind (p/cast u64 n) 0 0 0)]
+          (if (v/swap-at! table i 0 value) value (v/at table i)))))))
+(defn wrapper [(type String)] (-> i64)
+  (cond (= type "java.lang.Long") 0 (= type "java.lang.Integer") 1 (= type "java.lang.Short") 2
+        (= type "java.lang.Byte") 3 :else -1))
 (defn input [(type String) (x u64)] (-> u64)
   (cond (= x v/FAIL) x
         (= type "void") 0
         (= type "boolean") (cond (= x v/TRUE) (v/small 1) (= x v/FALSE) (v/small 0)
                                  :else (v/type-error! "Expected a boolean"))
         (= type "char") (if (v/is? x v/CHAR) (v/small (v/code x)) (v/type-error! "Expected a character"))
+        (and (v/is? x v/LONG) (or (= type "int") (= type "short") (= type "byte") (= type "long")))
+        (v/integer (v/number x))
         :else x))
 (defn output [(type String) (x u64)] (-> u64)
   (cond (= x v/FAIL) x

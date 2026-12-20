@@ -20,6 +20,7 @@
 (import "clj.throwable" :as err)
 (import "clj.monitors" :as monitor)
 (import "clj.proxy" :as proxy)
+(import "clj.streams" :as streams)
 (import "clj.utf" :as utf)
 (import "coil.cc" :as cc)
 (import "coil.slice" :use [subslice])
@@ -43,13 +44,20 @@
       (v/error! "java.lang.VerifyError" "Invalid enum initialization"))))
 (defn construct [(name String) (receiver u64) (args (slice u64))] (-> u64)
   (let [owner (l/owner-of receiver)]
-    (cond (= owner 0) (host/construct name args)
+    (cond (and (= owner 0) (>= (val/wrapper name) 0) (= 1 (len args)))
+          (let [n (host/static name "valueOf" args)]
+            (if (= n v/FAIL) n (val/box (val/wrapper name) (v/number n) false)))
+          (= owner 0) (host/construct name args)
           (and (= name "java.lang.Object") (= (len args) 0)) receiver
           (= name "java.lang.Enum") (enum-init! owner receiver args)
           (and (l/abstract-base? name) (= (len args) 0))
           (do (v/put-b! receiver (v/two v/BOX 0 (ty/named name)))
               (proxy/adopt! receiver (ty/bare name) 0) receiver)
-          :else (let [base (host/construct name args)]
+          :else (let [base (cond (and (= name "java.io.FilterInputStream") (= 1 (len args)))
+                                 (streams/wrap true streams/FILTER name (get args 0) 1)
+                                 (and (= name "java.io.FilterOutputStream") (= 1 (len args)))
+                                 (streams/wrap false streams/FILTER name (get args 0) 1)
+                                 :else (host/construct name args))]
                   (if (= base v/FAIL) v/FAIL
                     (do (v/put-b! receiver (v/two v/BOX base (ty/named name))) receiver))))))
 (defn native [(op i64) (r (ptr cf/Constant)) (x u64) (args (slice u64))] (-> u64)
@@ -60,7 +68,9 @@
                          (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
                          (and (= op 183) (v/proxy? x)) (proxy/super-call x name xs)
                          :else (host/member x name xs))]
-        (val/input (v/string (.result sig)) result)))))
+        (if (and (= op 184) (= name "valueOf") (v/is? result v/LONG) (>= (val/wrapper owner) 0))
+          (val/box (val/wrapper owner) (v/number result) true)
+          (val/input (v/string (.result sig)) result))))))
 (defn dispatch [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (= op 184) x (if static 0 (get args 0)) name (v/string (.name r)) desc (v/string (.desc r))]
@@ -84,8 +94,12 @@
           name (v/string (.name r)) cl (v/string (.owner r)) owner (l/resolve cl)]
       (when (= owner v/FAIL) (return-from :done v/FAIL))
       (when (and (not static) (= x 0)) (return-from :done (val/null!)))
-      (let [cell (l/lookup owner name (v/string (.desc r)) false)]
+      (let [cell (l/lookup owner name (v/string (.desc r)) false) base (v/base x)]
         (cond
+          (and (= cell 0) (streams/stream? base) (= (v/length base) streams/FILTER)
+               (or (and (= name "in") (v/is? base v/BYTE-IN) (= "Ljava/io/InputStream;" (v/string (.desc r))))
+                   (and (= name "out") (v/is? base v/BYTE-OUT) (= "Ljava/io/OutputStream;" (v/string (.desc r))))))
+          (if write (do (v/put-c! base (get args 1)) 0) (v/c base))
           (and (= owner 0) (not write))
           (let [took (sched/take!) result (if static (host/static cl name []) (host/member x name []))]
             (sched/drop! took) (val/input (v/string (.result (.sig r))) result))
@@ -125,6 +139,7 @@
   (let [x (load (v/pending))]
     (if (and (!= x 0) (or (= name 0) (ty/isa? (ty/of x) (v/string name)))) (v/take-error!) v/ABSENT)))
 (defn init! [] (-> void)
+  (val/init!)
   (l/init! (bind/address (fnptr-of method/initialize)) (bind/address (fnptr-of method/virtual)))
   (link/install! link/JAVA (fnptr-of execute))
   (link/install! link/JAVA-CATCH (fnptr-of handler))

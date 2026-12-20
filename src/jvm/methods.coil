@@ -16,10 +16,12 @@
 (import "clj.bind" :as bind)
 (import "clj.scheduler" :as sched)
 (import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "coil.string" :use [format!])
 (import "coil.slice" :use [subslice])
 
+(defn trace [] (-> (ptr bool)) (p/alloc-static bool))
 (defn qualified [(cell u64)] (-> u64)
   (let [m (l/info cell) (mut b) (utf/builder)]
     (format! (mut b) "{}.{}{}" (l/name (v/a cell)) (v/string (.name m)) (v/string (.desc m)))
@@ -32,6 +34,7 @@
                          (v/error! (if (cf/has? (.flags m) cf/NATIVE) "java.lang.UnsatisfiedLinkError"
                                      "java.lang.AbstractMethodError") (v/string (qualified cell)))
                          :else (lower/compile! owner (.file (l/class owner)) m))]
+      (when (load (trace)) (eprintln "JVM compile {}" (v/string (qualified cell))))
       (when (!= compiled v/FAIL) (v/put-d! cell compiled))
       (sched/drop! took) compiled)))
 (defn invoke [(cell u64) (args (slice u64))] (-> u64)
@@ -42,11 +45,15 @@
       (when (and static (= v/FAIL (l/initialize! owner))) (return-from :done v/FAIL))
       (let [fun (code cell)]
         (when (= fun v/FAIL) (return-from :done v/FAIL))
-        (if (cf/has? flags cf/SYNCHRONIZED)
+        (let [r (if (cf/has? flags cf/SYNCHRONIZED)
           (let [lock (if static (.handle (l/class owner)) (get args 0))]
             (if (= v/FAIL (monitor/enter! lock)) v/FAIL
               (let [r (inv/apply fun args)] (if (= v/FAIL (monitor/exit! lock)) v/FAIL r))))
-          (inv/apply fun args))))))
+          (inv/apply fun args))]
+          (when (and (= r v/FAIL) (load (trace)))
+            (let [ex (load (v/pending))]
+              (eprintln "JVM throw {} from {}" (ty/cls-name (ty/of ex)) (v/string (qualified cell)))))
+          r)))))
 (defn init-defaults! [(owner u64)] (-> u64)
   (block :done
     (let [c (l/class owner)]

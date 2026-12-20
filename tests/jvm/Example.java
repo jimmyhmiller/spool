@@ -2,8 +2,12 @@ package fixture;
 
 import java.util.Comparator;
 import java.util.ArrayList;
+import java.util.AbstractMap;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collector;
 import java.util.function.IntFunction;
 import java.util.function.IntUnaryOperator;
@@ -52,6 +56,29 @@ public final class Example extends Base implements Scale {
     public static double fractions(float x, double y) { return (x * 2.5f) - y; }
     public static char next(char c) { return (char) (c + 1); }
     public static boolean flip(boolean b) { return !b; }
+    public static int unbox(int n) {
+        List<Object> values = new ArrayList<>();
+        values.add(n);
+        return (Integer) values.get(0) + 1;
+    }
+    public static Integer boxed(int n) { return n; }
+    public static Map<String, String> pair(String key, String value) {
+        return new AbstractMap<String, String>() {
+            public Set<Map.Entry<String, String>> entrySet() {
+                return Collections.singleton(new Map.Entry<String, String>() {
+                    public String getKey() { return key; }
+                    public String getValue() { return value; }
+                    public String setValue(String v) { throw new UnsupportedOperationException(); }
+                });
+            }
+        };
+    }
+    public static int firstByte(byte[] input) throws java.io.IOException {
+        java.io.FilterInputStream stream = new java.io.FilterInputStream(new java.io.ByteArrayInputStream(input)) {
+            @Override public int read() throws java.io.IOException { return in.read(); }
+        };
+        try { return stream.read(); } finally { stream.close(); }
+    }
     public static int arrays(int[] a) {
         int[][] b = new int[2][a.length];
         for (int i = 0; i < a.length; i++) b[1][i] = a[i] * a[i];

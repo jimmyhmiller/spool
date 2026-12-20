@@ -130,11 +130,37 @@
 (defn note-read! [(name u64) (root u64)] (-> void)
   (let [took (sched/take!)] (v/add! (load (read-names)) name root) (sched/drop! took)))
 (const LOADER "jdk.internal.loader.ClassLoaders$AppClassLoader")
+; The application class loader's assertion directives. javac snapshots
+; the status of the outer class in each class initializer.
+(defn assertions [] (-> (ptr u64)) (p/alloc-static u64))
+(defn clear-assertions! [] (-> u64)
+  (store! (assertions) (v/make v/BOX 0 v/FALSE (v/table) (v/table) 0)) 0)
+(defn assertion-status [(name String)] (-> u64)
+  (block :done
+    (let [state (load (assertions)) direct (v/lookup (v/b state) name)
+          (mut i) (len name) (mut named) false]
+      (when (!= 0 direct) (return-from :done direct))
+      (while (> i 0)
+        (set! i (- i 1))
+        (when (= 46 (get name i))
+          (set! named true)
+          (let [value (v/lookup (v/c state) (sub name 0 i))]
+            (when (!= value 0) (return-from :done value)))))
+      (let [unnamed (if named 0 (v/lookup (v/c state) ""))]
+        (if (= unnamed 0) (v/a state) unnamed)))))
+(defn assertion-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [nm (opname self) args (slice::new argv n) key (arg args 1) status (arg args 2) state (load (assertions))]
+    (cond (and (= nm "clearAssertionStatus") (= n 1)) (clear-assertions!)
+          (and (= nm "setDefaultAssertionStatus") (= n 2) (v/is? key v/BOOL)) (do (v/put-a! state key) 0)
+          (and (= n 3) (v/is? status v/BOOL) (or (v/is? key v/STR) (and (= key 0) (= nm "setPackageAssertionStatus"))))
+          (do (v/add! (if (= nm "setClassAssertionStatus") (v/b state) (v/c state))
+                      (if (= key 0) (v/intern "") key) status) 0)
+          :else (js/bad-call! (load argv) nm (- n 1)))))
 (defn stream-of [(url u64)] (-> u64) (if (or (= url 0) (= url v/FAIL)) url (url-stream! url)))
 (defn loader-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) x (arg (slice::new argv n) 1)]
     (cond (and (!= n (if (= nm "getParent") 1 2)) (not (and (= nm "loadClass") (= n 3)))) (js/bad-call! (load argv) nm (- n 1))
-          (= nm "loadClass") (bridge/static (ty/named "java.lang.Class") "forName" [x])
+          (= nm "loadClass") (bridge/static (ty/named "java.lang.Class") "forName" [x v/FALSE (load argv)])
           (= nm "getParent") 0
           (= nm "getResources") (find-resources x)
           (= nm "getResource") (find-resource x)
@@ -353,8 +379,11 @@
     (when (= name "IOFactory") (reg/root! ns "default-streams-impl" defaults)) (do)))
 (defn install! [] (-> void)
   (gc/root! (read-names)) (store! (read-names) (v/table))
+  (gc/root! (assertions)) (clear-assertions!)
   (obj/parents! LOADER "java.lang.ClassLoader")
   (obj/methods! (ty/named LOADER) "getResource getResources getResourceAsStream getParent loadClass" (bind/address (fnptr-of loader-op)))
+  (obj/methods! (ty/named LOADER) "clearAssertionStatus setDefaultAssertionStatus setClassAssertionStatus setPackageAssertionStatus"
+                (bind/address (fnptr-of assertion-op)))
   (gc/root! (stdin)) (gc/root! (system-in)) (gc/root! (system-out)) (gc/root! (system-err))
   (store! (system-in) (io/fd-stream v/BYTE-IN 0))
   (store! (system-out) (txt/construct "PrintStream" [(io/fd-stream v/BYTE-OUT 1) v/TRUE]))
