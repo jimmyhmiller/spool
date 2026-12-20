@@ -52,10 +52,17 @@ the permanent generation before running application initializers. Subsequent
 collections trace the working set and references from modified permanent
 objects. The working set excludes the permanent generation.
 
-The default allocation headroom starts at 4 MiB after sealing. It grows
-to four times the live working set, subject to a hardware budget of 1/128
-of physical memory bounded to 16–128 MiB. The working set itself is always
-a lower bound. During bootstrap the collector uses the hardware budget.
+The default allocation headroom starts at 4 MiB after sealing. At each
+collection the runtime counts the 64 KiB pages held in thread-local
+allocation caches, one per size class used by each thread. A refill can
+charge a whole page even if the thread needs just one object. To leave
+room for work after these refills, the next budget is the largest of
+4 MiB, four times the live working set and twice the observed cache
+footprint. Idle threads with empty caches do not increase the budget.
+
+The hardware budget caps this allowance at 1/128 of physical memory
+bounded to 16–128 MiB. The working set itself is always a lower bound.
+During bootstrap the collector uses the hardware budget.
 
 Set `COIL_CLOJURE_GC_HEADROOM_MB` to an integer from 1 through 4096 to use
 the previous manual policy. It grants at least that much space or the

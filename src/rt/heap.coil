@@ -232,39 +232,50 @@ ret i64 0") (do))
       (let [head (list-at s (bin stride))]
         (set! (.live page) false) (set! (.unswept page) true)
         (set! (.next page) (load head)) (store! head page)))))
-; Take the pages back from a thread's cache.
-(defn flush! [(s (ptr Heap)) (c (ptr Cache)) (keep bool)] (-> void)
+; Count only size classes actually used since the last collection. Idle
+; threads keep no pages, even if they are still registered.
+(defn flush! [(s (ptr Heap)) (c (ptr Cache)) (keep bool)] (-> i64)
   (set! (.total s) (+ (.total s) (.total c))) (set! (.total c) 0)
-  (for [b (range 0 (+ 1 MAX-BIN))]
-    (let [bn (bin-at c b) page (.page bn)]
-      (when (!= 0 (p/cast u64 page))
-        (set! (.issued page) (/ (cast i64 (- (.at bn) (base s (.first page)))) (.stride page)))
-        (when (and keep (or (!= 0 (.free bn)) (< (.at bn) (.end bn))))
-          (set! (.free page) (.free bn))
-          (let [head (list-at s b)] (set! (.next page) (load head)) (store! head page))))
-      (store! bn (Bin :free 0 :at 0 :end 0 :page (p/cast (ptr Page) 0))))))
+  (let [(mut pages) 0]
+    (for [b (range 0 (+ 1 MAX-BIN))]
+      (let [bn (bin-at c b) page (.page bn)]
+        (when (!= 0 (p/cast u64 page))
+          (set! pages (+ pages 1))
+          (set! (.issued page) (/ (cast i64 (- (.at bn) (base s (.first page)))) (.stride page)))
+          (when (and keep (or (!= 0 (.free bn)) (< (.at bn) (.end bn))))
+            (set! (.free page) (.free bn))
+            (let [head (list-at s b)] (set! (.next page) (load head)) (store! head page)))
+          (store! bn (Bin :free 0 :at 0 :end 0 :page (p/cast (ptr Page) 0))))))
+    pages))
 (defn retire! :cc (cc/NativeCc::C) [] (-> void)
   (lock!) (flush! (state) (cache) true) (unlock!))
-(defn flush-all! [(s (ptr Heap))] (-> void)
-  (let [(mut node) (.head (sched/runtime))]
+(defn flush-all! [(s (ptr Heap))] (-> i64)
+  (let [(mut node) (.head (sched/runtime)) (mut pages) 0]
     (while (!= 0 node)
-      (flush! s (p/cast (ptr Cache) (+ node (cast u64 (sizeof sched/Thread)))) false)
-      (set! node (.next (p/cast (ptr sched/Thread) node))))))
+      (let [c (p/cast (ptr Cache) (+ node (cast u64 (sizeof sched/Thread))))]
+        (set! pages (+ pages (flush! s c false))))
+      (set! node (.next (p/cast (ptr sched/Thread) node))))
+    pages))
 (defn clear-lists! [(s (ptr Heap))] (-> void)
   (for [b (range 0 (+ 1 MAX-BIN))] (store! (list-at s b) (p/cast (ptr Page) 0))))
-(defn next-limit! [(s (ptr Heap))] (-> void)
+; Refilling a bin charges up to a whole page, even for one small object.
+; Allow the observed caches to refill with half the automatic budget
+; left for further allocation. Otherwise refills alone can keep stopping
+; all threads before any of them gets much work done.
+(defn next-limit! [(s (ptr Heap)) (cache-pages i64)] (-> void)
   (let [room (.room s) live (.live s) working (- live (.image-bytes s))
         headroom (if (or (.explicit-room s) (= 0 (.image-pages s)))
                    (max (max room live) (min (* 2 room) (* 12 working)))
-                   (max working (min room (max (* START-ROOM MIB) (* 4 working)))))]
+                   (let [floor (max (* START-ROOM MIB) (* 2 (* PAGE cache-pages)))]
+                     (max working (min room (max floor (* 4 working))))))]
     (set! (.limit s) (+ live headroom))))
-(defn reclaim! [(s (ptr Heap))] (-> void)
+(defn reclaim! [(s (ptr Heap)) (cache-pages i64)] (-> void)
   (set! (.cursor s) (.image-pages s))
   (clear-lists! s)
   (each-page! s (fnptr-of sort-page!))
   (set! (.freed s) (- (.total s) (.payload s)))
   (set! (.bytes s) (.live s))
-  (next-limit! s)
+  (next-limit! s cache-pages)
   (set! (.cycles s) (+ 1 (.cycles s))))
 ;;; Only non-allocating operations on external resources belong here. The
 ;;; list never marks an object. Release runs after tracing and before sweep,
@@ -365,16 +376,16 @@ ret i64 0") (do))
   (and (= 0 (atomic/read (deferred))) (or (= 0 (.foreign s)) (> (.bytes s) (+ (.limit s) 536870912)))))
 (defn cycle! [(s (ptr Heap))] (-> void)
   (set! (.delayed s) 0)
-  (flush-all! s)
-  ; The marks of the previous cycle must be gone.
-  (each-page! s (fnptr-of finish-page!))
-  (set! (.live s) (.image-bytes s)) (set! (.payload s) (.image-payload s))
-  (shade-roots! s)
-  (trace! s)
-  (rescue! s)
-  (clear-weak! s)
-  (release-unmarked! s)
-  (reclaim! s))
+  (let [cache-pages (flush-all! s)]
+    ; The marks of the previous cycle must be gone.
+    (each-page! s (fnptr-of finish-page!))
+    (set! (.live s) (.image-bytes s)) (set! (.payload s) (.image-payload s))
+    (shade-roots! s)
+    (trace! s)
+    (rescue! s)
+    (clear-weak! s)
+    (release-unmarked! s)
+    (reclaim! s cache-pages)))
 ; Collect when the limit has been reached, or in any case when forced.
 ; Another thread may have run the collection in the meantime.
 (defn run-cycle! :inline (Never) [(force bool)] (-> bool)
@@ -422,7 +433,7 @@ ret i64 0") (do))
     (set! (.image-pages s) (.pages s))
     (set! (.image-bytes s) (.bytes s))
     (set! (.image-payload s) (.payload s))
-    (unless (.explicit-room s) (next-limit! s))
+    (unless (.explicit-room s) (next-limit! s 0))
     (store! (boundary) (base s (.pages s)))))
 ; With the heap lock held.
 (defn claim! [(s (ptr Heap)) (stride i64)] (-> u64)
