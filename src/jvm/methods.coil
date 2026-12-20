@@ -1,0 +1,140 @@
+;;; Lazy native method compilation and the Clojure -> Java calling convention.
+(module jvm.methods)
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.lower" :as lower)
+(import "jvm.values" :as val)
+(import "jvm.bridge" :as bridge)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.signatures" :as sig)
+(import "clj.jvm-install" :as jvm)
+(import "clj.enums" :as enums)
+(import "clj.unbox" :as ub)
+(import "clj.monitors" :as monitor)
+(import "clj.invoke" :as inv)
+(import "clj.bind" :as bind)
+(import "clj.scheduler" :as sched)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format!])
+(import "coil.slice" :use [subslice])
+
+(defn qualified [(cell u64)] (-> u64)
+  (let [m (l/info cell) (mut b) (utf/builder)]
+    (format! (mut b) "{}.{}{}" (l/name (v/a cell)) (v/string (.name m)) (v/string (.desc m)))
+    (v/finish! (mut b))))
+(defn code [(cell u64)] (-> u64)
+  (if (!= (v/d cell) 0) (v/d cell)
+    (let [took (sched/take!) owner (v/a cell) m (l/info cell)
+          compiled (cond (!= 0 (v/d cell)) (v/d cell)
+                         (= 0 (.code m))
+                         (v/error! (if (cf/has? (.flags m) cf/NATIVE) "java.lang.UnsatisfiedLinkError"
+                                     "java.lang.AbstractMethodError") (v/string (qualified cell)))
+                         :else (lower/compile! owner (.file (l/class owner)) m))]
+      (when (!= compiled v/FAIL) (v/put-d! cell compiled))
+      (sched/drop! took) compiled)))
+(defn invoke [(cell u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [flags (v/length cell) static (cf/has? flags cf/STATIC) owner (v/a cell)]
+      (unless (= (len args) (+ (v/length (v/c cell)) (if static 0 1)))
+        (return-from :done (v/error! "java.lang.IncompatibleClassChangeError" (v/string (qualified cell)))))
+      (when (and static (= v/FAIL (l/initialize! owner))) (return-from :done v/FAIL))
+      (let [fun (code cell)]
+        (when (= fun v/FAIL) (return-from :done v/FAIL))
+        (if (cf/has? flags cf/SYNCHRONIZED)
+          (let [lock (if static (.handle (l/class owner)) (get args 0))]
+            (if (= v/FAIL (monitor/enter! lock)) v/FAIL
+              (let [r (inv/apply fun args)] (if (= v/FAIL (monitor/exit! lock)) v/FAIL r))))
+          (inv/apply fun args))))))
+(defn init-defaults! [(owner u64)] (-> u64)
+  (block :done
+    (let [c (l/class owner)]
+      (for [face (v/view (.faces c))]
+        (when (= (init-defaults! face) v/FAIL) (return-from :done v/FAIL)))
+      (for [x (v/view (.methods (.file c)))]
+        (let [flags (.flags (cf/member x))]
+          (unless (or (cf/has? flags cf/STATIC) (cf/has? flags cf/ABSTRACT) (cf/has? flags cf/PRIVATE))
+            (return-from :done (l/initialize! owner)))))
+      0)))
+(defn initialize :cc (cc/NativeCc::C) [(self u64) (n i64) (args (ptr u64))] (-> u64)
+  (block :done
+    (let [owner (v/c self) c (l/class owner) parent (.parent c) cell (l/find-own owner "<clinit>" "()V" true)]
+      (unless (cf/has? (.flags (.file c)) cf/INTERFACE)
+        (when (and (!= parent 0) (= v/FAIL (l/initialize! parent))) (return-from :done v/FAIL))
+        (for [face (v/view (.faces c))]
+          (when (= v/FAIL (init-defaults! face)) (return-from :done v/FAIL))))
+      (if (or (= cell 0) (!= v/FAIL (invoke cell []))) 0
+        (let [ex (load (v/pending))]
+          (if (ty/isa? (ty/of ex) "java.lang.Error") v/FAIL
+            (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.ExceptionInInitializerError") 0 0 ex))))))))
+(defn compatible? [(cell u64) (static bool)] (-> bool)
+  (and (!= cell 0) (= static (cf/has? (v/length cell) cf/STATIC))))
+(defn access [(cell u64) (x u64) (write bool) (value u64)] (-> u64)
+  (block :done
+    (let [m (l/info cell) i (.slot m) owner (v/a cell) static (cf/has? (.flags m) cf/STATIC)
+          type (v/string (.result (.sig m)))]
+      (when (and static (= v/FAIL (l/initialize! owner))) (return-from :done v/FAIL))
+      (when (and (not static) (or (= 0 (l/owner-of x)) (not (ty/isa? (v/a x) (l/name owner)))))
+        (return-from :done (v/error! "java.lang.IncompatibleClassChangeError" (v/string (qualified cell)))))
+      (let [slots (if static (v/a (.statics (l/class owner))) (v/a (v/d x)))]
+        (if write (do (v/put! slots i (val/narrow type value)) 0) (v/at slots i))))))
+; Overload resolution is needed only on entry from Clojure. Java call sites
+; already contain the descriptor, including the return type.
+(defstruct Choice [(cell u64) (score i64) (tied bool)])
+(defn choose! [(best (ptr Choice)) (owner u64) (name String) (static bool) (args (slice u64))] (-> void)
+  (when (!= owner 0)
+    (let [c (l/class owner) group (v/lookup (.methods c) name)]
+      (when (!= group 0)
+        (for [s (v/view group)]
+          (when (and (compatible? s static) (cf/has? (v/length s) cf/PUBLIC) (not (cf/has? (v/length s) cf/BRIDGE)))
+            (let [rank (jvm/score (v/c s) args 0) current (.cell best)]
+              (when (>= rank 0)
+                (cond (or (= current 0) (< rank (.score best))
+                          (and (= rank (.score best)) (sig/narrower? (v/c s) (v/c current))))
+                      (do (set! (.cell best) s) (set! (.score best) rank) (set! (.tied best) false))
+                      (and (= rank (.score best)) (!= (v/string (.desc (l/info current))) (v/string (.desc (l/info s))))
+                           (not (sig/narrower? (v/c current) (v/c s))))
+                      (set! (.tied best) true)
+                      :else (do)))))))
+      (unless (= name "<init>")
+        (choose! best (.parent c) name static args)
+        (unless static (for [face (v/view (.faces c))] (choose! best face name static args)))))))
+(defn dispatch [(owner u64) (x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [static (= x 0) direct (utf/starts? name "-")
+          nm (if direct (sub name 1 (len name)) name)
+          (mut best) (Choice :cell 0 :score 0 :tied false)]
+      (unless direct (choose! (mut best) owner nm static args))
+      (when (.tied best) (return-from :done (v/illegal! (v/string (v/join "Ambiguous JVM overload: " nm)))))
+      (when (and (= (.cell best) 0) (= (len args) 0))
+        (let [s (l/lookup owner nm "" false)]
+          (when (and (compatible? s static) (cf/has? (v/length s) cf/PUBLIC))
+            (return-from :done (val/output (v/string (.result (.sig (l/info s)))) (access s x false 0))))))
+      (let [s (.cell best)]
+        (when (= s 0) (return-from :done (ub/missing! nm (len args) (l/name owner))))
+        (let [argv (val/args-in x (v/c s) args)]
+          (when (= argv v/FAIL) (return-from :done v/FAIL))
+          (let [r (invoke s (v/view argv))]
+            (if (and (= nm "<init>") (!= r v/FAIL)) x (val/output (v/string (.result (.sig (l/info s)))) r))))))))
+(defn virtual :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (if (> n 0) (load argv) 0) owner (l/owner-of x)]
+    (if (= owner 0) (v/error! "java.lang.IncompatibleClassChangeError" (bind/opname self))
+      (let [args (subslice (slice::new argv n) 1 n) name (bind/opname self)
+            inherited (if (= 0 (l/lookup owner name "" true)) (enums/inherited x name args) v/ABSENT)]
+        (if (= inherited v/ABSENT) (dispatch owner x name args) inherited)))))
+(defn allocate [(owner u64)] (-> u64)
+  (cond (cf/has? (.flags (.file (l/class owner))) cf/ABSTRACT) (v/error! "java.lang.InstantiationError" (l/name owner))
+        (= v/FAIL (l/initialize! owner)) v/FAIL
+        :else (l/new-object owner)))
+(defn request :cc (cc/NativeCc::C) [(action i64) (name (ptr String)) (member (ptr String)) (n i64) (argv (ptr u64))] (-> u64)
+  (let [owner (l/resolve (load name)) args (slice::new argv n)]
+    (cond (= owner 0) v/ABSENT (= owner v/FAIL) owner
+          (= action bridge/FIELD)
+          (let [s (l/lookup owner (load member) "" false)]
+            (if (and (compatible? s true) (cf/has? (v/length s) cf/PUBLIC))
+              (val/output (v/string (.result (.sig (l/info s)))) (access s 0 false 0)) v/ABSENT))
+          (= action bridge/NEW) (let [x (allocate owner)] (if (= x v/FAIL) x (dispatch owner x "<init>" args)))
+          (= action bridge/STATIC) (dispatch owner 0 (load member) args)
+          (and (= action bridge/INITIALIZE) (= v/FAIL (l/initialize! owner))) v/FAIL
+          :else (.handle (l/class owner)))))

@@ -53,6 +53,10 @@ test-aot: build/clj
 test-host: build/clj
 	COIL_CLOJURE_COIL="$(COIL)" tests/host/run
 
+.PHONY: test-jvm
+test-jvm: build/clj
+	tests/jvm/run
+
 .PHONY: bench
 bench: build/clj
 	JOLT_ROOT="$(JOLT_ROOT)" tools/bench $(ARGS)

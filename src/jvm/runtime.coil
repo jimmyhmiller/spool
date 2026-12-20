@@ -1,0 +1,130 @@
+;;; Runtime calls from compiled Java methods. References use the JVM
+;;; descriptor, so overloads never depend on the runtime argument classes.
+(module jvm.runtime)
+(import "jvm.arithmetic" :as math)
+(import "jvm.bytecode" :use [between?])
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.bridge" :as bridge)
+(import "jvm.methods" :as method)
+(import "jvm.values" :as val)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.interop" :as host)
+(import "clj.links" :as link)
+(import "clj.bind" :as bind :use [arg])
+(import "clj.scheduler" :as sched)
+(import "clj.tables" :as tab)
+(import "clj.throwable" :as err)
+(import "clj.monitors" :as monitor)
+(import "clj.proxy" :as proxy)
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [subslice])
+(import "coil.string" :use [format!])
+
+(defn problem! [(kind String) (r (ptr cf/Constant))] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "{}.{}{}" (v/string (.owner r)) (v/string (.name r)) (v/string (.desc r)))
+    (v/error! kind (v/string (v/finish! (mut b))))))
+(defn enum-init! [(owner u64) (x u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [(mut at) owner key (arg args 0) ordinal (arg args 1)]
+      (while (!= 0 at)
+        (let [row (.enum-info (l/class at))]
+          (when (and (!= row 0) (v/is? key v/STR) (v/is? ordinal v/LONG)
+                     (= (v/length (v/a row)) (v/number ordinal)))
+            (tab/add-constant! x (v/number ordinal) key row)
+            (v/append! (v/a row) x) (v/add! (v/b row) key x)
+            (return-from :done x))
+          (set! at (.parent (l/class at)))))
+      (v/error! "java.lang.VerifyError" "Invalid enum initialization"))))
+(defn construct [(name String) (receiver u64) (args (slice u64))] (-> u64)
+  (let [owner (l/owner-of receiver)]
+    (cond (= owner 0) (host/construct name args)
+          (and (= name "java.lang.Object") (= (len args) 0)) receiver
+          (= name "java.lang.Enum") (enum-init! owner receiver args)
+          (and (l/abstract-base? name) (= (len args) 0))
+          (do (v/put-b! receiver (v/two v/BOX 0 (ty/named name)))
+              (proxy/adopt! receiver (ty/bare name) 0) receiver)
+          :else (let [base (host/construct name args)]
+                  (if (= base v/FAIL) v/FAIL
+                    (do (v/put-b! receiver (v/two v/BOX base (ty/named name))) receiver))))))
+(defn native [(op i64) (r (ptr cf/Constant)) (x u64) (args (slice u64))] (-> u64)
+  (let [owner (v/string (.owner r)) name (v/string (.name r)) sig (.sig r)
+        xs (v/view (val/args-out (.params sig) args))]
+    (if (= name "<init>") (construct owner x xs)
+      (let [result (cond (= op 184) (host/static owner name xs)
+                         (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
+                         (and (= op 183) (v/proxy? x)) (proxy/super-call x name xs)
+                         :else (host/member x name xs))]
+        (val/input (v/string (.result sig)) result)))))
+(defn dispatch [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+  (block :done
+    (let [static (= op 184) x (if static 0 (get args 0)) name (v/string (.name r)) desc (v/string (.desc r))]
+      (when (and (not static) (= x 0)) (return-from :done (val/null!)))
+      (let [dynamic (or (= op 182) (= op 185))
+            owner (if dynamic (l/owner-of x) (l/resolve (v/string (.owner r))))]
+        (when (= owner v/FAIL) (return-from :done v/FAIL))
+        (let [cell (l/lookup owner name desc true)]
+          (cond
+            (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
+            (problem! "java.lang.NoSuchMethodError" r)
+            (= cell 0)
+            (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+              (sched/drop! took) result)
+            (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
+            :else (let [result (method/invoke cell args)]
+                    (if (and (= name "<init>") (!= result v/FAIL)) x result))))))))
+(defn field-op [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+  (block :done
+    (let [static (< op 180) write (or (= op 179) (= op 181)) x (if static 0 (get args 0))
+          name (v/string (.name r)) cl (v/string (.owner r)) owner (l/resolve cl)]
+      (when (= owner v/FAIL) (return-from :done v/FAIL))
+      (when (and (not static) (= x 0)) (return-from :done (val/null!)))
+      (let [cell (l/lookup owner name (v/string (.desc r)) false)]
+        (cond
+          (and (= owner 0) (not write))
+          (let [took (sched/take!) result (if static (host/static cl name []) (host/member x name []))]
+            (sched/drop! took) (val/input (v/string (.result (.sig r))) result))
+          (= cell 0) (problem! "java.lang.NoSuchFieldError" r)
+          (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
+          :else (method/access cell x write (if write (get args (- (len args) 1)) 0)))))))
+(defn class-op [(op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
+  (block :done
+    (let [name (v/string (.value r)) owner (l/resolve name) x (arg args 0)]
+      (when (= owner v/FAIL) (return-from :done v/FAIL))
+      (cond (= op 187) (if (= owner 0) (ty/named name) (method/allocate owner))
+            (= op 189) (val/allocate (ar/descriptor (ty/named name)) (v/number x))
+            (= op 197)
+            (do (for [n args]
+                  (when (< (v/number n) 0) (return-from :done (val/allocate (.value r) (v/number n)))))
+                (val/multi (.value r) args 0))
+            (= op 192) (if (or (= x 0) (ty/isa? (ty/of x) name)) x (err/cast-error! x name))
+            (= op 193) (v/small (if (and (!= 0 x) (ty/isa? (ty/of x) name)) 1 0))
+            :else (ty/named name)))))
+(defn execute :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [op (v/length site) a (v/number (v/b site)) args (slice::new argv n) x (arg args 0)]
+    (cond
+      (between? op 96 152) (math/compute op x (arg args 1))
+      (or (between? op 46 53) (between? op 79 86) (= op 190)) (val/array-op op args)
+      (= op 188) (val/allocate (val/primitive-array a) (v/number x))
+      (= op 191) (if (= 0 x) (val/null!) (v/raise! x))
+      (= op 194) (monitor/enter! x)
+      (= op 195) (monitor/exit! x)
+      :else
+      (let [owner (v/a site) file (.file (l/class owner)) r (cf/cp file a)]
+        (cond (between? op 178 181) (field-op op r args)
+              (between? op 182 185) (dispatch op r args)
+              (= op 186) (problem! "java.lang.BootstrapMethodError" r)
+              (= (.tag r) 7) (class-op op r args)
+              :else (v/error! "java.lang.LinkageError" "Unsupported loadable constant"))))))
+(defn handler :cc (cc/NativeCc::C) [(name u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [x (load (v/pending))]
+    (if (and (!= x 0) (or (= name 0) (ty/isa? (ty/of x) (v/string name)))) (v/take-error!) v/ABSENT)))
+(defn init! [] (-> void)
+  (l/init! (bind/address (fnptr-of method/initialize)) (bind/address (fnptr-of method/virtual)))
+  (link/install! link/JAVA (fnptr-of execute))
+  (link/install! link/JAVA-CATCH (fnptr-of handler))
+  (set! (.invoke (bridge/loader)) (fnptr-of method/request)))

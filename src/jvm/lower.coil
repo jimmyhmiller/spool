@@ -1,0 +1,191 @@
+;;; Java bytecode -> native.cir. The verifier supplies an exact operand
+;;; stack shape at each instruction. Stack entries and locals become SSA
+;;; variables. Calls use the same three-word ABI as Clojure closures.
+(module jvm.lower)
+(import "jvm.classfile" :as cf)
+(import "jvm.bytecode" :as bc :use [Plan Instruction between?])
+(import "jvm.verify" :as verify)
+(import "clj.cir" :as e :use [Gen])
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.utf" :as utf)
+(import "clj.vector" :as vec)
+(import "clj.links" :as link)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "coil.primitive" :as p :use [zeroed])
+(import "coil.string" :use [format!])
+
+(defstruct Emit [(g (ptr Gen)) (plan (ptr Plan)) (owner u64) (blocks (ptr u32))
+                 (vars (ptr u32)) (locals i64) (pc i64)])
+(defn place [(x (ptr Emit)) (i i64)] (-> u32) (load (index (.vars x) i)))
+(defn stack [(x (ptr Emit)) (i i64)] (-> u32) (place x (+ (.locals x) i)))
+(defn operand [(x (ptr Emit)) (i i64)] (-> u32) (e/use! (.g x) (stack x i)))
+(defn put! [(x (ptr Emit)) (i i64) (value u32)] (-> void) (e/assign! (.g x) (stack x i) value))
+(defn dest [(x (ptr Emit)) (i i64)] (-> u32) (load (index (.blocks x) i)))
+(defn bin [(g (ptr Gen)) (opcode i64) (lhs u32) (rhs u32)] (-> u32)
+  (cir/op2! (.f g) opcode op/T-I64 lhs rhs 0 0))
+(defn raw-int [(g (ptr Gen)) (n u32)] (-> u32) (bin g op/OP-ASHR n (e/iconst g 1)))
+(defn sext [(g (ptr Gen)) (n u32) (bits i64)] (-> u32)
+  (let [shift (e/iconst g (- 64 bits))]
+    (bin g op/OP-ASHR (bin g op/OP-SHL n shift) shift)))
+(defn tagged [(g (ptr Gen)) (n u32)] (-> u32) (e/add g (bin g op/OP-ADD n n) 1))
+(defn int-result [(g (ptr Gen)) (n u32)] (-> u32) (tagged g (sext g n 32)))
+(defn int-binary? [(k i64)] (-> bool)
+  (or (= k 96) (= k 100) (= k 104) (= k 120) (= k 122) (= k 124) (= k 126) (= k 128) (= k 130)))
+(defn int-binary [(g (ptr Gen)) (k i64) (x u32) (y u32)] (-> u32)
+  (let [operator (cond (= k 96) op/OP-ADD (= k 100) op/OP-SUB (= k 104) op/OP-MUL
+                       (= k 120) op/OP-SHL (= k 122) op/OP-ASHR (= k 124) op/OP-LSHR
+                       (= k 126) op/OP-AND (= k 128) op/OP-OR :else op/OP-XOR)
+        a (if (= k 124) (bin g op/OP-AND x (e/iconst g 4294967295)) x)
+        b (if (between? k 120 124) (bin g op/OP-AND y (e/iconst g 31)) y)]
+    (int-result g (bin g operator a b))))
+(defn comparison [(k i64)] (-> i64)
+  (cond (or (= k 153) (= k 159) (= k 165) (= k 198)) cir/P-EQ
+        (or (= k 154) (= k 160) (= k 166) (= k 199)) cir/P-NE
+        (or (= k 155) (= k 161)) cir/P-SLT (or (= k 156) (= k 162)) cir/P-SGE
+        (or (= k 157) (= k 163)) cir/P-SGT :else cir/P-SLE))
+(defn branch! [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> void)
+  (let [g (.g x) k (.op q) a (operand x base)
+        b (cond (between? k 159 166) (operand x (+ base 1)) (>= k 198) (e/iconst g 0)
+                :else (e/lit g (v/small 0)))]
+    (when (<= (.a q) (.pc x)) (e/poll! g))
+    (e/branch! g (e/cmp g (comparison k) a b) (dest x (.a q)) (dest x (.next q)))))
+; Lower sparse and dense switches to a balanced decision tree.
+(defn switch! [(x (ptr Emit)) (q (ptr Instruction)) (value u32) (lo i64) (hi i64)] (-> void)
+  (let [g (.g x) default (dest x (.a q))]
+    (if (= lo hi) (e/jump! g default)
+      (let [mid (/ (+ hi lo) 2) cases (.cases q) key (e/lit g (v/item cases (* mid 2)))
+            hit (dest x (v/number (v/item cases (+ 1 (* mid 2)))))
+            leaf (= hi (+ lo 1)) miss (if leaf default (e/block! g))]
+        (e/branch! g (e/cmp g cir/P-EQ value key) hit miss)
+        (unless leaf
+          (e/at! g miss)
+          (let [left (e/block! g) right (e/block! g)]
+            (e/branch! g (e/cmp g cir/P-SLT value key) left right)
+            (e/at! g left) (switch! x q value lo mid)
+            (e/at! g right) (switch! x q value (+ 1 mid) hi)))))))
+(defn shuffle! [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> void)
+  (if (= (.op q) 95)
+    (let [a (operand x base) b (operand x (+ base 1))]
+      (put! x base b) (put! x (+ base 1) a))
+    (let [a (.a q) b (.b q) n (+ a b) (mut values) (zeroed (array u32 4))]
+      (for [i (range 0 n)] (set! (index (mut values) i) (operand x (+ base i))))
+      (for [i (range 0 a)] (put! x (+ base i) (get values (+ b i))))
+      (for [i (range 0 n)] (put! x (+ (+ base a) i) (get values i))))))
+
+;;; A failed operation sees the exception table of its bytecode PC. Java
+;;; catches clear the operand stack and leave only the exception reference.
+(defn checked! [(x (ptr Emit)) (result u32)] (-> void)
+  (let [g (.g x) handlers (.handlers (.method (.plan x))) pc (.pc x) (mut next) (cir/none)]
+    (when (!= 0 handlers)
+      (for [h0 (v/view handlers)]
+        (let [h (cf/handler h0)]
+          (when (and (<= (.start h) pc) (< pc (.end h)))
+            (when (= next (cir/none))
+              (let [error (e/cold! g)]
+                (set! next (e/block! g))
+                (e/branch! g (e/cmp g cir/P-EQ result (e/lit g v/FAIL)) error next) (e/at! g error)))
+            (let [zero (e/iconst g 0) ex (e/raw-call! g link/JAVA-CATCH (e/lit g (.type h)) zero zero)
+                  more (e/cold! g)]
+              (put! x 0 ex)
+              (e/branch! g (e/cmp g cir/P-NE ex (e/lit g v/ABSENT)) (dest x (.target h)) more)
+              (e/at! g more))))))
+    (if (= next (cir/none)) (do (e/checked! g result) (do))
+      (do (e/ret! g (e/lit g v/FAIL)) (e/at! g next)))))
+(defn runtime! [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> void)
+  (let [g (.g x) n (.pops q) site (v/make v/BOX (.op q) (.owner x) (v/small (.a q)) (v/small (.b q)) 0)]
+    (when (> n (.capacity g)) (set! (.capacity g) n))
+    (for [i (range 0 n)] (e/st! g (.out g) (* i 8) (operand x (+ base i))))
+    (let [result (e/raw-call! g link/JAVA (e/lit g site) (e/iconst g n) (.out g))]
+      (e/clear-args! g n)
+      (checked! x result)
+      (when (!= 0 (.result q)) (put! x base result))
+      ; invokespecial initializes every alias of the same allocation,
+      ; including any saved in a local before the constructor call.
+      (when (!= 0 (.aliases q))
+        (for [i (v/view (.aliases q))] (e/assign! g (place x (v/number i)) result)))
+      (when (= (.op q) 191) (e/ret! g (e/lit g v/FAIL))))))
+(defn emit! [(x (ptr Emit)) (q (ptr Instruction))] (-> void)
+  (let [g (.g x) k (.op q) a (.a q) base (- (.depth q) (.pops q))]
+    (cond
+      (or (= k 0) (= k 87) (= k 88)) (do)
+      (= k 1) (put! x base (e/iconst g 0))
+      (between? k 2 8) (put! x base (e/lit g (v/small (- k 3))))
+      (or (= k 9) (= k 10)) (put! x base (e/lit g (v/small (- k 9))))
+      (between? k 11 13) (put! x base (e/lit g (v/float32 (cond (= k 11) 0 (= k 12) 1065353216 :else 1073741824))))
+      (or (= k 14) (= k 15)) (put! x base (e/lit g (v/floating (cast f64 (- k 14)))))
+      (or (= k 16) (= k 17)) (put! x base (e/lit g (v/small a)))
+      (between? k 18 20)
+      (let [c (cf/cp (.file (.plan x)) a)]
+        (cond (= (.tag c) 8) (put! x base (e/lit g (v/intern (v/string (.value c)))))
+              (between? (.tag c) 3 6) (put! x base (e/lit g (.value c)))
+              :else (runtime! x q base)))
+      (between? k 21 25) (put! x base (e/use! g (place x a)))
+      (between? k 54 58) (e/assign! g (place x a) (operand x base))
+      (between? k 89 95) (shuffle! x q base)
+      (int-binary? k) (put! x base (int-binary g k (raw-int g (operand x base)) (raw-int g (operand x (+ 1 base)))))
+      (= k 116) (put! x base (int-result g (bin g op/OP-SUB (e/iconst g 0) (raw-int g (operand x base)))))
+      (= k 132) (let [var (place x a)] (e/assign! g var (int-result g (e/add g (raw-int g (e/use! g var)) (.b q)))))
+      (= k 133) (do) ; i2l leaves the tagged integer unchanged
+      (between? k 145 147)
+      (let [n (raw-int g (operand x base))]
+        (put! x base (tagged g (if (= k 146) (bin g op/OP-AND n (e/iconst g 65535))
+                                (sext g n (if (= k 145) 8 16))))))
+      (bc/conditional? k) (branch! x q base)
+      (= k 167) (do (when (<= a (.pc x)) (e/poll! g)) (e/jump! g (dest x a)))
+      (bc/switch? k) (do (e/poll! g) (switch! x q (operand x base) 0 (/ (v/length (.cases q)) 2)))
+      (between? k 172 176) (e/ret! g (operand x base))
+      (= k 177) (e/ret! g (e/iconst g 0))
+      :else (runtime! x q base))))
+
+
+(defn locals! [(x (ptr Emit)) (m (ptr cf/Member))] (-> void)
+  (let [g (.g x) params (.params (.sig m)) base (if (cf/has? (.flags m) cf/STATIC) 0 1)
+        (mut slot) base]
+    (when (= 1 base) (e/assign! g (place x 0) (e/param! g 0)))
+    (for [i (range 0 (v/length params))]
+      (e/assign! g (place x slot) (e/param! g (+ base i)))
+      (set! slot (+ slot (if (cf/wide? (vec/nth params i)) 2 1))))))
+(defn body! [(x (ptr Emit))] (-> void)
+  (let [g (.g x) p (.plan x) n (.size p) m (.method p) size (+ (.locals m) (.stack m))
+        blocks (p/cast (ptr u32) (gc/bytes! (* n 4))) slots (p/cast (ptr u32) (gc/bytes! (* size 4)))
+        lines (.lines m) count (if (= 0 lines) 0 (v/length lines)) (mut line) 0 (mut live) false]
+    (set! (.blocks x) blocks) (set! (.vars x) slots) (set! (.locals x) (.locals m))
+    (for [i (range 0 size)] (store! (index slots i) (e/local! g)))
+    (for [i (range 0 n)]
+      (when (!= 0 (p/cast u64 (.entry (bc/at p i)))) (store! (index blocks i) (e/block! g))))
+    (locals! x m)
+    (e/jump! g (dest x 0))
+    (while (< (.pc x) n)
+      (let [pc (.pc x) q (bc/at p pc)]
+        (when (.leader q)
+          (set! live (!= 0 (p/cast u64 (.entry q))))
+          (when live (e/at! g (dest x pc))))
+        (when live
+          (while (and (< line count) (<= (>> (v/number (v/item lines line)) 16) pc))
+            (e/line! g (& 65535 (v/number (v/item lines line)))) (set! line (+ line 1)))
+          (emit! x q)
+          (when (and (not (e/done? g)) (< (.next q) n) (.leader (bc/at p (.next q))))
+            (e/jump! g (dest x (.next q)))))
+        (set! (.pc x) (.next q))))
+    (unless (= (.handler g) (cir/none)) (e/at! g (.handler g)) (e/ret! g (e/lit g v/FAIL)))))
+(defn compile! [(owner u64) (file (ptr cf/File)) (method (ptr cf/Member))] (-> u64)
+  (block :done
+    (let [p (bc/decode file method)]
+      (verify/verify! p)
+      (unless (bc/ok? p) (return-from :done (bc/error! p)))
+      (let [(mut gen) (zeroed Gen) g (p/cast (ptr Gen) (mut gen))
+            (mut ctx) (zeroed Emit) x (p/cast (ptr Emit) (mut ctx))
+            label (v/join (v/string (v/join (v/string (.name file)) ".")) (v/string (.name method)))
+            src (if (= 0 (.source file)) (.name file) (.source file)) b (e/backend)]
+        (gc/defer!)
+        (set! (.failed b) 0)
+        (set! (.g x) g) (set! (.plan x) p) (set! (.owner x) owner)
+        (e/begin! g (p/cast (ptr Gen) 0) label)
+        (v/set-meta! (.constants g) (v/two v/BOX src (v/small 1)))
+        (body! x)
+        (let [out (e/complete! g)]
+          (e/release! g)
+          (gc/resume!)
+          (if (= out v/FAIL) (v/error! "java.lang.LinkageError" (v/string (.failed b))) out))))))

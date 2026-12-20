@@ -1,4 +1,5 @@
 (module clj.interop)
+(import "jvm.bridge" :as bytecode)
 (import "clj.declarations" :as decl)
 (import "clj.jvm-install" :as jvm)
 (import "clj.vars" :as vars)
@@ -212,6 +213,8 @@
                 (prov/missing! name (v/string (v/join "No constructor for " name)))))))
 (defn maker-of [(cl u64) (name String) (short String) (xs (slice u64)) (which (ptr i64))] (-> u64)
   (block :done
+    (let [r (bytecode/request bytecode/NEW name "<init>" xs)]
+      (when (!= r v/ABSENT) (store! which GENERAL) (return-from :done r)))
     (for [i (range 0 (+ MAKERS 1))]
       (let [r (make-with i cl name short xs)]
         (when (!= r v/ABSENT) (store! which i) (return-from :done r))))
@@ -283,8 +286,10 @@
     (cond (= cell v/FAIL) cell (!= own 0) (v/a own)
           (!= cell 0) (prov/static-value cell) :else (native-ref cls nm))))
 (defn native-ref [(cls u64) (nm u64)] (-> u64)
-  (if (static-value? (v/string cls) (v/string nm)) (static (v/string cls) (v/string nm) [])
-      (bind/parallel (bind/address (fnptr-of static-op)) (v/string nm) (v/two v/BOX cls nm))))
+  (let [value (bytecode/request bytecode/FIELD (v/string cls) (v/string nm) [])]
+    (cond (!= value v/ABSENT) value
+          (static-value? (v/string cls) (v/string nm)) (static (v/string cls) (v/string nm) [])
+          :else (bind/parallel (bind/address (fnptr-of static-op)) (v/string nm) (v/two v/BOX cls nm)))))
 (defn static-member :cc (cc/NativeCc::C) [(f u64) (n i64) (args (ptr u64))] (-> u64)
   (if (!= n 2) (v/arity! n "static-member")
       (static (v/string (load args)) (v/string (load (index args 1))) [])))
@@ -293,16 +298,18 @@
       (inv/locked (fnptr-of static-member) f n args)))
 (defn static [(name String) (member String) (xs (slice u64))] (-> u64)
   (static-entry name member "" xs))
-(defn class-for-name [(s String)] (-> u64)
-  (let [old (v/lookup (load (ty/classes)) s)]
-    (cond (!= old 0) old
+(defn class-for-name [(s String) (initialize bool)] (-> u64)
+  (let [old (v/lookup (load (ty/classes)) s)
+        loaded (bytecode/request (if initialize bytecode/INITIALIZE bytecode/LOAD) s "" [])]
+    (cond (!= loaded v/ABSENT) loaded
+          (!= old 0) old
           (and (utf/starts? s "[") (> (len s) 1))
           (let [item (sub s 1 (len s))]
             (cond (or (= item "B") (= item "C") (= item "J") (= item "S") (= item "D")
                       (= item "I") (= item "F") (= item "Z")) (ty/named s)
                   (and (utf/starts? item "L") (utf/ends? item ";") (> (len item) 2)
                        (!= 0 (v/lookup (load (ty/classes)) (sub item 1 (- (len item) 1))))) (ty/named s)
-                  (utf/starts? item "[") (if (= v/FAIL (class-for-name item)) v/FAIL (ty/named s))
+                  (utf/starts? item "[") (if (= v/FAIL (class-for-name item false)) v/FAIL (ty/named s))
                   :else (v/error! "java.lang.ClassNotFoundException" s)))
           :else (let [r (if (prov/pending? s) (prov/install! s) v/FALSE)]
                   (cond (= r v/FAIL) r (!= 0 (v/lookup (load (ty/classes)) s)) (ty/named s)
@@ -416,6 +423,8 @@
       (when (and (!= cell 0) (jvm/accepts? cell xs))
         (store! which LIBRARY)
         (return-from :done (if (= cell v/FAIL) cell (prov/call cell name member xs)))))
+    (let [r (bytecode/request bytecode/STATIC name member xs)]
+      (when (!= r v/ABSENT) (store! which LIBRARY) (return-from :done r)))
     (for [i (range 0 (+ OWNERS 1))]
       (let [r (static-with i name cl member entry xs)]
         (when (and (= r v/FAIL) (decl/unsupported?)) (decl/observe! "static" name member (len xs)))
@@ -484,8 +493,8 @@
       (and (= cl "Double") (= member "POSITIVE_INFINITY")) (v/floating (/ 1.0 0.0))
       (and (= cl "Double") (= member "NEGATIVE_INFINITY")) (v/floating (/ -1.0 0.0))
       (= cl "Modifier") (reflect/modifier member x)
-      (and (= cl "RT") (or (= member "classForName") (= member "classForNameNonLoading"))) (class-for-name (v/string x))
-      (and (= cl "Class") (= member "forName")) (class-for-name (v/string x))
+      (and (= cl "RT") (or (= member "classForName") (= member "classForNameNonLoading"))) (class-for-name (v/string x) (= member "classForName"))
+      (and (= cl "Class") (= member "forName")) (class-for-name (v/string x) (or (< (len xs) 2) (v/truth? y)))
       (and (= cl "URLEncoder") (= member "encode")) (cs/encode-form x (if (= 1 (len xs)) (cs/resolve 0) y))
       (and (= cl "URLDecoder") (= member "decode")) (cs/decode-form x (if (= 1 (len xs)) (cs/resolve 0) y))
       (= cl "CodingErrorAction") (cs/action member)

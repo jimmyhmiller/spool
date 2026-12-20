@@ -1,0 +1,195 @@
+;;; Link the hierarchy and allocate the class's storage without executing
+;;; Java code. A class owns one initialization cell shared by all its fields.
+(module jvm.loader)
+(import "jvm.classfile" :as cf)
+(import "jvm.bridge" :as bridge)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.types" :as ty)
+(import "clj.collections" :as col)
+(import "clj.utf" :as utf)
+(import "clj.classpath" :as cp)
+(import "clj.coil-modules" :as modules)
+(import "clj.providers" :as prov)
+(import "clj.natives" :as native)
+(import "clj.declarations" :as decl)
+(import "clj.bytes" :as bs)
+(import "clj.bind" :as bind)
+(import "clj.heap" :as gc)
+(import "clj.scheduler" :as sched)
+(import "clj.enums" :as enums)
+(import "clj.proxy" :as proxy)
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+(defstruct Class [(file (ptr cf/File)) (handle u64) (parent u64) (faces u64)
+                  (fields u64) (methods u64) (statics u64) (defaults u64)
+                  (init u64) (constants u64) (enum-info u64)])
+(defn class [(raw u64)] (-> (ptr Class)) (p/cast (ptr Class) raw))
+(defn classes [] (-> (ptr u64)) (p/alloc-static u64))
+(defn load-stack [] (-> (ptr u64)) (p/alloc-static u64))
+(defn initialize-fn [] (-> (ptr u64)) (p/alloc-static u64))
+(defn virtual-fn [] (-> (ptr u64)) (p/alloc-static u64))
+(defn init! [(initialize u64) (virtual u64)] (-> void)
+  (gc/root! (classes)) (store! (classes) (v/table))
+  (gc/root! (load-stack)) (store! (load-stack) 0)
+  (store! (initialize-fn) initialize) (store! (virtual-fn) virtual))
+(defn name [(owner u64)] (-> String) (v/string (.name (.file (class owner)))))
+(defn loaded [(name String)] (-> u64) (v/lookup (load (classes)) name))
+(defn owner-of [(object u64)] (-> u64)
+  (if (not (v/is? object v/OBJECT)) 0
+    (let [raw (loaded (ty/cls-name (v/a object)))]
+      (if (and (!= raw 0) (= (.handle (class raw)) (v/a object))) raw 0))))
+(defn valid-name? [(s String)] (-> bool)
+  (block :done
+    (let [(mut dot) true]
+      (for [ch s]
+        (when (or (= 47 ch) (= 59 ch) (= 91 ch) (= 0 ch) (and dot (= 46 ch))) (return-from :done false))
+        (set! dot (= ch 46)))
+      (not dot))))
+(defn bytes [(name String)] (-> u64)
+  (block :done
+    (let [path (v/string (v/join (v/string (cf/path name)) ".class")) own (cp/embedded-name path)]
+      (when (= own v/FAIL) (return-from :done v/FAIL))
+      (when (!= own 0) (return-from :done (cp/bytes-at (v/string (cp/place (v/string own))))))
+      (for [root (v/view (load (modules/roots)))]
+        (let [where (cp/find-in (v/string root) path)]
+          (cond (= where v/FAIL) (return-from :done v/FAIL)
+                (!= 0 where)
+                (return-from :done
+                  (if (cp/location? (v/string where)) (cp/bytes-at (v/string where))
+                    (match (fs/read-file (gc/byte-allocator) (v/string where))
+                      (Ok [b] (bs/from-memory (data b) (len b)))
+                      (Err [_] (v/error! "java.io.IOException" (v/string where))))))
+                :else (do))))
+      0)))
+(defn default-value [(type u64)] (-> u64)
+  (let [s (v/string type)]
+    (cond (= s "float") (v/float32 0) (= s "double") (v/floating 0.0)
+          (ty/primitive? s) (v/small 0) :else 0)))
+(defn constant [(f (ptr cf/File)) (i i64)] (-> u64)
+  (let [c (cf/cp f i)] (if (= 8 (.tag c)) (v/intern (v/string (.value c))) (.value c))))
+; A member cell holds the declaring class, the class file member, its
+; parameter types and a lazily published native function.
+(defn add! [(table u64) (owner u64) (m (ptr cf/Member))] (-> void)
+  (let [key (.name m) group (v/lookup table (v/string key))
+        all (if (= group 0) (v/add! table key (v/buffer 1)) group)]
+    (v/append! all (v/make v/BOX (.flags m) owner (p/cast u64 m) (.params (.sig m)) 0))))
+(defn info [(cell u64)] (-> (ptr cf/Member)) (cf/member (v/b cell)))
+(defn find-own [(owner u64) (name String) (descriptor String) (method bool)] (-> u64)
+  (block :done
+    (when (= 0 owner) (return-from :done 0))
+    (let [c (class owner) group (v/lookup (if method (.methods c) (.fields c)) name)]
+      (when (!= 0 group)
+        (for [cell (v/view group)]
+          (when (or (= descriptor "") (= descriptor (v/string (.desc (info cell)))))
+            (return-from :done cell))))
+      0)))
+(defn lookup [(owner u64) (nm String) (descriptor String) (method bool)] (-> u64)
+  (block :done
+    (when (= 0 owner) (return-from :done 0))
+    (let [c (class owner) own (find-own owner nm descriptor method)]
+      (when (or (!= own 0) (= nm "<init>") (= nm "<clinit>")) (return-from :done own))
+      (when method
+        (let [inherited (lookup (.parent c) nm descriptor true)]
+          (when (!= inherited 0) (return-from :done inherited))))
+      (for [face (v/view (.faces c))]
+        (let [member (lookup face nm descriptor method)]
+          (when (and (!= member 0) (not (cf/has? (v/length member) cf/ABSTRACT))) (return-from :done member))))
+      (if method 0 (lookup (.parent c) nm descriptor false)))))
+(defn inherit! [(table u64) (cl u64)] (-> void)
+  (when (!= cl 0)
+    (let [source (v/b cl)]
+      (for [i (range 0 (v/rows source))]
+        (let [k (v/item source (* i 2))]
+          (when (!= k 0) (v/add! table k (v/item source (+ 1 (* i 2)))) (do)))))))
+(defn expose! [(table u64) (name u64)] (-> void)
+  (v/add! table name (bind/parallel (load (virtual-fn)) (v/string name) 0)) (do))
+(defn abstract-base? [(name String)] (-> bool)
+  (or (= name "java.util.AbstractCollection") (= name "java.util.AbstractMap")
+      (= name "java.util.AbstractSet") (= name "java.util.AbstractList")
+      (= name "java.io.InputStream") (= name "java.io.OutputStream")
+      (= name "java.io.Reader") (= name "java.io.Writer")))
+(defn prepare! [(f (ptr cf/File))] (-> u64)
+  (block :done
+    (let [raw (gc/allocate (sizeof Class) false) c (class raw) nm (v/string (.name f))
+          parent (if (= 0 (.parent f)) 0 (resolve! (v/string (.parent f))))
+          bases (v/buffer 3) methods (v/table) defaults (v/buffer 4) statics (v/buffer 4)]
+      (when (= parent v/FAIL) (return-from :done v/FAIL))
+      (set! (.file c) f) (set! (.parent c) parent) (set! (.faces c) (v/buffer 2))
+      (set! (.fields c) (v/table)) (set! (.methods c) (v/table))
+      (set! (.constants c) (v/slots (.size f)))
+      (when (!= 0 (.parent f)) (v/append! bases (.parent f)))
+      (for [item (v/view (.interfaces f))]
+        (let [face (resolve! (v/string item))]
+          (when (= face v/FAIL) (return-from :done v/FAIL))
+          (when (!= face 0) (v/append! (.faces c) face) (inherit! methods (.handle (class face))))
+          (v/append! bases item)))
+      (when (!= 0 parent)
+        (inherit! methods (.handle (class parent)))
+        (for [v (v/view (.defaults (class parent)))] (v/append! defaults v)))
+      (let [cl (ty/named nm)]
+        (set! (.handle c) cl)
+        (v/add! (load (ty/flags)) (.name f) (v/small (& (.flags f) 0x761F)))
+        (ty/bases! cl (vec/from-buffer bases))
+        (when (abstract-base? (v/string (.parent f)))
+          (proxy/provide! cl (ty/bare (v/string (.parent f))) 0)
+          (inherit! methods cl))
+        (for [x (v/view (.fields f))]
+          (let [m (cf/member x) static (cf/has? (.flags m) cf/STATIC)
+                list (if static statics defaults) idx (.initial m)
+                initial (if (and static (> idx 0)) (constant f idx) (default-value (.result (.sig m))))]
+            (set! (.slot m) (v/length list))
+            (v/append! list initial)
+            (add! (.fields c) raw m)
+            (when (and (not static) (cf/has? (.flags m) cf/PUBLIC))
+              (expose! methods (.name m))
+              (expose! methods (v/join "-" (v/string (.name m)))))))
+        (set! (.defaults c) defaults) (set! (.statics c) statics)
+        (for [x (v/view (.methods f))]
+          (let [m (cf/member x)]
+            (add! (.methods c) raw m)
+            (when (and (cf/has? (.flags m) cf/PUBLIC) (not (cf/has? (.flags m) cf/STATIC))
+                       (!= "<init>" (v/string (.name m))))
+              (expose! methods (.name m)))))
+        (when (and (cf/has? (.flags f) cf/ENUM) (= "java.lang.Enum" (v/string (.parent f))))
+          (for [method ["ordinal" "name" "toString" "hashCode" "equals" "getDeclaringClass" "compareTo"]]
+            (expose! methods (v/intern method)))
+          (let [row (v/make v/BOX 1 (v/buffer 8) (v/table) cl 0)]
+            (set! (.enum-info c) row) (enums/register! cl row)))
+        (set! (.init c) (v/one v/DELAY (bind/parallel (load (initialize-fn)) "<clinit>" raw)))
+        (ty/methods! cl methods)
+        (v/add! (load (classes)) (.name f) raw)))))
+(defn resolve! [(name String)] (-> u64)
+  (block :done
+    (unless (bridge/candidate? name) (return-from :done 0))
+    (let [cached (loaded name)]
+      (when (!= cached 0) (return-from :done cached)))
+    (when (or (not (valid-name? name)) (native/native? name) (!= 0 (prov/provider-of name))
+              (!= 0 (decl/group name))) (return-from :done 0))
+    (let [cl (v/lookup (load (ty/classes)) name)]
+      (when (and (!= 0 cl) (!= 0 (v/d cl))) (return-from :done 0)))
+    (let [(mut at) (load (load-stack))]
+      (while (!= 0 at)
+        (when (= name (v/string (v/a at))) (return-from :done (v/error! "java.lang.ClassCircularityError" name)))
+        (set! at (v/b at))))
+    (let [bytes (bytes name)]
+      (when (or (= bytes 0) (= bytes v/FAIL)) (return-from :done bytes))
+      (let [parsed (cf/parse bytes name) stack (load (load-stack))]
+        (when (= parsed v/FAIL) (return-from :done v/FAIL))
+        (store! (load-stack) (v/two v/BOX (.name (cf/file parsed)) stack))
+        (let [owner (prepare! (cf/file parsed))]
+          (store! (load-stack) stack) owner)))))
+(defn resolve [(name String)] (-> u64)
+  (let [took (sched/take!) owner (resolve! name)] (sched/drop! took) owner))
+(defn initialize! [(owner u64)] (-> u64)
+  (let [cell (.init (class owner))]
+    (cond (= 2 (v/phase cell)) 0
+          (= 3 (v/phase cell)) (v/error! "java.lang.NoClassDefFoundError" (v/string (v/join "Could not initialize class " (name owner))))
+          (and (!= (v/d cell) 0) (= (v/d cell) (sched/owner))) 0
+          :else (col/delay! cell))))
+(defn new-object [(owner u64)] (-> u64)
+  (let [c (class owner) base (.defaults c) n (v/length base)
+        storage (v/duplicate (v/a base) n n)]
+    (v/make v/OBJECT 0 (.handle c) (col/map-new) 0 (v/two v/BOX storage owner))))

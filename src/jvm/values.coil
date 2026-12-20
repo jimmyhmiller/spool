@@ -1,0 +1,78 @@
+;;; JVM operand stacks carry boolean, byte, char and short as integers.
+;;; Only cross into the host's boxed representation at a host boundary.
+(module jvm.values)
+(import "jvm.classfile" :as cf)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.arrays" :as ar)
+(import "clj.vector" :as vec)
+(import "clj.unbox" :as ub)
+(import "clj.jvm-install" :as jvm)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+(defn input [(type String) (x u64)] (-> u64)
+  (cond (= x v/FAIL) x
+        (= type "void") 0
+        (= type "boolean") (cond (= x v/TRUE) (v/small 1) (= x v/FALSE) (v/small 0)
+                                 :else (v/type-error! "Expected a boolean"))
+        (= type "char") (if (v/is? x v/CHAR) (v/small (v/code x)) (v/type-error! "Expected a character"))
+        :else x))
+(defn output [(type String) (x u64)] (-> u64)
+  (cond (= x v/FAIL) x
+        (= type "void") 0
+        (= type "boolean") (v/boolean (!= 0 (& 1 (v/number x))))
+        (= type "char") (v/character (& 65535 (v/number x)))
+        :else x))
+(defn narrow [(type String) (x u64)] (-> u64)
+  (cond (= type "boolean") (v/small (& 1 (v/number x)))
+        (= type "char") (v/small (& 65535 (v/number x)))
+        (= type "byte") (v/small (p/cast i64 (p/cast i8 (v/number x))))
+        (= type "short") (v/small (p/cast i64 (p/cast i16 (v/number x))))
+        :else x))
+(defn args-in [(receiver u64) (types u64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [out (v/buffer (+ 1 (len args)))]
+      (when (!= 0 receiver) (v/append! out receiver))
+      (for [i (range 0 (len args))]
+        (let [type (v/string (vec/nth types i)) x (input type (jvm/checked type (get args i)))]
+          (when (= x v/FAIL) (return-from :done x))
+          (v/append! out x)))
+      out)))
+(defn args-out [(types u64) (args (slice u64))] (-> u64)
+  (let [out (v/buffer (len args))]
+    (for [i (range 0 (len args))]
+      (v/append! out (output (v/string (vec/nth types i)) (get args i))))
+    out))
+(defn null! [] (-> u64) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0)))
+(defn primitive-array [(kind i64)] (-> u64)
+  (v/intern (cond (= kind 4) "[Z" (= kind 5) "[C" (= kind 6) "[F" (= kind 7) "[D"
+                  (= kind 8) "[B" (= kind 9) "[S" (= kind 10) "[I" :else "[J")))
+(defn allocate [(desc u64) (n i64)] (-> u64)
+  (ar/allocate desc n (if (= "[Z" (v/string desc)) v/FALSE 0)))
+(defn multi [(desc u64) (sizes (slice u64)) (index i64)] (-> u64)
+  (block :done
+    (let [n (v/number (get sizes index)) array (allocate desc n)]
+      (when (and (!= array v/FAIL) (< (+ index 1) (len sizes)))
+        (let [sub (v/intern (ar/component (v/string desc)))]
+          (for [i (range 0 n)]
+            (let [nested (multi sub sizes (+ index 1))]
+              (when (= nested v/FAIL) (return-from :done v/FAIL))
+              (v/put-item! array i nested)))))
+      array)))
+(defn array-op [(op i64) (args (slice u64))] (-> u64)
+  (block :done
+    (let [x (get args 0)]
+      (when (= x 0) (return-from :done (null!)))
+      (unless (v/is? x v/ARRAY) (return-from :done (v/error! "java.lang.VerifyError" "Expected array")))
+      (when (= op 190) (return-from :done (v/small (v/length x))))
+      (let [i (v/number (get args 1)) type (v/string (v/b x))]
+        (when (or (< i 0) (>= i (v/length x)))
+          (let [(mut msg) (utf/builder)]
+            (format! (mut msg) "Index {} out of bounds for length {}" i (v/length x))
+            (return-from :done (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut msg)))))))
+        (if (< op 79)
+          (let [z (v/item x i)]
+            (cond (= type "[Z") (input "boolean" z) (= type "[C") (input "char" z) :else z))
+          (let [value (get args 2) z (ar/element type (if (= type "[Z") (output "boolean" value) value))]
+            (if (= z v/FAIL) v/FAIL (do (v/put-item! x i z) 0))))))))
