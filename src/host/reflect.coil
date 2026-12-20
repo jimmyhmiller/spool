@@ -1,5 +1,6 @@
 ;;; Class descriptors and executable, typed reflection objects.
 (module clj.reflect)
+(import "jvm.bridge" :as bytecode)
 (import "clj.declarations" :as decl)
 (import "clj.jvm-install" :as jvm)
 (import "clj.throwable" :as err)
@@ -107,6 +108,14 @@
           (bridge/construct cl (v/view args))
           (!= 0 (& (v/d d) 8)) (bridge/static cl nm (v/view args))
           :else (bridge/member x nm (v/view args)))))
+(defn linked? [(d u64)] (-> bool) (v/is? (v/meta d) v/BOX))
+(defn linked-call [(ref u64) (action i64) (x u64) (value u64)] (-> u64)
+  (let [d (v/d ref) flags (v/d d) row (v/meta d) override (= (v/length ref) 1)]
+    (cond (= value v/FAIL) v/FAIL
+          (or (and (not override) (= 0 (& flags 1)))
+              (and (= action bytecode/SET) (!= 0 (& flags 16)) (or (not override) (!= 0 (& flags 8)))))
+          (v/error! "java.lang.IllegalAccessException" (v/string (v/b d)))
+          :else (bytecode/request action (ty/cls-name (v/a d)) (v/string (v/b d)) [(v/d row) x value]))))
 (defn reflected :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) ref (arg xs 0) x (arg xs 1) y (arg xs 2)
         d (v/d ref) cl (v/a d) name (v/string (v/b d)) params (v/c d) kind (v/length d)]
@@ -114,9 +123,14 @@
       (= nm "getName") (v/b d)
       (= nm "getDeclaringClass") cl
       (= nm "getModifiers") (v/small (p/cast i64 (v/d d)))
-      (= nm "isSynthetic") v/FALSE
+      (= nm "isSynthetic") (v/boolean (!= 0 (& (v/d d) 4096)))
+      (and (= nm "isBridge") (= kind METHOD)) (v/boolean (!= 0 (& (v/d d) 64)))
       (= nm "isVarArgs") (v/boolean (!= 0 (& (v/d d) 128)))
-      (= nm "getExceptionTypes") (array (v/buffer 0) "[Ljava.lang.Class;")
+      (= nm "getExceptionTypes")
+      (let [types (if (linked? d) (v/meta (v/meta d)) 0) out (v/buffer 2)]
+        (when (!= 0 types)
+          (for [type (v/view types)] (v/append! out (ty/named (v/string type)))))
+        (array out "[Ljava.lang.Class;"))
       (or (= nm "toString") (= nm "toGenericString")) (spelling d)
       (= nm "getParameters")
       (let [b (v/buffer (v/length params))]
@@ -135,6 +149,10 @@
         (array b "[Ljava.lang.Class;"))
       (or (= nm "getType") (= nm "getReturnType"))
       (declared-type d)
+      (and (linked? d) (= kind FIELD) (= nm "get")) (linked-call ref bytecode/GET x 0)
+      (and (linked? d) (= kind FIELD) (= nm "set")) (linked-call ref bytecode/SET x y)
+      (and (linked? d) (= kind METHOD) (= nm "invoke")) (linked-call ref bytecode/INVOKE x (arguments y))
+      (and (linked? d) (= kind CONSTRUCTOR) (= nm "newInstance")) (linked-call ref bytecode/CREATE 0 (arguments x))
       (and (= kind FIELD) (= nm "get"))
       (cond (and (= name "table") (= (ty/cls-name cl) "clojure.lang.Keyword"))
             (if (= (v/length ref) 1) (keywords) (v/error! "java.lang.IllegalAccessException" name))
@@ -181,22 +199,32 @@
       (push! (mut out) 41))
     (v/finish! (mut out))))
 (defn declared-type [(d u64)] (-> u64)
-  (let [tag (v/meta d)] (ty/named (if (= 0 tag) "java.lang.Object" (v/string tag)))))
+  (let [tag (if (linked? d) (v/c (v/meta d)) (v/meta d))]
+    (ty/named (if (= 0 tag) "java.lang.Object" (v/string tag)))))
 (defn descriptor [(kind i64) (cl u64) (name u64) (params u64) (mods u64) (tag u64)] (-> u64)
   (let [d (v/set-meta! (v/make v/BOX kind cl name params mods) tag)
         key (cond (= kind FIELD) "java.lang.reflect.Field" (= kind CONSTRUCTOR) "java.lang.reflect.Constructor"
                   :else "java.lang.reflect.Method")]
     (obj/parallel key d
-      "getName getDeclaringClass getModifiers getParameterTypes getParameterCount setAccessible isAccessible newInstance invoke get set getType getReturnType isSynthetic isVarArgs getExceptionTypes toString toGenericString getParameters canAccess trySetAccessible"
+      "getName getDeclaringClass getModifiers isBridge getParameterTypes getParameterCount setAccessible isAccessible newInstance invoke get set getType getReturnType isSynthetic isVarArgs getExceptionTypes toString toGenericString getParameters canAccess trySetAccessible"
       (bind/address (fnptr-of reflected)))))
 (defn object-params [(n i64)] (-> u64)
   (let [b (v/buffer n)] (for [i (range 0 n)] (v/append! b (v/intern "java.lang.Object"))) (vec/from-buffer b)))
 (defn constructor! [(b u64) (cl u64) (n i64)] (-> void)
   (v/append! b (descriptor CONSTRUCTOR cl (v/a cl) (object-params n) 1 0)))
 (defn constructs? [(cl u64)] (-> bool) (utf/starts? (members/line (ty/cls-name cl)) "K;"))
-(defn constructors [(cl u64)] (-> u64)
-  (let [b (v/buffer 4) mask (sig/constructor-mask (ty/cls-name cl))]
-    (cond (= ty/DECLARED (v/length cl))
+(defn linked-members [(cl u64) (kind i64)] (-> u64)
+  (bytecode/request kind (ty/cls-name cl) "" []))
+(defn append-linked! [(out u64) (rows u64) (kind i64) (cl u64) (declared bool)] (-> void)
+  (when (!= rows v/ABSENT)
+    (for [row (v/view rows)]
+      (when (or declared (!= 0 (& 1 (v/length row))))
+        (v/append! out (descriptor kind cl (if (= kind CONSTRUCTOR) (v/a cl) (v/a row))
+                                   (v/b row) (p/cast u64 (v/length row)) row))))))
+(defn constructors [(cl u64) (declared bool)] (-> u64)
+  (let [b (v/buffer 4) mask (sig/constructor-mask (ty/cls-name cl)) rows (linked-members cl bytecode/CTORS)]
+    (cond (!= rows v/ABSENT) (append-linked! b rows CONSTRUCTOR cl declared)
+          (= ty/DECLARED (v/length cl))
           (for [s (decl/rows (ty/cls-name cl))]
             (when (= decl/CTOR (v/length s)) (v/append! b (descriptor CONSTRUCTOR cl (v/a cl) (v/c s) 1 0)) (do)))
           (!= (v/d cl) 0)
@@ -224,7 +252,21 @@
 (defn literals [(cl u64)] (-> u64)
   (let [pool (col/field-of (v/meta cl) "literals") out (v/buffer 4)]
     (when (!= pool 0) (function-vars! out pool)) out))
-(defn fields [(cl u64)] (-> u64)
+(defn fields [(cl u64) (declared bool)] (-> u64)
+  (let [rows (linked-members cl bytecode/FIELDS)]
+    (if (= rows v/ABSENT) (native-fields cl)
+      (block :done
+        (let [out (v/buffer 8)]
+          (if declared (append-linked! out rows FIELD cl true)
+            (for [owner (v/view (owners cl))]
+              (let [fields (if (= cl owner) rows (linked-members owner bytecode/FIELDS))]
+                (if (!= fields v/ABSENT) (append-linked! out fields FIELD owner false)
+                  (let [native (native-fields owner)]
+                    (when (= native v/FAIL) (return-from :done v/FAIL))
+                    (for [field (v/view native)]
+                      (when (!= 0 (& 1 (v/d (v/d field)))) (v/append! out field))))))))
+          (array out "[Ljava.lang.reflect.Field;"))))))
+(defn native-fields [(cl u64)] (-> u64)
   (let [b (v/buffer 4) names (v/d cl) tags (col/field-of (v/meta cl) "field-tags")]
     (when (!= names 0)
       (for [i (range 0 (v/length names))]
@@ -292,6 +334,8 @@
   (let [(mut key) (utf/builder) inherited (or (= cl owner) (= 0 (& mods 8)) (not (ty/interface? owner)))]
     (push-str! (mut key) (v/string name))
     (for [i (range 0 (v/length params))] (push! (mut key) 44) (push-str! (mut key) (v/string (vec/nth params i))))
+    ; Distinct covariant and bridge return types are separate JVM methods.
+    (when (v/is? tag v/BOX) (push! (mut key) 41) (push-str! (mut key) (v/string (v/c tag))))
     (when (and inherited (= 0 (v/lookup seen (as-str key))))
       (v/add! seen (v/finish! (mut key)) v/TRUE)
       (v/append! b (descriptor METHOD owner name params mods tag)) (do))))
@@ -307,8 +351,13 @@
             (v/append! b (descriptor METHOD cl (v/text (v/string name)) (object-params arity) 1 0))))))
     (let [seen (v/table)]
       ; A static field of Java is no method, though it can be listed as one.
-      (for [x (v/view (fields cl))] (v/add! seen (v/b (v/d x)) v/TRUE))
+      (for [x (v/view (fields cl declared))] (v/add! seen (v/b (v/d x)) v/TRUE))
       (for [owner (v/view (if declared (let [one (v/buffer 1)] (v/append! one cl) one) (owners cl)))]
+        (let [rows (linked-members owner bytecode/METHODS)]
+          (when (!= rows v/ABSENT)
+            (for [row (v/view rows)]
+              (when (or declared (!= 0 (& 1 (v/length row))))
+                (method! b seen cl owner (v/a row) (v/b row) (p/cast u64 (v/length row)) row)))))
         (for [s (decl/rows (ty/cls-name owner))]
           (when (or (= (v/length s) decl/METHOD) (= (v/length s) decl/STATIC))
             (method! b seen cl owner (decl/name s) (v/c s) (if (v/truth? (v/b s)) 9 1) (v/d s))))
@@ -321,7 +370,7 @@
           (when (and (!= part "") (= 77 (get part 0)))
             (let [m (members/parse part)]
               (method! b seen cl owner (v/intern (.name m)) (.params m) (p/cast u64 (.modifiers m)) (v/intern (.type m))))))))
-    (when (= v/TRUE (enums/reflect cl "isEnum"))
+    (when (and (= v/TRUE (enums/reflect cl "isEnum")) (= v/ABSENT (linked-members cl bytecode/METHODS)))
       (v/append! b (descriptor METHOD cl (v/intern "values") (vec/empty) 9 (v/join "[L" (v/string (v/join nm ";")))))
       (v/append! b (descriptor METHOD cl (v/intern "valueOf") (vec/from [(v/intern "java.lang.String")]) 9 (v/a cl))))
     (let [own (registered cl false)]
@@ -373,7 +422,8 @@
           (when (and (= (v/string name) (v/string (v/b d)))
                      (or field (= (v/length (v/c d)) (if (= params 0) 0 (v/length params))))
                      (or field (same-types? (v/c d) params)
-                         (and (not exact) (not (decl/has? (ty/cls-name (v/a d)) (if (= (v/length d) CONSTRUCTOR) "<init>" (v/string name)))))))
+                         (and (not exact) (not (linked? d))
+                              (not (decl/has? (ty/cls-name (v/a d)) (if (= (v/length d) CONSTRUCTOR) "<init>" (v/string name)))))))
             (return-from :found m)))))
     (v/error! (if field "java.lang.NoSuchFieldException" "java.lang.NoSuchMethodException") (v/string name))))
 (defn component [(nm String)] (-> u64)
@@ -435,15 +485,15 @@
       (= nm "getComponentType") (component name)
       (= nm "cast") (if (or (= 0 x) (ty/isa? (ty/of x) name)) x (err/reflect-error! x name))
       (= nm "newInstance") (bridge/construct cl [])
-      (or (= nm "getFields") (= nm "getDeclaredFields")) (fields cl)
+      (or (= nm "getFields") (= nm "getDeclaredFields")) (fields cl (= nm "getDeclaredFields"))
       (or (= nm "getField") (= nm "getDeclaredField"))
-      (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (find-member cl (fields cl) x 0 true))
+      (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (find-member cl (fields cl (= nm "getDeclaredField")) x 0 true))
       (or (= nm "getMethods") (= nm "getDeclaredMethods")) (guarded cl (= nm "getDeclaredMethods"))
       (or (= nm "getMethod") (= nm "getDeclaredMethod")) (find-member cl (guarded cl (= nm "getDeclaredMethod")) x (arg xs 1) false)
       (= nm "getClassLoader") (load (th/loader))
       (and (= nm "desiredAssertionStatus") (= 0 (len xs))) (jio/assertion-status name)
       (or (= nm "getResource") (= nm "getResourceAsStream"))
       (if (!= 1 (len xs)) (v/illegal! "wrong number of arguments") (jio/class-resource name nm x))
-      (or (= nm "getConstructors") (= nm "getDeclaredConstructors")) (constructors cl)
-      (or (= nm "getConstructor") (= nm "getDeclaredConstructor")) (find-member cl (constructors cl) (v/a cl) x false)
+      (or (= nm "getConstructors") (= nm "getDeclaredConstructors")) (constructors cl (= nm "getDeclaredConstructors"))
+      (or (= nm "getConstructor") (= nm "getDeclaredConstructor")) (find-member cl (constructors cl (= nm "getDeclaredConstructor")) (v/a cl) x false)
       :else v/ABSENT)))

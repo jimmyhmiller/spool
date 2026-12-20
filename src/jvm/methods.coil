@@ -7,6 +7,7 @@
 (import "jvm.bridge" :as bridge)
 (import "clj.value" :as v)
 (import "clj.collections" :as col)
+(import "clj.bridge" :as host)
 (import "clj.types" :as ty)
 (import "clj.signatures" :as sig)
 (import "clj.jvm-install" :as jvm)
@@ -145,9 +146,54 @@
   (let [type (v/string (.result (.sig (l/info cell)))) checked (val/input type (jvm/checked type value))]
     (if (or (= checked v/FAIL) (= (access cell x true checked) v/FAIL)) v/FAIL
       (val/output type checked))))
+; Metadata returned across the optional compiler hook consists of language
+; values. The last word holds the linked member so invoking a reflected
+; overload never has to guess again from the supplied argument values.
+(defn describe [(owner u64) (kind i64)] (-> u64)
+  (let [f (.file (l/class owner)) methods (!= kind bridge/FIELDS) out (v/buffer 8)]
+    (for [raw (v/view (if methods (.methods f) (.fields f)))]
+      (let [m (cf/member raw) name (v/string (.name m))]
+        (when (and (!= name "<clinit>") (= (= kind bridge/CTORS) (= name "<init>")))
+          (let [cell (l/find-own owner name (v/string (.desc m)) methods)
+                row (v/make v/BOX (.flags m) (.name m) (v/c cell) (.result (.sig m)) cell)]
+            (v/set-meta! row (.exceptions m))
+            (v/append! out row)))))
+    out))
+(defn boxed [(type String) (value u64)] (-> u64)
+  (let [kind (cond (= type "int") 1 (= type "short") 2 (= type "byte") 3 (= type "long") 0 :else -1)]
+    (if (or (< kind 0) (= value v/FAIL)) (val/output type value)
+      (val/box kind (v/number value) true))))
+(defn target-result [(result u64)] (-> u64)
+  (if (!= result v/FAIL) result
+    (v/raise! (v/make v/ERROR 0 (v/intern "java.lang.reflect.InvocationTargetException") 0 0 (v/take-error!)))))
+(defn reflected [(action i64) (cell u64) (receiver u64) (value u64)] (-> u64)
+  (block :done
+    (let [m (l/info cell) name (v/string (.name m)) type (v/string (.result (.sig m)))
+          static (cf/has? (.flags m) cf/STATIC) create (= action bridge/CREATE)
+          x (cond static 0 create (allocate (v/a cell)) :else receiver)]
+      (when (= x v/FAIL) (return-from :done v/FAIL))
+      (unless static
+        (when (= x 0) (return-from :done (val/null!)))
+        (unless (ty/isa? (ty/of x) (l/name (v/a cell)))
+          (return-from :done (v/illegal! "object is not an instance of declaring class"))))
+      (when (= action bridge/GET) (return-from :done (boxed type (access cell x false 0))))
+      (when (= action bridge/SET) (return-from :done (if (= v/FAIL (write! cell x value)) v/FAIL 0)))
+      (unless (= (v/length value) (v/length (v/c cell))) (return-from :done (v/illegal! "wrong number of arguments")))
+      (let [args (val/args-in x (v/c cell) (v/view value))
+            virtual (not (or static create (cf/has? (.flags m) cf/PRIVATE)))
+            owner (if virtual (l/owner-of x) 0)]
+        (when (= args v/FAIL) (return-from :done v/FAIL))
+        (when (and virtual (= 0 owner))
+          (return-from :done (target-result (host/member x name (v/view value)))))
+        (when (and static (= (l/initialize! (v/a cell)) v/FAIL)) (return-from :done v/FAIL))
+        (let [impl (if virtual (l/lookup owner name (v/string (.desc m)) true) cell)
+              result (target-result (invoke (if (= impl 0) cell impl) (v/view args)))]
+          (if (and create (!= result v/FAIL)) x (boxed type result)))))))
 (defn request :cc (cc/NativeCc::C) [(action i64) (name (ptr String)) (member (ptr String)) (n i64) (argv (ptr u64))] (-> u64)
-  (let [owner (if (= action bridge/WRITE) (l/loaded (load name)) (l/resolve (load name))) args (slice::new argv n)]
+  (let [owner (if (>= action bridge/WRITE) (l/loaded (load name)) (l/resolve (load name))) args (slice::new argv n)]
     (cond (= owner 0) v/ABSENT (= owner v/FAIL) owner
+          (>= action bridge/INVOKE) (reflected action (get args 0) (get args 1) (get args 2))
+          (>= action bridge/METHODS) (describe owner action)
           (= action bridge/WRITE)
           (let [s (l/lookup owner (load member) "" false)]
             (cond (or (not (compatible? s false)) (not (cf/has? (v/length s) cf/PUBLIC)))
