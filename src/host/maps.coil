@@ -1165,8 +1165,50 @@
               (let [mask (| (| WRAPPED mode) (if native (flags base) (| READONLY (flags base))))
                     y (wrap cls (root base) mask)]
                 (v/put-b! (v/d y) (window base)) (v/put-d! (v/d y) base) y))))))
+; Collections.newSetFromMap preserves the supplied map's equality,
+; ordering, synchronization and storage. Its keySet handles traversal.
+(defn put-member! [(m u64) (item u64)] (-> u64)
+  (let [old (bridge/member m "put" [item v/TRUE])]
+    (if (= old v/FAIL) old (v/boolean (= old 0)))))
+(defn backed-set-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [args (subslice (slice::new argv n) 1 n) item (arg args 0)
+          st (v/d (load argv)) m (v/a st) keys (v/b st) name (opname self)]
+      (cond (= name "add") (put-member! m item)
+            (= name "addAll")
+            (let [(mut s) (col/seq item) (mut changed) v/FALSE]
+              (when (= item 0) (return-from :done (jl/npe!)))
+              (while (!= s 0)
+                (when (= s v/FAIL) (return-from :done v/FAIL))
+                (let [r (put-member! m (col/first-of s))]
+                  (when (= r v/FAIL) (return-from :done v/FAIL))
+                  (when (= r v/TRUE) (set! changed v/TRUE)))
+                (set! s (col/next-of s)))
+              changed)
+            (= name "remove") (let [r (bridge/member m "remove" [item])]
+                                (if (= r v/FAIL) r (v/boolean (!= 0 r))))
+            (= name "contains") (bridge/member m "containsKey" [item])
+            (or (= name "clear") (= name "size") (= name "isEmpty")) (bridge/member m name [])
+            (= name "count") (bridge/member m "size" [])
+            (= name "seq") (col/seq keys)
+            (= name "snapshot") (let [items (col/collect keys)]
+                                  (if (= v/FAIL items) items (col/from-set (v/view items) false)))
+            :else (bridge/member keys name args)))))
+(defn set-from-map [(m u64)] (-> u64)
+  (block :done
+    (when (= 0 m) (return-from :done (jl/npe!)))
+    (let [empty (bridge/member m "isEmpty" [])]
+      (when (= empty v/FAIL) (return-from :done v/FAIL))
+      (unless (v/truth? empty) (return-from :done (v/illegal! "Map is non-empty"))))
+    (let [keys (bridge/member m "keySet" [])]
+      (when (= keys v/FAIL) (return-from :done v/FAIL))
+      (let [x (obj/parallel "java.util.Collections$SetFromMap" (v/make v/BOX 1 m keys 0 0)
+                "seq snapshot count size isEmpty iterator toArray contains containsAll add addAll remove removeAll retainAll removeIf forEach clear toString hashCode"
+                (bind/address (fnptr-of backed-set-op)))]
+        (v/set-length! x v/JVIEW) x))))
 (defn static [(cl String) (nm String) (xs (slice u64))] (-> u64)
   (cond (and (= cl "LinkedHashMap") (= nm "newHashMap")) (static "HashMap" nm xs)
+        (and (= cl "Collections") (= nm "newSetFromMap") (= 1 (len xs))) (set-from-map (get xs 0))
         (and (= cl "LinkedHashSet") (= nm "newHashSet")) (static "HashSet" nm xs)
         (or (and (= cl "LinkedHashMap") (= nm "newLinkedHashMap"))
             (and (= cl "LinkedHashSet") (= nm "newLinkedHashSet"))
@@ -1184,6 +1226,7 @@
         :else v/ABSENT))
 (defn init! [] (-> void)
   (nav/init!)
+  (obj/parents! "java.util.Collections$SetFromMap" "java.util.Set java.util.Collection java.lang.Iterable java.io.Serializable")
   (for [name ["java.util.IdentityHashMap" "java.util.WeakHashMap"]]
     (obj/parents! name "java.util.Map java.util.AbstractMap"))
   (for [name ["java.util.IdentityHashMap$EntryIterator$Entry" "java.util.WeakHashMap$Entry"]]
