@@ -1,7 +1,7 @@
 # Comparing Coil Clojure with Jolt and JVM Clojure
 
 Build and measure on Apple Silicon macOS. The default build uses Coil's
-release mode with `-O3 --single-module`. The first build needs access to
+release mode with `-O2 --single-module`. The first build needs access to
 the native backend revision in `Coil.toml`. The comparison also needs a
 checkout of Jolt, a Chez installation with its kernel development files,
 the Clojure CLI, a JDK and Python 3.
@@ -47,20 +47,55 @@ about a third of the runs got past a check that ran each test three times.
 
 ## Memory
 
-The collector stops all threads and traces every live object, so it runs
-only after a program has allocated some headroom. That is at least 1/128 of
-the physical memory, from 16 to 128 MiB. A Mac with 16 GB or more gets
-128 MiB. The headroom grows with the live data: it is never less than the
-live data itself, and a program that retains a few megabytes gets up to twice
-the minimum.
+After loading the kernel and any linked application, the collector seals
+the permanent generation before running application initializers. Subsequent
+collections trace the working set and references from modified permanent
+objects. The working set excludes the permanent generation.
 
-Set `COIL_CLOJURE_GC_HEADROOM_MB` to an integer from 1 through 4096 to
-change the minimum. A lower value makes the process smaller and collections
-more frequent. Anything else is an error at startup.
-With 128 MiB rather than 64, programs that allocate steadily, such as the
-hiccup, clout, compojure, schema and spec rows of clojure-library-benchmarks,
-took 3 to 9 percent fewer cycles. Their peak resident size went from about
-160 to 190 MB.
+The default allocation headroom starts at 4 MiB after sealing. It grows
+to four times the live working set, subject to a hardware budget of 1/128
+of physical memory bounded to 16–128 MiB. The working set itself is always
+a lower bound. During bootstrap the collector uses the hardware budget.
+
+Set `COIL_CLOJURE_GC_HEADROOM_MB` to an integer from 1 through 4096 to use
+the previous manual policy. It grants at least that much space or the
+size of the live heap, whichever is greater, and can double the requested
+headroom as the working set grows. This is an allocation budget between
+collections. Peak RSS also includes code, stacks, shared libraries and
+unused space on allocation pages. Invalid settings fail at startup.
+
+## Application size and C interop
+
+The default application keeps the compiler for `eval` and loading source.
+Use `--no-jit` for a closed set of namespaces. The linker can then discard
+the compiler and machine backend. Any attempt to compile a new form in
+that executable raises `UnsupportedOperationException`. Use `--include`
+to bundle namespaces that the application will require by name.
+
+```sh
+bin/jolt build -m my.app -o app
+bin/jolt build --no-jit -m my.app --include my.plugin -o app-small
+```
+
+Setting `COIL_CLOJURE_NO_JIT=1` at run time is useful for checking whether
+a normal application needs dynamic compilation. Only the build option
+removes the compiler from the file.
+
+The linker stores literal streams and groups of precompiled arm64 procedures
+using the macOS compression library. Startup loads the initializers. The
+first call into a group expands the native code into a write-protected
+`MAP_JIT` arena. Both application modes use this loader. For ordinary
+linked text, set `COIL_CLOJURE_PACK=0` when building the application.
+`COIL_CLOJURE_SYMBOLS=1` also retains the function names for debuggers.
+The application and kernel image formats changed together. Rebuild the
+compiler with `make build/clj` before rebuilding applications.
+
+On Darwin arm64, `jolt.ffi` resolves a C symbol once. Eligible fixed
+integer and pointer calls use the function address directly. A native
+ABI adapter handles the other signatures and callbacks without libffi.
+The existing blocking and error capture options still apply. The
+`make test-aot` suite builds the C fixture in `tests/aot/ffi-abi.c`,
+checks the linked libraries and exercises both calling directions.
 
 ## Reproduce the comparison
 
