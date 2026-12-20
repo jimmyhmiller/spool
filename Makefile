@@ -59,11 +59,12 @@ test-jvm: build/clj
 
 # Only the compiler and its dependencies belong in this executable.
 # Application sources and macro namespaces come from the caller's src/.
-build/cljsc: build/clj tests/cljs/deps.edn $(shell find stdlib -type f)
+build/cljsc: build/clj tests/cljs/deps.edn $(shell find stdlib tools/cljs -type f)
 	@set -eu; dir=$$(mktemp -d "$(abspath build)/cljsc.XXXXXXXX"); \
-	trap 'rm -rf "$$dir"' EXIT; cp tests/cljs/deps.edn "$$dir"; cd "$$dir"; \
+	trap 'rm -rf "$$dir"' EXIT; cp tests/cljs/deps.edn "$$dir"; \
+	cp -R tools/cljs "$$dir/src"; cd "$$dir"; \
 	unset CLASSPATH JOLT_PATH JOLT_PWD; \
-	JOLT_NO_USER_DEPS=1 COIL_CLOJURE_HOME="$(CURDIR)" "$(abspath build/clj)" build -m cljs.main -o "$(abspath $@)"
+	JOLT_NO_USER_DEPS=1 COIL_CLOJURE_HOME="$(CURDIR)" "$(abspath build/clj)" build -m coil.cljs -o "$(abspath $@)"
 
 .PHONY: test-cljs bench-cljs
 test-cljs: build/cljsc
