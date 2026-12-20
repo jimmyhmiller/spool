@@ -10,6 +10,8 @@
 (import "jvm.dynamic" :as dyn)
 (import "jvm.values" :as val)
 (import "clj.value" :as v)
+(import "clj.hash" :as h)
+(import "clj.print" :as pr)
 (import "clj.types" :as ty)
 (import "clj.arrays" :as ar)
 (import "clj.interop" :as host)
@@ -65,12 +67,29 @@
                                   (= name "java.lang.ref.PhantomReference"))
                           (refs/owner! base receiver))
                         receiver))))))
+; An invokespecial which reaches Object must bypass the override on x.
+; Object.toString itself makes a virtual call to hashCode.
+(defn object-method [(x u64) (name String) (args (slice u64))] (-> u64)
+  (cond (and (= name "hashCode") (= (len args) 0)) (v/small (cast i64 (h/identity x)))
+        (and (= name "equals") (= (len args) 1)) (v/boolean (= x (get args 0)))
+        (and (= name "toString") (= (len args) 0))
+        (let [hash (host/member x "hashCode" [])]
+          (if (= hash v/FAIL) hash (pr/identity-text x hash)))
+        (and (= name "clone") (= (len args) 0))
+        (let [owner (l/owner-of x)]
+          (if (or (= 0 owner) (not (ty/isa? (v/a x) "java.lang.Cloneable")))
+            (v/error! "java.lang.CloneNotSupportedException" (ty/cls-name (ty/of x)))
+            (let [n (v/length (.defaults (l/class owner))) slots (v/duplicate (v/a (v/d x)) n n)]
+              (v/make v/OBJECT (v/length x) (v/a x) (v/b x) (v/c x) (v/two v/BOX slots owner)))))
+        :else (v/error! "java.lang.NoSuchMethodError" name)))
 (defn native [(op i64) (r (ptr cf/Constant)) (x u64) (args (slice u64))] (-> u64)
   (let [owner (v/string (.owner r)) name (v/string (.name r)) sig (.sig r)
         xs (if (.convert sig) (v/view (val/args-out (.params sig) args)) args)]
     (if (= name "<init>") (construct owner x xs)
       (let [result (cond (= op 184) (host/static owner name xs)
                          (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
+                         (and (= op 183) (or (= owner "java.lang.Object") (not (v/proxy? x))))
+                         (object-method x name xs)
                          (and (= op 183) (v/proxy? x)) (proxy/super-call x name xs)
                          :else (host/member x name xs))]
         (if (and (= op 184) (= name "valueOf") (v/is? result v/LONG) (>= (val/wrapper owner) 0))

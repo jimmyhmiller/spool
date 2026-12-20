@@ -24,6 +24,17 @@ class Base {
 
 public final class Example extends Base implements Scale {
     @Override public String description() { return "example"; }
+    public static final class Identity implements Cloneable {
+        public int number;
+        public final Object token = new Object();
+        @Override public int hashCode() { return super.hashCode(); }
+        @Override public boolean equals(Object obj) { return super.equals(obj); }
+        @Override public String toString() { return super.toString(); }
+        @Override public Identity clone() throws CloneNotSupportedException {
+            return (Identity) super.clone();
+        }
+        public void increment() { number++; }
+    }
     public interface Child extends Scale {}
     public static int run(Scale f, int x) { return f.apply(x); }
     public static List<String> sequential() {

@@ -41,6 +41,16 @@
   (assert (instance? fixture.Scale f))
   (assert (= 42 (Example/run f 41))))
 (assert (Example/referenceIdentity (Object.)))
+(let [x (fixture.Example$Identity.)
+      y (.clone x)]
+  (assert (= (.hashCode x) (System/identityHashCode x)))
+  (assert (.equals x x))
+  (assert (not (.equals x y)))
+  (assert (identical? (.-token x) (.-token y)))
+  (.increment y)
+  (assert (= [0 1] [(.-number x) (.-number y)]))
+  (assert (= (str "fixture.Example$Identity@" (Integer/toHexString (.hashCode x)))
+             (.toString x))))
 (let [view (Example/sequential)]
   (assert (instance? java.util.List view))
   (assert (= ["c"] (vec view)))
