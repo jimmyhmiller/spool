@@ -87,7 +87,35 @@
 ; handles alternating subclasses that first appeared after compilation.
 ; Only a successful field access can publish a key for this site.
 (defn metadata [(site u64)] (-> u64)
-  (gc/acquire (mut (.meta (v/obj site)))))
+  (let [row (gc/acquire (mut (.meta (v/obj site))))] (if (v/is? row v/JAVA-SITE) 0 row)))
+; A call that ends in a method of the runtime's own classes has another
+; kind of row there instead: how to convert the result, the class of the
+; receiver or the one to construct, the function, the type epoch, and the
+; row before it.
+(const AS-IS 0)
+(const NOTHING 1)
+(const FLAG 2)
+(const CONVERT 3)
+(const SAME 4)
+(const COPY 5)
+(defn host-row [(site u64) (key u64) (epoch u64)] (-> u64)
+  (block :done
+    (let [(mut row) (gc/acquire (mut (.meta (v/obj site))))]
+      (while (v/is? row v/JAVA-SITE)
+        (when (!= epoch (v/c row)) (return-from :done 0))
+        (when (= key (v/a row)) (return-from :done row))
+        (set! row (v/d row)))
+      0)))
+; Rows from before a change go. So does everything once there are CAPACITY.
+(defn record-host! [(site u64) (kind i64) (key u64) (f u64) (epoch u64)] (-> void)
+  (let [first (gc/acquire (mut (.meta (v/obj site)))) (mut row) first (mut n) 0]
+    (while (and (v/is? row v/JAVA-SITE) (= epoch (v/c row))) (set! row (v/d row)) (set! n (+ n 1)))
+    (note! site (v/make v/JAVA-SITE kind key f epoch (if (and (> n 0) (< n CAPACITY)) first 0)))))
+; Set the metadata if there is none. Such a row does not count, as only the
+; metadata lets a later compilation expand the call.
+(defn note! [(site u64) (value u64)] (-> void)
+  (let [old (gc/acquire (mut (.meta (v/obj site))))]
+    (when (or (= old 0) (v/is? old v/JAVA-SITE)) (v/swap-at! site 2 old value) (do))))
 (defn field-keys [(site u64)] (-> u64) (metadata site))
 (defn contains? [(keys u64) (key u64)] (-> bool)
   (block :done

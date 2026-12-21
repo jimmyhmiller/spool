@@ -21,7 +21,8 @@
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format! StringBuilder])
 
-(defstruct Factory [(cl u64) (kind i64) (target (ptr cf/Constant))
+; SITE keeps what the target resolves to, as for any other call.
+(defstruct Factory [(cl u64) (kind i64) (site u64) (target (ptr cf/Constant))
                     (specialized (ptr cf/Signature)) (sam (ptr cf/Signature)) (singleton u64)])
 (defn factory [(raw u64)] (-> (ptr Factory)) (p/cast (ptr Factory) raw))
 (defn failed! [(msg String)] (-> u64) (v/error! "java.lang.BootstrapMethodError" msg))
@@ -47,8 +48,9 @@
               converted (val/input type (jvm/checked type x))]
           (when (= converted v/FAIL) (return-from :done v/FAIL))
           (v/append! values converted)))
-      (let [op (cond (= kind 5) 182 static 184 (= kind 9) 185 :else 183)
-            result (rt/dispatch op target (v/view values))]
+      (let [site (.site f) op (v/length site) n (v/length values)
+            text (and (or (= op 182) (= op 185)) (v/is? (v/item values 0) v/STR))
+            result (if text (rt/dispatch op target (v/view values)) (rt/invoke site n (v/raw (v/a values))))]
         (if (or ctor (= result v/FAIL)) result (val/output (v/string (.result (.sig target))) result))))))
 (defn invoke :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
@@ -89,6 +91,9 @@
         (return-from :done (failed! "Invalid lambda bootstrap arguments")))
       (set! (.kind f) (.left handle))
       (set! (.target f) (cf/cp file (.right handle)))
+      (let [kind (.kind f)]
+        (set! (.site f) (v/make v/JAVA-SITE (cond (= kind 5) 182 (= kind 6) 184 (= kind 9) 185 :else 183)
+                                (v/a site) (v/small (.right handle)) 0 0)))
       (set! (.sam f) (cf/signature (.value sam) true))
       (set! (.specialized f) (cf/signature (.value specialized) true))
       (when (or (= 0 (p/cast u64 (.sam f))) (= 0 (p/cast u64 (.specialized f)))

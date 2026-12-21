@@ -22,6 +22,7 @@
 (import "clj.scheduler" :as sched)
 (import "clj.frames" :as frames)
 (import "clj.value" :as v)
+(import "clj.types" :as ty)
 (import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
 (import "clj.vector" :as vec)
@@ -419,6 +420,10 @@
     (guard! g (same-class? g (class-identity! g x compact (not compact) miss) key) miss)))
 (defn receiver-reference! [(x (ptr Emit)) (q (ptr Instruction)) (obj u32) (miss u32)] (-> void)
   (if (trusted-receiver? x q) (guard! (.g x) (present! (.g x) obj) miss) (reference! (.g x) obj miss)))
+; Nor has a method of String another receiver than null or a string.
+(defn string! [(x (ptr Emit)) (q (ptr Instruction)) (obj u32) (miss u32)] (-> void)
+  (if (= "java.lang.String" (v/string (.owner (cf/cp (.file (.plan x)) (.a q)))))
+    (guard! (.g x) (present! (.g x) obj) miss) (object! (.g x) obj v/STR miss)))
 (defn instance! [(g (ptr Gen)) (x u32) (key u64) (miss u32)] (-> void)
   (reference! g x miss) (exact-class! g x key miss))
 (defstruct Write [(op i64) (slots u32) (index u32) (value u32) (heap bool)])
@@ -491,7 +496,7 @@
         (guard! g (e/cmp g cir/P-EQ actual objects) miss)
         (e/jump! g done)
         (e/at! g check)
-        (type-guard! g row value miss)
+        (type-guard! g row (ty/array-component (v/string (v/b row))) value miss)
         (e/jump! g done)
         (e/at! g done)))))
 ; An array access that is ALONE has a slow path of its own at MISS.
@@ -695,7 +700,15 @@
 (defn epoch-guard! [(g (ptr Gen)) (row u64) (miss u32)] (-> void)
   (let [epoch (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g (e/lit g row) 40) 6 8)]
     (guard! g (e/cmp g cir/P-EQ (e/ld g (.rt g) (* 8 link/EPOCH)) epoch) miss)))
-(defn type-guard! [(g (ptr Gen)) (row u64) (obj u32) (miss u32)] (-> void)
+; What a linked class extends never changes, nor what a string or number
+; is, so the answer holds for good unless a library defined the type NAME.
+(defn settled? [(row u64) (name String)] (-> bool)
+  (let [tag (dispatch/test-tag row)]
+    (and (or (utf/starts? name "java.") (!= 0 (l/loaded name)))
+         (if (= tag v/INSTANCE) (!= 0 (v/linked-class (v/a row)))
+           (or (= tag v/T-NIL) (= tag v/STR) (= tag v/BOOL) (= tag v/CHAR) (= tag v/DOUBLE)
+               (= tag v/FLOAT) (= tag v/LONG) (= tag v/BIGINT))))))
+(defn type-guard! [(g (ptr Gen)) (row u64) (name String) (obj u32) (miss u32)] (-> void)
   (let [tag (dispatch/test-tag row) key (v/a row)]
     (cond
       (= tag v/T-NIL) (guard! g (e/cmp g cir/P-EQ obj (e/iconst g 0)) miss)
@@ -723,7 +736,7 @@
             :else (do))))
     ; Mismatched classes need no epoch load. Validate the selected
     ; answer after matching its immutable representation.
-    (epoch-guard! g row miss)))
+    (unless (settled? row name) (epoch-guard! g row miss))))
 ; Emit the most frequently seen classes first. A virtual Double has
 ; a known class, so select its row without manufacturing a reference.
 ; For other values, retain each row's own epoch and assignability result.
@@ -731,6 +744,7 @@
   (let [g (.g x) reflect (= host/IS-INSTANCE (.expansion q)) test (!= 192 (.op q))
         site (if reflect (dispatch/metadata (.profile q)) (.profile q))
         arg (if reflect (+ base 1) base)
+        name (if reflect (ty/cls-name (v/a site)) (v/string (.value (cf/cp (.file (.plan x)) (.a q)))))
         (mut rows) (zeroed (array u64 dispatch/CAPACITY))
         n (dispatch/type-rows! site (index (mut rows) 0)) (mut number) (: 0 u64)]
     (when (= n 0) (panic "missing JVM type profile"))
@@ -738,12 +752,12 @@
       (when (= (dispatch/test-tag (get rows i)) v/DOUBLE) (set! number (get rows i))))
     (when reflect (guard! g (e/cmp g cir/P-EQ (operand x base) (e/lit g (v/a site))) miss))
     (if (and (!= 0 (.scalar (stack x arg))) (!= number 0))
-      (do (epoch-guard! g number miss)
+      (do (unless (settled? number name) (epoch-guard! g number miss))
           (when test (put! x base (e/iconst g (v/number (v/b number))))))
       (let [obj (operand x arg) done (e/block! g)]
         (for [i (range 0 n)]
           (let [row (get rows i) retry (if (= (+ i 1) n) miss (e/block! g))]
-            (type-guard! g row obj retry)
+            (type-guard! g row name obj retry)
             (put! x base (if test (e/iconst g (v/number (v/b row))) obj))
             (e/jump! g done)
             (when (!= retry miss) (e/at! g retry))))
@@ -915,7 +929,8 @@
   (let [g (.g x) obj (operand x base)]
     (let [n (e/ld-lasting g obj 8) off (prim/bin g op/OP-AND (e/add g n 24) (e/iconst g -8))
           at (prim/bin g op/OP-ADD obj off)
-          count (cir/load-mem! (.f g) op/T-I64 at 0 4 false)]
+          ; The count can appear later, but is then the same for good.
+          count (e/lasting! g (cir/load-mem! (.f g) op/T-I64 at 0 4 false) 4)]
       (guard! g (e/cmp g cir/P-EQ (prim/bin g op/OP-AND count (e/iconst g (cast i64 v/COUNT-MASK)))
                                   (e/add g n 1)) miss)
       (cond
@@ -1092,7 +1107,7 @@
       (or (= code 192) (= code 193) (= code host/IS-INSTANCE)) (checked-type! x q base miss)
       (or (= code profile/CLASS-LITERAL) (= code profile/PROVIDER-FIELD))
       (let [row (dispatch/metadata (.profile q))]
-        (if (= code profile/CLASS-LITERAL) (epoch-guard! g row miss)
+        (if (= code profile/CLASS-LITERAL) (when (= 0 (v/linked-class (v/a row))) (epoch-guard! g row miss))
           (let [epoch (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g (e/lit g row) 40) 6 8)
                 current (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g (.rt g) (* 8 link/EPOCH)) 6 8)]
             (guard! g (e/cmp g cir/P-EQ current epoch) miss)
@@ -1116,35 +1131,35 @@
       (= code host/EQUALS) (string-equals! x base true miss)
       (or (= code host/LOCALE-UPPER) (= code host/LOCALE-LOWER))
       (let [text (operand x base) upper (e/iconst g (if (= code host/LOCALE-UPPER) 1 0))]
-        (object! g text v/STR miss)
+        (string! x q text miss)
         (let [out (e/raw-call! g link/JAVA-LOCALE-CASE text (operand x (+ base 1)) upper)]
           (checked! x out)
           (put! x base out)))
       (or (between? code profile/STRING-LENGTH profile/STRING-EQUALS) (= code profile/GET-CHARS))
-      (do (object! g (operand x base) v/STR miss)
+      (do (string! x q (operand x base) miss)
           (string-body! x base code miss))
       (= code host/PARSE-DOUBLE)
       (let [obj (operand x base) zero (e/iconst g 0)]
-        (object! g obj v/STR miss)
+        (guard! g (present! g obj) miss)
         (let [bits (e/raw-call! g link/JAVA-DECIMAL obj zero zero)]
           (guard! g (e/cmp g cir/P-NE bits (e/iconst g (p/cast i64 num/FULL-PARSE))) miss)
           (put! x base (prim/from-bits g verify/DOUBLE bits))))
       (= code profile/SUBSTRING)
       (let [obj (operand x base)]
-        (object! g obj v/STR miss)
+        (string! x q obj miss)
         (let [text (e/raw-call! g link/JAVA-SUBSTRING obj (operand x (+ base 1)) (operand x (+ base 2)))]
           (checked! x text)
           (put! x base text)))
       (or (= code profile/INDEX-STRING) (= code profile/INDEX-CHAR))
       (let [obj (operand x base) pos (+ base 1)]
-        (object! g obj v/STR miss)
-        (when (= code profile/INDEX-STRING) (object! g (operand x pos) v/STR miss))
+        (string! x q obj miss)
+        (when (= code profile/INDEX-STRING) (guard! g (present! g (operand x pos)) miss))
         (put! x base (e/raw-call! g link/JAVA-INDEX obj (boxed x pos) (operand x (+ base 2)))))
       (or (= code host/BOX-INT) (= code host/BOX-LONG))
       (put! x base (e/raw-call! g link/JAVA-BOX-INTEGER (operand x base)
                                 (e/iconst g (if (= code host/BOX-INT) 1 0)) (e/iconst g 0)))
       (= code host/STRING-CHARS) (string-chars! x q base miss)
-      (prim/intrinsic? code) (put! x base (prim/intrinsic! g code (operand x base)))
+      (prim/intrinsic? code) (put! x base (prim/intrinsic! g code (operand x base) (if (= 2 (.pops q)) (operand x (+ base 1)) (cir/none))))
       (or (= code host/BOOL-TRUE) (= code host/BOOL-FALSE))
       (put! x base (e/lit g (if (= code host/BOOL-TRUE) v/TRUE v/FALSE)))
       (= code host/BOX-DOUBLE)

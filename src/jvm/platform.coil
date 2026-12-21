@@ -7,6 +7,7 @@
 (import "clj.arrayops" :as ao)
 (import "clj.boxed" :as boxed)
 (import "clj.charset" :as cs)
+(import "clj.java-string" :as js)
 (import "clj.lists" :as lists)
 (import "clj.locale" :as locale)
 (import "clj.threads" :as th)
@@ -15,6 +16,7 @@
 (import "clj.value" :as v)
 (import "clj.scheduler" :as sched)
 (import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
 
 ; Nonzero expansion codes below 256 are JVM memory opcodes. Platform
 ; operations must match the entire method descriptor and invocation kind.
@@ -43,6 +45,11 @@
 (const IS-INSTANCE 278)
 (const LOCALE-UPPER 279)
 (const LOCALE-LOWER 280)
+(const BUILDER-NEW 281)
+(const BUILDER-TEXT 282)
+(const FILL-WORDS 283)
+(const GET-CLASS 284)
+(const LIST-NEW 285)
 (defn boolean-field [(r (ptr cf/Constant))] (-> i64)
   (if (and (= "java.lang.Boolean" (v/string (.owner r))) (= "Ljava/lang/Boolean;" (v/string (.desc r))))
     (cond (= "TRUE" (v/string (.name r))) BOOL-TRUE (= "FALSE" (v/string (.name r))) BOOL-FALSE :else 0) 0))
@@ -67,8 +74,20 @@
           (and (= k 182) (= owner "java.lang.String") (= sig "(Ljava/util/Locale;)Ljava/lang/String;"))
           (cond (= name "toUpperCase") LOCALE-UPPER (= name "toLowerCase") LOCALE-LOWER :else 0)
           (and (= k 182) (= owner "java.lang.StringBuilder") (= name "append"))
-          (cond (= sig "(Ljava/lang/String;)Ljava/lang/StringBuilder;") APPEND-STRING
+          ; Any other object than a string or null takes the general way.
+          (cond (or (= sig "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+                    (= sig "(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
+                    (= sig "(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;")) APPEND-STRING
                 (= sig "(C)Ljava/lang/StringBuilder;") APPEND-CHAR :else 0)
+          (and (= k 182) (= owner "java.lang.StringBuilder") (= name "toString")) BUILDER-TEXT
+          (and (= k 183) (= owner "java.lang.StringBuilder") (= name "<init>")
+               (or (= sig "()V") (= sig "(I)V") (= sig "(Ljava/lang/String;)V"))) BUILDER-NEW
+          (and (= name "getClass") (= sig "()Ljava/lang/Class;")) GET-CLASS
+          (and (= k 183) (= name "<init>") (or (= sig "()V") (= sig "(I)V"))
+               (or (= owner "java.util.ArrayList") (= owner "java.util.LinkedList") (= owner "java.util.Stack"))) LIST-NEW
+          (and (= k 184) (= owner "java.util.Arrays") (= name "fill")
+               (or (= sig "([CIIC)V") (= sig "([CC)V") (= sig "([BIIB)V") (= sig "([BB)V") (= sig "([SIIS)V")
+                   (= sig "([SS)V") (= sig "([IIII)V") (= sig "([II)V") (= sig "([JIIJ)V") (= sig "([JJ)V"))) FILL-WORDS
           (and (or (and (= k 185) (or (= owner "java.util.List") (= owner "java.util.Collection")))
                    (and (= k 182) (= owner "java.util.ArrayList")))
                (= name "add") (= sig "(Ljava/lang/Object;)Z")) LIST-ADD
@@ -118,6 +137,16 @@
   (let [took (sched/take!) b (lists/buffer x)]
     (lists/ensure! x (+ 1 (v/length b))) (v/append! b y) (lists/bump! b)
     (sched/drop! took) (v/small 1)))
+; Arrays.fill of a packed array of integers. A range out of bounds takes
+; the general way.
+(defn fill! [(x u64) (args (slice u64))] (-> u64)
+  (let [part (= 4 (len args)) from (if part (v/number (get args 1)) 0) to (if part (v/number (get args 2)) (v/length x))
+        value (v/number (get args (- (len args) 1))) size (v/stride (v/c x)) base (v/a x)]
+    (cond (or (< from 0) (> from to) (> to (v/length x))) v/ABSENT
+          (= size 1) (do (for [i (range from to)] (store! (index (p/cast (ptr i8) base) i) (p/cast i8 value))) 0)
+          (= size 2) (do (for [i (range from to)] (store! (index (p/cast (ptr i16) base) i) (p/cast i16 value))) 0)
+          (= size 4) (do (for [i (range from to)] (store! (index (p/cast (ptr i32) base) i) (p/cast i32 value))) 0)
+          :else (do (for [i (range from to)] (store! (index (p/cast (ptr i64) base) i) value)) 0))))
 (defn apply [(id i64) (x u64) (args (slice u64)) (r (ptr cf/Constant))] (-> u64)
   (cond
     (= id OBJECT-INIT) (if (!= 0 (l/owner-of x)) x v/ABSENT)
@@ -130,6 +159,14 @@
          (= (v/c x) 0) (v/is? (v/d x) v/BOX)
          (= 0 (lists/flags x)) (= 0 (v/b (v/d x))))
     (add-one! x (get args 1))
+    (and (= id BUILDER-TEXT) (v/is? x v/STRING-BUILDER) (= 0 (v/length x))) (tb/text x)
+    (and (= id BUILDER-NEW) (v/is? x v/CLASS))
+    (let [took (sched/take!) r (js/construct false (subslice args 1 (len args)))] (sched/drop! took) r)
+    (and (= id LIST-NEW) (v/is? x v/CLASS))
+    (let [took (sched/take!) r (lists/construct (ty/bare (v/string (.owner r))) (subslice args 1 (len args)))]
+      (sched/drop! took) r)
+    (and (= id GET-CLASS) (!= x 0)) (ty/of x)
+    (and (= id FILL-WORDS) (v/is? x v/ARRAY) (!= 0 (v/c x))) (fill! x args)
     (and (= id FILL-REFS) (v/is? x v/ARRAY) (!= 0 (v/b x)) (> (v/length (v/b x)) 2))
     (ao/typed-store! "fill" args)
     (= id ARRAYCOPY)

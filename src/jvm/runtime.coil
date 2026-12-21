@@ -115,6 +115,40 @@
   (let [text (and (or (= op 182) (= op 185)) (v/is? (get args 0) v/STR))
         r0 (if text (strings/apply (strings/method-id r (- (len args) 1)) args) v/ABSENT)]
     (if (= r0 v/ABSENT) (call-site 0 op r args) r0)))
+; The methods of the runtime's classes are found by name, in the table of
+; the class. A site keeps the last one while no type changes. A receiver
+; may have methods of its own, and a call may have to convert its result
+; in a way that depends on the name: those are never kept.
+(defn result-kind [(type String)] (-> i64)
+  (cond (= type "void") dispatch/NOTHING (= type "boolean") dispatch/FLAG
+        (or (= type "char") (= type "int") (= type "short") (= type "byte") (= type "long")) dispatch/CONVERT
+        (or (= type "java.lang.String") (val/exact? type)) dispatch/CONVERT
+        :else dispatch/AS-IS))
+(defn remember-method! [(site u64) (r (ptr cf/Constant)) (x u64) (epoch u64)] (-> void)
+  (let [name (v/string (.name r))]
+    (when (and (v/object? x) (= 0 (v/own-methods x)) (not (v/proxy? x)) (= epoch (ty/epoch)))
+      (let [f (ty/method x name) cl (v/class-of x)]
+        (cond
+          (and (= f 0) (v/is? x v/INSTANCE) (not (tab/table? x)) (= name "equals") (= 1 (v/length (.params (.sig r)))))
+          (dispatch/record-host! site dispatch/SAME cl 0 epoch)
+          (or (= f 0) (!= 0 (l/owner-of x)) (= name "hashCode") (= name "hasheq")) (do)
+          :else (dispatch/record-host! site (result-kind (v/string (.result (.sig r)))) cl f epoch))))))
+(defn host-call [(row u64) (site u64) (x u64) (args (slice u64))] (-> u64)
+  (let [kind (v/length row)]
+    (cond (= kind dispatch/SAME) (v/small (if (= x (get args 1)) 1 0))
+          (= kind dispatch/COPY) (v/clone (v/b row))
+          :else
+          (let [sig (.sig (reference site)) rest (subslice args 1 (len args))
+                result (ty/call x (v/b row) (if (.convert sig) (v/view (val/args-out (.params sig) rest)) rest))]
+            (cond (or (= result v/FAIL) (= kind dispatch/AS-IS)) result
+                  (= kind dispatch/NOTHING) 0
+                  (and (= kind dispatch/FLAG) (= result v/TRUE)) (v/small 1)
+                  (and (= kind dispatch/FLAG) (= result v/FALSE)) (v/small 0)
+                  :else (val/input (v/string (.result sig)) result))))))
+; The prototype of which each new object of a runtime class is a copy.
+(defn remember-class! [(site u64) (cl u64) (name String) (epoch u64)] (-> void)
+  (let [f (if (or (= name "java.util.ArrayDeque") (!= 0 (v/d cl))) 0 (ty/function-constructor name))]
+    (when (and (!= f 0) (= epoch (ty/epoch))) (dispatch/record-host! site dispatch/COPY cl f epoch))))
 ; Only publish a direct entry after a successful invocation. In particular
 ; a call made recursively by <clinit> must not allow another thread to
 ; skip initialization. Synchronized entries own the entire monitor scope.
@@ -133,7 +167,11 @@
             (and (= cell 0) (!= 0 owner) (not dynamic) (or static (= name "<init>")))
             (problem! "java.lang.NoSuchMethodError" r)
             (= cell 0)
-            (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+            (let [epoch (ty/epoch) took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+              (when (and (!= 0 site) (!= result v/FAIL))
+                (if dynamic (remember-method! site r x epoch)
+                  (when (and (= op 183) (= 0 owner) (= name "<init>") (= desc "()V") (v/is? x v/CLASS))
+                    (remember-class! site x (v/string (.owner r)) epoch))))
               ; Remember a successful platform constructor separately
               ; from a linked Java constructor or superclass call.
               (when (and (= op 183) (!= 0 site) (= 0 owner) (= name "<init>") (= desc "()V")
@@ -168,11 +206,24 @@
       (let [f (v/c cached) result (if (= f 0) (method/invoke (v/b cached) args) (method/enter f args))]
         (when (or (= op 182) (= op 185)) (dispatch/visit! cached))
         (if (and (= op 183) (= 1 (v/length cached)) (!= result v/FAIL)) x result))
-      (do (dispatch/miss! first)
-        (call-site site op (reference site) args)))))
+      (let [row (cond (or (= op 184) (= x 0)) 0
+                      (= op 183) (if (v/is? x v/CLASS) (dispatch/host-row site x (ty/epoch)) 0)
+                      (and (v/object? x) (= 0 (v/own-methods x))) (dispatch/host-row site (v/class-of x) (ty/epoch))
+                      :else 0)]
+        (dispatch/miss! first)
+        (if (!= row 0) (host-call row site x args) (call-site site op (reference site) args))))))
 (defn string-call :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [result (strings/apply (v/number (v/c site)) (slice::new argv n))]
-    (if (= result v/ABSENT) (invoke site n argv) result)))
+  (let [id (v/number (v/c site)) x (load argv) result (strings/apply id (slice::new argv n))]
+    (cond (!= result v/ABSENT) result
+          ; The same bits, or both not a number.
+          (and (= id strings/EQUAL) (v/is? x v/DOUBLE))
+          (let [y (load (index argv 1)) a (v/as-float x)]
+            (platform/bit (and (v/is? y v/DOUBLE) (or (= (v/a x) (v/a y)) (and (!= a a) (!= (v/as-float y) (v/as-float y)))))))
+          ; An Integer equals no Long.
+          (and (= id strings/EQUAL) (v/is? x v/LONG))
+          (let [y (load (index argv 1))]
+            (platform/bit (and (v/is? y v/LONG) (= (v/number x) (v/number y)) (= (ty/variant x v/LONG) (ty/variant y v/LONG)))))
+          :else (invoke site n argv))))
 ; Guarded String.hashCode has no arguments to box or exception to
 ; deliver. Keep the cached hash representation private to clj.hash.
 (defn string-hash :cc (cc/NativeCc::C) [(s u64) (unused i64) (argv (ptr u64))] (-> u64)
@@ -205,7 +256,7 @@
 (defn is-instance [(site u64) (cl u64) (x u64)] (-> u64)
   (block :done
     (unless (v/is? cl v/CLASS) (return-from :done v/ABSENT))
-    (when (= 0 (dispatch/metadata site)) (v/swap-at! site 2 0 (v/one v/BOX cl)) (do))
+    (when (= 0 (dispatch/metadata site)) (dispatch/note! site (v/one v/BOX cl)))
     (let [row (dispatch/metadata site) tag (v/tag x) now (ty/epoch)
           key (if (= cl (v/a row)) (test-key x tag) 0)
           hit (if (= key 0) 0 (dispatch/test-hit row tag key now))]
@@ -221,9 +272,8 @@
       (dispatch/record-copy! site (load argv) (load (index argv 2)) (v/number (load (index argv 4)))))
     (when (and (or (= id platform/THREAD-LOCAL) (= id platform/OBJECT-INIT)
                    (= id platform/LIST-ADD) (= id platform/QUEUE))
-               (!= result v/ABSENT) (!= result v/FAIL)
-               (= (dispatch/metadata site) 0))
-      (v/swap-at! site 2 0 (v/class-of (load argv))) (do))
+               (!= result v/ABSENT) (!= result v/FAIL))
+      (dispatch/note! site (v/class-of (load argv))))
     (if (= result v/ABSENT) (invoke site n argv) result)))
 (defn recent-binding :cc (cc/NativeCc::C) [(x u64) (unused i64) (argv (ptr u64))] (-> u64)
   (th/recent-local x))
