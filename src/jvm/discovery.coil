@@ -1,0 +1,129 @@
+;;; Walk directories and independent ranges of a JAR on the compiler pool.
+;;; A scan borrows only immutable names from the owner. Its results live
+;;; in native storage until the owner visits them in classpath order.
+(module jvm.discovery)
+(import "clj.codegen" :as cg)
+(import "clj.classpath" :as cp)
+(import "clj.namespace" :as ns)
+(import "clj.paths" :as path)
+(import "clj.utf" :as utf)
+(import "clj.value" :as v)
+(import "clj.zip-entry" :as ze)
+(import "clj.zip-file" :as zf)
+(import "jvm.bridge" :as bridge)
+(import "jvm.loader" :as loader)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [StringBuilder])
+
+(const AHEAD 16)
+(const CHUNK 256)
+(defstruct Scan [(job cg/Job) (dir String) (entries (slice u64))
+                 (names (ArrayList String)) (error String)])
+(defstruct Source [(pool (ptr cg/Pool)) (roots (slice u64)) (root i64) (dot bool)
+                   (entries (slice u64)) (at i64) (error u64)
+                   (scans (array Scan AHEAD)) (head i64) (count i64) (next i64)])
+
+(defn candidate! [(s (ptr Scan)) (file String)] (-> void)
+  (when (and (utf/ends? file ".class") (!= file "module-info.class") (not (utf/starts? file "META-INF/")))
+    (let [base (sub file 0 (- (len file) 6)) (mut name) (StringBuilder::new (malloc-allocator))]
+      ; Only canonical paths round-trip through the live class loader.
+      (unless (contains? base ".")
+        (reserve! (mut name) (len base))
+        (for [ch base] (push! (mut name) (if (= ch 47) (: 46 u8) ch)))
+        (when (and (bridge/candidate? (as-str name)) (loader/valid-name? (as-str name)))
+          (push! (mut (.names s)) (finish! (mut name))) (do)))
+      (free! (mut name)))))
+
+; Do not follow directory symlinks. A symlink to a regular class file
+; is a valid classpath entry, just as it is for the live loader.
+(defn directory! [(s (ptr Scan)) (dir String) (base i64)] (-> void)
+  (let [a (malloc-allocator)]
+    (match (fs/Directory::list a dir)
+      (Err [_] (set! (.error s) (String::copy a (cast (slice u8) dir))))
+      (Ok [items]
+        (let [(mut names) items (mut full) (StringBuilder::from a dir) (mut st) (p/zeroed path/Stat)]
+          (push! (mut full) 47)
+          (for [name names]
+            (truncate! (mut full) (+ 1 (len dir)))
+            (push-str! (mut full) name) (push! (mut full) 0)
+            (let [path (as-str full) file (sub path 0 (- (len path) 1)) raw (p/cast (ptr i8) (data path))]
+              (when (= 0 (path/lstat raw (mut st)))
+                (let [kind (& (p/cast i64 (.mode st)) 61440)]
+                  (cond
+                    (and (= kind 16384) (!= name "META-INF") (not (utf/starts? name ".")) (loader/valid-name? name))
+                    (do (directory! s file base) (when (!= "" (.error s)) (break)))
+                    (and (utf/ends? name ".class")
+                         (or (= kind 32768) (and (= kind 40960) (= 0 (path/stat raw (mut st)))
+                                                 (= 32768 (& (p/cast i64 (.mode st)) 61440)))))
+                    (candidate! s (sub file base (len file)))
+                    :else (do))))))
+          (free! (mut full))
+          (fs/Directory::free-list a (mut names)) (do))))))
+(defn scan :cc (cc/NativeCc::C) [(arg (ptr i8))] (-> void)
+  (let [s (p/cast (ptr Scan) arg)]
+    (set! (.names s) (ArrayList::new [String] (malloc-allocator)))
+    (if (!= "" (.dir s)) (directory! s (.dir s) (+ 1 (len (.dir s))))
+      (for [entry (.entries s)] (candidate! s (v/string (.name (ze/state entry))))))))
+
+(defn start! [(src (ptr Source)) (pool (ptr cg/Pool))] (-> void)
+  (set! (.pool src) pool)
+  (set! (.roots src) (v/view (load (ns/roots))))
+  (for [x (v/view (load (ns/project)))] (when (= "." (v/string x)) (set! (.dot src) true))))
+(defn slot [(src (ptr Source)) (n i64)] (-> (ptr Scan))
+  (p/cast (ptr Scan) (index (mut (.scans src)) (% (+ (.head src) n) AHEAD))))
+(defn fill! [(src (ptr Source))] (-> void)
+  (while (and (< (.count src) AHEAD) (= 0 (.error src)))
+    (let [s (slot src (.count src))]
+      (cond
+        (< (.at src) (len (.entries src)))
+        (let [i (.at src) n (min CHUNK (- (len (.entries src)) i))]
+          (set! (.entries s) (slice::new (index (data (.entries src)) i) n))
+          (set! (.at src) (+ i n)))
+        (= (.root src) (len (.roots src))) (break)
+        :else
+        (let [x (get (.roots src) (.root src)) root (v/string x)]
+          (set! (.root src) (+ 1 (.root src)))
+          (cond
+            (not (path/exists? x)) (continue)
+            (cp/jar? root)
+            (let [jar (cp/archive root)]
+              ; Report a later archive's error only after earlier roots.
+              (if (= jar v/FAIL) (set! (.error src) (v/take-error!))
+                (do (set! (.entries src) (v/view (.entries (zf/state jar)))) (set! (.at src) 0)))
+              (continue))
+            ; The implicit lookup directory is not a request to bundle it.
+            (and (or (!= root ".") (.dot src)) (path/dir? x)) (set! (.dir s) root)
+            :else (continue))))
+      (cg/submit! (.pool src) (field s job) (cg/Task::Discover (fnptr-of scan) (p/cast (ptr i8) s)))
+      (set! (.count src) (+ 1 (.count src))))))
+(defn retire! [(src (ptr Source))] (-> void)
+  (let [s (slot src 0) a (malloc-allocator)]
+    (for [name (.names s)] (String::free! a name))
+    (free! (mut (.names s)))
+    (String::free! a (.error s))
+    (store! s (p/zeroed Scan))
+    (set! (.next src) 0)
+    (set! (.count src) (- (.count src) 1))
+    (set! (.head src) (% (+ 1 (.head src)) AHEAD))))
+(defn next! [(src (ptr Source))] (-> u64)
+  (block :done
+    (loop
+      (when (= 0 (.next src))
+        (fill! src)
+        (when (= 0 (.count src)) (return-from :done (if (= 0 (.error src)) 0 (v/raise! (.error src)))))
+        (cg/wait! (.pool src) (field (slot src 0) job)))
+      (let [s (slot src 0) i (.next src)]
+        (when (< i (len (.names s)))
+          (set! (.next src) (+ i 1))
+          (return-from :done (v/text (get (.names s) i))))
+        (when (!= "" (.error s)) (return-from :done (v/error! "java.io.IOException" (.error s))))
+        (retire! src)))
+    0))
+(defn close! [(src (ptr Source))] (-> void)
+  (while (> (.count src) 0)
+    (cg/wait! (.pool src) (field (slot src 0) job))
+    (retire! src)))

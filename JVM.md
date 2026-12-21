@@ -3,7 +3,8 @@
 The CLI links Java libraries from the same classpath as Clojure. The
 `build` command compiles Java methods ahead of time and includes their
 native code in the executable. Interactive CLI commands compile Java
-methods as they are used. You can mix class files, JARs, Clojure and
+methods as they are used. Pass `--jit-java` to `build` for the same
+on-demand compilation in a standalone executable. You can mix class files, JARs, Clojure and
 [Coil namespaces](HOST.md) in one project.
 
 ## Run ClojureScript
@@ -31,6 +32,11 @@ come from the pinned JARs embedded in the executable. The project is absent
 from that build. The launcher delegates to `cljs.main`, which still reads
 the user's compiler options, custom externs, macros and source files.
 JavaScript transpilation and output generation run in the compiler process.
+
+Use `make build/cljsc-jit` to build the same standalone compiler with
+Java bytecode bundled for compilation on first use. Both versions
+precompile the Clojure namespaces and load the project's macros at runtime.
+Run `../cljsc-jit` with the same arguments as `../cljsc` above.
 
 Run `make test-cljs`
 from the repository root for a fresh temporary project with the shared
@@ -73,8 +79,10 @@ make build/clj
 ```
 
 On the main thread, follow `clj.build.record!` through namespace loading
-and `jvm.aot.class!`. The `clj.codegen.worker` threads compile independent
-functions while the main thread prepares more work. Their CPU times overlap.
+and `jvm.aot.build!`. The `clj.codegen.worker` threads scan the classpath
+and compile independent functions while the main thread prepares more work.
+Their CPU times overlap. Set `DECLARATIVE_THREADS` to limit the number of
+compilation threads, including the main thread. A value of 1 runs inline.
 
 ## Call a Java library
 
@@ -106,6 +114,10 @@ compiles concrete methods even in classes referenced only by reflection.
 The executable can run without the original Java classpath. Rebuild it
 after changing a dependency. Add `--no-jit` to omit the compiler for
 applications that need no runtime compilation of Clojure or Java.
+With `--jit-java`, the executable still contains all the class files
+and resolves class providers at build time. Verification and native code
+generation of each concrete Java method happen on first use. This requires
+the runtime compiler, so the flag conflicts with `--no-jit`.
 
 ## Implementation
 
@@ -121,8 +133,13 @@ applications that need no runtime compilation of Clojure or Java.
   in `native.cir`. Both compilation modes share this lowering.
   Calls across the language boundary share the same heap and calling
   convention. The JVM descriptor selects overloads within Java code.
-- `aot.coil` traverses the declared classpath in resolution order. It
-  emits position-independent machine code, class metadata and relocatable
+- `discovery.coil` scans directories and ranges of JAR entries in parallel.
+  The main thread resolves matching paths in classpath order, installs
+  providers and lowers methods. A bounded queue in `src/compiler/codegen.coil`
+  feeds finished Clojure functions and Java methods to the same workers.
+  The image writer waits for each result in order and can process other
+  pending work while waiting.
+- `aot.coil` emits position-independent machine code, class metadata and relocatable
   method templates. `image.coil` restores each class on demand, reconnects
   call sites to the new process and leaves class initialization to the
   first active use. Each process has its own static fields and caches.
@@ -135,7 +152,8 @@ applications that need no runtime compilation of Clojure or Java.
 
 Set `COIL_CLOJURE_TRACE_JAVA=1` to print image counts, linked classes, method
 compilations and exceptions, including throws later caught by Java code.
-`JVM AOT link` loads precompiled code. `JVM compile` generates new code.
+`JVM AOT link` loads precompiled code. `JVM bytecode link` reads a bundled
+class for on-demand compilation. `JVM compile` generates new code.
 Use `COIL_CLOJURE_REPORT_MISSING=1`
 with [the compatibility tools](HOST.md) to investigate a missing platform API.
 

@@ -1,51 +1,129 @@
-;;; Compile independent functions in bounded batches. Only the owner
-;;; enters the language runtime. Workers borrow finished CIR and write to
-;;; distinct output slots until the owner has joined the batch.
+;;; The owner submits work as it becomes available. Workers never enter
+;;; the language runtime. Their inputs stay alive and immutable until the
+;;; owner waits for that job, independently of the other jobs in the queue.
 (module clj.codegen)
 (import "clj.cir" :as e :use [Gen])
 (import "clj.tier" :as tier)
 (import "clj.threads" :as th)
 (import "clj.value" :as v)
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
-(import "coil.slice" :as sl)
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.thread" :use [Thread ThreadConfig])
 (import "native.asm" :as asm)
 (import "native.cir" :as cir)
-(import "native-backend.crew" :as crew :use [Order])
+(import "native-backend.crew" :as crew)
 (import "native-backend.target" :as target)
 (target/machine-pick (import "native-backend.machine-a64" :as machine)
                      (import "native-backend.machine-x64" :as machine))
 
-(const CAPACITY 512)
-(defstruct Task [(f (ptr cir/Func)) (slot i64)])
-(defn largest-first :cc (cc/NativeCc::C) [(a (ref Task)) (b (ref Task))] (-> i64)
-  (- (len (.values (.f b))) (len (.values (.f a)))))
-(defstruct Pool [(tasks (ArrayList Task)) (order (ArrayList i64)) (outputs (ArrayList machine/Compiled))
-                  (ta (ptr asm/Asm)) (workers (ptr crew/Crew)) (limit i64) (running bool)])
-(defn work! [(b (ptr Pool)) (work (ptr machine/Work)) (owner bool)] (-> void)
-  (loop
-    (let [i (crew/take! (.workers b) owner)]
-      (when (= i crew/NO-TASK) (break))
-      (let [task (get (.tasks b) i)]
-        (e/optimize! work (.ta b) (.f task) (elem (mut (.outputs b)) (.slot task))))
-      (crew/done! (.workers b) i []))))
-(defn worker :cc (cc/NativeCc::C) [(arg (ptr i8))] (-> (ptr i8))
-  (let [work (machine/work-create)]
-    (work! (p/cast (ptr Pool) arg) work false)
-    (machine/work-free! work)
-    arg))
+(const CAPACITY 1024)
+(defsum Task
+  (Optimize [(f (ptr cir/Func)) (out (ptr machine/Compiled))])
+  (Discover [(scan (fnptr (cc/NativeCc::C) [(ptr i8)] void)) (input (ptr i8))]))
+(defstruct Job [(task Task) (done bool)])
+(defstruct Pool
+  [(ta (ptr asm/Asm)) (limit i64) (threads (ArrayList (ptr Thread)))
+   (lock Mutex) (available Condition) (finished Condition) (closing bool)
+   (jobs (array (ptr Job) CAPACITY)) (head i64) (count i64)
+   (idle i64) (wanted (ptr Job))])
+
 (defn init! [(b (ptr Pool))] (-> void)
-  (let [a (malloc-allocator) settings (.settings (e/workspace!))]
-    (set! (.tasks b) (ArrayList::new [Task] a))
-    (set! (.order b) (ArrayList::new [i64] a))
-    (set! (.outputs b) (ArrayList::new [machine/Compiled] a))
+  (let [settings (.settings (e/workspace!))]
+    (set! (.threads b) (ArrayList::new [(ptr Thread)] (malloc-allocator)))
     (set! (.ta b) (field (e/backend) ta))
     (set! (.limit b) (cond (!= 0 (p/cast u64 (.show settings))) 1
-                           (> (.threads settings) 0) (.threads settings)
+                           (> (.threads settings) 0) (min crew/MOST-THREADS (.threads settings))
                            :else (min crew/MOST-THREADS (th/processors))))
-    (set! (.workers b) (crew/create (fnptr-of worker) (p/cast (ptr i8) b)))))
+    (crew/must! (Mutex::init (field b lock)))
+    (crew/must! (Condition::init (field b available)))
+    (crew/must! (Condition::init (field b finished)))))
+
+(defn lock! [(b (ptr Pool))] (-> void) (crew/must! (Mutex::lock! (field b lock))))
+(defn unlock! [(b (ptr Pool))] (-> void) (crew/must! (Mutex::unlock! (field b lock))))
+(defn pop-job! [(b (ptr Pool))] (-> (ptr Job))
+  (let [j (get (.jobs b) (.head b))]
+    (set! (.head b) (& (+ (.head b) 1) (- CAPACITY 1)))
+    (set! (.count b) (- (.count b) 1))
+    j))
+(defn perform! [(b (ptr Pool)) (work (ptr machine/Work)) (j (ptr Job))] (-> void)
+  (match (.task j)
+    (Optimize [f out] (e/optimize! work (.ta b) f out))
+    (Discover [scan data] (scan data))))
+
+(defn worker :cc (cc/NativeCc::C) [(arg (ptr i8))] (-> (ptr i8))
+  (let [b (p/cast (ptr Pool) arg) work (machine/work-create)]
+    (lock! b)
+    (loop
+      (while (and (= 0 (.count b)) (not (.closing b)))
+        (crew/must! (Condition::wait! (field b available) (field b lock))))
+      (when (.closing b) (break))
+      (let [j (pop-job! b)]
+        (set! (.idle b) (- (.idle b) 1))
+        (unlock! b)
+        (perform! b work j)
+        (lock! b)
+        (set! (.idle b) (+ (.idle b) 1))
+        (set! (.done j) true)
+        (when (= j (.wanted b)) (crew/must! (Condition::notify-one! (field b finished))))))
+    (unlock! b)
+    (machine/work-free! work)
+    arg))
+
+; A worker counts as idle during startup as well as between jobs.
+(defn spawn! [(b (ptr Pool))] (-> void)
+  (let [a (malloc-allocator) t (alloc/box! a Thread (p/zeroed Thread))]
+    (if (= (: 0 i32) (Thread::spawn-configured t (fnptr-of worker) (p/cast (ptr i8) b)
+                                                 (ThreadConfig::new crew/STACK -1)))
+      (do (push! (mut (.threads b)) t) (set! (.idle b) (+ (.idle b) 1)))
+      (do (alloc/destroy [Thread] a t)
+          (set! (.limit b) (+ (len (.threads b)) 1))))))
+
+; Only the owner submits and waits. It can always do the work itself,
+; including when the system could not create any helper threads.
+(defn help! [(b (ptr Pool))] (-> void)
+  (let [j (pop-job! b)]
+    (unlock! b)
+    (perform! b (e/workspace!) j)
+    (lock! b)
+    (set! (.done j) true)))
+(defn submit! [(b (ptr Pool)) (j (ptr Job)) (task Task)] (-> void)
+  (set! (.task j) task)
+  (set! (.done j) false)
+  (lock! b)
+  (when (= (.count b) CAPACITY) (help! b))
+  (set! (mut (.jobs b)) (& (+ (.head b) (.count b)) (- CAPACITY 1)) j)
+  (set! (.count b) (+ (.count b) 1))
+  (when (and (> (.count b) (.idle b)) (< (+ 1 (len (.threads b))) (.limit b)))
+    (spawn! b))
+  (cond (= (.limit b) 1) (help! b)
+        (> (.idle b) 0) (crew/must! (Condition::notify-one! (field b available)))
+        :else (do))
+  (unlock! b))
+(defn wait! [(b (ptr Pool)) (j (ptr Job))] (-> void)
+  (lock! b)
+  (while (not (.done j))
+    (if (> (.count b) 0) (help! b)
+      (do (set! (.wanted b) j)
+          (crew/must! (Condition::wait! (field b finished) (field b lock)))
+          (set! (.wanted b) (p/cast (ptr Job) 0)))))
+  (unlock! b))
+
+(defn release! [(b (ptr Pool))] (-> void)
+  (lock! b)
+  (set! (.closing b) true)
+  (crew/must! (Condition::notify-all! (field b available)))
+  (unlock! b)
+  (for [t (.threads b)]
+    (unless (= (Thread::join t) (: 0 i32)) (panic "could not join a compiler thread"))
+    (alloc/destroy [Thread] (malloc-allocator) t))
+  (free! (mut (.threads b)))
+  (crew/must! (Condition::destroy! (field b finished)))
+  (crew/must! (Condition::destroy! (field b available)))
+  (crew/must! (Mutex::destroy! (field b lock))))
+
 ; Keep the name, constants and inline locations traced until emission. The
 ; generator itself lives on the compiler stack and can be reused at once.
 (defn take! [(g (ptr Gen)) (template u64)] (-> u64)
@@ -53,49 +131,59 @@
     (set! (.f g) (p/cast (ptr cir/Func) 0))
     item))
 (defn function [(item u64)] (-> (ptr cir/Func)) (p/cast (ptr cir/Func) (v/a item)))
-;;; The producer keeps the function records rooted and immutable until
-;;; join!. It can lower the next batch while the native workers run.
-(defn start! [(b (ptr Pool)) (functions u64)] (-> void)
-  (when (.running b) (panic "another code generation batch is still running"))
-  (let [n (v/length functions)]
-    (when (> n 0)
-      (while (< (len (.outputs b)) n)
-        (push! (mut (.order b)) (len (.outputs b)))
-        (push! (mut (.outputs b)) (machine/compiled-none)))
-      (clear! (mut (.tasks b)))
-      (for [i (range 0 n)]
-        (push! (mut (.tasks b)) (Task :f (function (v/item functions i)) :slot i)))
-      ; Start long functions first. Keep the original order for backend
-      ; diagnostics, including a user-selected single compiling thread.
-      (when (> (.limit b) 1) (sl/sort (slice (.tasks b)) (fnptr-of largest-first)) (do))
-      (crew/begin! (.workers b) (Order::new n) (slice::new (.data (.order b)) n) (field b limit))
-      (set! (.running b) true)
-      ; Normally the caller's first take starts the helper threads.
-      ; Start one here so progress doesn't depend on the caller joining.
-      (crew/hold! (.workers b))
-      (crew/another! (.workers b))
-      (crew/release! (.workers b)))))
-(defn join! [(b (ptr Pool))] (-> void)
-  (when (.running b)
-    (work! b (e/workspace!) true)
-    (set! (.running b) false)))
-(defn run! [(b (ptr Pool)) (functions u64)] (-> void)
-  (start! b functions)
-  (join! b))
-; Borrow the output until the next batch. A caller that needs the code
-; later must copy the bytes and keep the corresponding line table.
-(defn result [(b (ptr Pool)) (item u64) (i i64)] (-> (ptr machine/Compiled))
-  (let [out (elem (mut (.outputs b)) i)]
-    (e/assembled! (v/d (v/b item)) true out)
+
+;;; Results stay in submission order. Each slot has a stable address, and
+;;; its GC-managed record (including the template, constants and source
+;;; locations) is rooted in the owner's parallel array until retirement.
+;;; A record with no work marks a boundary in the output, e.g. a class.
+(defstruct Slot [(job Job) (out machine/Compiled) (initialized bool) (cost i64)])
+(defstruct Stream [(pool (ptr Pool)) (slots (ArrayList Slot)) (records u64)
+                   (head i64) (count i64) (size i64) (budget i64)])
+(defn open! [(s (ptr Stream)) (b (ptr Pool)) (budget i64)] (-> void)
+  (set! (.pool s) b)
+  (set! (.slots s) (ArrayList::new [Slot] (malloc-allocator)))
+  (set! (.budget s) budget))
+(defn full? [(s (ptr Stream)) (cost i64)] (-> bool)
+  (or (= (.count s) CAPACITY) (and (> (.count s) 0) (> (+ (.size s) cost) (.budget s)))))
+(defn append-record! [(s (ptr Stream)) (item u64) (cost i64)] (-> void)
+  (when (full? s cost) (panic "compiler output window full"))
+  (when (= (.records s) 0)
+    (set! (.records s) (v/slots CAPACITY))
+    (extend-zeroed! (mut (.slots s)) CAPACITY))
+  (let [i (& (+ (.head s) (.count s)) (- CAPACITY 1)) slot (elem (mut (.slots s)) i)]
+    (v/put! (.records s) i item)
+    (set! (.cost slot) cost)
+    (set! (.count s) (+ (.count s) 1))
+    (set! (.size s) (+ (.size s) cost))
+    (when (> cost 0)
+      (unless (.initialized slot)
+        (set! (.out slot) (machine/compiled-none))
+        (set! (.initialized slot) true))
+      (submit! (.pool s) (field slot job) (Task::Optimize (function item) (field slot out))))))
+
+(defn record [(s (ptr Stream))] (-> u64) (v/at (.records s) (.head s)))
+(defn front [(s (ptr Stream))] (-> (ptr Slot)) (elem (mut (.slots s)) (.head s)))
+(defn marker? [(s (ptr Stream))] (-> bool) (= (.cost (front s)) 0))
+; The output can be borrowed until the owner retires this record.
+(defn result! [(s (ptr Stream))] (-> (ptr machine/Compiled))
+  (let [slot (front s) out (field slot out)]
+    (wait! (.pool s) (field slot job))
+    (e/assembled! (v/d (v/b (record s))) true out)
     out))
-(defn clear-functions! [(functions u64)] (-> void)
-  (for [item (v/view functions)] (tier/release! (function item)))
-  (v/clear! (v/a functions) 0 (v/length functions))
-  (v/set-length! functions 0))
-(defn release! [(b (ptr Pool))] (-> void)
-  (crew/dismiss! (.workers b))
-  (for [i (range 0 (len (.outputs b)))]
-    (machine/compiled-free! (elem (mut (.outputs b)) i)))
-  (free! (mut (.outputs b)))
-  (free! (mut (.tasks b)))
-  (free! (mut (.order b))))
+(defn retire! [(s (ptr Stream))] (-> void)
+  (let [cost (.cost (front s))]
+    (when (> cost 0) (tier/release! (function (record s))))
+    (v/put! (.records s) (.head s) 0)
+    (set! (.head s) (& (+ (.head s) 1) (- CAPACITY 1)))
+    (set! (.count s) (- (.count s) 1))
+    (set! (.size s) (- (.size s) cost))))
+(defn close! [(s (ptr Stream))] (-> void)
+  ; On error, keep all inputs live until their last reader returns.
+  (while (> (.count s) 0)
+    (unless (marker? s) (wait! (.pool s) (field (front s) job)))
+    (retire! s))
+  (for [i (range 0 (len (.slots s)))]
+    (let [slot (elem (mut (.slots s)) i)]
+      (when (.initialized slot) (machine/compiled-free! (field slot out)))))
+  (free! (mut (.slots s)))
+  (set! (.records s) 0))

@@ -13,54 +13,47 @@
 (import "coil.libc" :as c)
 (import "coil.primitive" :as p)
 
-(defstruct Plan [(pool cg/Pool) (pending u64) (kernel bool) (previous u64) (images u64) (size i64)])
+(defstruct Plan [(pool cg/Pool) (pending cg/Stream) (kernel bool) (previous u64) (images u64)])
 (defn active [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn begin! [(plan (ptr Plan)) (kernel bool)] (-> void)
   (cg/init! (field plan pool))
-  (set! (.pending plan) (v/buffer cg/CAPACITY))
+  (cg/open! (field plan pending) (field plan pool) 65536)
   (set! (.kernel plan) kernel)
   (set! (.images plan) (col/map-new))
   (set! (.previous plan) (load (active)))
   (store! (active) (p/cast u64 plan)))
 
-(defn flush! [(plan (ptr Plan))] (-> void)
-  (let [b (field plan pool) pending (.pending plan)]
-    (cg/run! b pending)
-    (for [i (range 0 (v/length pending))]
-      (let [item (v/item pending i) template (v/b item) out (cg/result b item i)
-            size (len (.code out)) lines (e/locations (v/c item) out)]
-        (if (.kernel plan)
-          (let [pc (code/place! (.arena (e/backend)) (.code out) 0)]
-            (v/set-length! template size)
-            (v/put-a! template pc)
-            (frames/register! template)
-            (when (!= 0 lines) (v/set-meta! (frames/find-frame pc) lines) (do)))
-          (let [data (gc/bytes! size) key (v/integer (p/cast i64 (v/a template)))
-                image (v/make v/BOX size (p/cast u64 data) lines 0 (v/d template))]
-            (c/memcpy data (p/cast (ptr i8) (.data (.code out))) (p/cast isize size))
-            (set! (.images plan) (col/assoc (.images plan) key image))))))
-    (cg/clear-functions! pending)
-    (set! (.size plan) 0)))
+(defn install! [(plan (ptr Plan))] (-> void)
+  (let [s (field plan pending) item (cg/record s) template (v/b item)
+        out (cg/result! s) size (len (.code out)) lines (e/locations (v/c item) out)]
+    (if (.kernel plan)
+      (let [pc (code/place! (.arena (e/backend)) (.code out) 0)]
+        (v/set-length! template size)
+        (v/put-a! template pc)
+        (frames/register! template)
+        (when (!= 0 lines) (v/set-meta! (frames/find-frame pc) lines) (do)))
+      (let [data (gc/bytes! size) key (v/integer (p/cast i64 (v/a template)))
+            image (v/make v/BOX size (p/cast u64 data) lines 0 (v/d template))]
+        (c/memcpy data (p/cast (ptr i8) (.data (.code out))) (p/cast isize size))
+        (set! (.images plan) (col/assoc (.images plan) key image))))
+    (cg/retire! s)))
 
 (defn complete! [(g (ptr Gen))] (-> u64)
   (let [plan (p/cast (ptr Plan) (load (active)))]
     (cond (!= 0 (.failed (e/backend))) v/FAIL
           (or (not (.optimize g)) (= 0 (p/cast u64 plan)) (<= (.limit (.pool plan)) 1)
-              ; A Java-only class provider can require a namespace while
-              ; its caller has native code generation in flight.
-              (.running (.pool plan)) (= 0 (p/cast u64 (.parent g)))) (e/complete! g)
+              (= 0 (p/cast u64 (.parent g)))) (e/complete! g)
           :else
           (let [template (if (.kernel plan)
                            (do (e/finish! g) (v/make v/FN 0 0 (.constants g) 0 (.name g)))
                            (do (set! (.optimize g) false) (e/complete! g)))
-                functions (.pending plan)]
-            (set! (.size plan) (+ (.size plan) (len (.values (.f g)))))
-            (v/append! functions (cg/take! g template))
-            (when (or (>= (v/length functions) cg/CAPACITY) (>= (.size plan) 65536))
-              (flush! plan))
+                s (field plan pending) cost (len (.values (.f g)))]
+            (while (cg/full? s cost) (install! plan))
+            (cg/append-record! s (cg/take! g template) cost)
             template))))
 (defn end! [(plan (ptr Plan)) (success bool)] (-> u64)
   (store! (active) (.previous plan))
-  (if success (flush! plan) (cg/clear-functions! (.pending plan)))
+  (when success (while (> (.count (.pending plan)) 0) (install! plan)))
+  (cg/close! (field plan pending))
   (cg/release! (field plan pool))
   (.images plan))

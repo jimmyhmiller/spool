@@ -43,13 +43,13 @@
               message (v/text (cast String (.stderr result)))]
           (process/RunResult::free (alloc/malloc-allocator) result)
           (if ok 0 (v/error! "java.io.IOException" (v/string message))))))))
-(defn compile! [(entry String) (script String) (name String) (jit bool)] (-> u64)
+(defn compile! [(entry String) (script String) (name String) (jit bool) (jit-java bool)] (-> u64)
   (let [dir (v/text "/tmp/coil-clojure.XXXXXXXX") key (v/text entry)]
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
         (let [path (v/qualified (v/string dir) "app")
               java-path (v/join (v/string path) ".java")
               (mut plan) (zeroed aot/Plan)
-              recorded (do (aot/begin! (mut plan) false) (record! key script (v/string java-path) (mut plan)))
+              recorded (do (aot/begin! (mut plan) false) (record! key script (v/string java-path) (mut plan) jit-java))
               images (aot/end! (mut plan) (!= recorded v/FAIL))
               result (if (or (= v/FAIL recorded)
                              (= v/FAIL (im/app! key (v/string path) images))
@@ -137,7 +137,7 @@
           (for [x (v/view (load (ns/include)))]
             (v/append! form (col/list-of [(v/symbol "" "quote") (v/symbol "" (v/string x))])))
           (let [r (ev/evaluate! (col/list-of (v/view form)))] (store! (im/active) old) r)))))
-(defn record! [(key u64) (script String) (java-path String) (plan (ptr aot/Plan))] (-> u64)
+(defn record! [(key u64) (script String) (java-path String) (plan (ptr aot/Plan)) (jit-java bool)] (-> u64)
   (block :done
     (let [entry (v/string key)]
       (when (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) (reg/find-var "clojure.core" "*compile-files*") v/TRUE)))
@@ -146,7 +146,7 @@
       (let [val (tags/compile!) val (if (= val v/FAIL) val (include!))
             val (cond (= val v/FAIL) val (!= script "") (ev/unit! key (v/text script) 0)
                       :else (ns/ensure-lib! (v/symbol "" entry) true))
-            val (if (= val v/FAIL) val (java/build! java-path (field plan pool)))
+            val (if (= val v/FAIL) val (java/build! java-path (field plan pool) jit-java))
             val (if (= val v/FAIL) val (ev/provide-wanted!)) val (if (= val v/FAIL) val (claims!)) val (if (= val v/FAIL) val (natives!))
             val (if (= val v/FAIL) val (paths!))]
         (store! (im/recording) false)
@@ -157,7 +157,7 @@
         0))))
 (defn build! [(argv u64)] (-> u64)
   (block :done
-    (let [(mut entry) "" (mut script) "" (mut output) "" (mut jit) true (mut i) 0]
+    (let [(mut entry) "" (mut script) "" (mut output) "" (mut jit) true (mut jit-java) false (mut i) 0]
       (while (< i (v/length argv))
         (let [arg (v/string (v/item argv i)) next (if (< (+ i 1) (v/length argv)) (v/string (v/item argv (+ i 1))) "")]
           (set! i (+ i 1))
@@ -165,6 +165,7 @@
             (or (= arg "-m") (= arg "--main")) (do (set! entry next) (set! i (+ i 1)))
             (or (= arg "-o") (= arg "--output")) (do (set! output next) (set! i (+ i 1)))
             (= arg "--no-jit") (set! jit false)
+            (= arg "--jit-java") (set! jit-java true)
             (= arg "--include")
             (do (when (= next "") (return-from :done (v/illegal! "--include needs the name of a namespace")))
                 (v/append! (load (ns/include)) (v/text next)) (set! i (+ i 1)))
@@ -172,7 +173,8 @@
             (return-from :done (v/illegal! (v/string (v/join "Unknown build option: " arg))))
             (= script "") (set! script arg)
             :else (return-from :done (v/illegal! "Only one source file may be compiled as a script")))))
-      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) [--include NS]... [--no-jit] -o OUTPUT")
+      (cond (= (= entry "") (= script "")) (v/illegal! "Usage: jolt build (-m NS | FILE) [--include NS]... [--no-jit | --jit-java] -o OUTPUT")
+            (and jit-java (not jit)) (v/illegal! "--jit-java requires the runtime compiler and cannot be combined with --no-jit")
             (and (!= script "") (= output script)) (v/illegal! "Output must differ from the source file")
-            (and (= script "") (= output "")) (compile! entry script entry jit)
-            :else (compile! entry script (if (= output "") "app" output) jit)))))
+            (and (= script "") (= output "")) (compile! entry script entry jit jit-java)
+            :else (compile! entry script (if (= output "") "app" output) jit jit-java)))))

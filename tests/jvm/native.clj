@@ -2,7 +2,8 @@
 (ns fixture.native
   (:import [fixture Example Example$Direction Scale]))
 
-(defn -main [class-name]
+(defn -main [class-name origin]
+  (assert (= origin (fixture.Origin/value)))
   (assert (Example/exerciseSites))
   (assert (= 1 Example/initialized))
   (assert (zero? Example/lazyCount))
