@@ -57,7 +57,7 @@
   [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (lists (array (ptr Page) 70)) (lock u32)
    (image-pages i64) (image-bytes i64) (image-payload i64) (remembered (ArrayList u64))
    (young i64) (mature-bytes i64) (mature-payload i64) (mature (ArrayList Range))
-   (minors i64) (previous i64)
+   (minors i64) (previous i64) (ended i64) (stretch i64)
    (room i64) (explicit-room bool) (limit i64) (bytes i64) (live i64) (payload i64) (total i64) (freed i64) (cycles i64) (deferred i64) (foreign i64) (delayed i64)
    (weak (ArrayList Weak)) (guards (ArrayList u64)) (reclaimed (ArrayList u64))
    (cleanup (ArrayList Cleanup)) (roots (ArrayList (ptr u64))) (gray (ArrayList u64))])
@@ -267,12 +267,21 @@ ret i64 0") (do))
 ; Allow the observed caches to refill with half the automatic budget
 ; left for further allocation. Otherwise refills alone can keep stopping
 ; all threads before any of them gets much work done.
+; What survives says how much memory a program needs, and not how fast it
+; allocates. Double the headroom, at most twice, while collecting takes
+; more than a twentieth of the time, and halve it again below a
+; hundredth. Doubling cuts the share in half, so the two never alternate.
+(const MOST-STRETCH 2)
+(defn stretch-for [(old i64) (pause i64) (work i64)] (-> i64)
+  (cond (> (* 19 pause) work) (min MOST-STRETCH (+ old 1))
+        (< (* 99 pause) work) (max 0 (- old 1))
+        :else old))
 (defn next-limit! [(s (ptr Heap)) (cache-pages i64)] (-> void)
   (let [room (.room s) live (.live s) working (- live (.image-bytes s))
         headroom (if (or (.explicit-room s) (= 0 (.image-pages s)))
                    (max (max room live) (min (* 2 room) (* 12 working)))
                    (let [floor (max (* START-ROOM MIB) (* 2 (* PAGE cache-pages)))]
-                     (max working (min room (max floor (* 4 working))))))]
+                     (max working (<< (min room (max floor (* 4 working))) (.stretch s)))))]
     (set! (.limit s) (+ live headroom))))
 ; A stable, long-lived graph can dominate the cost of tracing. Retain
 ; marks in a prefix of the working heap for a limited number of cycles.
@@ -482,11 +491,14 @@ ret i64 0") (do))
           (let [run (and (ready? s) (or force (>= (.bytes s) (.limit s))))
                 log (and run (load (trace-cycles)))
                 minor (and (not force) (> (.minors s) 0))
-                start (if log (sched/now) 0)]
+                start (if run (sched/now) 0)]
             (when run (cycle! s force))
             ; Measure only the stopped interval spent collecting. Never
             ; write to a potentially locked stream with mutators parked.
-            (let [elapsed (if log (- (sched/now) start) 0) cycle (.cycles s)]
+            (let [end (if run (sched/now) 0) elapsed (- end start) cycle (.cycles s)]
+              (when run
+                (unless force (set! (.stretch s) (stretch-for (.stretch s) elapsed (- start (.ended s)))))
+                (set! (.ended s) end))
               (sched/start-world!)
               (when log (eprintln "Coil GC({}) Pause {} {}ns" cycle (if minor "Young" "Full") elapsed)))
             true))))
