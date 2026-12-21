@@ -29,6 +29,7 @@ java -cp classes fixture.LocalDeque >deques
 java -cp classes fixture.Budget >budget-results
 java -cp classes fixture.Layouts >layouts
 java -cp classes fixture.HostCalls 3000 >host-calls
+java -cp classes fixture.Reread >rereads
 # The first cell's constructor and accessor take 15 bytes. The 21-byte
 # helper can only fit after those two calls have disappeared.
 cat >budget.rules <<'RULES'
@@ -86,7 +87,10 @@ check_special() {
         "$vm" --java "$@" -cp special fixture.Special >actual 2>trace
     diff -u special-results actual
 }
-check_special
+# Compile the methods as roots, however the driver's loop gets its code.
+driver='rule driver match call when caller.name == "fixture.Special.main" => inline-budget(0)'
+printf '%s\n' "$driver" >special.rules
+check_special --rules special.rules
 for name in 'Parent.<init>' 'Parent.compute' 'Child.use'; do
     grep -Fq 'inline body fixture.Special$'"$name" trace
 done
@@ -100,13 +104,13 @@ if grep -Fq 'inline body fixture.Special$Parent.locked' trace; then
     echo 'Copied a synchronized superclass call' >&2
     exit 1
 fi
-printf '%s\n' 'disable fresh-receiver' >special.rules
+printf '%s\n' "$driver" 'disable fresh-receiver' >special.rules
 check_special --rules special.rules
 if grep -q 'fresh receiver ' trace; then
     echo 'A disabled receiver rule still shortened a dispatch' >&2
     exit 1
 fi
-printf '%s\n' 'disable special-calls' >special.rules
+printf '%s\n' "$driver" 'disable special-calls' >special.rules
 check_special --rules special.rules
 if grep -Eq 'inline body fixture.Special\$(Parent\.|Child\.use)' trace; then
     echo 'The disabled special-calls rule still copied an invokespecial' >&2
@@ -143,15 +147,27 @@ for release in 8 9; do
         exit 1
     fi
 done
-# Both kinds of object header at one site, in each tier and between them.
+# Both kinds of object header at one site, and memory read again after what
+# may have changed it, in each tier and between them.
 for after in 1 64 1024 0; do
     COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=$after \
         "$vm" --java -cp classes fixture.HostCalls 3000 >actual
     diff -u host-calls actual
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=$after \
+        "$vm" --java -cp classes fixture.Reread >actual
+    diff -u rereads actual
     COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=$after \
         "$vm" --java -cp classes fixture.Layouts >actual 2>trace
     diff -u layouts actual
 done
+# Leave optimized code in the middle of a loop, by either way of a branch.
+COIL_CLOJURE_TRACE_JAVA=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=2048 \
+    "$vm" --java -cp classes fixture.Reread >actual 2>trace
+diff -u rereads actual
+for at in 24 67; do
+    grep -Eq "^split branch in fixture.Reread.leave at bytecode [0-9]+ resumes at $at\$" trace
+done
+grep -q '^JVM resumed fixture.Reread.leave at bytecode 24 ' trace
 printf '{:paths ["classes"]}\n' >deps.edn
 test "$("$vm" "$root/tests/jvm/adaptive/layouts.clj")" = "Layouts OK"
 for after in 0 512 2000; do

@@ -95,6 +95,9 @@
                 (alone bool)
                 ; How often it was compiled for this, and where its code was.
                 (made i64) (places (ArrayList u64))
+                ; The Java loops that its code has no entry at, and those that
+                ; were found to need one.
+                (absent (ArrayList i64)) (long (ArrayList i64))
                 ; The addresses of the pool and of the links in its CIR.
                 (pool u32) (rt u32)
                 (sources (ArrayList Source)) (knowns (ArrayList Known))
@@ -185,7 +188,7 @@
 (defn job! [(own (slice u8)) (h pack/Head) (rows bool) (pool u32) (rt u32)] (-> (ptr Job))
   (let [a (malloc-allocator)]
     (alloc/box! a Job (Job :refine 0 :variant (p/cast (ptr cir/Func) 0) :data own :head h :out (machine/compiled-none) :state IDLE :rows rows :next (none)
-                           :sites (ArrayList::new [Site] a) :parts (ArrayList::new [Part] a) :users 0 :made 0 :places (ArrayList::new [u64] a) :alone false :pool pool :rt rt
+                           :sites (ArrayList::new [Site] a) :parts (ArrayList::new [Part] a) :users 0 :made 0 :places (ArrayList::new [u64] a) :absent (ArrayList::new [i64] a) :long (ArrayList::new [i64] a) :alone false :pool pool :rt rt
                            :sources (ArrayList::new [Source] a) :knowns (ArrayList::new [Known] a) :steady false
                            :wanted (ArrayList::new [u64] a) :seen (ArrayList::new [u64] a) :owners (ArrayList::new [u64] a) :owner 0 :base (none) :needless false :asked false))))
 (defn forget! [(j (ptr Job))] (-> void)
@@ -799,7 +802,10 @@
       (eprintln "optimized {} {} bytes at {:x}" (v/string (v/d template)) (len (.code out)) pc)
       (when (!= 0 (.refine j))
         (eprintln "JVM installed {:x} {} {:x} {}" template (.made j) pc (len (.code out)))))
-    (v/put-a! template pc) (count! cell 0 SETTLED)
+    (clear! (mut (.absent j)))
+    (when (and (!= 0 token) (!= 0 (v/c token))) (for [bci (v/view (v/c token))] (push! (mut (.absent j)) (v/number bci))))
+    ; Who is still in such a loop some time from now is there for long.
+    (v/put-a! template pc) (count! cell 0 (if (= 0 (len (.absent j))) SETTLED WAITING))
     (when (and (!= owner 0) (= 1 (.made j)))
       ; If it has a pool of its own already, for another number of arguments,
       ; the entry goes there.
@@ -962,10 +968,20 @@
     (when (= (word pc) (v/d cell)) (return-from :found true))
     (unless (none? j) (for [x (.places j)] (when (= x pc) (return-from :found true))))
     false))
+(defn among? [(xs (ptr (ArrayList i64))) (bci i64)] (-> bool)
+  (block :found (do (for [x xs] (when (= x bci) (return-from :found true))) false)))
+(defn absent? [(j (ptr Job)) (bci i64)] (-> bool) (among? (mut (.absent j)) bci))
+; Whether the next version has to have an entry at the loop at BCI: a run was
+; found in it that would not get out of the first code otherwise. The last
+; version has them all, since nothing can be made for such a run after it.
+(defn long-running? [(cell u64) (bci i64)] (-> bool)
+  (or (last-version? cell) (among? (mut (.long (job-of cell))) bci)))
 ;;; A count of a procedure has run out, in a closure that has its code: that of
 ;;; its runs, or with N that of the wrong guesses in the code that was made as
 ;;; the Nth.
-;;; With N = -1, a Java loop is also asking for its optimized entry.
+;;; With N = -1 - B, the Java loop at bytecode B is also asking for its
+;;; optimized entry. If that has none, a run has been in the loop since it
+;;; was put in place, and one is made that has.
 (defn hot :cc (cc/NativeCc::C) [(cell u64) (n i64) (args (ptr u64))] (-> u64)
   (let [self (p/cast u64 args) template (v/b cell) j (job-of cell)]
     (install-ready!)
@@ -975,7 +991,11 @@
       (or (none? j) (= DONE (atomic/read (mut (.state j)))))
       (do (count! cell self SETTLED)
           (when (and (!= self 0) (was-at? j cell (v/a self))) (v/put-a! self (v/a template)))
-          (cond (<= n 0) (do)
+          (cond (and (< n 0) (= self template) (current-plan? j cell (version cell)) (absent? j (- -1 n)))
+                (do (push! (mut (.long j)) (- -1 n))
+                    (compile-plan! j cell (v/a (version cell)))
+                    (count! cell self WAITING))
+                (<= n 0) (do)
                 (or (none? j) (not (kept? j)) (>= n AGAIN)) (guessing! cell NEVER)
                 (= n (.made j)) (promote! j cell)
                 :else (do)))
@@ -986,7 +1006,7 @@
           (if (.running (tier)) (do (promote! j cell) (count! cell self WAITING)) (count! cell self SETTLED)))
       :else (count! cell self WAITING))
     (when (.synchronous (tier)) (install-ready!))
-    (if (and (= n -1) (= self template) (!= (word (v/a template)) (v/d cell)))
+    (if (and (< n 0) (= self template) (!= (word (v/a template)) (v/d cell)) (or (none? j) (not (absent? j (- -1 n)))))
       (v/a template) 0)))
 (link/guard locked-hot hot)
 ;;; LIMIT is a number of entries, or 0 to leave all code as it is.

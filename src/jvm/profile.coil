@@ -238,11 +238,39 @@
     (when (and (> calls 0) (> cold (/ n 4)) (rules/expand? p pc name "jvm.hotSwitch" calls))
       (set! (.calls q) calls) (set! (.profile q) targets)
       (set! (.expanded p) true))))
-; Only skip forward over a substantial block. Other predecessors would
-; keep that block in the optimizing graph even after guarding this edge.
-(defn skippable? [(p (ptr Plan)) (q (ptr bc/Instruction))] (-> bool)
-  (and (.measure q) (bc/conditional? (.op q)) (>= (- (.a q) (.next q)) 12)
-       (= 0 (.incoming (bc/at p (.next q)))) (= 0 (.join q))))
+; Where the block begins to which conditional branch Q goes if TAKEN, or
+; else, if optimized code can do without that block; or 0. It has to come
+; later and be substantial or contain a call. Other predecessors would keep
+; it in the optimizing graph even after guarding this edge.
+(defn skipped-block [(p (ptr Plan)) (q (ptr bc/Instruction)) (taken bool)] (-> i64)
+  (block :done (let [start (if taken (.a q) (.next q))]
+    (if (or (not (.measure q)) (not (bc/conditional? (.op q))) (!= 0 (.join q)) (<= (.a q) (.next q))
+            (!= (.incoming (bc/at p start)) (if taken 1 0)))
+      0
+      (let [(mut i) start (mut call) false (mut end) false]
+        ; Control can also fall into the target from what is before it.
+        (when taken
+          (let [(mut before) (.next q)]
+            (while (< (.next (bc/at p before)) start) (set! before (.next (bc/at p before))))
+            (unless (bc/exits? (.op (bc/at p before))) (return-from :done 0))))
+        (while (not end)
+          (let [op (.op (bc/at p i))]
+            (when (between? op 182 189) (set! call true))
+            (set! i (.next (bc/at p i)))
+            (set! end (or (bc/exits? op) (>= i (.size p)) (> (.incoming (bc/at p i)) 0)))))
+        (if (or call (>= (- i start) 12)) start 0))))))
+; Whether one run of the method can stay in the loop at PC for long, so that
+; it is worth entering optimized code there. Such an entrance costs what is
+; known before the loop. Without any count outside the loops, assume it can.
+(const LONG-LOOP 64)
+(defn long-loop? [(p (ptr Plan)) (pc i64)] (-> bool)
+  (let [(mut inside) 0 (mut outside) 0 end (.last-backedge (bc/at p pc))]
+    (for [i (range 0 (.size p))]
+      (let [q (bc/at p i)]
+        (cond (and (>= i pc) (<= i end)) (set! inside (max inside (.visits q)))
+              (not (.in-loop q)) (set! outside (max outside (.visits q)))
+              :else (do))))
+    (and (> inside 0) (or (= outside 0) (> inside (* LONG-LOOP outside))))))
 (defn array-limit [(p (ptr Plan)) (name String) (pc i64) (kind i64) (calls i64)] (-> i64)
   (cond (or (= kind 0) (= kind val/BOOLEANS)) v/SHORT-COPY
         (< kind 0) -1
@@ -251,16 +279,19 @@
 (defn snapshot! [(p (ptr Plan)) (name String) (sites u64) (ranked u64)] (-> void)
   (for [s (v/view sites)]
     (let [pc (v/number (v/b s)) q (bc/at p pc) k (.op q) calls (v/phase s)]
+      (set! (.visits q) calls)
       (cond
         (bc/conditional? k)
         (let [fallthrough (v/a s) other (v/phase fallthrough)]
           (rules/weights! p pc name calls other)
           ; Use real observations here, even when a user rule assigns
           ; different weights for machine code scheduling.
-          (when (and (!= ranked 0) (> calls 0) (= other 0) (skippable? p q)
-                     (rules/expand? p pc name "jvm.hotBranch" calls))
-            (set! (.profile q) fallthrough)
-            (set! (.expanded p) true)))
+          (let [unseen (cond (= ranked 0) 0 (and (> calls 0) (= other 0)) (skipped-block p q false)
+                             (and (> other 0) (= calls 0)) (skipped-block p q true) :else 0)]
+            (when (and (!= 0 unseen) (rules/expand? p pc name "jvm.hotBranch" (max calls other)))
+              (set! (.profile q) (if (= other 0) fallthrough s))
+              (set! (.unseen q) unseen)
+              (set! (.expanded p) true))))
         (bc/switch? k) (switch-profile! p q pc name (v/a s))
         ; Loop load counts have no site. A second row with a site is
         ; recorded only on the slow path of the byte implementation.

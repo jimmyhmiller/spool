@@ -123,7 +123,7 @@
         (e/assign! g result have)
         (e/branch! g (e/cmp g cir/P-EQ have zero) make done))
       (e/at! g make)
-      (let [obj (e/raw-call! g link/FLOAT (e/ld g ref 24) zero zero)]
+      (let [obj (helper! g link/FLOAT (e/ld g ref 24) zero zero HIDDEN)]
         (e/st! g ref 8 obj)
         (e/assign! g result obj))
       (e/jump! g done)
@@ -155,7 +155,7 @@
   (let [g (.g x) skip (e/block! g) check (e/cold! g)]
     (e/branch! g (e/cmp g cir/P-EQ (e/ld g (.crowd x) 0) (e/iconst g 1)) skip check)
     (e/at! g check)
-    (checked! x (e/raw-call! g link/POLL (.self g) (.argc g) (.argv g)))
+    (checked! x (helper! g link/POLL (.self g) (.argc g) (.argv g) HIDDEN))
     (e/jump! g skip) (e/at! g skip)))
 (defn condition [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> u32)
   (let [g (.g x) k (.op q) identity (or (= k 165) (= k 166))
@@ -186,21 +186,21 @@
       (observe! x (v/make v/BOX 0 0 0 0 0) test))
     (cond
       (!= 0 (.join q)) (do (select! x q base test) (e/jump! g (dest x (.join q))))
-      ; The test has consumed its operands. Resume at its fallthrough
-      ; with that block's exact verifier frame. No effect is replayed.
+      ; The test has consumed its operands. Resume where it leads, with
+      ; that block's exact verifier frame. No effect is replayed.
       ; A local Double or scalar object needs its native frame.
-      (and (!= 0 (.cell x)) (!= 0 (.profile q)) (= 0 (.box-bytes x))
+      (and (!= 0 (.cell x)) (!= 0 (.unseen q)) (= 0 (.box-bytes x))
            (not (.objects x))
-           (.resume (bc/at (.plan x) (.next q))) (not (tier/last-version? (.cell x))))
-      (let [cold (e/cold! g) exits (guards/enter! g (.pc x) (v/intern "branch") guards/BRANCH)]
+           (.resume (bc/at (.plan x) (.unseen q))) (not (tier/last-version? (.cell x))))
+      (let [cold (e/cold! g) taken (= (.unseen q) (.a q)) exits (guards/enter! g (.pc x) (v/intern "branch") guards/BRANCH)]
         (when (load (tier/trace))
-          (eprintln "split branch in {} at bytecode {} resumes at {}" (v/string (.name g)) (.pc x) (.next q)))
-        (e/branch! g test (dest x (.a q)) cold)
+          (eprintln "split branch in {} at bytecode {} resumes at {}" (v/string (.name g)) (.pc x) (.unseen q)))
+        (if taken (e/branch! g test cold (dest x (.next q))) (e/branch! g test (dest x (.a q)) cold))
         (e/at! g cold)
         (when (!= 0 exits) (guards/bump! g exits))
         ; Resuming after the branch skips its baseline edge counter.
         (guards/bump! g (.profile q))
-        (cold-edge! x (.next q)))
+        (cold-edge! x (.unseen q)))
       :else
       (do (when (<= (.a q) (.pc x)) (poll! x))
           (let [f (.f g) b (cir/cur-block f)]
@@ -426,38 +426,60 @@
     (guard! (.g x) (present! (.g x) obj) miss) (object! (.g x) obj v/STR miss)))
 (defn instance! [(g (ptr Gen)) (x u32) (key u64) (miss u32)] (-> void)
   (reference! g x miss) (exact-class! g x key miss))
-(defstruct Write [(op i64) (slots u32) (index u32) (value u32) (heap bool)])
+(defstruct Write [(op i64) (slots u32) (index u32) (value u32) (heap bool) (group i64)])
 (defn address [(g (ptr Gen)) (slots u32) (i u32) (kind u64)] (-> u32)
   (prim/bin g op/OP-ADD slots (prim/bin g op/OP-MUL i (e/iconst g (v/stride kind)))))
+; The kinds of memory that e/grouped! tells apart: each field, the elements
+; of arrays by how they are kept, and what no Java code can name, such as
+; headers. Fields that share a number are only taken to be one.
+(const HIDDEN 1)
+(const ELEMENTS 2)
+(defn elements [(kind u64)] (-> i64) (+ ELEMENTS (p/cast i64 kind)))
+(defn field-group [(owner u64) (slot i64)] (-> i64)
+  (+ 64 (& (+ (* 31 (>> (p/cast i64 owner) 3)) slot) (- (<< 1 30) 1))))
+; The group of word I of a new instance, which a superclass may declare.
+(defn word-group [(type u64) (i i64)] (-> i64)
+  (let [(mut c) type]
+    (while (and (!= 0 (.parent (l/class c))) (< i (l/instance-words (.parent (l/class c)))))
+      (set! c (.parent (l/class c))))
+    (field-group c i)))
+(defn st-as! [(g (ptr Gen)) (base u32) (off i64) (value u32) (group i64)] (-> void)
+  (e/grouped! g (cir/store-mem! (.f g) base value off 8) group 8) (do))
+; A function of the runtime that writes to no other memory that compiled code
+; reads than of GROUP, and runs no Java code. It can wait for other threads.
+(defn helper! [(g (ptr Gen)) (slot i64) (x u32) (n u32) (args u32) (group i64)] (-> u32)
+  (e/grouped! g (e/raw-call! g slot x n args) group 0))
 ; Mirror v/put! for linked JIT sites. Only the sealed heap image
 ; needs a remembered-set entry. Publication is a release in both cases.
-(defn write-reference! [(g (ptr Gen)) (slots u32) (i u32) (value u32)] (-> void)
+(defn write-reference! [(g (ptr Gen)) (slots u32) (i u32) (value u32) (group i64)] (-> void)
   (let [boundary (load (gc/boundary))]
-    (if (= boundary 0) (do (e/raw-call! g link/JAVA-WRITE slots i value) (do))
+    (if (= boundary 0) (do (helper! g link/JAVA-WRITE slots i value group) (do))
       (let [heap (e/block! g) image (e/cold! g) done (e/block! g)]
         (e/branch! g (e/cmp g cir/P-ULT slots (e/iconst g (p/cast i64 boundary))) image heap)
         (e/at! g heap)
-        (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID (address g slots i 0) value 5 8)
+        (e/grouped! g (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID (address g slots i 0) value 5 8) group 8)
         (e/jump! g done)
         (e/at! g image)
-        (e/raw-call! g link/JAVA-WRITE slots i value)
+        (helper! g link/JAVA-WRITE slots i value group)
         (e/jump! g done)
         (e/at! g done)))))
 (defn commit! [(g (ptr Gen)) (w Write)] (-> void)
   (cond (.heap w)
-        (do (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID
-                     (address g (.slots w) (.index w) 0) (.value w) 5 8) (do))
-        (= (.op w) 83) (write-reference! g (.slots w) (.index w) (.value w))
+        (do (e/grouped! g (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID
+                                    (address g (.slots w) (.index w) 0) (.value w) 5 8) (.group w) 8) (do))
+        (= (.op w) 83) (write-reference! g (.slots w) (.index w) (.value w) (.group w))
         (= (.op w) 181)
-        (do (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID (.slots w) (.value w) 7 8) (do))
+        (do (e/grouped! g (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID (.slots w) (.value w) 7 8) (.group w) 8) (do))
         :else
         (let [kind (storage (- (.op w) 33))]
-          (cir/store-mem! (.f g) (address g (.slots w) (.index w) kind) (.value w) 0 (v/stride kind)) (do))))
+          (e/grouped! g (cir/store-mem! (.f g) (address g (.slots w) (.index w) kind) (.value w) 0 (v/stride kind))
+                      (.group w) (v/stride kind)) (do))))
 (defn load-element! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (slots u32) (i u32) (kind u64)] (-> void)
   (let [g (.g x)]
     (put! x base
-      (cir/load-mem! (.f g) (prim/type-of (.result q)) (address g slots i kind) 0 (v/stride kind)
-                     (or (= kind v/A-INT) (= kind v/A-BYTE) (= kind v/A-SHORT))))))
+      (e/grouped! g (cir/load-mem! (.f g) (prim/type-of (.result q)) (address g slots i kind) 0 (v/stride kind)
+                                   (or (= kind v/A-INT) (= kind v/A-BYTE) (= kind v/A-SHORT)))
+                  (elements kind) (v/stride kind)))))
 (defn array-layout! [(g (ptr Gen)) (array u32) (op i64) (miss u32)] (-> u32)
   (object! g array v/ARRAY miss)
   (guard! g (e/cmp g cir/P-EQ (e/ld g array 40) (e/iconst g (p/cast i64 (storage op)))) miss)
@@ -518,11 +540,12 @@
             store
             (let [value (cond (.booleans q) (box-boolean! g (operand x (+ base 2)))
                               (= k 83) (boxed x (+ base 2)) :else (operand x (+ base 2)))
-                  w (Write :op (if (.booleans q) 83 k) :slots slots :index i :value value :heap heap)]
+                  w (Write :op (if (.booleans q) 83 k) :slots slots :index i :value value :heap heap
+                           :group (elements (storage (if (.booleans q) profile/BOOLEAN-LOAD (- k 33)))))]
               (when (and (= k 83) (not heap)) (store-guard! x q array value miss))
               (if (= 0 (p/cast u64 pending)) (commit! g w) (store! pending w)))
             (.booleans q)
-            (put! x base (boolean! g (e/ld g (address g slots i 0) 0) miss))
+            (put! x base (boolean! g (e/grouped! g (e/ld g (address g slots i 0) 0) (elements 0) 8) miss))
             :else
             (load-element! x q base slots i (storage op))))))))
 ; A speculative result may use a different representation of the first
@@ -554,7 +577,7 @@
             ; A subtype still allows reads. Only exact Object[] in the
             ; ordinary heap permits a release store without a barrier.
             (when (!= writes (cir/none))
-              (guard! g (e/cmp g cir/P-EQ (e/ld g obj 32) (e/lit g (v/intern "[Ljava.lang.Object;"))) done)
+              (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 32) (e/lit g (v/intern "[Ljava.lang.Object;"))) done)
               (let [image (e/cmp g cir/P-ULT data (e/iconst g (p/cast i64 (load (gc/boundary)))))]
                 (e/assign! g writes (cir/op3! (.f g) op/OP-SELECT op/T-I64 image zero length 0 0))))
             (e/jump! g done) (e/at! g done)))))))
@@ -571,7 +594,7 @@
 (defn copy-range! [(g (ptr Gen)) (a u32) (i u32) (kind u64) (size u32) (miss u32)] (-> void)
   (object! g a v/ARRAY miss)
   (guard! g (e/cmp g cir/P-EQ (e/ld g a 40) (e/iconst g (p/cast i64 kind))) miss)
-  (let [len (e/ld g a 8)]
+  (let [len (e/ld-lasting g a 8)]
     (guard! g (e/cmp g cir/P-UGE len size) miss)
     (guard! g (e/cmp g cir/P-ULE i (prim/bin g op/OP-SUB len size)) miss)))
 (defn copy-words! [(g (ptr Gen)) (src u32) (i u32) (dst u32) (j u32) (kind u64) (n i64)] (-> void)
@@ -579,10 +602,10 @@
     (let [from (address g (e/ld g src 24) i kind) to (address g (e/ld g dst 24) j kind)
           w (v/stride kind) (mut data) (zeroed (array u32 dispatch/SHORT-COPY))]
       (for [k (range 0 n)]
-        (store! (index (mut data) k) (cir/load-mem! (.f g) op/T-I64 from (* k w) w false)))
+        (store! (index (mut data) k) (e/grouped! g (cir/load-mem! (.f g) op/T-I64 from (* k w) w false) (elements kind) w)))
       (for [k (range 0 n)]
-        (if (= kind 0) (write-reference! g to (e/iconst g k) (get data k))
-          (do (cir/store-mem! (.f g) to (get data k) (* k w) w) (do)))))))
+        (if (= kind 0) (write-reference! g to (e/iconst g k) (get data k) (elements 0))
+          (do (e/grouped! g (cir/store-mem! (.f g) to (get data k) (* k w) w) (elements kind) w) (do)))))))
 ; Check both ranges, the storage tags and the exact Java array types
 ; before the first write. Reading the entire range first gives memmove
 ; semantics on overlap. Covariant copies retain the runtime's partial
@@ -595,7 +618,7 @@
         size (operand x (+ base 4)) done (e/block! g)]
     (copy-range! g src i kind size miss)
     (copy-range! g dst j kind size miss)
-    (guard! g (e/cmp g cir/P-EQ (e/ld g src 32) (e/ld g dst 32)) miss)
+    (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g src 32) (e/ld-lasting g dst 32)) miss)
     (when (and (>= other 0) (load (tier/trace)) (= 0 (.outer x)))
       (eprintln "copy lengths {} {} in {} at bytecode {}" n other (v/string (.name g)) (.pc x)))
     (for [len [n other]]
@@ -607,8 +630,8 @@
     ; Unseen lengths can still use the checked addresses. Keep them out
     ; of the host method resolver and avoid reboxing the three integers.
     (let [from (address g (e/ld g src 24) i kind) to (address g (e/ld g dst 24) j kind)]
-      (if (= kind 0) (e/raw-call! g link/JAVA-MOVE-REFS to size from)
-        (e/raw-call! g link/JAVA-MOVE-BYTES to (prim/bin g op/OP-MUL size (e/iconst g (v/stride kind))) from))
+      (if (= kind 0) (helper! g link/JAVA-MOVE-REFS to size from (elements 0))
+        (helper! g link/JAVA-MOVE-BYTES to (prim/bin g op/OP-MUL size (e/iconst g (v/stride kind))) from (elements kind)))
       (e/jump! g done))
     (e/at! g done)
     (fallback! x q base verify/REF miss)))
@@ -660,7 +683,7 @@
         (and (!= 0 (.fresh r)) (l/subclass? (.fresh r) (v/a cell))))))
 (defn field! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (cell u64) (miss u32) (pending (ptr Write))] (-> void)
   (let [g (.g x) k (.op q) m (l/info cell) i (.slot m)
-        ordinary (not (cf/has? (.flags m) cf/VOLATILE))
+        ordinary (not (cf/has? (.flags m) cf/VOLATILE)) group (field-group (v/a cell) i)
         slots (cond (< k 180) (e/ld g (e/lit g (.statics (l/class (v/a cell)))) 24)
                     (known-receiver? x base cell) (operand x base)
                     (trusted? (v/a cell))
@@ -671,20 +694,20 @@
       ; a read after a write in the same thread the value written. What a
       ; reference leads to was stored before it with release ordering, and
       ; is read through an address that depends on it.
-      (let [value (if ordinary (e/ld g slots (* i 8))
+      (let [value (if ordinary (e/grouped! g (e/ld g slots (* i 8)) group 8)
                     (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g slots (* i 8)) 6 8))]
         (put! x base (prim/from-bits g (.result q) value)))
       (let [pos (- (.depth q) 1) t (.kind (stack x pos)) stage (!= 0 (p/cast u64 pending))]
         (if (= 1 (v/length (.desc m)))
           (let [value (if (= t verify/INT) (narrow! g (v/string (.result (.sig m))) (operand x pos))
                         (prim/bits g t (operand x pos))) address (e/add g slots (* i 8))]
-            (if stage (store! pending (Write :op 181 :slots address :index 0 :value value :heap false))
-              (do (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID address value (if ordinary 7 5) 8) (do))))
+            (if stage (store! pending (Write :op 181 :slots address :index 0 :value value :heap false :group group))
+              (do (e/grouped! g (cir/op2! (.f g) op/OP-ATOMIC-STORE op/T-VOID address value (if ordinary 7 5) 8) group 8) (do))))
           (let [value (boxed x pos) offset (e/iconst g i)
                 ; No Java code runs before the heap image is sealed, so
                 ; compact instances are never in it.
                 heap (and (= k 181) (trusted? (v/a cell)))
-                write (Write :op 83 :slots slots :index offset :value value :heap heap)]
+                write (Write :op 83 :slots slots :index offset :value value :heap heap :group group)]
             (if stage (store! pending write) (commit! g write))))))))
 (defn field-body! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (cell u64) (miss u32)] (-> void)
   (field! x q base cell miss (p/cast (ptr Write) 0)))
@@ -720,7 +743,7 @@
         (e/branch! g (prim/bin g op/OP-AND obj (e/iconst g 1)) done boxed)
         (e/at! g boxed)
         (object! g obj tag miss)
-        (guard! g (e/cmp g cir/P-EQ (e/ld g obj 8) (e/iconst g 0)) miss)
+        (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 8) (e/iconst g 0)) miss)
         (e/jump! g done)
         (e/at! g done))
       (= tag v/INSTANCE) (instance! g obj key miss)
@@ -728,11 +751,11 @@
       (do (object! g obj tag miss)
           (cond
             (= tag v/OBJECT)
-            (do (guard! g (e/cmp g cir/P-EQ (e/ld g obj 8) (e/iconst g 0)) miss)
-                (guard! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g key)) miss))
-            (= tag v/ARRAY) (guard! g (e/cmp g cir/P-EQ (e/ld g obj 32) (e/lit g key)) miss)
+            (do (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 8) (e/iconst g 0)) miss)
+                (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 24) (e/lit g key)) miss))
+            (= tag v/ARRAY) (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 32) (e/lit g key)) miss)
             (or (= tag v/LONG) (= tag v/BIGINT))
-            (guard! g (e/cmp g cir/P-EQ (e/ld g obj 8) (e/iconst g (v/number key))) miss)
+            (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g obj 8) (e/iconst g (v/number key))) miss)
             :else (do))))
     ; Mismatched classes need no epoch load. Validate the selected
     ; answer after matching its immutable representation.
@@ -909,10 +932,10 @@
         floating (e/block! g) done (e/block! g)]
     (e/reference! g obj ptr miss)
     (e/at! g ptr)
-    (let [tag (e/ld g obj 0)]
+    (let [tag (e/ld-lasting g obj 0)]
       (e/branch! g (e/cmp g cir/P-EQ tag (e/iconst g v/LONG)) integral floating)
       (e/at! g integral)
-      (let [n (e/ld g obj 24)]
+      (let [n (e/ld-lasting g obj 24)]
         (put! x base (if (= code host/INT-VALUE) (prim/extend g n 32) (prim/convert g 138 n))))
       (e/jump! g done)
       (e/at! g floating)
@@ -944,8 +967,8 @@
           (guard! g (e/cmp g cir/P-ULE b n) miss)
           (guard! g (e/cmp g cir/P-ULE a b) miss)
           (copy-range! g dst off v/A-CHAR size miss)
-          (e/raw-call! g link/JAVA-WIDEN (address g (e/ld g dst 24) off v/A-CHAR)
-                       size (prim/bin g op/OP-ADD (e/add g obj 16) a))
+          (helper! g link/JAVA-WIDEN (address g (e/ld g dst 24) off v/A-CHAR)
+                       size (prim/bin g op/OP-ADD (e/add g obj 16) a) (elements v/A-CHAR))
           (do))
         :else
         (let [i (operand x (+ base 1))]
@@ -957,7 +980,7 @@
     (let [off (if full (e/iconst g 0) (operand x (+ base 2)))
           n (if full (array-layout! g a 52 miss) (operand x (+ base 3)))]
       (unless full (copy-range! g a off v/A-CHAR n miss))
-      (let [value (e/raw-call! g link/JAVA-FROM-CHARS a off n)]
+      (let [value (helper! g link/JAVA-FROM-CHARS a off n HIDDEN)]
         (for [i (v/view (.aliases q))] (e/assign! g (place x (v/number i) verify/REF) value))))))
 ; Objects.equals checks identity even for null or a receiver with an
 ; override. A virtual equals must dispatch first. Only String is final
@@ -975,14 +998,14 @@
     (object! g right v/STR done)
     ; start-text! clears the last partial word, including padding.
     ; Check the byte count separately for strings with embedded NULs.
-    (let [n (e/ld g left 8) short (e/block! g) longer (e/block! g)]
-      (guard! g (e/cmp g cir/P-EQ n (e/ld g right 8)) done)
+    (let [n (e/ld-lasting g left 8) short (e/block! g) longer (e/block! g)]
+      (guard! g (e/cmp g cir/P-EQ n (e/ld-lasting g right 8)) done)
       (e/branch! g (e/cmp g cir/P-ULE n (e/iconst g 8)) short longer)
       (e/at! g short)
-      (e/assign! g out (e/cmp g cir/P-EQ (e/ld g left 16) (e/ld g right 16)))
+      (e/assign! g out (e/cmp g cir/P-EQ (e/ld-lasting g left 16) (e/ld-lasting g right 16)))
       (e/jump! g done)
       (e/at! g longer)
-      (e/assign! g out (e/cmp g cir/P-EQ (e/raw-call! g link/EQUAL left right zero) (e/lit g v/TRUE)))
+      (e/assign! g out (e/cmp g cir/P-EQ (helper! g link/EQUAL left right zero HIDDEN) (e/lit g v/TRUE)))
       (e/jump! g done))
     (e/at! g done)
     (put! x base (e/use! g out))))
@@ -995,7 +1018,7 @@
       (= code profile/STRING-EQUALS) (string-equals! x base false miss)
       (= code profile/STRING-HASH)
       (let [obj (operand x base) zero (e/iconst g 0)
-            off (prim/bin g op/OP-AND (e/add g (e/ld g obj 8) 24) (e/iconst g -8))
+            off (prim/bin g op/OP-AND (e/add g (e/ld-lasting g obj 8) 24) (e/iconst g -8))
             at (prim/bin g op/OP-ADD obj off)
             word (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 at 7 8)
             ready (e/block! g) compute (e/block! g) done (e/block! g)]
@@ -1004,7 +1027,7 @@
         (put! x base (prim/bin g op/OP-ASHR word (e/iconst g 32)))
         (e/jump! g done)
         (e/at! g compute)
-        (put! x base (e/raw-call! g link/JAVA-STRING-HASH obj zero zero))
+        (put! x base (helper! g link/JAVA-STRING-HASH obj zero zero HIDDEN))
         (e/jump! g done)
         (e/at! g done))
       :else (ascii! x base code miss))))
@@ -1018,7 +1041,7 @@
     (when (load (tier/trace)) (log-site! x "mixed string" (profile/builtin (.plan x) q)))
     (e/reference! g obj reference miss)
     (e/at! g reference)
-    (let [tag (e/ld g obj 0)]
+    (let [tag (e/ld-lasting g obj 0)]
       (e/branch! g (e/cmp g cir/P-EQ tag (e/iconst g v/STR)) text other)
       (e/at! g other))
     (exact-class! g obj (v/a row) miss)
@@ -1038,11 +1061,11 @@
         i (if full (e/iconst g 0) (operand x (+ base 1)))
         j (if full size (operand x (+ base 2)))
         value (operand x (+ base (if full 1 3)))]
-    (guard! g (e/cmp g cir/P-EQ (e/ld g a 32) (e/lit g (v/intern "[Ljava.lang.Object;"))) miss)
+    (guard! g (e/cmp g cir/P-EQ (e/ld-lasting g a 32) (e/lit g (v/intern "[Ljava.lang.Object;"))) miss)
     (unless full
       (guard! g (e/cmp g cir/P-ULE j size) miss)
       (guard! g (e/cmp g cir/P-ULE i j) miss))
-    (e/raw-call! g link/JAVA-FILL-REFS (address g (e/ld g a 24) i 0) (prim/bin g op/OP-SUB j i) value)
+    (helper! g link/JAVA-FILL-REFS (address g (e/ld g a 24) i 0) (prim/bin g op/OP-SUB j i) value (elements 0))
     (do)))
 (defn collection! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (miss u32)] (-> void)
   (let [g (.g x) obj (operand x base) zero (e/iconst g 0) add (= (.expansion q) host/LIST-ADD)]
@@ -1055,7 +1078,7 @@
         (do
           (guard! g (e/cmp g cir/P-EQ (e/ld g state 8) zero) miss)
           (guard! g (e/cmp g cir/P-EQ (e/ld g state 32) zero) miss)
-          (e/raw-call! g link/JAVA-LIST-ADD obj (operand x (+ base 1)) zero)
+          (helper! g link/JAVA-LIST-ADD obj (operand x (+ base 1)) zero HIDDEN)
           (put! x base (e/iconst g 1)))
         ; Both queries can be answered by an acquire load of the
         ; current size. A nonempty poll must still remove one item.
@@ -1074,7 +1097,7 @@
         (e/branch! g (e/cmp g cir/P-EQ y zero) ready check)
         (e/at! g check) (object! g y v/STR miss) (e/jump! g ready)
         (e/at! g ready)))
-    (put! x base (e/raw-call! g link/JAVA-APPEND obj y (e/iconst g (if unit 1 0))))))
+    (put! x base (helper! g link/JAVA-APPEND obj y (e/iconst g (if unit 1 0)) HIDDEN))))
 (defn enum-value! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (miss u32)] (-> void)
   (let [g (.g x) obj (operand x base) done (e/block! g)
         (mut rows) (zeroed (array u64 dispatch/CAPACITY))
@@ -1125,14 +1148,14 @@
         (object! g obj v/OBJECT miss)
         (guard! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g (dispatch/metadata (.profile q)))) miss)
         (guard! g (e/cmp g cir/P-EQ (e/ld g obj 40) zero) miss)
-        (let [value (e/raw-call! g link/JAVA-LOCAL obj zero zero)]
+        (let [value (helper! g link/JAVA-LOCAL obj zero zero HIDDEN)]
           (guard! g (e/cmp g cir/P-NE value (e/lit g v/ABSENT)) miss)
           (put! x base value)))
       (= code host/EQUALS) (string-equals! x base true miss)
       (or (= code host/LOCALE-UPPER) (= code host/LOCALE-LOWER))
       (let [text (operand x base) upper (e/iconst g (if (= code host/LOCALE-UPPER) 1 0))]
         (string! x q text miss)
-        (let [out (e/raw-call! g link/JAVA-LOCALE-CASE text (operand x (+ base 1)) upper)]
+        (let [out (helper! g link/JAVA-LOCALE-CASE text (operand x (+ base 1)) upper HIDDEN)]
           (checked! x out)
           (put! x base out)))
       (or (between? code profile/STRING-LENGTH profile/STRING-EQUALS) (= code profile/GET-CHARS))
@@ -1141,23 +1164,23 @@
       (= code host/PARSE-DOUBLE)
       (let [obj (operand x base) zero (e/iconst g 0)]
         (guard! g (present! g obj) miss)
-        (let [bits (e/raw-call! g link/JAVA-DECIMAL obj zero zero)]
+        (let [bits (helper! g link/JAVA-DECIMAL obj zero zero HIDDEN)]
           (guard! g (e/cmp g cir/P-NE bits (e/iconst g (p/cast i64 num/FULL-PARSE))) miss)
           (put! x base (prim/from-bits g verify/DOUBLE bits))))
       (= code profile/SUBSTRING)
       (let [obj (operand x base)]
         (string! x q obj miss)
-        (let [text (e/raw-call! g link/JAVA-SUBSTRING obj (operand x (+ base 1)) (operand x (+ base 2)))]
+        (let [text (helper! g link/JAVA-SUBSTRING obj (operand x (+ base 1)) (operand x (+ base 2)) HIDDEN)]
           (checked! x text)
           (put! x base text)))
       (or (= code profile/INDEX-STRING) (= code profile/INDEX-CHAR))
       (let [obj (operand x base) pos (+ base 1)]
         (string! x q obj miss)
         (when (= code profile/INDEX-STRING) (guard! g (present! g (operand x pos)) miss))
-        (put! x base (e/raw-call! g link/JAVA-INDEX obj (boxed x pos) (operand x (+ base 2)))))
+        (put! x base (helper! g link/JAVA-INDEX obj (boxed x pos) (operand x (+ base 2)) HIDDEN)))
       (or (= code host/BOX-INT) (= code host/BOX-LONG))
-      (put! x base (e/raw-call! g link/JAVA-BOX-INTEGER (operand x base)
-                                (e/iconst g (if (= code host/BOX-INT) 1 0)) (e/iconst g 0)))
+      (put! x base (helper! g link/JAVA-BOX-INTEGER (operand x base)
+                                (e/iconst g (if (= code host/BOX-INT) 1 0)) (e/iconst g 0) HIDDEN))
       (= code host/STRING-CHARS) (string-chars! x q base miss)
       (prim/intrinsic? code) (put! x base (prim/intrinsic! g code (operand x base) (if (= 2 (.pops q)) (operand x (+ base 1)) (cir/none))))
       (or (= code host/BOOL-TRUE) (= code host/BOOL-FALSE))
@@ -1187,7 +1210,7 @@
 ; take fresh slots first. The slow call can use the free list or collect.
 (defn reserve! [(x (ptr Emit)) (q (ptr Instruction)) (bytes i64) (mode u64)] (-> u32)
   (let [g (.g x) flags (e/iconst g (p/cast i64 mode)) n (e/iconst g bytes)]
-    (if (not (.bump q)) (e/raw-call! g link/JAVA-STORAGE flags n (.out g))
+    (if (not (.bump q)) (helper! g link/JAVA-STORAGE flags n (.out g) HIDDEN)
       (let [size (+ bytes 8) bucket (gc/bin size) stride (gc/class-size bucket)
             tp (cir/op0! (.f g) op/OP-THREAD-POINTER op/T-I64 0 0)
             thread (e/ld g tp (* 8 (load (sched/key))))
@@ -1197,12 +1220,12 @@
             fresh (e/block! g) refill (e/cold! g) done (e/block! g) storage (e/local! g)]
         (e/branch! g (e/cmp g cir/P-ULT pos end) fresh refill)
         (e/at! g fresh)
-        (e/st! g thread at (e/add g pos stride))
-        (e/st! g pos 0 (e/iconst g (p/cast i64 (gc/allocation-header size mode))))
+        (st-as! g thread at (e/add g pos stride) HIDDEN)
+        (st-as! g pos 0 (e/iconst g (p/cast i64 (gc/allocation-header size mode))) HIDDEN)
         (e/assign! g storage (e/add g pos 8))
         (e/jump! g done)
         (e/at! g refill)
-        (e/assign! g storage (e/raw-call! g link/JAVA-STORAGE flags n (.out g)))
+        (e/assign! g storage (helper! g link/JAVA-STORAGE flags n (.out g) HIDDEN))
         (e/jump! g done)
         (e/at! g done)
         (e/use! g storage)))))
@@ -1213,9 +1236,8 @@
         zero (e/iconst g 0) obj (reserve! x q (sizeof v/Obj) gc/BARRIER)]
     (when (load (tier/trace))
       (eprintln "JVM layout thread {} java.lang.Double{}" (+ (sizeof v/Obj) 8) (v/string (allocation-path x))))
-    (e/st! g obj 0 (e/iconst g v/DOUBLE))
-    (e/st! g obj 8 zero) (e/st! g obj 16 zero) (e/st! g obj 24 bits)
-    (e/st! g obj 32 zero) (e/st! g obj 40 zero) (e/st! g obj 48 zero)
+    (st-as! g obj 0 (e/iconst g v/DOUBLE) HIDDEN)
+    (for [i (range 1 7)] (st-as! g obj (* 8 i) (if (= i 3) bits zero) HIDDEN))
     obj))
 ; Mirror loader.new-object, value.short-array and value.zeros. Reserve a
 ; separate pointer-free payload first, as the header reservation can
@@ -1229,8 +1251,8 @@
     (when (load (tier/trace))
       (eprintln "JVM layout {} {} {}{}" (if (.bump q) "thread" "runtime") (+ 8 (* 8 words))
                 (l/name type) (v/string (allocation-path x))))
-    (e/st! g obj 0 (e/iconst g (p/cast i64 (.shape (l/class type)))))
-    (for [i (range 1 words)] (e/st! g obj (* 8 i) zero))
+    (st-as! g obj 0 (e/iconst g (p/cast i64 (.shape (l/class type)))) HIDDEN)
+    (for [i (range 1 words)] (st-as! g obj (* 8 i) zero (word-group type i)))
     obj))
 (defn small-block! [(x (ptr Emit)) (q (ptr Instruction)) (type u64) (n i64)] (-> u32)
   (let [g (.g x) object (= 187 (.op q)) zero (e/iconst g 0)
@@ -1250,19 +1272,20 @@
             size (+ (+ (sizeof v/Obj) bytes) (if separate 16 8))]
         (if object (eprintln "JVM layout {} {} {}{}" allocator size (l/name type) path)
           (eprintln "JVM layout {} {} {}{} length {}" allocator size (v/string type) path n))))
-    (e/st! g obj 0 (e/iconst g (if object v/OBJECT v/ARRAY)))
-    (e/st! g obj 8 (if object zero (e/iconst g n)))
-    (e/st! g obj 16 zero) (e/st! g obj 24 a) (e/st! g obj 32 b)
-    (e/st! g obj 40 (e/iconst g kind)) (e/st! g obj 48 d)
+    (st-as! g obj 0 (e/iconst g (if object v/OBJECT v/ARRAY)) HIDDEN)
+    (st-as! g obj 8 (if object zero (e/iconst g n)) HIDDEN)
+    (st-as! g obj 16 zero HIDDEN) (st-as! g obj 24 a HIDDEN) (st-as! g obj 32 b HIDDEN)
+    (st-as! g obj 40 (e/iconst g kind) HIDDEN) (st-as! g obj 48 d HIDDEN)
     (for [i (range 0 cells)]
-      (if separate (e/st! g data (* 8 i) initial)
-        (e/st! g obj (+ (sizeof v/Obj) (* 8 i)) initial)))
+      (let [group (if object (word-group type (+ i (l/header-words type))) (elements (cast u64 kind)))]
+        (if separate (st-as! g data (* 8 i) initial group)
+          (st-as! g obj (+ (sizeof v/Obj) (* 8 i)) initial group))))
     obj))
 (defn allocation! [(x (ptr Emit)) (q (ptr Instruction)) (base i64)] (-> void)
   (let [g (.g x) type (v/settled-d (.profile q)) n (- (& (.small q) 255) 1) other (- (>> (.small q) 8) 1)]
     (if (= (.op q) 187)
       (do (put! x base (if (>= n 0) (small! x q type n)
-                        (e/raw-call! g link/JAVA-NEW (e/lit g type) (e/iconst g 0) (.out g))))
+                        (helper! g link/JAVA-NEW (e/lit g type) (e/iconst g 0) (.out g) HIDDEN)))
           (let [p (.plan x) name (profile/method-name (.name (.file p)) (.name (.method p)))]
             (when (rules/expand? p (.pc x) name "jvm.freshReceiver" (.calls q))
               (set! (.fresh (stack x base)) type))))
@@ -1281,8 +1304,8 @@
               value (if learn
                       (let [row (v/make v/BOX 0 (.profile q) cell (tier/version cell) (v/small (.pc x)))]
                         (v/set-meta! row (v/small (p/cast i64 (.learn-limit q))))
-                        (e/raw-call! g link/JAVA-LEARN-LENGTH kind length (e/lit g row)))
-                      (e/raw-call! g link/JAVA-NEW-ARRAY kind length (e/lit g type)))]
+                        (helper! g link/JAVA-LEARN-LENGTH kind length (e/lit g row) HIDDEN))
+                      (helper! g link/JAVA-NEW-ARRAY kind length (e/lit g type) HIDDEN))]
           (checked! x value)
           (put! x base value))
         (e/jump! g done)
@@ -1370,7 +1393,7 @@
     (when (load (tier/trace)) (log-object! x "materialize" (l/name owner)))
     (e/branch! g (e/use! g (.active obj)) make done)
     (e/at! g make)
-    (let [zero (e/iconst g 0) value (e/raw-call! g link/JAVA-NEW (e/lit g owner) zero (.out g))]
+    (let [zero (e/iconst g 0) value (helper! g link/JAVA-NEW (e/lit g owner) zero (.out g) HIDDEN)]
       (for [i (range 0 (.field-count (l/class owner)))]
         (e/st! g value (* 8 (+ (l/header-words owner) i)) (e/use! g (load (scalar/slot obj i)))))
       (e/assign! g ref value)
@@ -1566,6 +1589,7 @@
 ;;; Limit the extra code and outgoing storage for methods with many large
 ;;; frames. All headers still count towards normal method promotion.
 (const FRAME-BUDGET 512)
+(const BRANCH-BUDGET 512)
 (defn reserve-entry! [(x (ptr Emit)) (q (ptr Instruction)) (left (ptr i64))] (-> void)
   (let [f (.entry q)]
     (when (and (not (.resume q)) (not (.absorbed q)) (!= (p/cast u64 f) 0))
@@ -1584,17 +1608,25 @@
           (when (or (.backward-target q) (and guarded (= pc 0)) (and (.observed q) (profile/virtual? (.op q)))
                     (and (.measure q) (bc/switch? (.op q))))
             (reserve-entry! x q (mut left)))))
-      ; Choose the same entry set in both tiers. Branches use only the
-      ; leftover budget and never displace an OSR or receiver guard.
-      (let [(mut budget) (if (< left 128) left 128)]
+      ; Choose the same entry set in both tiers. Branches have a budget of
+      ; their own and never displace an OSR or receiver guard.
+      (let [(mut budget) BRANCH-BUDGET]
         (for [pc (range 0 (.size p))]
           (let [q (bc/at p pc)]
-            (when (profile/skippable? p q) (reserve-entry! x (bc/at p (.next q)) (mut budget))))))
+            (for [taken [false true]]
+              (let [start (profile/skipped-block p q taken)]
+                (when (!= 0 start) (reserve-entry! x (bc/at p start) (mut budget))))))))
       ; All guard sites must know whether they have a transfer frame
       ; before generating any entry guards. Only baseline needs bailouts.
       (let [(mut normal) (cir/none)]
         (for [pc (range 0 (.size p))]
           (let [q (bc/at p pc)]
+            (when (and (not (.counting g)) (.resume q) (.backward-target q)
+                       (not (or (profile/long-loop? p pc) (tier/long-running? (.cell x) pc))))
+              (set! (.resume q) false)
+              (let [token (tier/version (.cell x))]
+                (when (= 0 (v/c token)) (v/put-c! token (v/buffer 4)))
+                (v/append! (v/c token) (v/small pc))))
             (when (and (.resume q) (or (.counting g) (.backward-target q)))
               ; Ordinary invocations skip the entire resume dispatcher.
               (when (= normal (cir/none))
@@ -1622,7 +1654,7 @@
     (transfer-at! x (e/raw-call! g link/JAVA-REPROFILE (e/lit g (.cell x)) (e/iconst g (.pc x))
                                 (e/lit g (tier/version (.cell x)))) resume)))
 (defn resume-count! [(x (ptr Emit))] (-> void)
-  (let [g (.g x) on (e/block! g) send (e/cold! g) entry (e/count-edge! g on true)]
+  (let [g (.g x) on (e/block! g) send (e/cold! g) entry (e/count-edge! g on (.pc x))]
     (e/branch! g (e/cmp g cir/P-NE entry (e/iconst g 0)) send on)
     (e/at! g send) (transfer! x entry)
     (e/at! g on)))
