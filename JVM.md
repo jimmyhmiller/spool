@@ -99,7 +99,7 @@ after removing the source JAR.
 
 ## Customize the Java optimizer
 
-The JIT uses the [Stogir application rule language](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/2331447e64dcebfb48c2e3613fe69bec8fa00235/APPLICATION_RULES.md).
+The JIT uses the [Stogir application rule language](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/5fb1e64eaca7afa1698347e9536bbae7d0b1b5ef/APPLICATION_RULES.md).
 The executable embeds [java.rules](src/jvm/java.rules). To tune an
 application without rebuilding, put just the changes in a file. This
 example allows profiling of larger callers and spends up to 160 bytecode
