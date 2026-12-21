@@ -466,7 +466,7 @@
 (defn object-tag! [(g (ptr Gen)) (x u32) (slow u32)] (-> u32)
   (let [object (e/block! g)]
     (e/reference! g x object slow) (e/at! g object)
-    (e/ld g x 0)))
+    (e/ld-tag g x)))
 ;;; Go on if the tag is one of these, the most likely first.
 (defn any-of! [(g (ptr Gen)) (tag u32) (kinds (slice i64)) (yes u32) (no u32)] (-> void)
   (for [i (range 0 (len kinds))]
@@ -482,6 +482,10 @@
   ; One branch, as a block with two ways in costs the quick compiler more.
   (let [object (e/iconst g v/OBJECT)]
     (e/branch! g (e/cmp g cir/P-EQ (choose g (is-tag g tag v/RECORD) object tag) object) yes no)))
+; The class of a compact instance, whose number is next to its tag.
+(defn numbered-class [(g (ptr Gen)) (x u32)] (-> u32)
+  (e/ld g (bin g op/OP-ADD (e/ld g (.rt g) (* 8 link/SHAPES))
+                           (bin g op/OP-SHL (bin g op/OP-LSHR (e/ld g x 0) (e/iconst g 32)) (e/iconst g 3))) 0))
 ; Go on with an entry that a call site or a table has for a class, if it is
 ; from the current epoch.
 (defn current! [(g (ptr Gen)) (entry u32) (class u32) (miss u32)] (-> void)
@@ -1348,7 +1352,7 @@
           (= i 120) (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) yes no)
           :else (e/jump! g no))
     (e/at! g object)
-    (let [tag (e/ld g x 0)
+    (let [tag (e/ld-tag g x)
           kind (cond (= i 113) v/STR (= i 114) v/KEY (= i 115) v/SYM (= i 116) v/MAP (= i 117) v/SET
                      (= i 103) v/REDUCED (= i 118) v/CHAR (= i 119) v/VECTOR (= i 120) v/DOUBLE :else v/LIST)
           other (e/block! g)]
@@ -1882,7 +1886,8 @@
   (e/store-args! g xs)
   (let [x (get xs 0) cell (e/lit g (v/one v/BOX v/UNBOUND)) f (e/local! g) slow (e/block! g) ready (e/block! g)
         table (e/ld g cell 24) zero (e/iconst g 0) at (e/local! g) found (e/block! g) uniform (e/block! g)
-        there (e/block! g) other (e/block! g) object (e/block! g) plain (e/block! g) class (e/block! g) own (e/block! g)]
+        there (e/block! g) other (e/block! g) object (e/block! g) plain (e/block! g) class (e/block! g) own (e/block! g)
+        third (e/block! g) numbered (e/block! g) keyed (e/block! g) key (e/local! g)]
     (guard! g (e/cmp g cir/P-NE table (e/lit g v/UNBOUND)) slow)
     (e/assign! g at (tag-slot g x))
     (e/branch! g x there uniform)
@@ -1892,11 +1897,15 @@
     (guard! g (bin g op/OP-AND x (e/iconst g 1)) slow)
     (e/assign! g at (tag-slot g (e/iconst g v/LONG))) (e/jump! g uniform)
     (e/at! g object)
-    (let [tag (e/ld g x 0)]
+    (let [tag (e/ld-tag g x)]
       (e/assign! g at (tag-slot g tag))
       (e/branch! g (is-tag g tag v/RECORD) class plain)
       (e/at! g plain)
-      (e/branch! g (is-tag g tag v/OBJECT) found uniform)
+      (e/branch! g (is-tag g tag v/OBJECT) found third)
+      (e/at! g third)
+      (e/branch! g (is-tag g tag v/INSTANCE) numbered uniform)
+      (e/at! g numbered)
+      (e/assign! g key (numbered-class g x)) (e/jump! g keyed)
       (e/at! g found)
       (e/branch! g (e/ld g x 40) own class))
     (e/at! g own)
@@ -1912,7 +1921,9 @@
       (guard! g (e/cmp g cir/P-EQ (e/ld g entry 40) (e/ld g (.rt g) (* 8 link/EPOCH))) slow)
       (e/assign! g f (e/ld g entry 32)) (e/jump! g ready))
     (e/at! g class)
-    (let [entry (method-entry! g table (e/ld g x 24) slow)] (e/assign! g f (e/ld g entry 32)) (e/jump! g ready))
+    (e/assign! g key (e/ld g x 24)) (e/jump! g keyed)
+    (e/at! g keyed)
+    (let [entry (method-entry! g table (e/use! g key) slow)] (e/assign! g f (e/ld g entry 32)) (e/jump! g ready))
     (e/at! g slow)
     (e/assign! g f (e/raw-call! g link/PROTOCOL cell x (e/lit g names))) (e/jump! g ready)
     (e/at! g ready)
@@ -1942,7 +1953,8 @@
         zero (e/iconst g 0)
         miss (e/block! g) fill (e/block! g) hit (e/block! g) plain (e/block! g) other (e/block! g)
         there (e/block! g) object (e/block! g) number (e/block! g) uniform (e/block! g) class (e/block! g) vacant (e/block! g)
-        own (e/block! g) kind (e/local! g) f (e/local! g)]
+        own (e/block! g) kind (e/local! g) f (e/local! g)
+        third (e/block! g) numbered (e/block! g) keyed (e/block! g) key (e/local! g)]
     (v/append! (.constants g) (v/one v/BOX v/UNBOUND))
     (e/assign! g kind zero)
     (e/branch! g x there uniform)
@@ -1950,11 +1962,15 @@
     (e/at! g number) (guard! g (bin g op/OP-AND x (e/iconst g 1)) general)
     (e/assign! g kind (e/iconst g v/LONG)) (e/jump! g uniform)
     (e/at! g object)
-    (let [tag (e/ld g x 0)]
+    (let [tag (e/ld-tag g x)]
       (e/assign! g kind tag)
       (e/branch! g (is-tag g tag v/RECORD) plain other)
       (e/at! g other)
-      (e/branch! g (is-tag g tag v/OBJECT) class uniform))
+      (e/branch! g (is-tag g tag v/OBJECT) class third)
+      (e/at! g third)
+      (e/branch! g (is-tag g tag v/INSTANCE) numbered uniform)
+      (e/at! g numbered)
+      (e/assign! g key (numbered-class g x)) (e/jump! g keyed))
     (e/at! g class) (e/branch! g (e/ld g x 40) own plain)
     ; The layout stands for the class. The method is in the table of the object.
     (e/at! g own)
@@ -1976,7 +1992,9 @@
         (e/branch! g (e/unhurried? g) hit general)))
     (e/at! g vacant) (e/raw-call! g link/PROTOCOL-SITE (nth-lit g at) x (e/lit g names)) (e/jump! g general)
     (e/at! g plain)
-    (let [entry (either! g (nth-lit g at) (e/ld g x 24) miss)]
+    (e/assign! g key (e/ld g x 24)) (e/jump! g keyed)
+    (e/at! g keyed)
+    (let [entry (either! g (nth-lit g at) (e/use! g key) miss)]
       (e/assign! g f (e/ld g entry 32))
       (e/branch! g (e/unhurried? g) hit general))
     (e/at! g miss)
@@ -2004,7 +2022,7 @@
 ;;; See types/instance-site. A literal type is always the same one. It goes to
 ;;; one of two blocks, or to the last one if somebody has changed instance?.
 (defn instance-branch! [(g (ptr Gen)) (type u32) (literal bool) (x u32) (yes u32) (no u32) (changed u32)] (-> void)
-  (let [cell (e/lit g (v/one v/BOX v/UNBOUND)) zero (e/iconst g 0) true-bits (e/iconst g (p/cast i64 v/TRUE))
+  (let [class-word (e/local! g) keyed (e/block! g) cell (e/lit g (v/one v/BOX v/UNBOUND)) zero (e/iconst g 0) true-bits (e/iconst g (p/cast i64 v/TRUE))
         slow (e/block! g) there (e/block! g) object (e/block! g) other (e/block! g)
         known (e/block! g) class (e/block! g) tag (e/local! g) some (e/block! g) same (e/block! g) marked (e/block! g) kind (e/block! g) sure (e/block! g)]
     (intact! g TESTS changed)
@@ -2026,14 +2044,19 @@
           (guard! g (choose g char (e/iconst g 1) (e/cmp g cir/P-ULE x true-bits)) slow)
           (e/assign! g tag (choose g char (e/iconst g v/CHAR) (e/iconst g v/BOOL))) (e/jump! g known)))
       (e/at! g object)
-      (e/assign! g tag (e/ld g x 0)) (e/jump! g known)
+      (e/assign! g tag (e/ld-tag g x)) (e/jump! g known)
       (e/at! g known)
       (let [r (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD (e/ld g state 32) (e/use! g tag)) 0 1 false)]
         (e/branch! g r same class)
         (e/at! g same)
         (e/branch! g (e/cmp g cir/P-EQ r true-bits) yes no))
       (e/at! g class)
-      (of-class! g (e/use! g tag) some kind)
+      (let [third (e/block! g) numbered (e/block! g)]
+        (of-class! g (e/use! g tag) some third)
+        (e/at! g third)
+        (e/branch! g (is-tag g (e/use! g tag) v/INSTANCE) numbered kind)
+        (e/at! g numbered)
+        (e/assign! g class-word (numbered-class g x)) (e/jump! g keyed))
       ; The result for a vector, set or map with nothing in its field c.
       (e/at! g kind)
       (let [r (cir/load-mem! (.f g) op/T-I64 (bin g op/OP-ADD (e/ld g state 32) (e/use! g tag)) ty/TAGS 1 false)]
@@ -2042,7 +2065,9 @@
         (e/at! g sure)
         (e/branch! g (e/cmp g cir/P-EQ r true-bits) yes no))
       (e/at! g some)
-      (let [key (e/ld g x 24)
+      (e/assign! g class-word (e/ld g x 24)) (e/jump! g keyed)
+      (e/at! g keyed)
+      (let [key (e/use! g class-word)
             word (bin g op/OP-SUB (e/ld g (bin g op/OP-ADD (e/ld g state 48) (place! g key ty/CLASS-SHIFT 3)) 0) key)]
         (e/branch! g word marked no)
         (e/at! g marked)
@@ -2064,7 +2089,7 @@
     (e/at! g other)
     (e/branch! g (bin g op/OP-AND x (e/iconst g 1)) (if (= v/TRUE (fixed a v/LONG)) yes no) slow)
     (e/at! g object)
-    (let [tag (e/ld g x 0)]
+    (let [tag (e/ld-tag g x)]
       (guard! g (e/cmp g cir/P-ULT tag (e/iconst g 64)) slow)
       (e/branch! g (has g (.yes a) tag) yes unsure)
       (e/at! g unsure)

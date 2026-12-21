@@ -22,13 +22,17 @@
 (import "clj.enums" :as enums)
 (import "clj.proxy" :as proxy)
 (import "clj.maps" :as maps)
+(import "clj.links" :as link)
 (import "coil.fs" :as fs)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
 
 (defstruct Class [(file (ptr cf/File)) (handle u64) (parent u64) (faces u64)
                   (fields u64) (methods u64) (statics u64) (field-count i64)
-                  (init u64) (constants u64) (enum-info u64)])
+                  (init u64) (constants u64) (enum-info u64)
+                  ; The first word of its instances, or 0 if they have the
+                  ; full header, which native superclasses need.
+                  (shape u64)])
 (defn class [(raw u64)] (-> (ptr Class)) (p/cast (ptr Class) raw))
 (defn classes [] (-> (ptr u64)) (p/alloc-static u64))
 (defn load-stack [] (-> (ptr u64)) (p/alloc-static u64))
@@ -111,6 +115,12 @@
       (= name "java.util.AbstractSet") (= name "java.util.AbstractList") (= name "java.util.AbstractSequentialList")
       (= name "java.io.InputStream") (= name "java.io.OutputStream")
       (= name "java.io.Reader") (= name "java.io.Writer")))
+; The words before the first field. Subclasses have the same header.
+(defn header-words [(owner u64)] (-> i64) (if (= 0 (.shape (class owner))) (/ (sizeof v/Obj) 8) 1))
+(defn instance-words [(owner u64)] (-> i64) (+ (header-words owner) (.field-count (class owner))))
+; These keep nothing in their subclasses' instances.
+(defn stateless? [(name String)] (-> bool)
+  (or (= name "java.lang.Object") (= name "java.lang.Number") (= name "java.lang.Enum")))
 (defn prepare! [(raw u64) (f (ptr cf/File))] (-> u64)
   (block :done
     (let [c (class raw) nm (v/string (.name f))
@@ -131,6 +141,9 @@
         (set! (.field-count c) (.field-count (class parent))))
       (let [cl (ty/named nm)]
         (set! (.handle c) cl)
+        (when (if (= 0 parent) (and (!= 0 (.parent f)) (stateless? (v/string (.parent f)))) (!= 0 (.shape (class parent))))
+          (set! (.shape c) (v/add-shape! cl))
+          (v/put! (load (link/entries)) link/SHAPES (load (v/shapes))))
         (v/add! (load (ty/flags)) (.name f) (v/small (& (.flags f) 0x761F)))
         (ty/bases! cl (vec/from-buffer bases))
         (when (abstract-base? (v/string (.parent f)))
@@ -145,7 +158,7 @@
             (if static
               (do (set! (.slot m) (v/length statics))
                   (v/append! statics (if (> idx 0) (val/field-bits (.desc m) (constant f idx)) 0)))
-              (do (set! (.slot m) (.field-count c))
+              (do (set! (.slot m) (instance-words raw))
                   (set! (.field-count c) (+ 1 (.field-count c)))))
             (add! (.fields c) raw m)
             (when (and (not static) (cf/has? (.flags m) cf/PUBLIC))
@@ -165,6 +178,7 @@
             (set! (.enum-info c) row) (enums/register! cl row)))
         (set! (.init c) (v/one v/DELAY (bind/parallel (load (initialize-fn)) "<clinit>" raw)))
         (ty/methods! cl methods)
+        (v/put-c! (v/c cl) (.shape c))
         (v/put-b! (v/c cl) raw)
         (v/add! (load (classes)) (.name f) raw)))))
 (defn resolve! [(name String)] (-> u64)
@@ -200,11 +214,11 @@
           (= 3 (v/phase cell)) (v/error! "java.lang.NoClassDefFoundError" (v/string (v/join "Could not initialize class " (name owner))))
           (and (!= (v/d cell) 0) (= (v/d cell) (sched/owner))) 0
           :else (col/delay! cell))))
-; All Java field offsets are relative to the receiver. Keep the d word
-; available for native superclass state. Interior roots
-; and barriers mark the allocation that contains the field slots.
+; The slot of a field counts words from the start of the object. The d
+; word of a full header is available for native superclass state.
 (defn new-object [(owner u64)] (-> u64)
-  (let [c (class owner) x (gc/values! (+ (sizeof v/Obj) (* 8 (.field-count c))))]
-    (set! (.tag (v/obj x)) v/OBJECT)
-    (set! (.a (v/obj x)) (.handle c)) (set! (.b (v/obj x)) (col/map-new))
+  (let [c (class owner) x (gc/values! (* 8 (instance-words owner)))]
+    (if (!= 0 (.shape c)) (store! (v/raw x) (.shape c))
+      (do (set! (.tag (v/obj x)) v/OBJECT)
+          (set! (.a (v/obj x)) (.handle c)) (set! (.b (v/obj x)) (col/map-new))))
     x))

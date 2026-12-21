@@ -367,11 +367,36 @@
         (or (= k 50) (= k profile/BOOLEAN-LOAD)) 0 (= k 51) v/A-BYTE (= k 52) v/A-CHAR :else v/A-SHORT))
 (defn guard! [(g (ptr Gen)) (test u32) (miss u32)] (-> void)
   (let [pass (e/block! g)] (e/branch! g test pass miss) (e/at! g pass)))
-(defn object! [(g (ptr Gen)) (x u32) (tag i64) (miss u32)] (-> void)
+(defn reference! [(g (ptr Gen)) (x u32) (miss u32)] (-> void)
   (let [zero (e/iconst g 0)]
     (guard! g (e/cmp g cir/P-NE x zero) miss)
-    (guard! g (e/cmp g cir/P-EQ (prim/bin g op/OP-AND x (e/iconst g 7)) zero) miss)
-    (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g tag)) miss)))
+    (guard! g (e/cmp g cir/P-EQ (prim/bin g op/OP-AND x (e/iconst g 7)) zero) miss)))
+(defn object! [(g (ptr Gen)) (x u32) (tag i64) (miss u32)] (-> void)
+  (reference! g x miss)
+  (guard! g (e/cmp g cir/P-EQ (e/ld g x 0) (e/iconst g tag)) miss))
+; Whether an identity from the next functions is that of a class. The
+; number of a class belongs to this process, as does optimized code.
+(defn same-class? [(g (ptr Gen)) (actual u32) (key u64)] (-> u32)
+  (e/cmp g cir/P-EQ actual (e/lit g (v/identity key))))
+; The identity of a reference that may be of any class, for a site which
+; expects compact instances, others or both. One word is enough for the
+; first kind. Others go to miss if the site expects none.
+(defn class-identity! [(g (ptr Gen)) (x u32) (compact bool) (full bool) (miss u32)] (-> u32)
+  (let [word (e/ld g x 0)]
+    (cond (not full) word
+          (not compact)
+          (do (guard! g (e/cmp g cir/P-EQ word (e/iconst g v/OBJECT)) miss) (e/ld g x 24))
+          :else
+          (let [out (e/local! g) wide (e/block! g) done (e/block! g)]
+            (e/assign! g out word)
+            (e/branch! g (e/cmp g cir/P-EQ word (e/iconst g v/OBJECT)) wide done)
+            (e/at! g wide) (e/assign! g out (e/ld g x 24)) (e/jump! g done)
+            (e/at! g done) (e/use! g out)))))
+(defn exact-class! [(g (ptr Gen)) (x u32) (key u64) (miss u32)] (-> void)
+  (let [compact (v/compact? key)]
+    (guard! g (same-class? g (class-identity! g x compact (not compact) miss) key) miss)))
+(defn instance! [(g (ptr Gen)) (x u32) (key u64) (miss u32)] (-> void)
+  (reference! g x miss) (exact-class! g x key miss))
 (defstruct Write [(op i64) (slots u32) (index u32) (value u32) (heap bool)])
 (defn address [(g (ptr Gen)) (slots u32) (i u32) (kind u64)] (-> u32)
   (prim/bin g op/OP-ADD slots (prim/bin g op/OP-MUL i (e/iconst g (v/stride kind)))))
@@ -557,9 +582,15 @@
         (= type "char") (prim/bin g op/OP-AND value (e/iconst g 65535))
         :else value))
 (defn checked-slots! [(g (ptr Gen)) (obj u32) (keys u64) (miss u32)] (-> u32)
-  (object! g obj v/OBJECT miss)
-  (let [actual (e/ld g obj 24) (mut key) keys (mut found) (cir/none)
-        overflow (and (v/is? key v/BOX) (= (v/length key) dispatch/CAPACITY))
+  (reference! g obj miss)
+  (let [overflow (and (v/is? keys v/BOX) (= (v/length keys) dispatch/CAPACITY))
+        (mut key) keys (mut found) (cir/none) (mut compact) overflow (mut full) overflow
+        last (do (while (v/is? key v/BOX)
+                   (if (v/compact? (v/a key)) (set! compact true) (set! full true))
+                   (set! key (v/b key)))
+                 (if (v/compact? key) (set! compact true) (set! full true))
+                 (set! key keys))
+        actual (class-identity! g obj compact full miss)
         done (if overflow (e/block! g) (cir/none))]
     (when overflow
       (let [recent (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g (e/lit g keys) 40) 6 8)
@@ -569,13 +600,13 @@
         (let [other (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g (e/lit g keys) 48) 6 8)]
           (set! found (e/cmp g cir/P-EQ actual other)))))
     (while (v/is? key v/BOX)
-      (let [hit (e/cmp g cir/P-EQ actual (e/lit g (v/a key)))]
+      (let [hit (same-class? g actual (v/a key))]
         (set! found (if (= found (cir/none)) hit (prim/bin g op/OP-OR found hit))))
       (set! key (v/b key)))
-    (let [hit (e/cmp g cir/P-EQ actual (e/lit g key))]
+    (let [hit (same-class? g actual key)]
       (guard! g (if (= found (cir/none)) hit (prim/bin g op/OP-OR found hit)) miss))
     (when overflow (e/jump! g done) (e/at! g done)))
-  (e/add g obj (sizeof v/Obj)))
+  obj)
 ; A failed speculative lookup records a null slot pointer. The actual
 ; field instruction is still responsible for exceptions and catch PCs.
 (defn prepare-fields! [(x (ptr Emit)) (t i64)] (-> void)
@@ -617,7 +648,7 @@
     ; a candidate for an identity check, never an alias of an earlier read.
     (do (set! (.checked x) 0)
         (if (member? x base key)
-          (do (member-guard! x base miss) (e/add (.g x) (operand x base) (sizeof v/Obj)))
+          (do (member-guard! x base miss) (operand x base))
           (checked-slots! (.g x) (operand x base) key miss)))
     (local-slots! x base key miss)))
 (defn local-slots! [(x (ptr Emit)) (base i64) (key u64) (miss u32)] (-> u32)
@@ -645,8 +676,7 @@
   (let [g (.g x) k (.op q) m (l/info cell) i (.slot m)
         ordinary (not (cf/has? (.flags m) cf/VOLATILE))
         slots (cond (< k 180) (e/ld g (e/lit g (.statics (l/class (v/a cell)))) 24)
-                    (known-receiver? x base cell)
-                    (e/add g (operand x base) (sizeof v/Obj))
+                    (known-receiver? x base cell) (operand x base)
                     :else (instance-slots! x base (dispatch/field-keys (.profile q)) miss))]
     (if (or (= k 178) (= k 180))
       ; Only nonvolatile primitive fields allow relaxed ordering.
@@ -694,6 +724,7 @@
         (guard! g (e/cmp g cir/P-EQ (e/ld g obj 8) (e/iconst g 0)) miss)
         (e/jump! g done)
         (e/at! g done))
+      (= tag v/INSTANCE) (instance! g obj key miss)
       :else
       (do (object! g obj tag miss)
           (cond
@@ -758,14 +789,17 @@
 ; only a snapshot. A later class or a host receiver uses runtime dispatch.
 (defn virtual-entry! [(x (ptr Emit)) (obj u32) (cache u64) (miss u32)] (-> u32)
   (let [g (.g x)]
-    (object! g obj v/OBJECT miss)
-    (let [key (e/ld g obj 24) selected (e/local! g) done (e/block! g)
+    (reference! g obj miss)
+    (let [selected (e/local! g) done (e/block! g)
           (mut rows) (zeroed (array u64 dispatch/CAPACITY))
-          count (dispatch/rank! cache (index (mut rows) 0))]
+          count (dispatch/rank! cache (index (mut rows) 0)) (mut compact) false (mut full) false
+          kinds (for [i (range 0 count)]
+                  (if (v/compact? (v/a (get rows i))) (set! compact true) (set! full true)))
+          key (class-identity! g obj compact full miss)]
       (for [i (range 0 count)]
         (let [row (get rows i) more (< (+ i 1) count)
               hit (e/block! g) other (if more (e/block! g) miss)]
-          (e/branch! g (e/cmp g cir/P-EQ key (e/lit g (v/a row))) hit other)
+          (e/branch! g (same-class? g key (v/a row)) hit other)
           (e/at! g hit)
           (e/assign! g selected (e/lit g (v/c row))) (e/jump! g done)
           (when more (e/at! g other))))
@@ -987,9 +1021,8 @@
     (e/at! g reference)
     (let [tag (e/ld g obj 0)]
       (e/branch! g (e/cmp g cir/P-EQ tag (e/iconst g v/STR)) text other)
-      (e/at! g other)
-      (guard! g (e/cmp g cir/P-EQ tag (e/iconst g v/OBJECT)) miss))
-    (guard! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g (v/a row))) miss)
+      (e/at! g other))
+    (exact-class! g obj (v/a row) miss)
     (if (= 0 target) (call-template! x q base (e/lit g (v/c row)))
       (inline-call! x q base target (mut miss)))
     (e/jump! g done)
@@ -1192,6 +1225,17 @@
 ; collect. After reserving the traced header, initialize all of its slots
 ; without an intervening safepoint.
 (defn small! [(x (ptr Emit)) (q (ptr Instruction)) (type u64) (n i64)] (-> u32)
+  (if (and (= 187 (.op q)) (!= 0 (.shape (l/class type)))) (small-instance! x q type)
+    (small-block! x q type n)))
+(defn small-instance! [(x (ptr Emit)) (q (ptr Instruction)) (type u64)] (-> u32)
+  (let [g (.g x) words (l/instance-words type) zero (e/iconst g 0) obj (reserve! x q (* 8 words) gc/BARRIER)]
+    (when (load (tier/trace))
+      (eprintln "JVM layout {} {} {}{}" (if (.bump q) "thread" "runtime") (+ 8 (* 8 words))
+                (l/name type) (v/string (allocation-path x))))
+    (e/st! g obj 0 (e/iconst g (p/cast i64 (.shape (l/class type)))))
+    (for [i (range 1 words)] (e/st! g obj (* 8 i) zero))
+    obj))
+(defn small-block! [(x (ptr Emit)) (q (ptr Instruction)) (type u64) (n i64)] (-> u32)
   (let [g (.g x) object (= 187 (.op q)) zero (e/iconst g 0)
         code (if object 0 (val/array-code type)) bools (= code val/BOOLEANS)
         kind (if bools 0 code) initial (if bools (e/iconst g (p/cast i64 v/FALSE)) zero)
@@ -1261,8 +1305,7 @@
         (let [cl (dispatch/metadata (.profile q))]
           (if (= 0 cl) (runtime! x q base)
             (let [miss (e/cold! g) obj (operand x base)]
-              (object! g obj v/OBJECT miss)
-              (guard! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g cl)) miss)
+              (instance! g obj cl miss)
               (fallback! x q base verify/REF miss)))))
       (and (between? code 180 181) (known-receiver? x base (v/settled-d (.profile q))))
       (field-body! x q base (v/settled-d (.profile q)) (cir/none))
@@ -1325,7 +1368,7 @@
     (e/at! g make)
     (let [zero (e/iconst g 0) value (e/raw-call! g link/JAVA-NEW (e/lit g owner) zero (.out g))]
       (for [i (range 0 (.field-count (l/class owner)))]
-        (e/st! g value (+ (sizeof v/Obj) (* 8 i)) (e/use! g (load (scalar/slot obj i)))))
+        (e/st! g value (* 8 (+ (l/header-words owner) i)) (e/use! g (load (scalar/slot obj i)))))
       (e/assign! g ref value)
       (e/assign! g (.active obj) zero))
     (e/jump! g done)
@@ -1345,7 +1388,7 @@
                   value (cond (= arg 0) (e/iconst g (v/number (v/b binding)))
                               (= t verify/REF) (boxed x pos)
                               :else (prim/bits g t (operand x pos)))]
-              (e/assign! g (load (scalar/slot obj (.slot member)))
+              (e/assign! g (load (scalar/slot obj (scalar/field-index (v/a binding))))
                          (if (= t verify/INT) (narrow! g (v/string (.result (.sig member))) value) value))))
           (e/assign! g (.active obj) (e/iconst g 1)))
       (between? (.op q) 180 182)
@@ -1588,8 +1631,8 @@
 ;;; Tagged values, null and host objects all need the original dispatch.
 (defn receiver! [(x (ptr Emit)) (object u32) (key u64)] (-> void)
   (let [g (.g x) miss (e/cold! g) hit (e/block! g)]
-    (object! g object v/OBJECT miss)
-    (e/branch! g (e/cmp g cir/P-EQ (e/ld g object 24) (e/lit g key)) hit miss)
+    (instance! g object key miss)
+    (e/jump! g hit)
     (e/at! g miss)
     (transfer! x (e/raw-call! g link/JAVA-DEOPT (e/lit g (.cell x)) (e/iconst g (.pc x))
                               (e/lit g (tier/version (.cell x)))))
@@ -1755,8 +1798,7 @@
     (when check
       (let [obj (operand x base)]
         (if init
-          (do (object! g obj v/OBJECT miss)
-              (guard! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g (.handle (l/class owner)))) miss))
+          (instance! g obj (.handle (l/class owner)) miss)
           (guard! g (e/cmp g cir/P-NE obj (e/iconst g 0)) miss))))
     (when (load (tier/trace))
       (log-site! x "inline body" (profile/method-name (.name (.file p)) (.name (.method p)))))
@@ -1788,8 +1830,9 @@
   (let [g (.g x) obj (operand x base) original (.kind (stack x base)) (mut miss) (e/cold! g)
         alt (if (= v/TRUE (v/d first)) (dispatch/alternative (.profile q) (v/a first)) 0)
         second (if (= v/TRUE (v/d first)) alt (v/d first))]
-    (object! g obj v/OBJECT miss)
-    (let [key (e/ld g obj 24) hit (e/cmp g cir/P-EQ key (e/lit g (v/a first)))]
+    (reference! g obj miss)
+    (let [one (v/compact? (v/a first)) two (if (= 0 second) one (v/compact? (v/a second)))
+          key (class-identity! g obj (or one two) (not (and one two)) miss) hit (same-class? g key (v/a first))]
       (if (= 0 second)
         (do (guard! g hit miss) (inline-call! x q base first (mut miss)))
         (let [a (e/block! g) b (e/block! g) join (e/block! g)]
@@ -1802,7 +1845,7 @@
           (e/jump! g join)
           (e/at! g b)
           (set! (.kind (stack x base)) original)
-          (guard! g (e/cmp g cir/P-EQ key (e/lit g (v/a second))) miss)
+          (guard! g (same-class? g key (v/a second)) miss)
           (if (= 0 alt) (inline-call! x q base second (mut miss))
             (do (when (load (tier/trace))
                   (log-site! x "linked alternative" (l/name (v/linked-class (v/a alt)))))
@@ -1868,12 +1911,11 @@
 ; cache empty. Only a successful identity guard can rely on this check.
 (defn member-entry! [(x (ptr Emit)) (obj u32) (pair u64)] (-> void)
   (let [g (.g x) cell (v/a pair) key (v/b pair) saved (e/local! g) done (e/block! g)
-        address (e/add g obj (+ (sizeof v/Obj) (* 8 (.slot (l/info cell)))))
+        address (e/add g obj (* 8 (.slot (l/info cell))))
         value (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 address 6 8)]
     (set! (.member-cell x) cell) (set! (.member-key x) key) (set! (.member-object x) saved)
     (e/assign! g saved (e/iconst g 0))
-    (object! g value v/OBJECT done)
-    (guard! g (e/cmp g cir/P-EQ (e/ld g value 24) (e/lit g key)) done)
+    (instance! g value key done)
     (e/assign! g saved value)
     (e/jump! g done) (e/at! g done)))
 ; An ordinary call and an OSR frame both carry the original receiver
@@ -1887,8 +1929,8 @@
       (let [obj (e/param! g 0) check (e/cold! g) invalid (e/cold! g) ready (e/block! g)]
         (when (load (tier/trace))
           (eprintln "guard receiver in {} for {}" (v/string (.name g)) (l/name (v/linked-class key))))
-        (object! g obj v/OBJECT invalid)
-        (e/branch! g (e/cmp g cir/P-EQ (e/ld g obj 24) (e/lit g key)) ready check)
+        (reference! g obj invalid)
+        (e/branch! g (same-class? g (class-identity! g obj (v/compact? key) (not (v/compact? key)) invalid) key) ready check)
         (e/at! g check)
         (let [ok (e/raw-call! g link/JAVA-RECEIVER obj (e/lit g owner) (.out g))]
           (e/branch! g (e/cmp g cir/P-NE ok (e/iconst g 0)) ready invalid))

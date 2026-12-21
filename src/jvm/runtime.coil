@@ -66,7 +66,7 @@
           (and (= name "java.lang.Object") (= (len args) 0)) receiver
           ; Number() delegates to Object() and declares no instance
           ; fields. Its subclasses supply all four numeric conversions.
-          (and (= name "java.lang.Number") (= (len args) 0) (ty/isa? (v/a receiver) name)) receiver
+          (and (= name "java.lang.Number") (= (len args) 0) (ty/isa? (v/class-of receiver) name)) receiver
           (= name "java.lang.Enum") (enum-init! owner receiver args)
           (and (l/abstract-base? name) (= (len args) 0))
           (do (v/put-b! receiver (v/two v/BOX 0 (ty/named name)))
@@ -92,7 +92,7 @@
           (if (= hash v/FAIL) hash (pr/identity-text x hash)))
         (and (= name "clone") (= (len args) 0))
         (let [owner (l/owner-of x)]
-          (if (or (= 0 owner) (not (ty/isa? (v/a x) "java.lang.Cloneable")))
+          (if (or (= 0 owner) (not (ty/isa? (v/class-of x) "java.lang.Cloneable")))
             (v/error! "java.lang.CloneNotSupportedException" (ty/cls-name (ty/of x)))
             (v/clone x)))
         :else (v/error! "java.lang.NoSuchMethodError" name)))
@@ -102,6 +102,10 @@
     (if (= name "<init>") (construct owner x xs)
       (let [result (cond (= op 184) (host/static owner name xs)
                          (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
+                         ; A class can also call the protected method on
+                         ; this, or another instance, without super.
+                         (and (= name "clone") (= 0 (len xs)) (!= 0 (l/owner-of x)) (not (v/proxy? x)))
+                         (object-method x name xs)
                          (and (= op 183) (or (= owner "java.lang.Object") (not (v/proxy? x))))
                          (object-method x name xs)
                          (and (= op 183) (v/proxy? x)) (proxy/super-call x name xs)
@@ -152,7 +156,7 @@
             (let [result (method/invoke cell args) init (= name "<init>")]
               (when (and (!= site 0) (!= result v/FAIL)
                          (or (not static) (l/initialized? (v/a cell))))
-                (let [key (if dynamic (v/a x) 0)
+                (let [key (if dynamic (v/class-of x) 0)
                       entry (method/cached-entry cell)]
                   (dispatch/publish! site key cell entry init)))
               (if (and init (!= result v/FAIL)) x result))))))))
@@ -220,7 +224,7 @@
                    (= id platform/LIST-ADD) (= id platform/QUEUE))
                (!= result v/ABSENT) (!= result v/FAIL)
                (= (dispatch/metadata site) 0))
-      (v/swap-at! site 2 0 (v/a (load argv))) (do))
+      (v/swap-at! site 2 0 (v/class-of (load argv))) (do))
     (if (= result v/ABSENT) (invoke site n argv) result)))
 (defn recent-binding :cc (cc/NativeCc::C) [(x u64) (unused i64) (argv (ptr u64))] (-> u64)
   (th/recent-local x))
@@ -235,7 +239,7 @@
 (defn access! [(site u64) (cell u64) (x u64) (write bool) (value u64)] (-> u64)
   (let [result (method/access cell x write value)]
     (when (and (!= result v/FAIL) (!= 0 x))
-      (dispatch/record-field! site (v/a x)))
+      (dispatch/record-field! site (v/class-of x)))
     result))
 ; A library can replace a registered constant. Only remember an ordinary
 ; reference value, never the result of a method, delayed field, or a
@@ -292,8 +296,8 @@
           (v/a row)
           (field-op site op (reference site) (slice::new argv n))))
       (= 0 cell) (field-op site op (reference site) (slice::new argv n))
-      (and (= 180 op) (v/is? x v/OBJECT) (dispatch/contains? (dispatch/field-keys site) (v/a x)))
-      (method/field-value (v/instance-fields x) (l/info cell))
+      (and (= 180 op) (v/object? x) (dispatch/contains? (dispatch/field-keys site) (v/class-of x)))
+      (method/field-value x (l/info cell))
       (and (= 178 op) (l/initialized? (v/a cell)))
       (method/field-value (v/a (.statics (l/class (v/a cell)))) (l/info cell))
       (and (>= op 180) (= 0 x)) (val/null!)
@@ -323,7 +327,7 @@
 (defn test-key [(x u64) (tag i64)] (-> u64)
   (cond (or (= tag v/T-NIL) (= tag v/DOUBLE) (= tag v/FLOAT) (= tag v/STR) (= tag v/BOOL) (= tag v/CHAR)) v/TRUE
         (or (= tag v/LONG) (= tag v/BIGINT)) (v/small (ty/variant x tag))
-        (and (= tag v/OBJECT) (= 0 (v/length x))) (v/a x)
+        (or (= tag v/INSTANCE) (and (= tag v/OBJECT) (= 0 (v/length x)))) (v/class-of x)
         (= tag v/ARRAY) (v/b x)
         :else 0))
 (defn type-test [(site u64) (op i64) (x u64)] (-> u64)
@@ -434,7 +438,7 @@
 (defn receiver :cc (cc/NativeCc::C) [(x u64) (raw i64) (argv (ptr u64))] (-> u64)
   (let [owner (p/cast u64 raw)]
     (if (and (l/subclass? (l/owner-of x) owner)
-             (>= (gc/words-in x) (+ (/ (sizeof v/Obj) 8) (.field-count (l/class owner))))) 1 0)))
+             (>= (gc/words-in x) (l/instance-words owner))) 1 0)))
 ; A direct Java call has already unwound its native frame. As in
 ; methods/run!, resume as many times as the callee transfers tiers.
 (defn transferred :cc (cc/NativeCc::C) [(fun u64) (bits i64) (args (ptr u64))] (-> u64)

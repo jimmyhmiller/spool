@@ -107,6 +107,11 @@
 (const JAVA-SITE 85)
 ; Private transfer record consumed by the Java invocation trampoline.
 (const JAVA-FRAME 86)
+;;; An instance of a linked Java class whose superclasses are all Java
+;;; code. The upper half of its first word is the number of the class, so
+;;; one comparison checks both. Its fields follow that word: it has no n,
+;;; meta or a to d. Use class-of for the class of any object.
+(const INSTANCE 87)
 ;;; Native collection flavors in OBJECT.n (user-defined instances have 0).
 (const JLIST 1)
 (const JCOLLECTION 2)
@@ -128,9 +133,24 @@
 (defn truth? :inline (Always) [(x u64)] (-> bool) (and (!= x NIL) (!= x FALSE)))
 (defn boolean :inline (Always) [(b bool)] (-> u64) (if b TRUE FALSE))
 (defn tag :inline (Always) [(x u64)] (-> i64)
-  (cond (= x 0) T-NIL (small? x) LONG (= (& x 7) 0) (.tag (obj x))
+  (cond (= x 0) T-NIL (small? x) LONG (= (& x 7) 0) (cast i64 (load (p/cast (ptr u32) x)))
         (= (& x 7) 4) CHAR (<= x 6) BOOL :else INTERNAL))
 (defn is? :inline (Always) [(x u64) (t i64)] (-> bool) (= (tag x) t))
+; The classes of instances by number. Number 0 is not in use.
+(defn shapes [] (-> (ptr u64)) (p/alloc-static u64))
+; Number a class whose instances are compact. Readers keep the old list,
+; which has all the classes of the objects that they can already have.
+(defn add-shape! [(cl u64)] (-> u64)
+  (let [old (load (shapes)) n (if (= old 0) 1 (gc/words-in old)) fresh (gc/values! (* 8 (+ n 1)))]
+    (for [i (range 1 n)] (store! (index (raw fresh) i) (at old i)))
+    (store! (index (raw fresh) n) cl)
+    (when (= old 0) (gc/root! (shapes)))
+    (gc/publish! (shapes) fresh)
+    (| (p/cast u64 INSTANCE) (<< (p/cast u64 n) 32))))
+(defn object-tag? :inline (Always) [(t i64)] (-> bool) (or (= t OBJECT) (= t INSTANCE)))
+(defn object? :inline (Always) [(x u64)] (-> bool) (object-tag? (tag x)))
+(defn class-of :inline (Always) [(x u64)] (-> u64)
+  (if (is? x INSTANCE) (at (load (shapes)) (p/cast i64 (>> (load (raw x)) 32))) (a x)))
 (defn length :inline (Always) [(x u64)] (-> i64) (.n (obj x)))
 (defn a :inline (Always) [(x u64)] (-> u64) (.a (obj x)))
 (defn b :inline (Always) [(x u64)] (-> u64) (.b (obj x)))
@@ -308,9 +328,15 @@
 ; table for the owner. A host class with the same name has no such link.
 (defn linked-class :inline (Always) [(cl u64)] (-> u64)
   (if (and (!= 0 cl) (!= 0 (c cl))) (gc/acquire (mut (.b (obj (c cl))))) 0))
+; What tells the class of an object: the first word of its instances if
+; they are compact, and otherwise the class itself. The c word of the
+; handle's interface table has the former. The two are never equal.
+(defn identity [(cl u64)] (-> u64)
+  (let [shape (if (or (= 0 cl) (= 0 (c cl))) 0 (gc/acquire (mut (.c (obj (c cl))))))]
+    (if (= shape 0) cl shape)))
+(defn compact? [(cl u64)] (-> bool) (!= cl (identity cl)))
 (defn java-owner :inline (Always) [(v u64)] (-> u64)
-  (if (is? v OBJECT) (linked-class (a v)) 0))
-(defn instance-fields :inline (Always) [(v u64)] (-> u64) (+ v (cast u64 (sizeof Obj))))
+  (if (object? v) (linked-class (class-of v)) 0))
 (defn clone [(v u64)] (-> u64)
   (cond (and (is? v BUILTIN) (> (gc/words-in v) 8))
     (let [x (builtin-wide (a v) (b v) (c v) (at v 7) (at v 8))] (store! (obj x) (load (obj v))) x)
@@ -336,7 +362,7 @@
     :else
     (let [x (gc/object! (sizeof Obj))] (store! (obj x) (load (obj v))) x)))
 (defn meta [(x u64)] (-> u64)
-  (if (and (ptr? x) (!= (tag x) STR) (!= (tag x) ERROR)) (.meta (obj x)) NIL))
+  (if (and (ptr? x) (!= (tag x) STR) (!= (tag x) ERROR) (!= (tag x) INSTANCE)) (.meta (obj x)) NIL))
 (defn set-meta! [(x u64) (m u64)] (-> u64) (gc/write! x) (gc/publish! (p/cast (ptr u64) (+ x 16)) m) x)
 (defn with-meta [(x u64) (m u64)] (-> u64) (set-meta! (clone x) m))
 (defn small :inline (Always) [(n i64)] (-> u64) (| 1 (<< (p/cast u64 n) 1)))
@@ -708,7 +734,10 @@ ret i64 0") (do))
     (let [entries (a t) i (slot entries s)]
       ; An entry that is being added has no key yet.
       (if (= 0 (gc/acquire (index (raw entries) i))) NIL (at entries (+ 1 i))))))
+(defn flavor [(x u64)] (-> i64) (if (is? x OBJECT) (length x) 0))
 (defn flavor? [(x u64) (kind i64)] (-> bool) (and (is? x OBJECT) (= kind (length x))))
+; The methods that belong to one object only, or 0.
+(defn own-methods :inline (Always) [(x u64)] (-> u64) (if (is? x OBJECT) (c x) 0))
 ;;; Methods and interfaces that the runtime asks for by a literal name have a
 ;;; number, which the macros below find while compiling. Each table keeps a
 ;;; memo with what it has for all of them. The memo belongs to the version of
@@ -750,11 +779,12 @@ ret i64 0") (do))
       (let [place (at layout i)] (if (= place 0) 0 (at (a t) (p/cast i64 place)))))))
 (defn method-at :inline (Always) [(x u64) (i i64)] (-> u64)
   (let [t (tag x)]
-    (cond (= t OBJECT) (let [own (if (= 0 (c x)) 0 (own-at (c x) i))] (if (!= own 0) own (known-at (b (a x)) i false)))
+    (cond (= t INSTANCE) (known-at (b (class-of x)) i false)
+          (= t OBJECT) (let [own (if (= 0 (c x)) 0 (own-at (c x) i))] (if (!= own 0) own (known-at (b (a x)) i false)))
           (= t RECORD) (known-at (b (a x)) i false)
           :else 0)))
 (defn interface-at? :inline (Always) [(x u64) (i i64)] (-> bool)
-  (and (or (is? x OBJECT) (is? x RECORD)) (!= 0 (known-at (c (a x)) i true))))
+  (and (or (object? x) (is? x RECORD)) (!= 0 (known-at (c (class-of x)) i true))))
 ; The layout of a table that stays as it is.
 (defn layout [(entries u64)] (-> u64)
   (let [r (slots METHODS)]
@@ -763,7 +793,7 @@ ret i64 0") (do))
         (when (and (!= name "") (!= 0 (at entries k))) (store! (index (raw r) i) (p/cast u64 (+ k 1))))))
     r))
 (defn implements-named? [(x u64) (name String)] (-> bool)
-  (and (or (is? x OBJECT) (is? x RECORD)) (!= 0 (lookup (c (a x)) name))))
+  (and (or (object? x) (is? x RECORD)) (!= 0 (lookup (c (class-of x)) name))))
 (defn implements? [(x Code) (name Code)] (-> Code)
   (let [i (if (p/code-string? name) (interface-number (p/code-str name)) -1)]
     (if (< i 0) `(implements-named? ~x ~name) `(interface-at? ~x ~i))))
@@ -774,9 +804,9 @@ ret i64 0") (do))
 (defn base [(x u64)] (-> u64) (if (proxy? x) (a (b x)) 0))
 (defn abstract-list? [(x u64)] (-> bool) (and (flavor? x JLIST) (proxy? x) (= (base x) 0)))
 (defn method-named [(x u64) (nm String)] (-> u64)
-  (if (or (is? x OBJECT) (is? x RECORD))
-    (let [own (if (is? x RECORD) 0 (lookup (c x) nm))]
-      (if (!= own 0) own (lookup (b (a x)) nm))) 0))
+  (if (or (object? x) (is? x RECORD))
+    (let [own (if (is? x OBJECT) (lookup (c x) nm) 0)]
+      (if (!= own 0) own (lookup (b (class-of x)) nm))) 0))
 (defn insert! [(entries u64) (k u64) (v u64)] (-> bool)
   (let [i (slot entries (string k)) new (= 0 (at entries i))]
     (put! entries (+ i 1) v) (put! entries i k) new))

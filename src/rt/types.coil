@@ -93,7 +93,7 @@
     (= t v/TRANSIENT)
     (let [a (v/a x)] (cond (v/is? a v/SET) 1 (v/is? a v/VECTOR) 2 (!= 0 (v/b a)) 3 :else 0))
     (= t v/WRITER) (cond (!= 0 (v/b x)) -1 (= 0 (v/length x)) 0 :else 1)
-    (or (= t v/OBJECT) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
+    (or (v/object-tag? t) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
         (= t v/INSTANT) (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER)) -1
     :else 0))
 (defn kind-name [(t i64) (i i64)] (-> String)
@@ -150,7 +150,7 @@
 (defn variants [(t i64)] (-> i64)
   (cond (or (= t v/LONG) (= t v/SEQ) (= t v/NODE-SEQ) (= t v/TRANSIENT)) 4 (or (= t v/MAP) (= t v/TREE-SEQ)) 3
         (or (= t v/BIGINT) (= t v/VECTOR) (= t v/SET) (= t v/LIST) (= t v/STRING-BUILDER) (= t v/CODER)) 2
-        (or (= t v/OBJECT) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
+        (or (v/object-tag? t) (= t v/RECORD) (= t v/FN) (= t v/BUILTIN) (= t v/ERROR) (= t v/ARRAY) (= t v/ENUM)
             (= t v/INSTANT) (= t v/BYTE-IN) (= t v/BYTE-OUT) (= t v/READER) (= t v/WRITER)) 0
         :else 1))
 ;;; All classes of functions answer like AFunction, except for questions
@@ -167,8 +167,8 @@
       (let [took (sched/take!) cl (named (kind-name t i))]
         (v/put! (load (kinds)) k cl) (sched/drop! took) cl))))
 (defn user-type? [(x u64)] (-> bool)
-  (and (v/is? x v/OBJECT) (!= 0 (v/d (v/a x))) (!= 0 (v/meta (v/d (v/a x))))))
-(defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/is? x v/OBJECT)))
+  (and (v/object? x) (!= 0 (v/d (v/class-of x))) (!= 0 (v/meta (v/d (v/class-of x))))))
+(defn instance? [(x u64)] (-> bool) (or (v/is? x v/RECORD) (v/object? x)))
 (defn known-fields [(cl u64)] (-> u64) (if (= 0 (v/meta cl)) (col/map-new) (v/meta cl)))
 ; The binary name of a compiled function is set by the analyzer.
 ; Native core entries carry their defining namespace until first reflection.
@@ -237,7 +237,7 @@
     (let [name (col/get-key fields (v/kw "class") 0)]
       (if (v/is? name v/STR) (named (v/string name)) 0))))
 (defn of [(x u64)] (-> u64)
-  (cond (= x 0) 0 (instance? x) (if (tab/table? x) (table-class x) (v/a x))
+  (cond (= x 0) 0 (instance? x) (if (tab/table? x) (table-class x) (v/class-of x))
         :else
         (let [t (v/tag x) i (variant x t)]
           (cond (>= i 0) (kind-class t i)
@@ -451,7 +451,7 @@
 ; a compiled function an address inside of its name, which no other value has.
 (defn class-key [(x u64)] (-> u64)
   (let [t (v/tag x)]
-    (if (or (= t v/RECORD) (= t v/OBJECT)) (if (tab/table? x) (table-class x) (v/a x))
+    (if (or (= t v/RECORD) (v/object-tag? t)) (if (tab/table? x) (table-class x) (v/class-of x))
       (let [i (variant x t)]
         (cond (>= i 0) (v/small (+ (* 8 t) i))
               (= t v/FN) (if (v/is? (v/d x) v/STR) (+ 8 (v/d x)) (v/small (* 8 t)))
@@ -487,7 +487,7 @@
 ;;; The name of the method of an object that is a function, or 0.
 (defn own-name [(x u64) (f u64)] (-> u64)
   (block :found
-    (for [t [(if (and (v/is? x v/OBJECT) (v/is? (v/c x) v/ENV)) (v/c x) 0) (v/b (v/a x))]]
+    (for [t [(v/own-methods x) (v/b (v/class-of x))]]
       (when (v/is? t v/ENV)
         (let [rows (v/rows-of t)]
           (for [i (range 0 (v/rows rows))]
@@ -516,9 +516,9 @@
             (return-from :done
               (if (col/declares? nm given) (col/abstract! x nm given)
                 (let [(mut out) (utf/builder)]
-                  (format! (mut out) "No matching method {} found taking {} args for class {}" nm given (cls-name (v/a x)))
+                  (format! (mut out) "No matching method {} found taking {} args for class {}" nm given (cls-name (v/class-of x)))
                   (v/illegal! (v/string (v/finish! (mut out))))))))
-          (let [faces (v/rows-of (v/c (v/a x)))]
+          (let [faces (v/rows-of (v/c (v/class-of x)))]
             (for [i (range 0 (v/rows faces))]
               (let [pn (v/item faces (* 2 i))]
                 (when (and (!= pn 0) (declared? (v/string pn) nm n))
@@ -584,7 +584,7 @@
     (when (and (!= old 0) (!= (v/a old) (v/a entry)) (= (v/c old) (v/c entry))) (v/put! table (+ i 1) old))
     (v/put! table i entry)))
 (defn cached-method :cc (cc/NativeCc::C) [(cell u64) (obj i64) (names (ptr u64))] (-> u64)
-  (let [x (p/cast u64 obj) own (and (v/is? x v/OBJECT) (!= 0 (v/c x))) key (+ (class-key x) (cast u64 (if own OWN 0))) now (epoch) i (way key)
+  (let [x (p/cast u64 obj) own (!= 0 (v/own-methods x)) key (+ (class-key x) (cast u64 (if own OWN 0))) now (epoch) i (way key)
         table (if (= v/UNBOUND (v/a cell)) (let [t (v/slots (+ WAYS TAGS))] (v/put-a! cell t) t) (v/a cell))
         first (v/at table i) e (if (and (!= first 0) (!= key (v/a first))) (v/at table (+ i 1)) first)
         t (v/tag x) same (v/at table (+ WAYS t))]
@@ -623,14 +623,14 @@
 (defn protocol-site :cc (cc/NativeCc::C) [(cell u64) (obj i64) (names (ptr u64))] (-> u64)
   (let [x (p/cast u64 obj) pair (p/cast u64 names) now (epoch) old (v/b cell) t (v/tag x)
         pn (v/string (vec/nth pair 0)) nm (v/string (vec/nth pair 1)) f (dispatch pn nm x 0)
-        enter (or (v/is? f v/FN) (v/is? f v/BUILTIN)) own (if (= t v/OBJECT) (v/c x) 0) layout (if (= own 0) 0 (v/d own))]
+        enter (or (v/is? f v/FN) (v/is? f v/BUILTIN)) own (v/own-methods x) layout (if (= own 0) 0 (v/d own))]
     ; The call by the protocol function will give the error.
     (when (= f v/FAIL) (v/take-error!))
-    (if (not (or (= t v/OBJECT) (= t v/RECORD)))
+    (if (not (or (v/object-tag? t) (= t v/RECORD)))
       (fill-tag! cell t f (and enter (uniform? pn nm t f)) now)
       (let [entry (cond (not enter) 0
-                        (= own 0) (v/make v/BOX t (v/a x) f now 0)
-                        (or (= layout 0) (= 0 (v/lookup (v/c (v/a x)) pn)) (= 0 (v/lookup own nm))) 0
+                        (= own 0) (v/make v/BOX t (v/class-of x) f now 0)
+                        (or (= layout 0) (= 0 (v/lookup (v/c (v/class-of x)) pn)) (= 0 (v/lookup own nm))) 0
                         :else (v/make v/BOX (+ 1 (v/slot (v/a own) nm)) layout 0 now 0))]
         ; The entry before this one stays as the second. Count what the site
         ; cannot remember, so that it stops asking.
@@ -803,8 +803,8 @@
         (cond
           ; The word for the class of a table says nothing about it.
           (tab/table? x) (do)
-          (or (= t v/OBJECT) (= t v/RECORD))
-          (v/put! (v/d state) (class-slot (v/a x)) (+ (v/a x) (if (= r v/TRUE) 8 0)))
+          (or (v/object-tag? t) (= t v/RECORD))
+          (v/put! (v/d state) (class-slot (v/class-of x)) (+ (v/class-of x) (if (= r v/TRUE) 8 0)))
           (!= 0 (load (index bytes (+ TAGS t)))) (do)
           :else
           (let [cl (as-class type) fns (and (alike? t) (not (dollar? (if (= cl 0) (v/string type) (cls-name cl)))))

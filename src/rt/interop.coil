@@ -634,7 +634,7 @@
                    (and (= t v/BOOL) (= nm "booleanValue") (= (len args) 0)) x
                    (and (= t v/CHAR) (= nm "charValue") (= (len args) 0)) x
                    (= t v/DECIMAL) (let [r (bd/member x nm args)] (if (= r v/ABSENT) (boxed/member x nm y) r))
-                   (and (num/number? x) (!= t v/OBJECT))
+                   (and (num/number? x) (not (v/object-tag? t)))
                    (let [r (boxed/member x nm y)] (if (= r v/ABSENT) (ints/extended x nm args) r))
                    (or (= t v/STR) (= t v/STRING-BUILDER)) (js/member x nm args)
                    (and (= nm "toInstant") (= 0 (len args)) (or (= t v/INSTANT) (= t v/FILE-TIME))) (ext/to-instant x)
@@ -665,7 +665,7 @@
                    (or (= t v/CHARSET) (= t v/CODER)) (cs/member x nm args)
                    (and (= t v/READER) (= nm "read") (nb/char? y)) (read-buffer! x y)
                    (= t v/READER) (input/member x nm args)
-                   (and (= m 0) (= t v/OBJECT) (or (= nm "negate") (= nm "and") (= nm "or") (= nm "compose") (= nm "andThen")))
+                   (and (= m 0) (v/object-tag? t) (or (= nm "negate") (= nm "and") (= nm "or") (= nm "compose") (= nm "andThen")))
                    (fi/member x nm args)
                    (= t v/UUID) (uuid/member x nm y)
                    (or (= t v/INSTANT) (and (>= t v/CALENDAR) (<= t v/DATEFMT))) (dates/member x nm args)
@@ -759,7 +759,7 @@
       (and (= nm "spliterator") (col/seqable? x)) (sp/collection x)
       (and (or (= nm "stream") (= nm "parallelStream")) (col/seqable? x))
       (pipeline/from-split (sp/collection x) 0 (= nm "parallelStream"))
-      (and (or (= t v/SET) (and (!= t v/OBJECT) (col/sequential? x)))
+      (and (or (= t v/SET) (and (not (v/object-tag? t)) (col/sequential? x)))
            (or (= nm "add") (= nm "addAll") (= nm "set") (= nm "clear")
                (= nm "remove") (= nm "removeAll") (= nm "retainAll") (= nm "removeIf")
                (= nm "getFirst") (= nm "getLast") (= nm "addFirst") (= nm "addLast")
@@ -798,8 +798,8 @@
       (ty/field! x (v/kw (if (utf/starts? nm "-") (sub nm 1 (len nm)) nm)) -1 v/ABSENT)
       (and (utf/starts? nm "-") (= (len args) 0) (!= t v/MAP))
       (js/bad-call! x (v/string (strings/munge (sub nm 1 (len nm)))) 0)
-      (and (or (v/flavor? x v/JMAP) (and (ty/instance? x) (!= 0 (v/d (v/a x)))))
-           (!= (len args) 0) (or (utf/starts? nm "-") (= 0 (v/lookup (v/b (v/a x)) nm))))
+      (and (or (v/flavor? x v/JMAP) (and (ty/instance? x) (!= 0 (v/d (v/class-of x)))))
+           (!= (len args) 0) (or (utf/starts? nm "-") (= 0 (v/lookup (v/b (v/class-of x)) nm))))
       (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (= t v/MAP)
       (let [field (utf/starts? nm "-") name (if field (sub nm 1 (len nm)) nm)
@@ -934,7 +934,7 @@
               (when (!= "java.lang.Object" (v/string (vec/nth (v/c s) i))) (return-from :done true)))))))
     false))
 (defn host-function [(x u64) (method u64) (reflect bool)] (-> u64)
-  (let [cl (v/a x) nm (v/string method) f (v/lookup (v/b cl) nm)]
+  (let [cl (v/class-of x) nm (v/string method) f (v/lookup (v/b cl) nm)]
     (cond (or (special? nm) (not (v/is? f v/BUILTIN)) (ty/varied? (ty/cls-name cl)))
           (v/make v/BUILTIN 0 (bind/address (if reflect (fnptr-of general-reflect-relay) (fnptr-of general-relay))) method method 0)
           (and reflect (converts? cl nm)) (v/make v/BUILTIN 0 (bind/address (fnptr-of reflect-relay)) method f 0)
@@ -970,17 +970,17 @@
       (let [i (ty/member-index (v/a x) (v/kw name) -1)]
         (if (< i 0) 0 (v/make v/BUILTIN 0 (bind/address (fnptr-of field-relay)) method (v/small i) 0))))))
 (defn user-function [(x u64) (method u64) (reflect bool)] (-> u64)
-  (let [nm (v/string method) own (and (v/is? x v/OBJECT) (!= 0 (v/c x)))]
+  (let [nm (v/string method) own (!= 0 (v/own-methods x))]
     (if (special? nm) 0
-      (let [f (if own (own-function x method) (v/lookup (v/b (v/a x)) nm))]
-        (cond (= f 0) (if (or own (!= 0 (v/lookup (v/b (v/a x)) nm))) 0 (field-function x method))
+      (let [f (if own (own-function x method) (v/lookup (v/b (v/class-of x)) nm))]
+        (cond (= f 0) (if (or own (!= 0 (v/lookup (v/b (v/class-of x)) nm))) 0 (field-function x method))
               (not (or (v/is? f v/FN) (v/is? f v/BUILTIN))) 0
               (not (and reflect (converts? (v/a x) nm))) f
               :else (v/make v/BUILTIN 0 (bind/address (fnptr-of reflect-relay)) method f 0))))))
 ; An entry without a function says that the general path has to do the call.
 (defn member-entry [(x u64) (method u64) (reflect bool)] (-> u64)
-  (if (not (or (v/is? x v/RECORD) (and (v/is? x v/OBJECT) (or (= 0 (v/c x)) (!= 0 (v/d (v/a x))))))) 0
-    (let [key (v/a x) now (ty/epoch) table (load (member-entries))
+  (if (not (or (v/is? x v/RECORD) (and (v/object? x) (or (= 0 (v/own-methods x)) (!= 0 (v/d (v/class-of x))))))) 0
+    (let [key (v/class-of x) now (ty/epoch) table (load (member-entries))
           i (p/cast i64 (& (^ (^ (>> key 4) (>> method 4)) (^ (>> method 13) (if reflect (: 512 u64) (: 0 u64)))) (: 1023 u64)))
           old (v/at table i)]
       (if (and (!= old 0) (= key (v/a old)) (= method (v/d old)) (= now (v/c old)) (= reflect (= 1 (& 1 (v/length old))))) (if (= 0 (v/b old)) 0 old)
@@ -1045,8 +1045,8 @@
       (= op (v/kw "host-call")) (member x (v/string (col/field-of desc "method")) (subslice xs 1 n))
       (= op (v/kw "set-field"))
       (let [name (v/string (col/field-of desc "field")) val (arg xs 1)
-            r (if (and (v/is? x v/OBJECT) (= 0 (v/d (v/a x))))
-                (bytecode/request bytecode/WRITE (ty/cls-name (v/a x)) name xs) v/ABSENT)]
+            r (if (and (v/object? x) (= 0 (v/d (v/class-of x))))
+                (bytecode/request bytecode/WRITE (ty/cls-name (v/class-of x)) name xs) v/ABSENT)]
         (if (= r v/ABSENT) (ty/field! x (v/kw name) -1 val) r))
       :else (v/illegal! "Invalid host operation"))))
 ;;; Conversions to a class or an array type leave the value alone. Each
