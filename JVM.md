@@ -48,6 +48,34 @@ the compiler, preparing dependencies, the independent index checks and
 running Node happen outside the timer. See `build/bench-cljs/index.html`
 and `build/bench-cljs/result.json` for the measured pair.
 
+### Profile the compiler build
+
+To sample the process that creates `cljsc`, use Xcode's Time Profiler on
+the same input project as `make build/cljsc`. The build of `clj` finishes
+before recording starts. Keep the output and trace in a fresh directory
+so an existing executable stays usable.
+
+```sh
+make build/clj
+(
+  set -eu
+  root=$PWD
+  dir=$(mktemp -d "$root/build/profile-cljsc.XXXXXXXX")
+  cp tests/cljs/deps.edn "$dir/"
+  cp -R tools/cljs "$dir/src"
+  cd "$dir"
+  unset CLASSPATH JOLT_PATH JOLT_PWD
+  xcrun xctrace record --template 'Time Profiler' --output "$dir/cljsc.trace" \
+    --env "COIL_CLOJURE_HOME=$root" --env JOLT_NO_USER_DEPS=1 \
+    --launch -- "$root/build/clj" build -m coil.cljs -o "$dir/cljsc"
+  open "$dir/cljsc.trace"
+)
+```
+
+On the main thread, follow `clj.build.record!` through namespace loading
+and `jvm.aot.class!`. The `clj.codegen.worker` threads compile independent
+functions while the main thread prepares more work. Their CPU times overlap.
+
 ## Call a Java library
 
 Use `:paths` for a directory containing package directories or a JAR.

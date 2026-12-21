@@ -1,10 +1,13 @@
 # Comparing Coil Clojure with Jolt and JVM Clojure
 
-Build and measure on Apple Silicon macOS. The default build uses Coil's
-release mode with `-O2 --single-module`. The first build needs access to
-the native backend revision in `Coil.toml`. The comparison also needs a
-checkout of Jolt, a Chez installation with its kernel development files,
-the Clojure CLI, a JDK and Python 3.
+Build and measure on Apple Silicon macOS. By default, `make build/clj`
+uses Coil's `--release --backend native -O2` for the runtime and its
+built-in JVM compatibility modules. Use a Coil compiler built with
+Stogir's symbol address allocation fix (`4f487fd`). The backend in
+`Coil.toml` is a separate dependency used by the runtime to compile
+functions. The first build needs access to that revision. The comparison
+also needs a checkout of Jolt, a Chez installation with its kernel
+development files, the Clojure CLI, a JDK and Python 3.
 
 ## Thread safety
 

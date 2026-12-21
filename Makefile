@@ -1,5 +1,5 @@
-.PHONY: all seed clean
-OPT ?= -O2 --single-module
+.PHONY: all seed clean FORCE
+OPT ?= --backend native -O2
 COIL ?= $(if $(COIL_CLOJURE_COIL),$(COIL_CLOJURE_COIL),$(if $(wildcard build/toolchain/bin/coil),$(abspath build/toolchain/bin/coil),coil))
 all: build/clj
 sources := $(shell find src -name '*.coil') Coil.toml
@@ -10,14 +10,21 @@ build/image-arm64.o: src/compiler/image-arm64.S
 	@mkdir -p build
 	/usr/bin/clang -c $< -o $@
 members := $(sort $(wildcard runtime/compat/*.coil))
-build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module
+# macOS make compares timestamps to the second. Compare the compiler and
+# flags of each successful build directly, including rapid option changes.
+compiler := $(shell command -v "$(COIL)")
+config = printf '%s\n' "$(compiler)" "$(OPT)"
+changed = $(shell $(config) | cmp -s - $(1).config || echo FORCE)
+build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module $(compiler) $(call changed,build/jvm-members.o)
 	@mkdir -p build
-	COIL_CLOJURE_COIL="$(COIL)" tools/coil-module --builtins $@ $(members)
+	COIL_CLOJURE_COIL="$(COIL)" COIL_CLOJURE_OPT="$(OPT)" tools/coil-module --builtins $@ $(members)
+	@$(config) > $@.config
 objects := build/darwin-arm64.o build/image-arm64.o build/jvm-members.o
-build/libclj.a: $(sources) $(objects)
+build/libclj.a: $(sources) $(objects) $(compiler) $(call changed,build/libclj.a)
 	@mkdir -p build
 	"$(COIL)" build src/launcher.coil --release --lib $(OPT) -o $@
 	/usr/bin/ar rcs $@ $(objects)
+	@$(config) > $@.config
 build/stage0: build/libclj.a bootstrap/host.ir bootstrap/character.bin tools/link-image
 	tools/link-image $@ stage0
 kernel := build/kernel.code build/kernel.compact build/kernel.host build/kernel.characters build/kernel.symbols
@@ -37,9 +44,10 @@ seed:
 clean:
 	rm -rf build
 
-build/corpus: $(sources) tests/corpus.coil $(objects)
+build/corpus: $(sources) tests/corpus.coil $(objects) $(compiler) $(call changed,build/corpus)
 	@mkdir -p build
 	"$(COIL)" build tests/corpus.coil --release $(OPT) -licucore -lz -lcompression $(foreach obj,$(objects),--link-flag $(obj)) -o $@
+	@$(config) > $@.config
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
 corpus: build/corpus
