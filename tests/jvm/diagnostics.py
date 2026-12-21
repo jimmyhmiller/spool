@@ -77,7 +77,6 @@ fold static Test.CONSTANT in Test.run at bytecode 3
 provider field java.util.Locale.ROOT in Test.run at bytecode 7
 keep factory Test.run Test.inner (F)V 3 Test.read (I)I 6 Test.make (I)LTest$Value;
 fresh receiver Test$Child in Test.run at bytecode 19
-member receiver Test$Child in Test.run at bytecode 38
 mixed string java.lang.CharSequence.length in Test.run at bytecode 39
 inside Test.run at call 30 from Test.factory at bytecode 12 fresh receiver Test$Parent
 inside Test.run at call 30 from Test.factory at bytecode 3 fold static Test.KEY
@@ -123,7 +122,6 @@ guard Test.run 1 calc 5 12 0
             dict(caller="Test.inner", caller_descriptor="(F)V", call=3, helper="Test.read", descriptor="(I)I",
                  bci=6, factory="Test.make", factory_descriptor="(I)LTest$Value;")])
         self.assertEqual(d["fresh_receivers"], [dict(type="Test$Child", bci=19)])
-        self.assertEqual(d["member_receivers"], [dict(type="Test$Child", bci=38)])
         self.assertIn(dict(action="mixed string", whole=False, callee="java.lang.CharSequence.length", bci=39),
                       d["sites"])
         self.assertIn(dict(action="fresh receiver", callee="Test$Parent", caller="Test.factory", bci=12, call=30),

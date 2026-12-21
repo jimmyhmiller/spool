@@ -462,27 +462,6 @@
         ; including its nested calls, fits this site's byte budget.
         (set! (.copied p) (paths! p name 0 depth (if (> (.size p) limit) limit room) tries))
         (if (> (.copied p) 0) (p/cast u64 p) 0)))))
-; Select one frequently used receiver. Restrict the search to a direct
-; aload, optionally duplicated for a read/modify/write. We will check its
-; actual class at every definition, including restored frames. Do not add
-; an extra long-lived variable for each field in a large method.
-(defn loop-fields! [(p (ptr Plan)) (name String) (sites u64)] (-> void)
-  (let [(mut best) 0 (mut at) 0]
-    (for [s (v/view sites)]
-      (let [pc (v/number (v/b s)) q (bc/at p pc)]
-        (when (and (.in-loop q) (= (.expansion q) 180) (> (.calls q) best))
-          (set! best (.calls q)) (set! at pc))))
-    (when (> best 0)
-      (let [(mut pc) 0 (mut from) -1]
-        (while (< pc at)
-          (let [q (bc/at p pc)]
-            (unless (and (= 89 (.op q)) (not (.leader q)))
-              (set! from (if (= 25 (.op q)) (.a q) -1)))
-            (set! pc (.next q))))
-        (when (and (>= from 0) (not (.leader (bc/at p at)))
-                   (rules/expand? p at name "jvm.loopFields" best))
-          (set! (.field-local p) (+ 1 from))
-          (set! (.field-key p) (dispatch/field-keys (.profile (bc/at p at)))))))))
 ; Find the most frequently executed packed-array load in a loop. This is
 ; only a choice of local to track. At a use we still check the actual
 ; receiver number, element kind and bounds. Integer, short and long
@@ -504,66 +483,6 @@
       (set! (.array-local p) (+ local 1))
       (set! (.array-op p) (if (.booleans (bc/at p site)) BOOLEAN-LOAD (.op (bc/at p site))))
       (set! (.expanded p) true))))
-; If local zero is an immutable receiver, all entries including OSR
-; have the same object in argv[0]. Profile keys only choose the common
-; case. Each use still has to prove the field is in the checked layout.
-(defn receiver-key [(p (ptr Plan)) (owner u64) (name String)] (-> u64)
-  (block :done
-    (when (cf/has? (.flags (.method p)) cf/STATIC) (return-from :done 0))
-    (let [(mut pc) 0 (mut fields) 0 (mut best) 0 (mut key) (: 0 u64) (mut site) 0]
-      (while (< pc (.size p))
-        (let [q (bc/at p pc) k (.op q)]
-          (when (and (= (.a q) 0) (or (between? k 54 58) (= k 132))) (return-from :done 0))
-          (when (and (between? (.expansion q) 180 181)
-                     (l/subclass? owner (v/a (v/settled-d (.profile q)))))
-            (let [keys (dispatch/field-keys (.profile q)) first (if (v/is? keys v/BOX) (v/a keys) keys)]
-              (when (l/subclass? (v/linked-class first) owner)
-                (set! fields (+ fields 1))
-                (when (> (.calls q) best)
-                  (set! site pc) (set! best (.calls q)) (set! key first)))))
-          (set! pc (.next q))))
-      (if (and (>= fields 2) (rules/expand? p site name "jvm.receiverFields" best)) key 0))))
-; Look for repeated this.member.field chains. Share a single verified
-; reference, selected from a bounded number of distinct candidate pairs.
-; The winner can also serve calls on the same member. The profile alone
-; proves neither the field's value nor the object's layout.
-(defstruct Member [(cell u64) (key u64) (uses i64) (calls i64) (site i64)])
-(const MEMBERS 8)
-(defn member-site! [(p (ptr Plan)) (owner u64) (pc i64) (rows (ptr Member))] (-> void)
-  (block :done
-    (when (>= pc (.size p)) (return-from :done (do)))
-    (let [q (bc/at p pc)]
-      (unless (and (= (.expansion q) 180) (= (.result q) verify/REF) (not (.leader q))
-                   (< (.next q) (.size p))) (return-from :done (do)))
-      (let [use (bc/at p (.next q)) cell (v/settled-d (.profile q)) flags (.flags (l/info cell))]
-        (unless (and (= (.expansion use) 180) (not (.leader use)) (l/subclass? owner (v/a cell))
-                     (cf/has? flags cf/FINAL) (not (cf/has? flags cf/VOLATILE)))
-          (return-from :done (do)))
-        (let [key (dispatch/field-keys (.profile use))]
-          (when (or (= key 0) (v/is? key v/BOX) (= 0 (v/linked-class key))) (return-from :done (do)))
-          (for [i (range 0 MEMBERS)]
-            (let [row (index rows i)]
-              (when (or (= 0 (.cell row)) (and (= cell (.cell row)) (= key (.key row))))
-                (set! (.cell row) cell) (set! (.key row) key)
-                (set! (.uses row) (+ 1 (.uses row)))
-                (when (> (.calls use) (.calls row))
-                  (set! (.calls row) (.calls use)) (set! (.site row) pc))
-                (break)))))))))
-(defn member-receiver [(p (ptr Plan)) (owner u64) (name String)] (-> u64)
-  (let [(mut pc) 0 (mut rows) (p/zeroed (array Member MEMBERS)) (mut best) -1 (mut score) 0]
-    (while (< pc (.size p))
-      (let [a (bc/at p pc)]
-        (when (and (= (.op a) 25) (= (.a a) 0))
-          (member-site! p owner (.next a) (p/cast (ptr Member) (mut rows))))
-        (set! pc (.next a))))
-    (for [i (range 0 MEMBERS)]
-      (let [row (index (mut rows) i) weight (* (.uses row) (.calls row))]
-        (when (and (>= (.uses row) 3) (> weight score))
-          (set! score weight) (set! best i))))
-    (if (< best 0) 0
-      (let [row (index (mut rows) best)]
-        (if (rules/expand? p (.site row) name "jvm.memberReceiver" (.calls row))
-          (v/two v/BOX (.cell row) (.key row)) 0)))))
 ; A whole-body inline can execute arbitrary effects before returning.
 ; It needs a direct template for source locations. Do not recursively
 ; copy the caller or create OSR entries inside another method's frame.
@@ -705,7 +624,6 @@
     (set! (.tries b) ANALYSES) (set! (.left b) COPIES)
     (snapshot! p name sites ranked)
     (set! (.ranked b) (> (v/length ranked) 0))
-    (loop-fields! p name sites)
     (loop-array! p name)
     (let [work (v/buffer 4) out (select! p name ranked work b)]
       (for [level (range 1 LEVELS)]

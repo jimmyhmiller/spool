@@ -7,6 +7,8 @@
 (import "clj.timers" :as timers)
 (import "clj.fork-join" :as fj)
 (import "clj.bridge" :as bridge)
+(import "jvm.bridge" :as bytecode)
+(import "clj.hash" :as h)
 (import "clj.objects" :as obj)
 (import "clj.lists" :as lists)
 (import "clj.maps" :as maps)
@@ -188,9 +190,27 @@
             (when (= v/FAIL buf) (return-from :done buf))
             (let [snapshot (cond map (maps/map-of buf) set (maps/set-of buf) :else (lists/immutable buf))]
               (if (= v/FAIL snapshot) v/FAIL (bridge/member snapshot name args)))))))))
+; The methods of java.lang.Object, which every superclass has.
+(defn of-object? [(name String) (n i64)] (-> bool)
+  (if (= n 0) (or (= name "hashCode") (= name "toString")) (and (= n 1) (= name "equals"))))
+(defn object-call [(x u64) (name String) (args (slice u64))] (-> u64)
+  (cond (= name "hashCode") (v/small (cast i64 (h/identity x)))
+        (= name "equals") (v/boolean (= x (get args 0)))
+        :else (let [hash (bridge/member x "hashCode" [])] (if (= hash v/FAIL) hash (pr/identity-text x hash)))))
+; A proxy of a linked Java class is itself the instance of its superclass.
+(defn linked-super-call [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [all (v/buffer (+ 1 (len args)))]
+    (v/append! all x) (for [a args] (v/append! all a))
+    (let [r (bytecode/request bytecode/SUPER (ty/cls-name (v/b (v/proxy-box x))) name (v/view all))]
+      (cond (!= r v/ABSENT) r (of-object? name (len args)) (object-call x name args) :else (missing! name)))))
+; A call of one of its methods by name, with the proxy as the first argument.
+(defn call [(x u64) (name String) (xs (slice u64))] (-> u64)
+  (let [f (v/override x name) args (subslice xs 1 (len xs))]
+    (if (= f 0) (linked-super-call x name args) (ty/call x f args))))
 (defn super-call [(x u64) (name String) (args (slice u64))] (-> u64)
-  (let [delegate (v/base x) parent (v/b (v/b x)) kind (ty/bare (ty/cls-name parent))]
+  (let [delegate (v/base x) parent (v/b (v/proxy-box x)) kind (ty/bare (ty/cls-name parent))]
     (cond
+      (v/is? x v/INSTANCE) (linked-super-call x name args)
       (!= delegate 0) (bridge/member delegate name args)
       (or (= kind "Reader") (= kind "Writer") (= kind "InputStream") (= kind "OutputStream")) (abstract-io x kind name args)
       (or (abstract-list? kind) (= kind "AbstractMap") (= kind "AbstractSet") (= kind "AbstractCollection"))
@@ -272,8 +292,14 @@
     table))
 ; A thread that calls a method meanwhile finds it in the old table or the new.
 (defn replace! [(x u64) (methods u64)] (-> void)
-  (let [took (sched/take!) m (named-methods methods)]
-    (v/put-c! (v/b x) m) (v/put-c! x (override m)) (ty/changed!) (sched/drop! took)))
+  (let [took (sched/take!) m (named-methods methods) table (override m)]
+    (if (v/is? x v/INSTANCE) (link-methods! x m table)
+      (do (v/put-c! (v/b x) m) (v/put-c! x table)))
+    (ty/changed!) (sched/drop! took)))
+(defn link-methods! [(x u64) (mappings u64) (table u64)] (-> void)
+  (let [box (v/proxy-box x)]
+    (bytecode/request bytecode/EXPOSE (ty/cls-name (v/class-of x)) "" [table])
+    (v/put-c! box mappings) (v/put-d! box table)))
 (defn merged [(old u64) (new u64)] (-> u64)
   (let [(mut m) old pairs (col/pairs new)]
     (for [i (range 0 (v/length new))]
@@ -286,25 +312,37 @@
         x (arg xs (if calls 1 0)) y (arg xs 1)]
     (cond
       (!= n (cond calls 3 (= name "proxy-mappings") 1 :else 2)) (v/arity! n name)
-      (and (!= x 0) (or (not (v/proxy? x)) (not (v/is? (v/c (v/b x)) v/MAP)))) (bind/wrong-type! "Expected clojure.lang.IProxy" x)
-      (= name "proxy-mappings") (if (= x 0) (col/map-new) (v/c (v/b x)))
+      (and (!= x 0) (or (not (v/proxy? x)) (not (v/is? (v/c (v/proxy-box x)) v/MAP)))) (bind/wrong-type! "Expected clojure.lang.IProxy" x)
+      (= name "proxy-mappings") (if (= x 0) (col/map-new) (v/c (v/proxy-box x)))
       calls
       (if (= x 0) (inv/zero (arg xs 0))
-        (let [old (v/c (v/b x))]
+        (let [old (v/c (v/proxy-box x))]
           (replace! x (col/dissoc old (v/intern (v/string (arg xs 2)))))
           (let [r (inv/zero (arg xs 0))] (replace! x old) r)))
       (and (!= y 0) (not (v/is? y v/MAP))) (bind/wrong-type! "Expected clojure.lang.IPersistentMap" y)
       (= x 0) 0
       :else (do (replace! x (cond (= name "init-proxy") (if (= y 0) (col/map-new) y)
-                                  (= y 0) (v/c (v/b x)) :else (merged (v/c (v/b x)) y))) x))))
+                                  (= y 0) (v/c (v/proxy-box x)) :else (merged (v/c (v/proxy-box x)) y))) x))))
 ; The core functions of these names do nothing.
 (defn install-mappings! [] (-> void)
   (bind/parallel-core! "proxy-mappings init-proxy update-proxy proxy-call-with-super" (fnptr-of mappings-op)))
+(defn make-linked [(cl u64) (parent u64) (methods u64) (args u64)] (-> u64)
+  (let [faces (v/buffer 4) all (v/buffer (+ 2 (v/length args)))]
+    (let [bases (v/lookup (load (ty/direct)) (ty/cls-name cl))]
+      (for [i (range 0 (v/length bases))]
+        (let [name (vec/nth bases i)] (when (!= name (v/a parent)) (v/append! faces name)))))
+    (v/append! all faces) (v/append! all (v/make v/BOX 0 0 parent (col/map-new) (v/table)))
+    (for [a (v/view args)] (v/append! all a))
+    (let [x (bytecode/request bytecode/PROXY (ty/cls-name parent) (ty/cls-name cl) (v/view all))]
+      ; As in Clojure, the constructor still sees the superclass's methods.
+      (unless (= x v/FAIL) (link-methods! x (named-methods methods) (override methods)))
+      x)))
 (defn make [(ns u64) (methods u64) (ctor u64) (names u64)] (-> u64)
   (block :done
     (let [cl (proxy-class ns names) parent (reflect/super cl) nm (ty/cls-name parent)
           args (col/collect ctor)]
       (when (= v/FAIL args) (return-from :done args))
+      (when (v/compact? parent) (return-from :done (make-linked cl parent methods args)))
       (let [base (if (and (= 0 (& 1024 (ty/modifiers parent))) (!= nm "java.lang.Object")
                           (or (!= 0 (sig/constructor-mask nm)) (!= 0 (v/d parent)) (!= 0 (prov/constructor nm))))
                      (bridge/construct parent (v/view args)) 0)]
@@ -325,7 +363,8 @@
                   (sched/drop! took) cl))))
 (defn classify-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) cl (arg xs 0) x (arg xs 1)]
-    (if (not (and (= n 2) (v/is? cl v/CLASS) (v/proxy? x))) (v/illegal! "Expected a class and a proxy")
+    (if (not (and (= n 2) (v/is? cl v/CLASS) (v/proxy? x) (not (v/is? x v/INSTANCE))))
+      (v/illegal! "Expected a class and a proxy of a class of the runtime")
       (let [took (sched/take!) name (ty/cls-name cl) parent (ty/cls-name (v/b (v/b x)))]
         (when (= 0 (v/lookup (load (known)) name)) (v/add! (load (known)) (v/intern name) (v/two v/BOX cl 0)) (do))
         (sched/drop! took)

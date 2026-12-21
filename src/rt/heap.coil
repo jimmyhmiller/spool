@@ -49,7 +49,9 @@
 ;;; swept its dead slots still look used, and its live ones are marked.
 ;;; The reciprocal is that of the stride, for slot-of.
 (defstruct Page [(first i64) (stride i64) (reciprocal u64) (issued i64) (next (ptr Page)) (free u64) (live bool) (unswept bool)])
-(defstruct Bin [(free u64) (at u64) (end u64) (page (ptr Page))])
+; Slots come from a list of free ones or from the unused end of the page,
+; from AT to END. Those taken there since FROM are not in a total yet.
+(defstruct Bin [(free u64) (at u64) (end u64) (from u64) (page (ptr Page))])
 (defstruct Cache [(total i64) (retired i64) (bins (array Bin 70))])
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Weak [(slot u64) (owner u64) (notify u64)])
@@ -238,7 +240,14 @@ ret i64 0") (do))
         (set! (.next page) (load head)) (store! head page)))))
 ; Count only size classes actually used since the last collection. Idle
 ; threads keep no pages, even if they are still registered.
+(defn fresh-bytes [(bn (ptr Bin))] (-> i64) (cast i64 (- (.at bn) (.from bn))))
+(defn charge! :inline (Always) [(c (ptr Cache)) (bytes i64)] (-> void) (set! (.total c) (+ (.total c) bytes)))
+(defn cache-total [(c (ptr Cache))] (-> i64)
+  (let [(mut sum) (.total c)]
+    (for [b (range 0 (+ 1 MAX-BIN))] (set! sum (+ sum (fresh-bytes (bin-at c b)))))
+    sum))
 (defn flush! [(s (ptr Heap)) (c (ptr Cache)) (keep bool)] (-> i64)
+  (set! (.total c) (cache-total c))
   (set! (.retired c) (+ (.retired c) (.total c)))
   (set! (.total s) (+ (.total s) (.total c))) (set! (.total c) 0)
   (let [(mut pages) 0]
@@ -250,7 +259,7 @@ ret i64 0") (do))
           (when (and keep (or (!= 0 (.free bn)) (< (.at bn) (.end bn))))
             (set! (.free page) (.free bn))
             (let [head (list-at s b)] (set! (.next page) (load head)) (store! head page)))
-          (store! bn (Bin :free 0 :at 0 :end 0 :page (p/cast (ptr Page) 0))))))
+          (store! bn (Bin :free 0 :at 0 :end 0 :from 0 :page (p/cast (ptr Page) 0))))))
     pages))
 (defn retire! :cc (cc/NativeCc::C) [] (-> void)
   (lock!) (flush! (state) (cache) true) (unlock!))
@@ -453,11 +462,11 @@ ret i64 0") (do))
 ;;; Reading the current platform thread's cache requires no synchronization.
 ;;; Other threads only flush this cache while its owner is stopped.
 (defn thread-allocated [] (-> i64)
-  (let [c (cache)] (+ (.retired c) (.total c))))
+  (let [c (cache)] (+ (.retired c) (cache-total c))))
 ;;; The bytes allocated so far, by all threads.
 (defn add-total :cc (cc/NativeCc::C) [(node u64) (sum u64)] (-> void)
   (let [c (p/cast (ptr Cache) (+ node (cast u64 (sizeof sched/Thread)))) out (p/cast (ptr i64) sum)]
-    (store! out (+ (load out) (.total c)))))
+    (store! out (+ (load out) (cache-total c)))))
 (defn allocated [] (-> i64)
   (let [(mut sum) (.total (state))]
     (sched/each-thread! (fnptr-of add-total) (p/cast u64 (p/cast (ptr i64) (mut sum)))) sum))
@@ -570,11 +579,12 @@ ret i64 0") (do))
             (set! (.page bn) page)
             (unlock!)
             (let [n (if unswept (sweep-page! s page) 0)]
-              (set! (.at bn) (+ start (cast u64 at))) (set! (.end bn) (+ start (cast u64 full)))
+              (charge! (cache) (fresh-bytes bn))
+              (set! (.at bn) (+ start (cast u64 at))) (set! (.from bn) (.at bn)) (set! (.end bn) (+ start (cast u64 full)))
               (atomic/add (p/cast (ptr i64) (mut (.bytes s)))
                           (if (or unswept (= 0 (.issued page))) (+ (* n stride) (- full at)) 0))
               (cond (!= 0 (.free page))
-                    (do (set! found (.free page)) (set! (.free bn) (load (p/cast (ptr u64) found))))
+                    (do (set! found (.free page)) (charge! (cache) stride) (set! (.free bn) (load (p/cast (ptr u64) found))))
                     (< (.at bn) (.end bn))
                     (do (set! found (.at bn)) (set! (.free bn) 0) (set! (.at bn) (+ found (cast u64 stride))))
                     :else (do))))))
@@ -582,7 +592,7 @@ ret i64 0") (do))
 (defn small-slot! :inline (Always) [(c (ptr Cache)) (b i64)] (-> (ptr u64))
   (let [bn (bin-at c b) h (.free bn)]
     (if (!= 0 h)
-      (do (set! (.free bn) (load (p/cast (ptr u64) h))) (p/cast (ptr u64) h))
+      (do (set! (.free bn) (load (p/cast (ptr u64) h))) (charge! c (class-size b)) (p/cast (ptr u64) h))
       (let [at (.at bn)]
         (if (< at (.end bn))
           (do (set! (.at bn) (+ at (cast u64 (class-size b)))) (p/cast (ptr u64) at))
@@ -594,6 +604,7 @@ ret i64 0") (do))
     (let [h (claim! s stride)]
       (unlock!)
       (atomic/add (p/cast (ptr i64) (mut (.bytes s))) stride)
+      (charge! (cache) size)
       (p/cast (ptr u64) h))))
 (defn allocation-header :inline (Always) [(size i64) (mode u64)] (-> u64)
   (| (<< (cast u64 size) 5) (| USED mode)))
@@ -603,7 +614,6 @@ ret i64 0") (do))
     (let [h (if (> size PAGE) (large-slot! size) (small-slot! c (bin size))) x (index h 1)]
       (store! h (allocation-header size mode))
       (when clear (c/memset (p/cast (ptr i8) x) 0 (p/cast isize (- size 8))))
-      (set! (.total c) (+ (.total c) size))
       (p/cast u64 x))))
 (defn allocate [(bytes i64) (atomic bool)] (-> u64) (storage! bytes (if atomic ATOMIC 0) true))
 (defn values! [(size i64)] (-> u64) (storage! size BARRIER true))
@@ -613,7 +623,6 @@ ret i64 0") (do))
   (let [size (+ bytes 8) c (cache)]
     (let [h (small-slot! c (bin size))]
       (store! h (allocation-header size mode))
-      (set! (.total c) (+ (.total c) size))
       (p/cast u64 (index h 1)))))
 (defn object! :inline (Always) [(bytes i64)] (-> u64)
   (small-storage! bytes BARRIER))
@@ -627,12 +636,11 @@ ret i64 0") (do))
 (defn ready! :inline (Always) [(bytes i64)] (-> u64) (ready-as! bytes BARRIER))
 (defn ready-as! :inline (Always) [(bytes i64) (mode u64)] (-> u64)
   (let [size (+ bytes 8) c (cache) b (bin size) bn (bin-at c b) h (.free bn)
-        slot (if (!= 0 h) (do (set! (.free bn) (load (p/cast (ptr u64) h))) h)
+        slot (if (!= 0 h) (do (set! (.free bn) (load (p/cast (ptr u64) h))) (charge! c (class-size b)) h)
                (let [at (.at bn)]
                  (if (< at (.end bn)) (do (set! (.at bn) (+ at (cast u64 (class-size b)))) at) 0)))]
     (if (= 0 slot) 0
       (do (store! (p/cast (ptr u64) slot) (allocation-header size mode))
-          (set! (.total c) (+ (.total c) size))
           (+ slot 8)))))
 ;;; Zeroed memory without references, for short arrays.
 (defn zeros! :inline (Always) [(size i64)] (-> u64)

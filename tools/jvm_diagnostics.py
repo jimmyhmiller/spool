@@ -254,8 +254,6 @@ def plan_evidence(trace, target):
                 rf"^keep factory {root} (\S+) (\S+) (\d+) (\S+) (\S+) (\d+) (\S+) (\S+)$", trace, re.M)]
     fresh = [dict(type=owner, bci=int(pc)) for owner, pc in
              re.findall(rf"^fresh receiver (\S+) in {root} at bytecode (\d+)$", trace, re.M)]
-    members = [dict(type=owner, bci=int(pc)) for owner, pc in
-               re.findall(rf"^member receiver (\S+) in {root} at bytecode (\d+)$", trace, re.M)]
     nested = [dict(callee=child, call=int(call), caller=parent, bci=int(pc)) for child, call, parent, pc
               in re.findall(rf"^nested (\S+) in {root} at call (\d+) from (\S+) at bytecode (\d+)$", trace, re.M)]
     inside = [dict(callee=child, call=int(call), caller=parent, bci=int(pc), action=action)
@@ -286,4 +284,4 @@ def plan_evidence(trace, target):
                 scalar_doubles=scalars, scalar_objects=objects, hoisted=hoisted, dispatch=dispatch, receivers=receivers,
                 materializations=escapes, fixed_layouts=layouts, copy_budget=limits, copy_lengths=lengths,
                 switches=switches, primitive_calls=direct, folded=folded, fresh_receivers=fresh,
-                member_receivers=members, monitor_calls=monitored, provider_fields=providers, kept_factories=kept)
+                monitor_calls=monitored, provider_fields=providers, kept_factories=kept)

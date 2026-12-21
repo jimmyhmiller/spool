@@ -162,12 +162,12 @@
 ; Overload resolution is needed only on entry from Clojure. Java call sites
 ; already contain the descriptor, including the return type.
 (defstruct Choice [(cell u64) (score i64) (tied bool)])
-(defn choose! [(best (ptr Choice)) (owner u64) (name String) (static bool) (args (slice u64))] (-> void)
+(defn choose! [(best (ptr Choice)) (owner u64) (name String) (static bool) (visible i64) (args (slice u64))] (-> void)
   (when (!= owner 0)
     (let [c (l/class owner) group (v/lookup (.methods c) name)]
       (when (!= group 0)
         (for [s (v/view group)]
-          (when (and (compatible? s static) (cf/has? (v/length s) cf/PUBLIC) (not (cf/has? (v/length s) cf/BRIDGE)))
+          (when (and (compatible? s static) (cf/has? (v/length s) visible) (not (cf/has? (v/length s) cf/BRIDGE)))
             (let [rank (jvm/score (v/c s) args 0) current (.cell best)]
               (when (>= rank 0)
                 (cond (or (= current 0) (< rank (.score best))
@@ -180,34 +180,63 @@
                       (set! (.tied best) true)
                       :else (do)))))))
       (unless (= name "<init>")
-        (choose! best (.parent c) name static args)
-        (unless static (for [face (v/view (.faces c))] (choose! best face name static args)))))))
+        (choose! best (.parent c) name static visible args)
+        (unless static (for [face (v/view (.faces c))] (choose! best face name static visible args)))))))
+(defn public-field [(owner u64) (x u64) (name String)] (-> u64)
+  (let [s (l/lookup owner name "" false)]
+    (if (and (compatible? s (= x 0)) (cf/has? (v/length s) cf/PUBLIC))
+      (val/output (v/string (.result (.sig (l/info s)))) (access s x false 0)) v/ABSENT)))
 (defn dispatch [(owner u64) (x u64) (name String) (args (slice u64))] (-> u64)
   (block :done
     (let [static (= x 0) direct (utf/starts? name "-")
           nm (if direct (sub name 1 (len name)) name)
           (mut best) (Choice :cell 0 :score 0 :tied false)]
-      (unless direct (choose! (mut best) owner nm static args))
+      (unless direct (choose! (mut best) owner nm static cf/PUBLIC args))
       (when (.tied best) (return-from :done (v/illegal! (v/string (v/join "Ambiguous JVM overload: " nm)))))
       (when (and (= (.cell best) 0) (= (len args) 0))
-        (let [s (l/lookup owner nm "" false)]
-          (when (and (compatible? s static) (cf/has? (v/length s) cf/PUBLIC))
-            (return-from :done (val/output (v/string (.result (.sig (l/info s)))) (access s x false 0))))))
+        (let [r (public-field owner x nm)] (when (!= r v/ABSENT) (return-from :done r))))
       (let [s (.cell best)]
         (when (and (= s 0) (not static) (ty/isa? (v/class-of x) "java.util.Map"))
           (let [r (maps/default-call x nm args)]
             (when (!= r v/ABSENT) (return-from :done r))))
         (when (and (= s 0) (v/proxy? x) (= nm "listIterator") (= (len args) 0)
-                   (= "java.util.AbstractSequentialList" (ty/cls-name (v/b (v/b x)))))
+                   (= "java.util.AbstractSequentialList" (ty/cls-name (v/b (v/proxy-box x)))))
           (return-from :done (proxy/super-call x nm args)))
         (when (= s 0) (return-from :done (ub/missing! nm (len args) (l/name owner))))
-        (let [argv (val/args-in x (v/c s) args)]
-          (when (= argv v/FAIL) (return-from :done v/FAIL))
-          (let [r (invoke s (v/view argv))]
-            (if (and (= nm "<init>") (!= r v/FAIL)) x (val/output (v/string (.result (.sig (l/info s)))) r))))))))
+        (enter-chosen s x args)))))
+(defn enter-chosen [(s u64) (x u64) (args (slice u64))] (-> u64)
+  (let [argv (val/args-in x (v/c s) args) m (l/info s)
+        r (if (= argv v/FAIL) argv (invoke s (v/view argv)))]
+    (if (or (= r v/FAIL) (= "<init>" (v/string (.name m)))) (if (= r v/FAIL) r x)
+      (val/output (v/string (.result (.sig m))) r))))
+; What the superclass OWNER of the proxy X does for a call, or ABSENT.
+(defn super-call [(owner u64) (x u64) (name String) (args (slice u64))] (-> u64)
+  (let [(mut best) (Choice :cell 0 :score 0 :tied false)]
+    (choose! (mut best) owner name false (| cf/PUBLIC cf/PROTECTED) args)
+    (cond (.tied best) (v/illegal! (v/string (v/join "Ambiguous JVM overload: " name)))
+          (and (= 0 (.cell best)) (= 0 (len args))) (public-field owner x name)
+          (or (= 0 (.cell best)) (cf/has? (v/length (.cell best)) cf/ABSTRACT)) v/ABSENT
+          :else (enter-chosen (.cell best) x args))))
+; An instance of the proxy class of that name. The box of clj.proxy is there
+; before the constructor runs, which may call methods of the proxy.
+(defn proxy! [(owner u64) (name String) (faces u64) (box u64) (args (slice u64))] (-> u64)
+  (cond (cf/has? (.flags (.file (l/class owner))) cf/FINAL)
+        (v/error! "java.lang.IncompatibleClassChangeError"
+                  (v/string (v/join (v/string (v/join (v/string (v/join "class " name)) " cannot inherit from final class ")) (l/name owner))))
+        (= v/FAIL (l/initialize! owner)) v/FAIL
+        :else
+        (let [raw (l/extend! name owner faces)]
+          (if (= raw v/FAIL) raw
+            (let [x (l/new-object raw)]
+              (v/put! x (v/proxy-word (.handle (l/class raw))) box)
+              (let [made (super-call owner x "<init>" args)]
+                (if (= made v/ABSENT) (ub/missing! "<init>" (len args) (l/name owner)) made)))))))
 (defn virtual :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (if (> n 0) (load argv) 0) owner (l/owner-of x)]
-    (if (= owner 0) (v/error! "java.lang.IncompatibleClassChangeError" (bind/opname self))
+    (cond
+      (= owner 0) (v/error! "java.lang.IncompatibleClassChangeError" (bind/opname self))
+      (v/linked-proxy? x) (proxy/call x (bind/opname self) (slice::new argv n))
+      :else
       (let [args (subslice (slice::new argv n) 1 n) name (bind/opname self)
             inherited (if (= 0 (l/lookup owner name "" true)) (enums/inherited x name args) v/ABSENT)]
         (if (= inherited v/ABSENT) (dispatch owner x name args) inherited)))))
@@ -265,6 +294,11 @@
 (defn request :cc (cc/NativeCc::C) [(action i64) (name (ptr String)) (member (ptr String)) (n i64) (argv (ptr u64))] (-> u64)
   (let [owner (if (>= action bridge/WRITE) (l/loaded (load name)) (l/resolve (load name))) args (slice::new argv n)]
     (cond (= owner 0) v/ABSENT (= owner v/FAIL) owner
+          (= action bridge/PROXY)
+          (if (= 0 (.shape (l/class owner))) v/ABSENT
+            (proxy! owner (load member) (get args 0) (get args 1) (subslice args 2 n)))
+          (= action bridge/EXPOSE) (do (l/expose-all! owner (get args 0)) 0)
+          (= action bridge/SUPER) (super-call owner (get args 0) (load member) (subslice args 1 n))
           (>= action bridge/INVOKE) (reflected action (get args 0) (get args 1) (get args 2))
           (>= action bridge/METHODS) (describe owner action)
           (= action bridge/WRITE)
