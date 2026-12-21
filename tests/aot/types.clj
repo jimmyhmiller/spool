@@ -31,7 +31,8 @@
   `(doseq [~'x (values)]
      ~@(for [n names] `(check (str '~n " of " (class ~'x)) (apply ~n [~'x]) (~n ~'x)))))
 (dotimes [_ 3]
-  (agree list? fn? ifn? coll? record? sequential? associative? seqable? counted? indexed? integer? int? double? float? decimal? ratio?
+  (agree nil? some? not boolean false? true? boolean? symbol? char? rational? chunked-seq?
+         list? fn? ifn? coll? record? sequential? associative? seqable? counted? indexed? integer? int? double? float? decimal? ratio?
          delay? volatile? reduced? var? class? map-entry? tagged-literal? reader-conditional? uuid? ident? string? keyword? map? vector? set? number? seq?))
 (defmacro classes [& cs]
   `(doseq [~'x (values)]
