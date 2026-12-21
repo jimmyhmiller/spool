@@ -1,0 +1,118 @@
+;;; Stogir application policies, evaluated at the Java bytecode decision
+;;; points. A policy only grants a budget. Linking, verification, class
+;;; identity, initialization, guards and fallback stay with the JVM.
+(module jvm.rules)
+(import "native-backend.rt.policy" :as rule)
+(import "native-backend.policy-read" :as read)
+(import "coil.primitive" :as p :use [zeroed])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :as str)
+(import "coil.math" :use [min])
+(import "jvm.bytecode" :as bc :use [Plan])
+(import "jvm.classfile" :as cf)
+(import "clj.value" :as v)
+
+(defstruct Limits [(caller i64) (simple i64) (loop-body i64) (spread i64)])
+(defn limits [] (-> (ptr Limits)) (p/alloc-static Limits))
+(defn program [] (-> (ptr rule/Program)) (p/alloc-static rule/Program))
+(defn reader [] (-> (ptr read/Reader)) (p/alloc-static read/Reader))
+(defn defaults [] (-> String) (include-str "java.rules"))
+(defn arch [] (-> String) "aarch64")
+(defn unsupported? [(s (ptr rule/Program)) (id i64)] (-> bool)
+  (and (>= id 0)
+    (let [e (get (.exprs s) id)]
+      (or (= (.op e) rule/CONSTANTS) (= (.op e) rule/CALLERS)
+          (unsupported? s (.left e)) (unsupported? s (.right e))))))
+(defn check! [] (-> String)
+  (block :done
+    (let [s (program) rd (reader) lim (limits) (mut f) (zeroed rule/Facts)]
+      (when (!= "" (.error rd)) (return-from :done (.error rd)))
+      (for [r (.rules s)]
+        (when (.active r)
+          (let [a (.action r)]
+            (unless (or (= a rule/LIMITS) (= a rule/GROWTH) (= a rule/BUDGET)
+                        (= a rule/EXPAND) (= a rule/NO-UNROLL) (= a rule/WEIGHTS))
+              (return-from :done (str/format (.a s) "{}:{}: unsupported Java rule action in {}"
+                                               (.path r) (.line r) (.name r))))
+            (when (or (unsupported? s (.test r)) (and (= a rule/BUDGET) (unsupported? s (.x r))))
+              (return-from :done (str/format (.a s) "{}:{}: Java has no site.constants or callee.callsites in {}"
+                                               (.path r) (.line r) (.name r)))))))
+      (set! (.arch f) (arch))
+      (set! (.caller f) "Java")
+      (let [i (rule/choose s rule/LIMITS (mut f)) j (rule/choose s rule/GROWTH (mut f))]
+        (store! lim (Limits :caller 1024 :simple 64 :loop-body 64 :spread 512))
+        (when (>= i 0)
+          (let [r (get (.rules s) i)]
+            (set! (.simple lim) (rule/number s (.x r) (mut f)))
+            (set! (.loop-body lim) (rule/number s (.y r) (mut f)))
+            (set! (.spread lim) (min 4096 (rule/number s (.z r) (mut f))))))
+        (when (>= j 0)
+          (set! (.caller lim) (min 65535 (rule/number s (.x (get (.rules s) j)) (mut f)))))
+        (when (.explain s)
+          (rule/explain s i (mut f) (str/format (.a s) "leaf {} loop {} total {} bytes"
+                                     (.simple lim) (.loop-body lim) (.spread lim)))
+          (rule/explain s j (mut f) (str/format (.a s) "profile callers up to {} bytes" (.caller lim))))))
+    ""))
+; Keep the immutable program and imported source buffers outside the GC.
+; All configuration is complete before handing control to the application.
+(defn init! [(path String) (explain bool)] (-> String)
+  (let [arena (p/alloc-static ScratchArena) s (program) rd (reader)]
+    (ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
+    (let [a (allocator arena)]
+      (store! s (rule/create a explain))
+      (store! rd (read/reader a s))
+      (read/compile! rd "java.rules" (defaults))
+      (when (!= path "") (read/file! rd path))
+      (check!))))
+(defn overlay! [(file String)] (-> String)
+  (read/file! (reader) file)
+  (check!))
+(defn facts [(p (ptr Plan)) (name String)] (-> rule/Facts)
+  (let [(mut f) (zeroed rule/Facts)]
+    (set! (.arch f) (arch)) (set! (.caller f) name)
+    (set! (.values f) (.size p)) (set! (.blocks f) (.blocks p))
+    f))
+(defn unroll? [(p (ptr Plan)) (name String)] (-> bool)
+  (let [s (program)]
+    (or (not (rule/enabled? s rule/NO-UNROLL))
+        (let [(mut f) (facts p name) i (rule/choose s rule/NO-UNROLL (mut f))]
+          (rule/explain s i (mut f) "skip Java loop unrolling")
+          (< i 0)))))
+(defn at [(p (ptr Plan)) (pc i64) (name String) (callee String) (calls i64)] (-> rule/Facts)
+  (let [(mut f) (facts p name) q (bc/at p pc)]
+    (set! (.site f) pc) (set! (.callee f) callee) (set! (.argc f) (.pops q))
+    (set! (.in-loop f) (.in-loop q)) (set! (.cold f) (<= calls 1))
+    ; A recorded site with no visits has a known zero count. Reserve
+    ; profile.available = false for sites with no observations at all.
+    (set! (.available f) (or (> calls 0) (!= 0 (.profile q)))) (set! (.calls f) calls)
+    f))
+(defn budget [(p (ptr Plan)) (pc i64) (name String) (callee String) (calls i64)
+              (method (ptr cf/Member))] (-> i64)
+  (let [s (program) lim (limits) (mut f) (at p pc name callee calls)]
+    (set! (.size f) (v/length (.code method)))
+    (set! (.private f) (cf/has? (.flags method) cf/PRIVATE))
+    (set! (.normal f) (if (.in-loop f) (.loop-body lim) (.simple lim)))
+    (let [i (rule/choose s rule/BUDGET (mut f))
+          n (if (< i 0) (.normal f) (rule/number s (.x (get (.rules s) i)) (mut f)))]
+      (when (and (>= i 0) (.explain s))
+        (rule/explain s i (mut f) (str/format (.a s) "inline budget {} bytes" (min n 256))))
+      (min n 256))))
+(defn expand? [(p (ptr Plan)) (pc i64) (name String) (callee String) (calls i64)] (-> bool)
+  (let [s (program) (mut f) (at p pc name callee calls)
+        i (rule/choose s rule/EXPAND (mut f))]
+    (rule/explain s i (mut f) "allow checked Java expansion")
+    (>= i 0)))
+(defn branches? [] (-> bool) (rule/enabled? (program) rule/WEIGHTS))
+(defn weights! [(p (ptr Plan)) (pc i64) (name String) (yes i64) (no i64)] (-> void)
+  (let [s (program) (mut f) (at p pc name "" (+ yes no))]
+    (set! (.first f) yes)
+    (let [i (rule/choose s rule/WEIGHTS (mut f))]
+      (when (>= i 0)
+        (let [r (get (.rules s) i) a (rule/number s (.x r) (mut f)) b (rule/number s (.y r) (mut f))]
+          (when (and (>= a 0) (>= b 0) (or (> a 0) (> b 0)))
+            (let [q (bc/at p pc)]
+              (set! (.taken q) a) (set! (.other q) b)
+              (set! (.expanded p) true)
+              (when (.explain s)
+                (rule/explain s i (mut f) (str/format (.a s) "edge weights {} {}" a b))))))))))

@@ -84,6 +84,9 @@
 (defstruct Known [(kind i64) (x u64) (first i64) (n i64)])
 (defn unknown [] (-> Known) (Known :kind UNKNOWN :x 0 :first 0 :n 0))
 (defstruct Job [(data (slice u8)) (head pack/Head) (out machine/Compiled) (state i64) (rows bool) (next (ptr Job))
+                ; Optional specialization front end. Only the mutator reads
+                ; heap profiles. The worker gets ownership of finished CIR.
+                (refine u64) (variant (ptr cir/Func))
                 (sites (ArrayList Site))
                 ; What its new code consists of, itself first, and how many
                 ; jobs that are queued need its CIR.
@@ -126,7 +129,7 @@
 (defstruct Tier
   [(limit i64) (kept (ArrayList (ptr Job))) (oldest i64) (bytes i64) (count i64) (inside i64)
    ; Cells of the procedures that are queued, which must stay alive.
-   (active u64) (owners i64) (owned i64) (arena (ptr code/Arena)) (running bool) (buffer (ArrayList u8))
+   (active u64) (owners i64) (owned i64) (arena (ptr code/Arena)) (running bool) (synchronous bool) (buffer (ArrayList u8))
    (first (ptr Job)) (last (ptr Job)) (mutex (array u64 8)) (arrival (array u64 8))])
 (defn tier [] (-> (ptr Tier)) (p/alloc-static Tier))
 (defn on? [] (-> bool) (> (.limit (tier)) 0))
@@ -181,7 +184,7 @@
 (defn body-of [(j (ptr Job))] (-> (ptr Job)) (if (none? (.base j)) j (.base j)))
 (defn job! [(own (slice u8)) (h pack/Head) (rows bool) (pool u32) (rt u32)] (-> (ptr Job))
   (let [a (malloc-allocator)]
-    (alloc/box! a Job (Job :data own :head h :out (machine/compiled-none) :state IDLE :rows rows :next (none)
+    (alloc/box! a Job (Job :refine 0 :variant (p/cast (ptr cir/Func) 0) :data own :head h :out (machine/compiled-none) :state IDLE :rows rows :next (none)
                            :sites (ArrayList::new [Site] a) :parts (ArrayList::new [Part] a) :users 0 :made 0 :places (ArrayList::new [u64] a) :alone false :pool pool :rt rt
                            :sources (ArrayList::new [Source] a) :knowns (ArrayList::new [Known] a) :steady false
                            :wanted (ArrayList::new [u64] a) :seen (ArrayList::new [u64] a) :owners (ArrayList::new [u64] a) :owner 0 :base (none) :needless false :asked false))))
@@ -194,11 +197,13 @@
 (defn var-of [(f (ptr cir/Func)) (constants u64) (pool u32) (x u32)] (-> i64)
   (block :found
     (let [a (cir/val f x)]
-      (when (= (cast i64 (.op a)) op/OP-PHI)
-        (for [i (range 0 (cast i64 (.nops a)))]
-          (let [k (cir/operand f a (cast u32 i))]
-            (when (!= (cast i64 (.op (cir/val f k))) op/OP-PHI)
-              (let [at (var-of f constants pool k)] (when (>= at 0) (return-from :found at)))))))
+      (when (and (= (cast i64 (.op a)) op/OP-BLOCK-PARAM) (!= 0 (.block a)))
+        (let [(mut edge) (.pred-first (cir/blk f (.block a)))]
+          (while (!= edge (cir/none))
+            (let [k (cir/edge-arg f edge (cast u32 (.imm a)))]
+              (when (!= (cast i64 (.op (cir/val f k))) op/OP-BLOCK-PARAM)
+                (let [at (var-of f constants pool k)] (when (>= at 0) (return-from :found at)))))
+            (set! edge (.next (cir/edge f edge))))))
       (when (and (= (cast i64 (.op a)) op/OP-LOAD) (= 24 (.imm a)))
         (let [b (cir/val f (cir/operand f a 0))]
           (when (and (= (cast i64 (.op b)) op/OP-LOAD) (= pool (cir/operand f b 0)) (v/is? (v/item constants (/ (.imm b) 8)) v/VAR))
@@ -213,13 +218,13 @@
 ; Which of its captured values a load of a procedure gets, or -1.
 (defn capture-at [(f (ptr cir/Func)) (v u32)] (-> i64)
   (let [x (cir/val f v)]
-    (if (or (!= (cast i64 (.op x)) op/OP-LOAD) (!= (get (.args f) 0) (loaded f (cir/operand f x 0) 40))) -1 (/ (.imm x) 8))))
+    (if (or (!= (cast i64 (.op x)) op/OP-LOAD) (!= (cir/arg f 0) (loaded f (cir/operand f x 0) 40))) -1 (/ (.imm x) 8))))
 (defn source! [(j (ptr Job)) (f (ptr cir/Func)) (v u32)] (-> Source)
   (let [x (cir/val f v) kind (cast i64 (.op x)) slot (capture-at f v) item (item-at f (.pool j) v)]
     (cond
       (>= slot 0) (Source :kind CAPTURE :a slot :first 0 :n 0)
       (>= item 0) (Source :kind ITEM :a item :first 0 :n 0)
-      (= kind op/OP-ARG) (Source :kind ARGUMENT :a (- (.imm x) 1) :first 0 :n 0)
+      (cir/entry-param? x) (Source :kind ARGUMENT :a (- (.imm x) 1) :first 0 :n 0)
       (= kind op/OP-CALL)
       (let [entry (if (= 0 (cast i64 (.nops x))) -1 (item-at f (.rt j) (cir/operand f x 0)))
             ; The values of a larger closure are in memory.
@@ -259,6 +264,13 @@
               (let [state (atomic/read (mut (.state old)))] (when (or (= IDLE state) (= DONE state)) (forget! old)))
               (set! (.oldest t) (+ 1 (.oldest t)))))))
       (None [] (panic "clojure: no memory for the code of a procedure")))))
+; The counting cell holds the profile until the first plan takes it.
+(defn specialize! [(cell u64) (profile u64)
+                   (hook (fnptr (cc/NativeCc::C) [u64 u64 u64] (ptr cir/Func)))] (-> void)
+  (let [j (job-of cell)]
+    (unless (none? j)
+      (v/set-meta! cell profile)
+      (set! (.refine j) (p/cast u64 (p/cast (ptr i8) hook))))))
 ;;; The template that the code went to.
 (defn attach! [(cell u64) (template u64)] (-> void) (v/put-b! cell template) (v/put-d! cell (word (v/a template))))
 
@@ -400,7 +412,7 @@
   (let [a (cir/const! f op/T-I64 x 0) b (cir/iconst! f 0) at (cast u32 (len (.operands f))) node (cir/val f v)]
     (for [o [a b]] (push! (mut (.operands f)) o) (push! (mut (.argflags f)) (: 0 u32)))
     (set! (.op node) (cast u8 op/OP-ADD)) (set! (.imm node) 0) (set! (.imm2 node) 0)
-    (set! (.opb node) at) (set! (.nops node) (: 2 u32)) (set! (.ntotal node) (: 2 u32))))
+    (set! (.opb node) at) (set! (.nops node) (: 2 u32))))
 ;;; Where an instruction is: its block and its place in the list of them all.
 (defstruct Spot [(block u32) (at i64)])
 (defn spot [(f (ptr cir/Func)) (v u32)] (-> Spot)
@@ -413,13 +425,14 @@
 ;;; Make a block of what comes from an instruction on, or after it.
 (defn split! [(f (ptr cir/Func)) (v u32) (after i64)] (-> u32)
   (let [s (spot f v) b (.block s) at (cast u32 (+ after (.at s))) new (cir/new-block! f) x (cir/blk f b) y (cir/blk f new)]
-    (set! (.ibegin y) at) (set! (.iend y) (.iend x)) (set! (.term y) (.term x)) (set! (.cold y) (.cold x)) (set! (.sealed y) true)
+    ; The caller still has to add the incoming edges and their arguments.
+    ; Leave the split block open until the backend seals the finished graph.
+    (set! (.ibegin y) at) (set! (.iend y) (.iend x)) (set! (.term y) (.term x)) (set! (.cold y) (.cold x))
     (set! (.iend x) at) (set! (.term x) (cir/none))
-    (for [i (range 0 (len (.edges f)))] (let [e (elem (mut (.edges f)) i)] (when (= b (.from e)) (set! (.from e) new))))
-    (for [p (.phis f)]
-      (let [x (cir/val f p)]
-        (for [i (range (cast i64 (+ (.opb x) (.nops x))) (cast i64 (+ (.opb x) (.ntotal x))))]
-          (when (= b (get (.operands f) i)) (set! (mut (.operands f)) i new)))))
+    ; The moved terminator owns its successor edges and their arguments.
+    (let [term (cir/val f (.term y))]
+      (for [i (range 0 (cast i64 (.edge-count term)))]
+        (set! (.from (cir/edge f (+ (.edge-begin term) (cast u32 i)))) new)))
     new))
 ; Go on at the end of a block that was split. Its instructions move to the end
 ; of the list, where new ones go.
@@ -467,19 +480,28 @@
       (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 left (cir/iconst! f 0) cir/P-SLT 0) ask miss))
     (cir/mark-cold! f ask) (cir/set-block! f ask)
     (clear! (mut args)) (clear! (mut flags))
-    (for [x [(word! f cell) (cir/iconst! f (.made j)) (if (= k 0) (get (.args f) 0) (cir/iconst! f 0))]] (push! (mut args) x) (push! (mut flags) 0))
+    (for [x [(word! f cell) (cir/iconst! f (.made j)) (if (= k 0) (cir/arg f 0) (cir/iconst! f 0))]] (push! (mut args) x) (push! (mut flags) 0))
     (cir/call! f (cir/none) (read! f rt (* 8 link/HOT)) (mut args) (mut flags) (mut types) false) (cir/br! f miss)))
 ;;; Put the guesses for a call before it. It becomes the way for all else.
 (defn guesses! [(f (ptr cir/Func)) (j (ptr Job)) (k i64) (i i64) (rt u32)] (-> void)
   (let [a (malloc-allocator) site (get (.sites (.job (get (.parts j) k))) i) call (.call site)
-        (mut args) (ArrayList::new [u32] a) (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a) (mut merged) (ArrayList::new [u32] a)
-        before (.block (spot f (.first site))) wrong (cir/new-block! f) miss (split! f (.first site) 0) last (.block (spot f call)) done (split! f call 1)]
+        (mut args) (ArrayList::new [u32] a) (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a)
+        before (.block (spot f (.first site))) wrong (cir/new-block! f) miss (split! f (.first site) 0) last (.block (spot f call)) done (split! f call 1)
+        result (cir/block-param! f done op/T-I64)]
     (cir/set-loc! f (get (.locs f) (cast i64 call)))
     (push! (mut types) (cast u8 op/T-I64))
     (for [b (range (cast i64 (.from site)) (cast i64 (.to site)))] (cir/mark-cold! f (cast u32 b)))
     (cir/mark-cold! f miss) (cir/mark-cold! f wrong)
-    (reopen! f last) (cir/br! f done)
-    (push! (mut merged) call) (push! (mut merged) last)
+    ; Existing uses, including values passed to successor blocks, see
+    ; the result of the join. Add the new incoming arguments afterwards.
+    (for [v (range 0 (len (.values f)))]
+      (let [x (cir/val f (cast u32 v))]
+        (for [o (range (cast i64 (.opb x)) (cast i64 (+ (.opb x) (.nops x))))]
+          (when (= call (get (.operands f) o)) (set! (mut (.operands f)) o result)))))
+    (for [e (.edges f)]
+      (for [o (range (cast i64 (.arg-begin e)) (cast i64 (+ (.arg-begin e) (.arg-count e))))]
+        (when (= call (get (.edge-args f) o)) (set! (mut (.edge-args f)) o result))))
+    (reopen! f last) (cir/br-args! f done [call])
     (reopen! f before)
     (let [(mut left) (ways j k i)]
       (for [q (range 1 (len (.parts j)))]
@@ -492,21 +514,10 @@
               (let [entered (guess! f p rt (get args 0) (if (> n 0) (get args 1) 0) next)]
                 (set! (mut args) 0 entered)
                 (let [r (cir/call! f (body-symbol q) (cir/none) (mut args) (mut flags) (mut types) false)]
-                  (push! (mut merged) r) (push! (mut merged) (cir/cur-block f)) (cir/br! f done)))
+                  (cir/br-args! f done [r])))
               (when (!= 0 left) (cir/set-block! f next)))))))
     (wrong! f j k rt wrong miss (mut args) (mut flags) (mut types))
-    ; The result is that of the call which was made.
-    (let [phi (cir/new-phi! f done op/T-I64) n (/ (len merged) 2) at (cast u32 (len (.operands f))) x (cir/val f phi)]
-      (for [v (range 0 (len (.values f)))]
-        (let [x (cir/val f (cast u32 v))]
-          (for [o (range (cast i64 (.opb x)) (cast i64 (+ (.opb x) (.nops x))))]
-            (when (= call (get (.operands f) o)) (set! (mut (.operands f)) o phi)))))
-      (for [half [0 1]]
-        (for [o (range 0 n)] (push! (mut (.operands f)) (get merged (+ half (* 2 o)))) (push! (mut (.argflags f)) (: 0 u32))))
-      (set! (.opb x) at) (set! (.nops x) (cast u32 n)) (set! (.ntotal x) (cast u32 (* 2 n)))
-      (let [b (cir/blk f done)] (set! (.phi-begin b) (cast u32 (len (.phis f)))) (set! (.phi-count b) (: 1 u32)))
-      (push! (mut (.phis f)) phi))
-    (free! (mut args)) (free! (mut flags)) (free! (mut types)) (free! (mut merged))))
+    (free! (mut args)) (free! (mut flags)) (free! (mut types))))
 ; How many parts there are for a call.
 (defn ways [(j (ptr Job)) (k i64) (i i64)] (-> i64)
   (let [(mut n) 0] (for [p (.parts j)] (when (and (= k (.owner p)) (= i (.call p))) (set! n (+ n 1)))) n))
@@ -552,6 +563,9 @@
         (let [x (cir/val f (cast u32 i))]
           (for [o (range 0 (cast i64 (.nops x)))]
             (let [u (cast i64 (cir/operand f x (cast u32 o)))] (set! (mut uses) u (+ 1 (get uses u)))))))
+      (for [e (.edges f)]
+        (for [o (range (cast i64 (.arg-begin e)) (cast i64 (+ (.arg-begin e) (.arg-count e))))]
+          (let [u (cast i64 (get (.edge-args f) o))] (set! (mut uses) u (+ 1 (get uses u))))))
       (while (> (len values) 0)
         (match (pop! (mut values))
           (Some [v]
@@ -570,9 +584,12 @@
   (let [f (function!) own (.job (get (.parts j) k)) a (malloc-allocator) (mut counts) (ArrayList::new [u32] a) (mut unused) (ArrayList::new [u32] a)]
     (pack/unpack! (data (.data own)) (.head own) f (mut counts))
     (for [i (range 0 (/ (len counts) 2))]
-      (let [branch (cir/val f (get counts (+ 1 (* 2 i)))) test (cir/val f (cir/operand f branch 0))]
+      (let [branch-id (get counts (+ 1 (* 2 i)))]
         (cir/retire! f (get counts (* 2 i)))
-        (set! (mut (.operands f)) (p/cast i64 (.opb branch)) (cir/operand f test 1))))
+        ; Java site counters only observe visits. They have no branch.
+        (unless (= branch-id (cir/none))
+          (let [branch (cir/val f branch-id) test (cir/val f (cir/operand f branch 0))]
+            (set! (mut (.operands f)) (p/cast i64 (.opb branch)) (cir/operand f test 1))))))
     ; What an ordinary call goes to is still noted after a wrong guess.
     (for [i (range 0 (len (.sites own)))]
       (let [site (get (.sites own) i)]
@@ -597,7 +614,7 @@
           (when (and (= k (.owner p)) (= CERTAIN (.way p)))
             (let [call (cir/val f (.call (get (.sites own) (.call p))))]
               (push! (mut unused) (cir/operand f call 0))
-              (set! (.opb call) (+ 1 (.opb call))) (set! (.nops call) (- (.nops call) 1)) (set! (.ntotal call) (- (.ntotal call) 1))
+              (set! (.opb call) (+ 1 (.opb call))) (set! (.nops call) (- (.nops call) 1))
               (set! (.imm call) (cast i64 (body-symbol i)))))))
       (for [i (range 0 (len (.sites own)))]
         (when (and (> (ways j k i) 0) (not (certain-at? j k i)) (!= (cir/none) (.first (get (.sites own) i)))) (guesses! f j k i (.rt own)))))
@@ -645,7 +662,9 @@
 (defn compile! [(j (ptr Job)) (w (ptr machine/Work)) (ta (ptr asm/Asm))] (-> void)
   (set! (.alone j) (not (and (> (len (.parts j)) 1) (together! j w ta))))
   (when (.alone j)
-    (let [(mut settings) (.settings w) f (unpacked! j 0 false)]
+    (let [(mut settings) (.settings w)
+          f (if (= 0 (p/cast u64 (.variant j))) (unpacked! j 0 false) (.variant j))]
+      (set! (.variant j) (p/cast (ptr cir/Func) 0))
       (set! (.near settings) 0)
       (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f ta 0 2 -1 (.rows j) (mut (.out j)))
       (when (!= 0 (len (.reloc-at (.out j)))) (panic "non-PIC output for {}" (.name f)))
@@ -653,7 +672,7 @@
 ;;; The code with all its parts. The answer is false if a call of one is left.
 (defn together! [(j (ptr Job)) (w (ptr machine/Work)) (ta (ptr asm/Asm))] (-> bool)
   (let [a (malloc-allocator) n (len (.parts j)) (mut made) (machine/module-create) m (p/cast (ptr machine/Module) (mut made)) (mut settings) (.settings w)
-        body (unpacked! j 0 true) (mut all) (ArrayList::new [(ptr cir/Func)] a) f (if (= 0 (.owner j)) body (enter! (test-symbol n) (len (.args body))))]
+        body (unpacked! j 0 true) (mut all) (ArrayList::new [(ptr cir/Func)] a) f (if (= 0 (.owner j)) body (enter! (test-symbol n) (cir/arg-count body)))]
     (when (!= 0 (.owner j)) (push! (mut all) body) (machine/module-add! m body (test-symbol n) false true true))
     (set! (.near settings) 0) (set! (.near (.settings m)) 0) (set! (.debug-lines m) true)
     (while (<= (cast i64 (asm/sym-count ta)) (* 2 (+ n 1))) (asm/sym-add-def! ta "part" asm/SEC-TEXT 0 0 (: 1 u8)) (do))
@@ -662,7 +681,7 @@
         (push! (mut all) body)
         (machine/module-add! m body (body-symbol k) false true true)
         (when (= NOTED (.way p))
-          (let [test (test! (.template p) k (len (.args body)))]
+          (let [test (test! (.template p) k (cir/arg-count body))]
             (push! (mut all) test)
             (machine/module-add! m test (test-symbol k) false true true)))))
     (machine/compile-to! m settings f ta (body-symbol 0) 2 -1 true (mut (.out j)))
@@ -684,7 +703,13 @@
           (sched/check! (sched/pthread_mutex_unlock (mutex)))
           (when (!= QUEUED (atomic/read (mut (.state j)))) (panic "a procedure was taken that nobody asked for"))
           (unless needless (compile! j w (mut ta))))
-        (atomic/store (mut (.state j)) READY)))
+        ; For synchronous diagnostics, publish while holding the queue
+        ; mutex so the submitting thread cannot miss the notification.
+        (when (.synchronous t) (sched/check! (sched/pthread_mutex_lock (mutex))))
+        (atomic/store (mut (.state j)) READY)
+        (when (.synchronous t)
+          (sched/check! (sched/pthread_cond_broadcast (arrival)))
+          (sched/check! (sched/pthread_mutex_unlock (mutex))))))
     x))
 ; Signals are for the threads of the program.
 (defn start! [] (-> void)
@@ -707,6 +732,11 @@
     (if (none? (.last t)) (set! (.first t) j) (set! (.next (.last t)) j))
     (set! (.last t) j)
     (sched/check! (sched/pthread_cond_signal (arrival)))
+    ; Only one mutator submits work at a time. The worker needs neither
+    ; the runtime lock nor any heap access while the submitter waits.
+    (when (.synchronous t)
+      (while (= QUEUED (atomic/read (mut (.state j))))
+        (sched/check! (sched/pthread_cond_wait (arrival) (mutex)))))
     (sched/check! (sched/pthread_mutex_unlock (mutex)))))
 
 ; Whether to tell where each procedure is, see clj.cir.
@@ -740,7 +770,9 @@
         (if (= at 0) from (copied! s (cast i64 (>> at 32)) (frames/widen (cast i64 (& at 0xFFFFFFFF))) from))))))
 ;;; Put one procedure in place. The bytes are there before the address is.
 (defn install! [(j (ptr Job)) (cell u64)] (-> void)
-  (let [t (tier) template (v/b cell) out (field j out) copies (copies-of template)
+  (let [t (tier) template (v/b cell) out (field j out)
+        token (if (= 0 (.refine j)) 0 (version cell))
+        copies (if (= 0 token) (copies-of template) (v/b token))
         pc (code/place! (.arena t) (.code out) 0)
         owner (.owner j)
         made (frames/register! (v/make v/FN (len (.code out)) pc (v/b (original template)) 0 (v/d template)))]
@@ -751,9 +783,18 @@
         (for [i (range 0 (/ (len (.rows out)) 2))]
           (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
           (v/append! rows (v/small (resolved! (mut s) (get (.rows out) (+ 1 (* 2 i)))))))
-        (frames/copies! made rows (.copies s) (if (= owner 0) (v/b template) 0)) (free! (mut (.known s))))
+        ; Specialized code may still be executing when a later plan takes
+        ; the cell. Its own constant pool lives with its code's frame map.
+        (frames/copies! made rows (.copies s)
+          (cond (!= owner 0) 0
+                (!= 0 (.refine j)) (v/two v/BOX (v/b template) (v/meta cell))
+                :else (v/b template)))
+        (free! (mut (.known s))))
     (when (> (.made j) 1) (push! (mut (.places j)) (v/a template)))
-    (when (load (trace)) (eprintln "optimized {} {} bytes at {:x}" (v/string (v/d template)) (len (.code out)) pc))
+    (when (load (trace))
+      (eprintln "optimized {} {} bytes at {:x}" (v/string (v/d template)) (len (.code out)) pc)
+      (when (!= 0 (.refine j))
+        (eprintln "JVM installed {:x} {} {:x} {}" template (.made j) pc (len (.code out)))))
     (v/put-a! template pc) (count! cell 0 SETTLED)
     (when (and (!= owner 0) (= 1 (.made j)))
       ; If it has a pool of its own already, for another number of arguments,
@@ -842,10 +883,75 @@
             (do (v/put-item! xs left cell) (set! left (+ left 1))))))
       (v/set-length! xs left)
       (code/end-batch! (.arena t)))))
-;;; Have the new code made.
-(defn promote! [(j (ptr Job)) (cell u64)] (-> void)
+;;; Each specialized Java version has a token in its constant roots. An
+;;; older frame can still miss a guard after a newer version took over.
+;;; Only the current token may change a method's compilation state.
+(defn version [(cell u64)] (-> u64) (v/meta (v/meta cell)))
+(defn last-version? [(cell u64)] (-> bool) (>= (.made (job-of cell)) AGAIN))
+(defn compile-plan! [(j (ptr Job)) (cell u64) (data u64)] (-> void)
   (set! (.made j) (+ 1 (.made j)))
-  (plan! j cell) (queue! j cell))
+  (plan! j cell)
+  (when (!= 0 data)
+    (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] (ptr cir/Func)) (p/cast (ptr i8) (.refine j)))]
+      (v/set-meta! (v/meta cell) (v/one v/BOX data))
+      (when (load (trace))
+        (eprintln "refine {}" (v/string (v/d (v/b cell))))
+        (eprintln "JVM plan {:x} {}" (v/b cell) (.made j)))
+      (set! (.variant j) (f cell data (v/meta cell)))
+      (when (load (trace)) (eprintln "JVM end-plan {:x} {}" (v/b cell) (.made j)))))
+  (queue! j cell))
+(defn promote! [(j (ptr Job)) (cell u64)] (-> void)
+  (compile-plan! j cell (if (and (= 0 (.made j)) (!= 0 (.refine j))) (v/meta cell) 0)))
+(defn current-plan? [(j (ptr Job)) (cell u64) (token u64)] (-> bool)
+  (and (not (none? j)) (= DONE (atomic/read (mut (.state j)))) (!= token 0)
+       (= token (version cell)) (not (last-version? cell)) (kept? j)))
+; A site with a local fallback can learn while the optimized method keeps
+; running. Leave both its current activation and its entry alone while a
+; new plan is being compiled. Old frames can poll but cannot submit work.
+(defn refresh! [(cell u64) (token u64) (bci i64)] (-> void)
+  (let [took (sched/take!)]
+    (install-ready!)
+    (let [j (job-of cell)]
+      (when (current-plan? j cell token)
+        (when (load (trace)) (eprintln "refresh {} at bytecode {}" (v/string (v/d (v/b cell))) bci))
+        (compile-plan! j cell (v/a token))
+        (when (.synchronous (tier)) (install-ready!))))
+    (sched/drop! took)))
+; A previously unseen edge resumes in baseline without invalidating
+; the running method. Allow time to record the new paths before taking
+; another snapshot. The last plan keeps every edge.
+(const EDGE-MISSES 8)
+(defn reprofile :cc (cc/NativeCc::C) [(cell u64) (bci i64) (args (ptr u64))] (-> u64)
+  (install-ready!)
+  (let [j (job-of cell) token (p/cast u64 args)]
+    (when (current-plan? j cell token)
+      (v/set-length! token (+ 1 (v/length token)))
+      (when (>= (v/length token) EDGE-MISSES)
+        (when (load (trace)) (eprintln "reprofile {} at bytecode {}" (v/string (v/d (v/b cell))) bci))
+        (compile-plan! j cell (v/a token))
+        (when (.synchronous (tier)) (install-ready!)))
+      ; This activation deliberately returned to the counting code.
+      ; Collect a window of new observations, then poll for OSR as if
+      ; waiting for compilation, even if a new entry is already ready.
+      (count! cell 0 WAITING))
+    (p/cast u64 (v/number (v/d cell)))))
+(link/guard locked-reprofile reprofile)
+;;; A Java receiver guard failed. Invalidate only the speculative version.
+;;; Already-running copies can also arrive here after generic code has
+;;; replaced it. They resume at the exact invoke in the original code.
+(defn deopt :cc (cc/NativeCc::C) [(cell u64) (bci i64) (args (ptr u64))] (-> u64)
+  (let [j (job-of cell) template (v/b cell) original (p/cast u64 (v/number (v/d cell)))]
+    (when (load (trace)) (eprintln "deopt {} at bytecode {}" (v/string (v/d template)) bci))
+    (when (and (not (none? j)) (= DONE (atomic/read (mut (.state j)))) (= (p/cast u64 args) (version cell))
+               (!= (v/a template) original))
+      (when (load (trace)) (eprintln "JVM retired {:x}" template))
+      (v/put-a! template original)
+      (when (kept? j)
+        (count! cell 0 WAITING)
+        (promote! j cell)
+        (when (.synchronous (tier)) (install-ready!))))
+    original))
+(link/guard locked-deopt deopt)
 ; Whether a procedure was at this place before.
 (defn was-at? [(j (ptr Job)) (cell u64) (pc u64)] (-> bool)
   (block :found
@@ -855,6 +961,7 @@
 ;;; A count of a procedure has run out, in a closure that has its code: that of
 ;;; its runs, or with N that of the wrong guesses in the code that was made as
 ;;; the Nth.
+;;; With N = -1, a Java loop is also asking for its optimized entry.
 (defn hot :cc (cc/NativeCc::C) [(cell u64) (n i64) (args (ptr u64))] (-> u64)
   (let [self (p/cast u64 args) template (v/b cell) j (job-of cell)]
     (install-ready!)
@@ -864,7 +971,7 @@
       (or (none? j) (= DONE (atomic/read (mut (.state j)))))
       (do (count! cell self SETTLED)
           (when (and (!= self 0) (was-at? j cell (v/a self))) (v/put-a! self (v/a template)))
-          (cond (= n 0) (do)
+          (cond (<= n 0) (do)
                 (or (none? j) (not (kept? j)) (>= n AGAIN)) (guessing! cell NEVER)
                 (= n (.made j)) (promote! j cell)
                 :else (do)))
@@ -874,7 +981,9 @@
       (do (unless (.running (tier)) (start!))
           (if (.running (tier)) (do (promote! j cell) (count! cell self WAITING)) (count! cell self SETTLED)))
       :else (count! cell self WAITING))
-    0))
+    (when (.synchronous (tier)) (install-ready!))
+    (if (and (= n -1) (= self template) (!= (word (v/a template)) (v/d cell)))
+      (v/a template) 0)))
 (link/guard locked-hot hot)
 ;;; LIMIT is a number of entries, or 0 to leave all code as it is.
 (defn init! [(arena (ptr code/Arena)) (limit i64)] (-> void)
@@ -885,4 +994,6 @@
     (sched/check! (sched/pthread_mutex_init (mutex) (p/cast (ptr i8) 0)))
     (sched/check! (sched/pthread_cond_init (arrival) (p/cast (ptr i8) 0)))
     (gc/root! (mut (.active t))) (set! (.active t) (v/buffer 8))
+    (link/install! link/JAVA-DEOPT (fnptr-of locked-deopt))
+    (link/install! link/JAVA-REPROFILE (fnptr-of locked-reprofile))
     (link/install! link/HOT (fnptr-of locked-hot))))

@@ -25,6 +25,17 @@
 (check "codePointAt" [98 233 iob] [(.codePointAt "abc" 1) (.codePointAt "\u00e9" 0) (failure #(.codePointAt "abc" 3))])
 (check "concat" ["ab" "a" "b"] [(.concat "a" "b") (.concat "a" "") (.concat "" "b")])
 (check "hashCode" [96354 0 -538398936] [(.hashCode "abc") (.hashCode "") (.hashCode "hello world, again")])
+;; The same string can enter a Java collection or a Clojure hash trie first.
+;; Force distinct, equal keys, and compute their hashes in opposite orders.
+(let [trie (zipmap (range 32) (range 32))]
+  (doseq [s ["" "\u0000" "abc" "hello world, again" "a\u03bb\u0000b"]]
+    (let [^String a (String. (.toCharArray ^String s))
+          ^String b (String. (.toCharArray ^String s))
+          j (.hashCode a)
+          h (hash b)]
+      (check "java first" [j h] [(.hashCode b) (hash a)])
+      (check "shared hashes" [:a :b] [(get (assoc trie a :a) b) (get (assoc trie b :b) a)])
+      (check "count and hashes" [(count s) h j] [(count a) (hash a) (.hashCode a)]))))
 
 ;; StringBuilder
 (let [sb (StringBuilder. "hello")]

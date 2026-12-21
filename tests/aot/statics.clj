@@ -44,6 +44,13 @@
         (System/arraycopy o 0 i 0 1) (System/arraycopy i 2 i 0 2) (System/arraycopy i 0 i 0 -1) (System/arraycopy i -1 i 0 1)
         (System/arraycopy nil 0 i 0 1) (System/arraycopy "x" 0 i 0 1) (make-array String -1)
         (System/arraycopy i Integer/MAX_VALUE i 0 1)))
+;; The host can widen the storage while keeping the original Java class.
+(let [a (int-array [1 2 3]) b (int-array [4 5 6]) c (int-array [7 8 9])]
+  (aset a 0 :wide)
+  (System/arraycopy a 0 b 0 3)
+  (assert (= [:wide 2 3] (vec b)))
+  (System/arraycopy c 0 a 0 3)
+  (assert (= [7 8 9] (vec a))))
 ;; Conversions that keep the low bits, also inside a loop of primitives
 (defn low-byte [x] (unchecked-byte x))
 (defn low-int [x] (unchecked-int x))

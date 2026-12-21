@@ -1,0 +1,885 @@
+;;; Gather Java call-site profiles from the ordinary method caches. Only
+;;; successful, linked calls are candidates. Never run a class initializer
+;;; or resolve a new dependency while choosing an optimization.
+(module jvm.profile)
+(import "jvm.bytecode" :as bc :use [Plan between?])
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.dispatch" :as dispatch)
+(import "jvm.verify" :as verify)
+(import "jvm.flow" :as flow)
+(import "jvm.platform" :as host)
+(import "jvm.values" :as val)
+(import "jvm.primitive" :as prim)
+(import "jvm.rules" :as rules)
+(import "coil.math" :use [min])
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.heap" :as gc)
+(import "clj.tier" :as tier)
+(import "coil.primitive" :as p)
+
+; Scan by bytecode order, spend the copying budget by measured frequency.
+; Bound the number of extra deoptimization entries separately. Static
+; calls and memory sites need no additional restart points.
+(const MAX-SITES 1024)
+(const GUARDS 8)
+(const TRIES 48)
+(const COPIES 48)
+(const ANALYSES (* 3 COPIES))
+(const LEVELS 8)
+(defn virtual? [(k i64)] (-> bool) (or (= k 182) (= k 185)))
+(defn stable-load? [(k i64)] (-> bool) (or (= k 48) (= k 49) (= k 51) (= k 52)))
+(const BOOLEAN-LOAD 256)
+(defn mark! [(p (ptr Plan))] (-> void)
+  (let [name (v/string (.name (.method p))) (mut pc) 0 (mut left) GUARDS (mut count) 0
+        init (= name "<init>") measure (rules/branches?)]
+    (when (and (bc/ok? p) (<= (.size p) (.caller (rules/limits))) (!= name "<clinit>"))
+      (while (and (< count MAX-SITES) (< pc (.size p)))
+        (let [q (bc/at p pc) k (.op q)]
+          ; Reserve a verifier frame before the switch consumes the key.
+          ; Only dense tables need a bounded counter indexed by the key.
+          (when (and (not init) (= k 170) (.in-loop q) (between? (v/length (.cases q)) 64 1024))
+            (set! count (+ count 1))
+            (set! (.leader q) true) (set! (.measure q) true))
+          (when (or (and measure (bc/conditional? k)) (and (not init) (.in-loop q) (stable-load? k)))
+            (set! count (+ count 1))
+            (set! (.measure q) true))
+          ; Constructors can use local fallbacks. Never create a
+          ; speculative restart entry with an uninitialized object.
+          (when (or (between? k 178 185) (= k 50) (= k 83) (= k 51) (= k 84)
+                    (and (between? k 18 19) (= 7 (.tag (cf/cp (.file p) (.a q)))))
+                    (between? k 187 189) (= k 192) (= k 193))
+            (set! count (+ count 1))
+            (set! (.observed q) true)
+            (when (and (not init) (virtual? k) (> left 0))
+              (set! left (- left 1))
+              ; A block created solely as a baseline resume entry has
+              ; only a fallthrough predecessor in an optimized copy.
+              (when (not (.leader q)) (set! (.split-call q) true))
+              (set! (.leader q) true)))
+          (set! pc (.next q)))))))
+(defn array-read? [(k i64)] (-> bool) (or (= k 190) (between? k 46 53)))
+(defn method-name [(owner u64) (name u64)] (-> String)
+  (v/string (v/join (v/string (v/join (v/string owner) ".")) (v/string name))))
+(defn builtin [(p (ptr Plan)) (q (ptr bc/Instruction))] (-> String)
+  (let [k (.op q)]
+    (cond (between? k 18 19) "jvm.classLiteral"
+          (= k 50) "jvm.aaload" (= k 83) "jvm.aastore"
+          (= k 187) "jvm.new" (= k 188) "jvm.newarray" (= k 189) "jvm.anewarray"
+          (= k 192) "jvm.checkcast" (= k 193) "jvm.instanceof"
+          (= k 178) "jvm.getstatic" (= k 179) "jvm.putstatic"
+          (= k 180) "jvm.getfield" (= k 181) "jvm.putfield"
+          :else (let [r (cf/cp (.file p) (.a q))] (method-name (.owner r) (.name r))))))
+
+(const LINKED-CALL 300)
+(const STRING-LENGTH 301)
+(const STRING-CHAR 302)
+(const STRING-HASH 303)
+(const STRING-EQUALS 304)
+(const SUBSTRING 305)
+(const INDEX-STRING 306)
+(const INDEX-CHAR 307)
+(const ENUM-NAME 308)
+(const ENUM-ORDINAL 309)
+(const HOST-NEW 310)
+(const GET-CHARS 311)
+(const CLASS-LITERAL 312)
+(const FINAL-STATIC 313)
+(const PROVIDER-FIELD 314)
+(defn text? [(code i64)] (-> bool)
+  (or (between? code STRING-LENGTH STRING-EQUALS) (= code host/EQUALS)))
+; Before class file version 53 a declaring class could write its own
+; static final fields outside <clinit>. Inspect those methods without
+; resolving their symbolic owners. A subclass name can denote the same
+; inherited field, so match the field name and descriptor.
+(defn names-field? [(r (ptr cf/Constant)) (m (ptr cf/Member))] (-> bool)
+  (and (= 9 (.tag r)) (= (v/string (.name r)) (v/string (.name m)))
+       (= (v/string (.desc r)) (v/string (.desc m)))))
+(defn legacy-write? [(f (ptr cf/File)) (m (ptr cf/Member)) (field (ptr cf/Member))] (-> bool)
+  (block :done
+    (let [bytes (.code m)]
+      (when (or (= bytes 0) (= "<clinit>" (v/string (.name m)))) (return-from :done false))
+      ; Most methods contain no possible reference. Only build a graph
+      ; when the three bytes of a matching putstatic occur. Decode it
+      ; to distinguish real stores from operands and switch data.
+      (for [i (range 0 (- (v/length bytes) 2))]
+        (when (and (= 179 (cf/byte bytes i))
+                   (names-field? (cf/cp f (+ (* 256 (cf/byte bytes (+ i 1))) (cf/byte bytes (+ i 2)))) field))
+          (let [p (bc/decode f m) (mut pc) 0]
+            (unless (bc/ok? p) (return-from :done true))
+            (while (< pc (.size p))
+              (let [q (bc/at p pc)]
+                (when (and (= 179 (.op q)) (names-field? (cf/cp f (.a q)) field)) (return-from :done true))
+                (set! pc (.next q)))))
+          (break))))
+    false))
+(defn stable-static? [(cell u64)] (-> bool)
+  (let [f (.file (l/class (v/a cell))) flags (v/length cell)]
+    (cond (or (not (cf/has? flags cf/FINAL)) (cf/has? flags cf/VOLATILE)) false
+          (>= (.major f) 53) true
+          :else
+          (do (when (= 0 (dispatch/metadata cell))
+                (let [(mut stable) true]
+                  (for [raw (v/view (.methods f))]
+                    (when (legacy-write? f (cf/member raw) (l/info cell))
+                      (set! stable false) (break)))
+                  (v/swap-at! cell 2 0 (v/boolean stable)) (do)))
+              (= v/TRUE (dispatch/metadata cell))))))
+(defn expansion [(p (ptr Plan)) (q (ptr bc/Instruction)) (hit u64)] (-> i64)
+  (let [k (.op q)]
+    (cond (or (= k 50) (= k 83)) k
+          (and (between? k 18 19) (!= 0 (dispatch/metadata (.profile q)))) CLASS-LITERAL
+          (and (= k 187) (= 0 hit) (v/is? (dispatch/metadata (.profile q)) v/CLASS)) HOST-NEW
+          (= k 187) (if (and (!= 0 hit) (l/initialized? hit)
+                             (not (cf/has? (.flags (.file (l/class hit))) cf/ABSTRACT))) k 0)
+          (or (= k 188) (= k 189)) (if (!= 0 hit) k 0)
+          (or (= k 192) (= k 193)) (if (!= 0 hit) k 0)
+          (and (= k 178) (= 0 hit))
+          (if (!= 0 (dispatch/metadata (.profile q))) PROVIDER-FIELD
+              (host/boolean-field (cf/cp (.file p) (.a q))))
+          (between? k 178 181)
+          (if (and (!= 0 hit) (if (< k 180) (l/initialized? (v/a hit)) (!= 0 (dispatch/field-keys (.profile q))))) k 0)
+          (or (= k 182) (= k 183) (= k 184) (= k 185))
+          (let [r (cf/cp (.file p) (.a q)) id (host/method-id k r) owner (v/string (.owner r))]
+            (cond (and (= id host/IS-INSTANCE) (!= 0 (dispatch/metadata (.profile q)))
+                       (!= 0 (v/settled-d (dispatch/metadata (.profile q))))) id
+                  (and (or (= id host/THREAD-LOCAL) (= id host/LIST-ADD)
+                           (and (= id host/QUEUE) (or (= "isEmpty" (v/string (.name r)))
+                                                    (= "poll" (v/string (.name r))))))
+                       (!= 0 (dispatch/metadata (.profile q)))) id
+                  (or (= id host/APPEND-STRING) (= id host/APPEND-CHAR) (= id host/FILL-REFS)
+                      (= id host/LOCALE-UPPER) (= id host/LOCALE-LOWER)) id
+                  (and (= k 182) (= id 0) (!= 0 (dispatch/metadata (.profile q)))
+                       (v/is? (dispatch/metadata (.profile q)) v/BOX))
+                  (if (= "name" (v/string (.name r))) ENUM-NAME ENUM-ORDINAL)
+                  (and (virtual? k) (or (= owner "java.lang.String") (= owner "java.lang.CharSequence")
+                                        (= owner "java.lang.Object")))
+                  (let [nm (v/string (.name r)) sig (v/string (.desc r))]
+                    (cond (and (= nm "hashCode") (= sig "()I")) STRING-HASH
+                          (and (= nm "equals") (= sig "(Ljava/lang/Object;)Z")) STRING-EQUALS
+                          (= owner "java.lang.Object") 0
+                          (and (= nm "length") (= sig "()I")) STRING-LENGTH
+                          (and (= nm "charAt") (= sig "(I)C")) STRING-CHAR
+                          (!= owner "java.lang.String") 0
+                          (and (= nm "getChars") (= sig "(II[CI)V")) GET-CHARS
+                          (and (= nm "substring") (= sig "(II)Ljava/lang/String;")) SUBSTRING
+                          (and (= nm "indexOf") (= sig "(Ljava/lang/String;I)I")) INDEX-STRING
+                          (and (= nm "indexOf") (= sig "(II)I")) INDEX-CHAR
+                          :else 0))
+                  (and (= id host/OBJECT-INIT) (= 0 (.aliases q))) id
+                  (and (= id host/STRING-CHARS) (!= 0 (.aliases q))) id
+                  (and (= k 184) (= id 0)) (prim/intrinsic r)
+                  (or (<= id host/EQUALS) (= id host/INT-VALUE) (= id host/PARSE-DOUBLE)
+                      (= id host/BOX-INT) (= id host/BOX-LONG)) id
+                  :else 0))
+          :else 0)))
+
+; Keep short and medium-sized helpers' site lists for use by other callers.
+; A list becomes immutable once lowering finishes. Its counters and
+; links continue to be published by the running baseline code.
+(const MAX-HELPER 768)
+(defn remember! [(m (ptr cf/Member)) (sites u64)] (-> void)
+  (when (and (!= 0 sites) (<= (v/length (.code m)) MAX-HELPER))
+    (gc/write! (p/cast u64 m))
+    (gc/publish! (mut (.sites m)) sites)))
+; Publish an immutable list of factory BCIs with the helper's own site
+; list. This records a profitable grouping, never a proof for another
+; compilation. Every copy still needs its own escape analysis.
+(defn remember-factories! [(p (ptr Plan))] (-> void)
+  (let [sites (gc/acquire (mut (.sites (.method p)))) (mut pc) 0 (mut found) (: 0 u64)]
+    (when (!= 0 sites)
+      (while (< pc (.size p))
+        (let [q (bc/at p pc)]
+          (when (and (= 184 (.op q)) (!= 0 (.group q)))
+            (when (= 0 found) (set! found (v/buffer 2)))
+            (v/append! found (v/small pc)))
+          (set! pc (.next q))))
+      (when (!= 0 found) (v/set-meta! sites found) (do)))))
+(defn insert! [(ranked u64) (offset u64) (hit u64) (calls i64) (parent u64) (other u64)] (-> void)
+  (let [(mut i) (v/length ranked)]
+    (when (< i TRIES) (v/append! ranked 0))
+    (while (and (> i 0) (< (v/length (v/item ranked (- i 1))) calls))
+      (when (< i TRIES) (v/put-item! ranked i (v/item ranked (- i 1))))
+      (set! i (- i 1)))
+    (when (< i TRIES) (v/put-item! ranked i (v/make v/BOX calls offset hit parent other)))))
+; Snapshot both targets together. More classes may be published during
+; compilation. Every copied arm checks its exact receiver at run time.
+(defn insert-call! [(p (ptr Plan)) (name String) (ranked u64) (offset u64)
+                    (hit u64) (calls i64) (parent u64)] (-> void)
+  (let [other (v/settled-d hit)]
+    (cond
+      (= other v/TRUE) (do)
+      (or (= 0 other) (= 0 (v/settled-d other))) (insert! ranked offset hit calls parent other)
+      (rules/expand? p (v/number offset) name "jvm.dominantPair" calls)
+      (let [(mut rows) (p/zeroed (array u64 dispatch/CAPACITY))
+            n (dispatch/rank-rows! hit (index (mut rows) 0) false)
+            a (get rows 0) b (get rows 1)]
+        (when (and (>= n 2) (>= (v/phase b) 8)
+                   (>= (* 20 (+ (v/phase a) (v/phase b))) (* 19 (dispatch/visits hit))))
+          (insert! ranked offset a calls parent b)))
+      :else (do))))
+; Snapshot visits once. They count attempts, while only the acquired
+; cache tells us which targets have run to completion. A copied path
+; can use the same facts for a bounded tree of linked static calls.
+(defn switch-target [(q (ptr bc/Instruction)) (i i64)] (-> i64)
+  (let [at (+ 1 (* 2 i))]
+    (if (>= at (v/length (.cases q))) (.a q) (v/number (v/item (.cases q) at)))))
+(defn switch-profile! [(p (ptr Plan)) (q (ptr bc/Instruction)) (pc i64) (name String) (counters u64)] (-> void)
+  (let [n (+ 1 (/ (v/length (.cases q)) 2)) targets (v/slots (.size p))
+        (mut calls) 0 (mut cold) 0]
+    (for [i (range 0 n)]
+      (let [count (p/cast i64 (gc/acquire (index (v/raw counters) i)))]
+        (when (> count 0)
+          (set! calls (+ calls count))
+          (store! (index (v/raw targets) (switch-target q i)) 1))))
+    (for [i (range 0 n)]
+      (when (= 0 (v/at targets (switch-target q i))) (set! cold (+ cold 1))))
+    (when (and (> calls 0) (> cold (/ n 4)) (rules/expand? p pc name "jvm.hotSwitch" calls))
+      (set! (.calls q) calls) (set! (.profile q) targets)
+      (set! (.expanded p) true))))
+; Only skip forward over a substantial block. Other predecessors would
+; keep that block in the optimizing graph even after guarding this edge.
+(defn skippable? [(p (ptr Plan)) (q (ptr bc/Instruction))] (-> bool)
+  (and (.measure q) (bc/conditional? (.op q)) (>= (- (.a q) (.next q)) 12)
+       (= 0 (.incoming (bc/at p (.next q)))) (= 0 (.join q))))
+(defn array-limit [(p (ptr Plan)) (name String) (pc i64) (kind i64) (calls i64)] (-> i64)
+  (cond (or (= kind 0) (= kind val/BOOLEANS)) v/SHORT-COPY
+        (< kind 0) -1
+        :else (let [bytes (if (rules/expand? p pc name "jvm.packedAllocation" calls) 128 v/SHORT-ARRAY)]
+                (min (- dispatch/LARGE 1) (/ (- bytes 1) (v/stride (p/cast u64 kind)))))))
+(defn snapshot! [(p (ptr Plan)) (name String) (sites u64) (ranked u64)] (-> void)
+  (for [s (v/view sites)]
+    (let [pc (v/number (v/b s)) q (bc/at p pc) k (.op q) calls (v/phase s)]
+      (cond
+        (bc/conditional? k)
+        (let [fallthrough (v/a s) other (v/phase fallthrough)]
+          (rules/weights! p pc name calls other)
+          ; Use real observations here, even when a user rule assigns
+          ; different weights for machine code scheduling.
+          (when (and (!= ranked 0) (> calls 0) (= other 0) (skippable? p q)
+                     (rules/expand? p pc name "jvm.hotBranch" calls))
+            (set! (.profile q) fallthrough)
+            (set! (.expanded p) true)))
+        (bc/switch? k) (switch-profile! p q pc name (v/a s))
+        ; Loop load counts have no site. A second row with a site is
+        ; recorded only on the slow path of the byte implementation.
+        (and (or (= k 51) (= k 84)) (!= 0 (v/a s)))
+        (when (and (= v/TRUE (v/settled-d (v/a s)))
+                   (rules/expand? p pc name "jvm.booleanArray" calls))
+          (set! (.booleans q) true) (set! (.expanded p) true))
+        (stable-load? k) (set! (.calls q) calls)
+        :else
+        (let [hit (v/settled-d (v/a s)) (mut code) 0
+              linked (if (and (virtual? k) (!= 0 hit)) (dispatch/visits hit) 0)
+              other-calls (- calls linked)]
+          (set! (.profile q) (v/a s))
+          (set! (.calls q) calls)
+          (when (> calls 0)
+            ; Host calls bypass the linked cache. A sustained mix with
+            ; one linked target can justify both guards. This estimate
+            ; is used only for selection, never for receiver typing.
+            (when (and (>= linked 8) (>= other-calls 8) (>= (* 32 (min linked other-calls)) calls)
+                       (= 0 (dispatch/next hit)) (!= 0 (v/c hit)))
+              (let [text (expansion p q 0)]
+                (when (and (between? text STRING-LENGTH STRING-EQUALS)
+                           (rules/expand? p pc name "jvm.mixedString" calls))
+                  (set! (.text q) text))))
+            ; A rare Java override during initialization should not
+            ; displace a commonly used checked builtin.
+            (if (and (between? k 182 185) (!= 0 hit)
+                     (not (and (virtual? k) (= 0 (.text q)) (< linked other-calls)
+                               (!= 0 (expansion p q 0)))))
+              (do
+                (when (and (!= 0 (v/c hit)) (or (= k 184) (= k 183) (!= 0 (v/a hit))))
+                  (set! code LINKED-CALL))
+                (when (and (!= 0 ranked)
+                           (or (= k 184) (and (= k 183) (or (!= 0 (.aliases q))
+                                                           (rules/expand? p pc name "jvm.specialCall" calls)))
+                               (and (virtual? k)
+                                    (or (.leader q) (rules/expand? p pc name "jvm.localDispatch" calls)))))
+                  (insert-call! p name ranked (v/b s) hit calls 0)))
+              (set! code (expansion p q hit)))
+            (when (= code host/ARRAYCOPY)
+              (let [sample (dispatch/expected-copy (.profile q))]
+                (if (and (!= sample dispatch/LARGE)
+                         (rules/expand? p pc name
+                            (if (<= (>> (& sample 255) 3) dispatch/SHORT-COPY) "jvm.smallCopy" "jvm.arrayMove") calls))
+                  (set! (.small q) (+ sample 1))
+                  (set! code 0))))
+            (when (and (!= 0 code) (rules/expand? p pc name (builtin p q) calls)
+                       (or (!= code PROVIDER-FIELD) (rules/expand? p pc name "jvm.providerField" calls)))
+              (set! (.expanded p) true)
+              (when (and (= code 178) (rules/expand? p pc name "jvm.finalStatic" calls) (stable-static? hit))
+                (set! code FINAL-STATIC))
+              (when (and (= code 83) (!= hit 0) (rules/expand? p pc name "jvm.checkedStore" calls))
+                (set! (.covariant q) true))
+              (when (and (= code host/BOX-DOUBLE) (rules/expand? p pc name "jvm.smallAllocation" calls)
+                         (rules/expand? p pc name "jvm.threadAllocation" calls))
+                (set! (.bump q) true))
+              (when (and (between? code 188 189) (rules/expand? p pc name "jvm.defaultStores" calls))
+                (set! (.defaults q) true))
+              (when (and (between? code 187 189) (rules/expand? p pc name "jvm.smallAllocation" calls))
+                (let [object (= code 187) kind (if object 0 (val/array-code hit))
+                      sample (if object 0 (dispatch/lengths (.profile q) false))
+                      n (if object (.field-count (l/class hit)) (& sample 255)) other (- (>> sample 8) 1)
+                      limit (if object 32 (array-limit p name pc kind calls))]
+                  (when (<= n limit)
+                    (set! (.small q) (+ n 1))
+                    (when (and (not object) (or (between? other 0 limit) (!= 0 ranked))
+                               (rules/expand? p pc name "jvm.secondLength" calls))
+                      (if (between? other 0 limit) (set! (.small q) (+ sample 1))
+                        (when (rules/expand? p pc name "jvm.learnLength" calls)
+                          (set! (.learn-limit q) (p/cast i32 limit)))))
+                    (when (rules/expand? p pc name "jvm.threadAllocation" calls)
+                      (set! (.bump q) true)))))
+              (set! (.expansion q) code))))))))
+; A copied path may decline a guard by calling the original method
+; with all of the caller's operands intact. No Java effects can have
+; taken place at that point. Stage array and ordinary instance writes
+; until return. No subsequent read may alias a staged write.
+(const MAX-WRITES 4)
+(defn array-store? [(k i64)] (-> bool) (between? k 79 86))
+(defn path-next [(q (ptr bc/Instruction))] (-> i64)
+  (cond (> (.join q) 0) (.join q)
+        (or (= (.op q) 167) (and (bc/conditional? (.op q)) (> (.taken q) (.other q)))) (.a q)
+        :else (.next q)))
+; A highly biased edge is also a useful speculation. Both edges are
+; legal at run time, even when the profile only saw one of them.
+(defn biased? [(q (ptr bc/Instruction))] (-> bool)
+  (let [a (.taken q) b (.other q)]
+    (if (> a b) (<= b (/ a 19)) (and (> b a) (<= a (/ b 19))))))
+; The outer invocation is the restart point. Nested calls must be
+; read-only, so a miss anywhere can still run the original invocation.
+; Bound analysis independently of successful copies. Charge duplicated
+; switch tails and each callee against the caller's total byte budget.
+(const MAX-DEPTH 2)
+(const MAX-ARMS 8)
+(defn nested [(p (ptr Plan)) (pc i64) (name String) (depth i64) (room i64) (tries (ptr i64))] (-> u64)
+  (let [q (bc/at p pc) hit (v/settled-d (.profile q)) cell (v/b hit) m (l/info cell)
+        callee (method-name (.name (.file (l/class (v/a cell)))) (.name m))
+        limit (rules/budget p pc name callee (.calls q) m)]
+    (path cell callee (min limit room) (+ depth 1) room tries)))
+(defn paths! [(p (ptr Plan)) (name String) (start i64) (depth i64) (room i64) (tries (ptr i64))] (-> i64)
+  (block :done
+    (let [(mut at) start (mut stores) 0 (mut written) 0 (mut fields) false (mut used) 0]
+      (while (< at (.size p))
+        (let [q (bc/at p at) k (.op q) code (.expansion q) next (path-next q)]
+          (set! used (+ used (- (if (> (.join q) 0) (.join q) (.next q)) at)))
+          (when (> used room) (return-from :done 0))
+          (cond
+            (between? k 172 177) (return-from :done used)
+            (<= next at) (return-from :done 0)
+            (or (flow/pure? p q) (= k 0) (= k 132) (= k 167) (= k 114) (= k 115) (between? k 54 58)
+                (between? k 87 95) (between? k 148 152) (= k 190)) (do)
+            (bc/conditional? k)
+            (unless (or (> (.join q) 0) (biased? q))
+              ; One split per method. A balanced branch needs two
+              ; complete forward paths, each with its own staged writes.
+              (when (or (< depth 0) (!= start 0) (!= stores 0) (<= (.a q) at)
+                        (= 0 (.taken q)) (= 0 (.other q)))
+                (return-from :done 0))
+              (let [yes (paths! p name (.a q) depth (- room used) tries)]
+                (when (= 0 yes) (return-from :done 0))
+                (let [no (paths! p name (.next q) depth (- (- room used) yes) tries)]
+                  (when (= 0 no) (return-from :done 0))
+                  (set! (.child q) v/TRUE)
+                  (return-from :done (+ used (+ yes no))))))
+            (and (or (= k 50) (= k 83)) (= code 0)) (return-from :done 0)
+            (array-read? k)
+            (when (!= 0 (& written (<< 1 (- k 46)))) (return-from :done 0))
+            (array-store? k)
+            (do (when (or (> depth 0) (>= stores MAX-WRITES)) (return-from :done 0))
+                (set! stores (+ stores 1)) (set! written (| written (<< 1 (- k 79)))))
+            ; Reads of a guarded number's immutable payload are pure.
+            (or (= code host/DOUBLE-VALUE) (= code host/INT-VALUE) (text? code) (prim/intrinsic? code)) (do)
+            ; An array cannot alias a Java field. Allow independent
+            ; primitive reads and initialized static final constants,
+            ; never volatile accesses or a read after an instance write.
+            (or (= code 178) (= code 180) (= code 181))
+            (let [flags (v/length (v/settled-d (.profile q)))]
+              (when (cf/has? flags cf/VOLATILE) (return-from :done 0))
+              (if (= code 181)
+                (do (when (or (> depth 0) (>= stores MAX-WRITES)) (return-from :done 0))
+                    (set! stores (+ stores 1)) (set! fields true))
+                (when (or fields (and (> stores 0) (= (.result q) verify/REF)
+                                      (not (and (= code 178) (cf/has? flags cf/FINAL)))))
+                  (return-from :done 0))))
+            (> stores 0) (return-from :done 0)
+            (or (= code 192) (= code 193) (= code host/BOOL-TRUE) (= code host/BOOL-FALSE)
+                (= code host/IS-NAN) (= code host/BOOL-EQUALS) (= code host/BOOL-VALUE)
+                (= code host/BOX-BOOL) (= code host/THREAD-LOCAL)
+                (= code ENUM-NAME) (= code ENUM-ORDINAL)
+                (= code CLASS-LITERAL) (= code host/IS-INSTANCE) (= code FINAL-STATIC) (= code PROVIDER-FIELD)) (do)
+            (= code host/BOX-DOUBLE)
+            (if (and (= start 0) (< next (.size p)) (= (.op (bc/at p next)) 176))
+              (set! (.returns-double-box p) true)
+              (when (< depth 0) (return-from :done 0)))
+            (and (= code LINKED-CALL) (= k 184) (between? depth 0 (- MAX-DEPTH 1)))
+            (do (when (= 0 (.child q))
+                  (set! (.child q) (nested p at name depth (- room used) tries)))
+                (when (= 0 (.child q)) (return-from :done 0))
+                (set! used (+ used (.copied (p/cast (ptr Plan) (.child q))))))
+            (and (bc/switch? k) (= start 0) (>= depth 0) (<= (v/length (.cases q)) (* 2 MAX-ARMS)))
+            (let [arms (v/buffer 4) cases (.cases q)]
+              (for [i (range 0 (/ (v/length cases) 2))]
+                (let [to (v/number (v/item cases (+ 1 (* i 2))))]
+                  (when (> to at)
+                    (let [bytes (paths! p name to depth (- room used) tries)]
+                      (when (> bytes 0)
+                        (v/append! arms (v/item cases (* i 2))) (v/append! arms (v/small to))
+                        (set! used (+ used bytes)))))))
+              (set! (.child q) arms)
+              (return-from :done (if (> (v/length arms) 0) used 0)))
+            :else (return-from :done 0))
+          (set! at next)))
+      0)))
+(defn path [(cell u64) (name String) (limit i64) (depth i64) (room i64) (tries (ptr i64))] (-> u64)
+  (block :done
+    (let [m (l/info cell) owner (l/class (v/a cell)) flags (.flags m)]
+      (when (or (<= (load tries) 0) (<= limit 0) (= (.code m) 0)
+                (> (v/length (.code m)) (if (< depth 0) limit MAX-HELPER)) (!= (.handlers m) 0)
+                (cf/has? flags cf/SYNCHRONIZED) (cf/has? flags cf/NATIVE)
+                (> (+ (.locals m) (.stack m)) 64))
+        (return-from :done 0))
+      (store! tries (- (load tries) 1))
+      (let [p (bc/decode (.file owner) m) sites (gc/acquire (mut (.sites m)))]
+        (verify/verify! p)
+        (unless (bc/ok? p) (return-from :done 0))
+        (when (!= 0 sites) (snapshot! p name sites 0))
+        (when (>= depth 0)
+          (flow/plan! p)
+          ; A select must not expose a reference kept as a scalar.
+          (let [(mut pc) 0]
+            (while (< pc (.size p))
+              (let [q (bc/at p pc)]
+                (when (> (.join q) 0)
+                  (let [f (.entry (bc/at p (.join q)))]
+                    (when (>= (verify/slot f (+ (.locals m) (- (.depth f) 1))) verify/REF)
+                      (set! (.join q) 0))))
+                (set! pc (.next q))))))
+        ; Larger bodies are eligible only if the entire selected path,
+        ; including its nested calls, fits this site's byte budget.
+        (set! (.copied p) (paths! p name 0 depth (if (> (.size p) limit) limit room) tries))
+        (if (> (.copied p) 0) (p/cast u64 p) 0)))))
+; Select one frequently used receiver. Restrict the search to a direct
+; aload, optionally duplicated for a read/modify/write. We will check its
+; actual class at every definition, including restored frames. Do not add
+; an extra long-lived variable for each field in a large method.
+(defn loop-fields! [(p (ptr Plan)) (name String) (sites u64)] (-> void)
+  (let [(mut best) 0 (mut at) 0]
+    (for [s (v/view sites)]
+      (let [pc (v/number (v/b s)) q (bc/at p pc)]
+        (when (and (.in-loop q) (= (.expansion q) 180) (> (.calls q) best))
+          (set! best (.calls q)) (set! at pc))))
+    (when (> best 0)
+      (let [(mut pc) 0 (mut from) -1]
+        (while (< pc at)
+          (let [q (bc/at p pc)]
+            (unless (and (= 89 (.op q)) (not (.leader q)))
+              (set! from (if (= 25 (.op q)) (.a q) -1)))
+            (set! pc (.next q))))
+        (when (and (>= from 0) (not (.leader (bc/at p at)))
+                   (rules/expand? p at name "jvm.loopFields" best))
+          (set! (.field-local p) (+ 1 from))
+          (set! (.field-key p) (dispatch/field-keys (.profile (bc/at p at)))))))))
+; Find the most frequently executed packed-array load in a loop. This is
+; only a choice of local to track. At a use we still check the actual
+; receiver number, element kind and bounds. Integer, short and long
+; buffers can be widened by the host and are never cached.
+(defn loop-array! [(p (ptr Plan)) (name String)] (-> void)
+  (let [m (.method p) from (p/cast (ptr i64) (gc/bytes! (* 8 (.stack m))))
+        (mut pc) 0 (mut first) 0 (mut best) 0 (mut local) -1 (mut site) 0]
+    (while (< pc (.size p))
+      (let [q (bc/at p pc) k (.op q) base (- (.depth q) (.pops q))]
+        (when (.leader q) (set! first pc))
+        (when (and (.in-loop q) (= (.pops q) 2) (stable-load? k) (> (.calls q) best))
+          (let [at (- (load (index from base)) 1)]
+            (when (>= at first)
+              (set! best (.calls q)) (set! local (.a (bc/at p at))) (set! site pc))))
+        (when (or (> (.pops q) 0) (> (.result q) 0))
+          (store! (index from base) (if (and (= k 25) (= (.result q) verify/REF)) (+ 1 pc) 0)))
+        (set! pc (.next q))))
+    (when (and (>= local 0) (rules/expand? p site name "jvm.loopArray" best))
+      (set! (.array-local p) (+ local 1))
+      (set! (.array-op p) (if (.booleans (bc/at p site)) BOOLEAN-LOAD (.op (bc/at p site))))
+      (set! (.expanded p) true))))
+; If local zero is an immutable receiver, all entries including OSR
+; have the same object in argv[0]. Profile keys only choose the common
+; case. Each use still has to prove the field is in the checked layout.
+(defn receiver-key [(p (ptr Plan)) (owner u64) (name String)] (-> u64)
+  (block :done
+    (when (cf/has? (.flags (.method p)) cf/STATIC) (return-from :done 0))
+    (let [(mut pc) 0 (mut fields) 0 (mut best) 0 (mut key) (: 0 u64) (mut site) 0]
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q)]
+          (when (and (= (.a q) 0) (or (between? k 54 58) (= k 132))) (return-from :done 0))
+          (when (and (between? (.expansion q) 180 181)
+                     (l/subclass? owner (v/a (v/settled-d (.profile q)))))
+            (let [keys (dispatch/field-keys (.profile q)) first (if (v/is? keys v/BOX) (v/a keys) keys)]
+              (when (l/subclass? (v/linked-class first) owner)
+                (set! fields (+ fields 1))
+                (when (> (.calls q) best)
+                  (set! site pc) (set! best (.calls q)) (set! key first)))))
+          (set! pc (.next q))))
+      (if (and (>= fields 2) (rules/expand? p site name "jvm.receiverFields" best)) key 0))))
+; Look for repeated this.member.field chains. Share a single verified
+; reference, selected from a bounded number of distinct candidate pairs.
+; The winner can also serve calls on the same member. The profile alone
+; proves neither the field's value nor the object's layout.
+(defstruct Member [(cell u64) (key u64) (uses i64) (calls i64) (site i64)])
+(const MEMBERS 8)
+(defn member-site! [(p (ptr Plan)) (owner u64) (pc i64) (rows (ptr Member))] (-> void)
+  (block :done
+    (when (>= pc (.size p)) (return-from :done (do)))
+    (let [q (bc/at p pc)]
+      (unless (and (= (.expansion q) 180) (= (.result q) verify/REF) (not (.leader q))
+                   (< (.next q) (.size p))) (return-from :done (do)))
+      (let [use (bc/at p (.next q)) cell (v/settled-d (.profile q)) flags (.flags (l/info cell))]
+        (unless (and (= (.expansion use) 180) (not (.leader use)) (l/subclass? owner (v/a cell))
+                     (cf/has? flags cf/FINAL) (not (cf/has? flags cf/VOLATILE)))
+          (return-from :done (do)))
+        (let [key (dispatch/field-keys (.profile use))]
+          (when (or (= key 0) (v/is? key v/BOX) (= 0 (v/linked-class key))) (return-from :done (do)))
+          (for [i (range 0 MEMBERS)]
+            (let [row (index rows i)]
+              (when (or (= 0 (.cell row)) (and (= cell (.cell row)) (= key (.key row))))
+                (set! (.cell row) cell) (set! (.key row) key)
+                (set! (.uses row) (+ 1 (.uses row)))
+                (when (> (.calls use) (.calls row))
+                  (set! (.calls row) (.calls use)) (set! (.site row) pc))
+                (break)))))))))
+(defn member-receiver [(p (ptr Plan)) (owner u64) (name String)] (-> u64)
+  (let [(mut pc) 0 (mut rows) (p/zeroed (array Member MEMBERS)) (mut best) -1 (mut score) 0]
+    (while (< pc (.size p))
+      (let [a (bc/at p pc)]
+        (when (and (= (.op a) 25) (= (.a a) 0))
+          (member-site! p owner (.next a) (p/cast (ptr Member) (mut rows))))
+        (set! pc (.next a))))
+    (for [i (range 0 MEMBERS)]
+      (let [row (index (mut rows) i) weight (* (.uses row) (.calls row))]
+        (when (and (>= (.uses row) 3) (> weight score))
+          (set! score weight) (set! best i))))
+    (if (< best 0) 0
+      (let [row (index (mut rows) best)]
+        (if (rules/expand? p (.site row) name "jvm.memberReceiver" (.calls row))
+          (v/two v/BOX (.cell row) (.key row)) 0)))))
+; A whole-body inline can execute arbitrary effects before returning.
+; It needs a direct template for source locations. Do not recursively
+; copy the caller or create OSR entries inside another method's frame.
+(defn whole [(caller (ptr Plan)) (pc i64) (name String) (callee String)
+             (hit u64) (calls i64) (limit i64) (tries (ptr i64))] (-> u64)
+  (block :done
+    (let [cell (v/b hit) m (l/info cell) n (v/length (.code m)) flags (.flags m)]
+      (when (or (<= (load tries) 0) (> n limit) (= m (.method caller))
+                (= 0 (v/c hit)) (= 0 (.expansion (bc/at caller pc)))
+                (cf/has? flags cf/SYNCHRONIZED) (cf/has? flags cf/NATIVE)
+                (> (+ (.locals m) (.stack m)) 64)
+                (not (rules/expand? caller pc name "jvm.inlineBody" calls)))
+        (return-from :done 0))
+      (store! tries (- (load tries) 1))
+      (let [p (bc/decode (.file (l/class (v/a cell))) m)
+            sites (gc/acquire (mut (.sites m))) (mut at) 0 (mut returns) false (mut loop) false]
+        (mark! p)
+        (verify/verify! p)
+        (unless (bc/ok? p) (return-from :done 0))
+        (while (< at n)
+          (let [q (bc/at p at)]
+            (when (.backward-target q) (set! loop true))
+            (when (and (not (cf/has? flags cf/STATIC)) (= 0 (.a q))
+                       (or (between? (.op q) 54 58) (= (.op q) 132)))
+              (return-from :done 0))
+            (when (between? (.op q) 172 177) (set! returns true))
+            (set! at (.next q))))
+        (unless returns (return-from :done 0))
+        (when (and loop (or (> n 96) (not (rules/expand? caller pc name "jvm.inlineLoop" calls))))
+          (return-from :done 0))
+        (when (!= 0 sites) (snapshot! p callee sites 0))
+        (set! (.whole p) cell) (set! (.copied p) n) (set! (.enclosing p) (p/cast u64 caller))
+        (p/cast u64 p)))))
+; In a copied factory, an instance method taking a reference can mutate
+; the new result using another scalar object. A restartable trace would
+; require real Java references at its fallback. Prefer a complete copy
+; while preserving the normal method, total byte and call-site limits.
+(defn prefer-body? [(p (ptr Plan)) (pc i64) (name String) (m (ptr cf/Member)) (calls i64)] (-> bool)
+  (block :done
+    (when (or (= 0 (.whole p)) (!= 182 (.op (bc/at p pc))) (<= (v/length (.code m)) 8))
+      (return-from :done false))
+    (let [params (.params (.sig m)) (mut at) 0]
+      (while (< at pc)
+        (let [q (bc/at p at)]
+          (when (= 187 (.expansion q))
+            (for [i (range 0 (v/length params))]
+              (when (= verify/REF (verify/kind (vec/nth params i)))
+                (return-from :done (rules/expand? p pc name "jvm.scalarArguments" calls))))
+            (break))
+          (set! at (.next q)))))
+    false))
+; Keep recursive edges as calls. A cycle can pass through several
+; complete copies, even when no method calls itself directly.
+(defn recursive? [(p (ptr Plan)) (m (ptr cf/Member))] (-> bool)
+  (block :done
+    (let [(mut frame) p]
+      (loop
+        (when (= m (.method frame)) (return-from :done true))
+        (when (= 0 (.enclosing frame)) (return-from :done false))
+        (set! frame (p/cast (ptr Plan) (.enclosing frame)))))))
+(defn try-copy [(p (ptr Plan)) (pc i64) (name String) (hit u64) (calls i64)
+                (room (ptr i64)) (tries (ptr i64)) (next u64)] (-> u64)
+  (block :done
+    (let [cell (v/b hit) m (l/info cell)]
+      (when (or (cf/has? (.flags m) cf/SYNCHRONIZED) (= 0 (.code m)) (> (v/length (.code m)) MAX-HELPER)
+                (and (!= next 0) (< calls 8)) (recursive? p m)) (return-from :done 0))
+      (let [callee (method-name (.name (.file (l/class (v/a cell)))) (.name m))
+            limit (min (load room) (rules/budget p pc name callee calls m))
+            depth (if (rules/expand? p pc name "jvm.inlineTree" calls) 0 -1)
+            first (or (= 183 (.op (bc/at p pc))) (prefer-body? p pc name m calls))
+            body (if first (whole p pc name callee hit calls limit tries) 0)
+            trace (if (or (!= 0 body) (= 183 (.op (bc/at p pc)))) 0 (path cell callee limit depth (load room) tries))
+            plan (cond (!= body 0) body (or first (!= trace 0)) trace
+                       :else (whole p pc name callee hit calls limit tries))]
+        (when (= plan 0) (return-from :done 0))
+        (store! room (- (load room) (.copied (p/cast (ptr Plan) plan))))
+        (v/make v/BOX pc (v/a hit) plan (v/small calls) next)))))
+(defn selected! [(out u64) (work u64) (site u64)] (-> void)
+  (v/append! out site)
+  (let [(mut t) site]
+    (while (and (!= t 0) (!= t v/TRUE))
+      (when (!= 0 (.whole (p/cast (ptr Plan) (v/b t)))) (v/append! work (v/b t)))
+      (set! t (v/d t)))))
+(defstruct Budget [(room i64) (tries i64) (left i64) (waiting u64) (ranked bool)
+                   (removed i64) (saved i64) (reused i64)])
+; Keep candidates in priority order. Only an unselected site with a
+; single target can be retried, never one arm of an existing dispatch.
+(defn wait-list! [(b (ptr Budget)) (p (ptr Plan)) (pc i64) (name String) (s u64)] (-> void)
+  (let [m (l/info (v/b (v/b s))) n (if (= 0 (.code m)) 0 (v/length (.code m)))]
+    (when (and (between? n 1 256) (or (= 0 (.left b)) (> n (.room b)))
+               (or (= 0 (.waiting b)) (< (v/length (.waiting b)) TRIES))
+               (rules/expand? p pc name "jvm.reuseBudget" (v/length s)))
+      (when (= 0 (.waiting b)) (set! (.waiting b) (v/buffer 4)))
+      (v/append! (.waiting b) s))))
+(defn select! [(root (ptr Plan)) (label String) (ranked u64) (work u64) (b (ptr Budget))] (-> u64)
+  (let [direct (v/buffer 4) room (p/cast (ptr i64) (mut (.room b)))
+        tries (p/cast (ptr i64) (mut (.tries b))) left (p/cast (ptr i64) (mut (.left b)))]
+    (for [s (v/view ranked)]
+      (when (<= (load tries) 0) (break))
+      (let [parent (v/c s) p (if (= parent 0) root (p/cast (ptr Plan) (v/a parent)))
+            name (if (= parent 0) label (v/string (v/b parent)))
+            out (if (= parent 0) direct (.children p))
+            pc (v/number (v/a s)) hit (v/b s) other (v/d s)]
+        (cond
+          (or (= (load room) 0) (= (load left) 0))
+          (when (= other 0) (wait-list! b p pc name s))
+          (= other 0)
+          (let [t (try-copy p pc name hit (v/length s) room tries 0)]
+            (if (!= 0 t) (do (store! left (- (load left) 1)) (selected! out work t))
+              (wait-list! b p pc name s)))
+          (rules/expand? p pc name "jvm.twoReceivers" (v/length s))
+          (let [swap (> (v/phase other) (v/phase hit)) a (if swap other hit) b (if swap hit other)
+                first (try-copy p pc name a (v/phase a) room tries v/TRUE)
+                second (if (and (!= first 0) (= 1 (load left))) 0 (try-copy p pc name b (v/phase b) room tries v/TRUE))]
+            (when (!= first 0) (store! left (- (load left) 1)))
+            (when (!= second 0) (store! left (- (load left) 1)))
+            (when (and (!= first 0) (!= second 0)) (v/put-d! first second))
+            (when (or (!= first 0) (!= second 0)) (selected! out work (if (= first 0) second first))))
+          :else (do))))
+    direct))
+; Rank a whole level at once. Direct calls get first claim on all
+; three limits. Callee counts are shared across all callers.
+(defn children! [(p (ptr Plan)) (ranked u64) (deep bool)] (-> void)
+  (let [name (method-name (.name (.file p)) (.name (.method p)))
+        parent (v/two v/BOX (p/cast u64 p) (v/text name)) (mut pc) 0]
+    (while (< pc (.size p))
+      (let [q (bc/at p pc)]
+        (when (and (= LINKED-CALL (.expansion q))
+                   (or (!= (.op q) 183) (!= 0 (.aliases q)) (rules/expand? p pc name "jvm.specialCall" (.calls q)))
+                   (or (not (virtual? (.op q))) (.leader q) (rules/expand? p pc name "jvm.localDispatch" (.calls q)))
+                   (rules/expand? p pc name "jvm.inlineChain" (.calls q))
+                   (or (not deep) (rules/expand? p pc name "jvm.deepInline" (.calls q))))
+          (when (= 0 (.children p)) (set! (.children p) (v/buffer 4)))
+          (insert-call! p name ranked (v/small pc) (v/settled-d (.profile q)) (.calls q) parent))
+        (set! pc (.next q))))))
+(defn candidates [(p (ptr Plan)) (name String) (sites u64) (b (ptr Budget))] (-> u64)
+  (let [ranked (v/buffer TRIES)]
+    (set! (.room b) (.spread (rules/limits)))
+    (set! (.tries b) ANALYSES) (set! (.left b) COPIES)
+    (snapshot! p name sites ranked)
+    (set! (.ranked b) (> (v/length ranked) 0))
+    (loop-fields! p name sites)
+    (loop-array! p name)
+    (let [work (v/buffer 4) out (select! p name ranked work b)]
+      (for [level (range 1 LEVELS)]
+        (when (or (= 0 (.tries b)) (= 0 (v/length work))) (break))
+        (let [inner-sites (v/buffer 4)]
+          (for [plan (v/view work)]
+            (children! (p/cast (ptr Plan) plan) inner-sites (> level 1)))
+          (when (= 0 (v/length inner-sites)) (break))
+          (v/set-length! work 0)
+          (select! p name inner-sites work b) (do)))
+      (preserve! p name out b)
+      out)))
+; A replacement instruction bypasses every arm and descendant of the
+; old call. Refund bytecode and site space, but never analysis work.
+(defn refund! [(b (ptr Budget)) (site u64)] (-> void)
+  (let [(mut t) site]
+    (while (and (!= t 0) (!= t v/TRUE))
+      (let [p (p/cast (ptr Plan) (v/b t))]
+        (set! (.dropped p) true)
+        (set! (.room b) (+ (.room b) (.copied p)))
+        (set! (.saved b) (+ (.saved b) (.copied p)))
+        (set! (.left b) (+ 1 (.left b)))
+        (set! (.removed b) (+ 1 (.removed b)))
+        (when (!= 0 (.children p))
+          (for [child (v/view (.children p))] (refund! b child))))
+      (set! t (v/d t)))))
+; If this copy leaves a previously scalarized factory as a call, keep
+; the standalone helper instead. Do this before installing replacements
+; in the caller, so no proof can depend on a discarded child.
+(defn loses-factory? [(root String) (p (ptr Plan)) (t u64)] (-> bool)
+  (block :done
+    (let [inner (p/cast (ptr Plan) (v/b t)) m (.method inner) sites (gc/acquire (mut (.sites m)))]
+      (when (or (= 0 (.whole inner)) (= 0 sites) (!= 0 (v/d t))) (return-from :done false))
+      (let [prior (dispatch/metadata sites)]
+        (when (!= 0 prior)
+          (for [saved (v/view prior)]
+            (let [pc (v/number saved) children (.children inner)
+                  site (if (= 0 children) 0 (target children pc))]
+              (when (or (= 0 site) (= 0 (.whole (p/cast (ptr Plan) (v/b site)))))
+                (let [name (method-name (.name (.file inner)) (.name m)) q (bc/at inner pc)]
+                  (when (rules/expand? inner pc name "jvm.keepFactory" (.calls q))
+                    (when (load (tier/trace))
+                      (let [r (cf/cp (.file inner) (.a q))]
+                        (eprintln "keep factory {} {} {} {} {} {} {} {} {}" root
+                                  (method-name (.name (.file p)) (.name (.method p)))
+                                  (v/string (.desc (.method p))) (v/length t) name (v/string (.desc m)) pc
+                                  (method-name (.owner r) (.name r)) (v/string (.desc r)))))
+                    (return-from :done true)))))))))
+    false))
+(defn preserve! [(p (ptr Plan)) (label String) (targets u64) (b (ptr Budget))] (-> void)
+  (let [(mut keep) 0 count (v/length targets)]
+    (for [i (range 0 count)]
+      (let [site (v/item targets i) (mut t) site]
+        (while (and (!= t 0) (!= t v/TRUE))
+          (let [child (p/cast (ptr Plan) (v/b t))]
+            (when (!= 0 (.children child)) (preserve! child label (.children child) b)))
+          (set! t (v/d t)))
+        (if (loses-factory? label p site) (refund! b site)
+          (do (when (< keep i) (v/put-item! targets keep site))
+              (set! keep (+ keep 1))))))
+    (when (< keep count) (v/set-length! targets keep))))
+; One bounded pass. Do not grow a new level beneath a retried call or
+; append a child to a body that scalar replacement already discarded.
+(defn finish! [(root (ptr Plan)) (label String) (direct u64) (b (ptr Budget))] (-> void)
+  (when (and (> (.removed b) 0) (!= 0 (.waiting b)))
+    (for [s (v/view (.waiting b))]
+      (when (or (<= (.room b) 0) (<= (.left b) 0) (<= (.tries b) 0)) (break))
+      (let [parent (v/c s) p (if (= parent 0) root (p/cast (ptr Plan) (v/a parent)))
+            pc (v/number (v/a s)) hit (v/b s)]
+        (when (and (not (.dropped p)) (= 0 (.replacement (bc/at p pc))) (= 0 (v/settled-d hit)))
+          (let [name (if (= parent 0) label (v/string (v/b parent)))
+                t (try-copy p pc name hit (v/length s) (mut (.room b)) (mut (.tries b)) 0)]
+            (when (!= t 0)
+              (set! (.left b) (- (.left b) 1))
+              (if (loses-factory? label p t) (refund! b t)
+                (do (set! (.reused b) (+ 1 (.reused b)))
+                    (v/append! (if (= parent 0) direct (.children p)) t)))))))))
+  (when (and (load (tier/trace)) (.ranked b))
+    (eprintln "copy budget {} sites {} of {} bytes {} of {} analyses {} of {}" label
+              (- COPIES (.left b)) COPIES (- (.spread (rules/limits)) (.room b)) (.spread (rules/limits))
+              (- ANALYSES (.tries b)) ANALYSES)
+    (when (> (.removed b) 0)
+      (eprintln "copy reuse {} removed {} bytes {} added {}" label (.removed b) (.saved b) (.reused b)))))
+(defn target [(targets u64) (pc i64)] (-> u64)
+  (block :done
+    (for [t (v/view targets)] (when (= (v/length t) pc) (return-from :done t)))
+    0))
+
+; Price stable array arguments of copied loop calls. A descriptor is
+; evidence for selection only. The generated check uses the actual
+; object on every definition and at every OSR entry. The integer, long
+; and short layouts can be widened and are deliberately excluded.
+(defn array-load [(type String)] (-> i64)
+  (cond (= type "[F") 48 (= type "[D") 49 (= type "[Ljava.lang.Object;") 50
+        (= type "[B") 51 (= type "[C") 52 (= type "[Z") BOOLEAN-LOAD :else 0))
+(defn array-args [(p (ptr Plan)) (name String) (targets u64)] (-> u64)
+  (let [ranked (v/buffer 4) (mut pc) 0 (mut loads) 0
+        from (p/cast (ptr i64) (gc/bytes! (* 8 (.stack (.method p)))))]
+    (while (< pc (.size p))
+      (let [q (bc/at p pc) k (.op q)]
+        (when (.leader q) (set! loads 0))
+        ; Only track arguments formed by consecutive local loads.
+        (when (and (= k 184) (.in-loop q) (> (.pops q) 0) (>= loads (.pops q)))
+          (let [site (target targets pc)]
+            (when (!= 0 site)
+              (let [child (p/cast (ptr Plan) (v/b site)) params (.params (.sig (.method child)))]
+                (when (= 0 (.whole child))
+                  (for [i (range 0 (v/length params))]
+                    (let [local (load (index from (+ (- loads (.pops q)) i))) op (array-load (v/string (vec/nth params i)))]
+                      (when (and (>= local 0) (> op 0) (!= (+ local 1) (.array-local p))
+                                 (rules/expand? p pc name "jvm.inlineArrays" (.calls q)))
+                        (insert! ranked (v/small local) (v/small op) (.calls q) 0 0)))))))))
+        (if (and (between? k 21 25) (< loads (.stack (.method p))))
+          (do (store! (index from loads) (if (= k 25) (.a q) -1)) (set! loads (+ 1 loads)))
+          (set! loads 0))
+        (set! pc (.next q))))
+    ranked))
+
+; Each copied Double.valueOf must have a unique storage location for
+; the lifetime of this invocation. Only consider small acyclic callers
+; without handlers or speculative receiver transfers. The leaf is a
+; single forward path and the call site can execute at most once.
+(defn local-boxes! [(p (ptr Plan)) (name String) (targets u64)] (-> i64)
+  (block :done
+    (when (or (= targets 0) (= 0 (v/length targets)) (> (.size p) 512)
+              (!= 0 (.handlers (.method p)))) (return-from :done 0))
+    (let [(mut pc) 0 (mut unbox) false (mut n) 0]
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) code (.expansion q)]
+          (when (.backward-target q) (return-from :done 0))
+          (when (or (= code host/DOUBLE-VALUE) (= code host/INT-VALUE)) (set! unbox true))
+          (set! pc (.next q))))
+      (unless unbox (return-from :done 0))
+      (for [t (v/view targets)] (when (!= 0 (v/a t)) (return-from :done 0)))
+      (for [t (v/view targets)]
+        (let [inner (p/cast (ptr Plan) (v/b t))]
+          (when (and (.returns-double-box inner)
+                     (rules/expand? p (v/length t) name "jvm.localDouble" (v/number (v/c t))))
+            (set! n (+ n 1))
+            (set! (.box-slot inner) n))))
+      n)))
+
+;;; Moving a receiver guard out of a loop is valid for an unchanged
+;;; reference parameter, provided every entry, including OSR, checks it.
+;;; Return the local index plus one. Zero means guard at the actual invoke.
+(defn invariant [(p (ptr Plan)) (call i64)] (-> i64)
+  (block :done
+    (let [q (bc/at p call) base (- (.depth q) (.pops q))
+          (mut pc) 0 (mut index) -1 (mut loop) false]
+      (when (or (!= 0 (.incoming q)) (!= 0 (.handlers (.method p)))) (return-from :done 0))
+      ; Find the unique producer of the receiver in this basic block.
+      (while (< pc call)
+        (let [s (bc/at p pc)]
+          (when (or (.leader s) (< (- (.depth s) (.pops s)) (+ base 1))) (set! index -1))
+          (when (and (= (.op s) 25) (= (.depth s) base)) (set! index (.a s)))
+          (set! pc (.next s))))
+      (when (or (< index 0) (!= (verify/slot (.entry (bc/at p 0)) index) verify/REF))
+        (return-from :done 0))
+      (set! pc 0)
+      (while (< pc (.size p))
+        (let [s (bc/at p pc) k (.op s) a (.a s)]
+          (when (or (and (or (between? k 54 58) (= k 132)) (= a index))
+                    (and (or (= k 55) (= k 57)) (= (+ 1 a) index)))
+            (return-from :done 0))
+          (when (and (or (bc/conditional? k) (= k 167)) (<= a call) (< call pc))
+            (set! loop true))
+          (set! pc (.next s))))
+      (if loop (+ index 1) 0))))
+(defn invariants! [(p (ptr Plan))] (-> bool)
+  (let [(mut found) false (mut pc) 0]
+    (while (< pc (.size p))
+      (let [q (bc/at p pc)]
+        (when (and (.observed q) (virtual? (.op q)) (= 0 (.text q)) (!= 0 (p/cast u64 (.entry q))))
+          (set! (.parameter q) (invariant p pc))
+          (when (!= 0 (.parameter q)) (set! found true)))
+        (set! pc (.next q))))
+    found))

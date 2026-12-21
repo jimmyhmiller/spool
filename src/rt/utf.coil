@@ -25,9 +25,22 @@
                   (push! (mut out) (p/cast u8 (| 128 (& 63 c)))))))
 (defn single [(c i64)] (-> u64)
   (let [(mut b) (builder)] (write! (mut b) c) (v/finish! (mut b))))
+; Java substring may split a surrogate pair. decode preserves each
+; isolated UTF-16 unit using its three-byte form. A Unicode scalar
+; iterator would replace all three bytes with replacement characters.
+(defn java-next [(s String) (cursor (ptr i64))] (-> i64)
+  (let [i (load cursor) lead (get s i)]
+    (cond
+      (< lead 128) (do (store! cursor (+ i 1)) (cast i64 lead))
+      (and (= lead 237) (< (+ i 2) (len s))
+           (= 160 (& (get s (+ i 1)) 224)) (= 128 (& (get s (+ i 2)) 192)))
+      (do (store! cursor (+ i 3))
+          (+ 0xd000 (+ (<< (cast i64 (& (get s (+ i 1)) 63)) 6) (cast i64 (& (get s (+ i 2)) 63)))))
+      :else (do (store! cursor (next-boundary s i)) (cast i64 (.value (rune-at s i)))))))
 (defn units [(s String)] (-> i64)
   (if (ascii-bytes? (data s) (len s)) (len s)
-    (let [(mut n) 0] (for [r (runes s)] (set! n (+ n (if (> (.value r) 65535) 2 1)))) n)))
+    (let [(mut n) 0 (mut i) 0]
+      (while (< i (len s)) (set! n (+ n (if (> (java-next s (mut i)) 65535) 2 1)))) n)))
 (defn nth [(s String) (k i64) (d u64)] (-> u64)
   (block :done
     (let [(mut i) 0]
@@ -188,14 +201,18 @@
       (set! i (+ 4 i)))
     (while (< i n)
       (store! (index out i) (cast u16 (load (index src i)))) (set! i (+ 1 i)))))
-(defn encode [(s String)] (-> (ptr u16))
-  (let [out (p/cast (ptr u16) (gc/bytes! (* 2 (+ (len s) 1)))) (mut i) 0]
-    (if (ascii-bytes? (data s) (len s)) (widen-ascii! out (data s) (len s))
-      (for [r (runes s)]
-      (let [c (p/cast i64 (.value r))]
+(defn encode-units! [(s String) (out (ptr u16))] (-> i64)
+  (let [(mut i) 0 (mut pos) 0]
+    (while (< pos (len s))
+      (let [c (java-next s (mut pos))]
         (when (> c 65535)
           (store! (index out i) (p/cast u16 (+ 55296 (>> (- c 65536) 10)))) (set! i (+ i 1)))
-        (store! (index out i) (p/cast u16 (if (> c 65535) (+ 56320 (& 1023 c)) c))) (set! i (+ i 1)))))
+        (store! (index out i) (p/cast u16 (if (> c 65535) (+ 56320 (& 1023 c)) c))) (set! i (+ i 1))))
+    i))
+(defn encode [(s String)] (-> (ptr u16))
+  (let [out (p/cast (ptr u16) (gc/bytes! (* 2 (+ (len s) 1))))]
+    (if (ascii-bytes? (data s) (len s)) (widen-ascii! out (data s) (len s))
+      (do (encode-units! s out) (do)))
     out))
 (defn ascii-chars? [(src (ptr u16)) (n i64)] (-> bool)
   (let [(mut i) 0 (mut mask) (: 0 u64)]
@@ -224,6 +241,21 @@
             (do (write! (mut b) (+ 65536 (+ (<< (- x 55296) 10) (- y 56320)))) (set! i (+ 2 i)))
             (do (write! (mut b) x) (set! i (+ 1 i))))))
     (v/finish! (mut b)))))
+; Joining two Java strings may restore a pair split by substring.
+; Canonicalize just those results so equal strings have identical bytes.
+(defn combine-surrogates [(x u64)] (-> u64)
+  (block :done
+    (let [s (v/string x) limit (- (len s) 5) (mut start) 0]
+      (while (< start limit)
+        (let [i (find-byte s 237 start limit)]
+          (when (< i 0) (return-from :done x))
+          (when (and (= 160 (& 240 (get s (+ i 1)))) (= 128 (& 192 (get s (+ i 2))))
+                     (= 237 (get s (+ i 3))) (= 176 (& 240 (get s (+ i 4))))
+                     (= 128 (& 192 (get s (+ i 5)))))
+            (let [out (p/cast (ptr u16) (gc/bytes! (* 2 (len s))))]
+              (return-from :done (decode out (encode-units! s out)))))
+          (set! start (+ i 1))))
+      x)))
 ; The language is empty but for those with letters of their own.
 (defn unicode-case [(s String) (upper bool) (lang (ptr i8))] (-> u64)
   (let [size (units s) cap (+ 2 (* 3 size)) dest (p/cast (ptr u16) (gc/bytes! (* 2 cap)))
@@ -245,7 +277,9 @@
 ;;; helpers separate for Java arrays, buffers, codecs and regular expressions.
 (defn points [(s String)] (-> i64)
   (let [(mut n) 0 (mut i) 0]
-    (while (< i (len s)) (set! i (next-boundary s i)) (set! n (+ 1 n))) n))
+    (while (< i (len s))
+      (if (= 237 (get s i)) (do (java-next s (mut i)) (do)) (set! i (next-boundary s i)))
+      (set! n (+ 1 n))) n))
 ; Count ASCII in machine words. Only the first non-ASCII chunk needs
 ; scalar decoding. The pointer is aligned because STR data is inline.
 (defn size [(text u64)] (-> i64)
@@ -255,7 +289,8 @@
         (while (and (<= (+ i 8) n) (= 0 (& 0x8080808080808080 (v/at (+ text 16) (>> i 3)))))
           (set! i (+ 8 i)))
         (let [k (+ i (points (sub s i n)))]
-          (v/cache-count! text k)
+          (when (< k (cast i64 v/COUNT-MASK))
+            (v/remember-text! text (cast u64 v/COUNT-MASK) (cast u64 (+ 1 k))))
           k)))))
 (defn ascii? :inline (Always) [(x u64)] (-> bool)
   (let [count (& (load (v/text-cache x)) v/COUNT-MASK)]

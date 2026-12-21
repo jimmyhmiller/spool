@@ -1,4 +1,7 @@
 (module clj.cli)
+(import "jvm.launch" :as java)
+(import "jvm.rules" :as jrules)
+(import "jvm.guards" :as guards)
 (import "clj.declarations" :as decl)
 (import "clj.coil-modules" :as coilmod)
 (import "clj.paths" :as paths)
@@ -199,9 +202,36 @@
       (= cmd "compat") (compat! (from argv 1))
       :else (let [result (do (arguments! (from argv 1)) (file! cmd))]
               (when (= "1" (ns/environment "COIL_CLOJURE_STATS")) (report!)) result))))
+; Java launches use only the explicit Java class path, or CLASSPATH and
+; its default of ".". In particular a project deps.edn cannot shadow -cp.
+(defn java! [(argv u64)] (-> u64)
+  (cond (= (at argv 0) "--print-rules") (do (print "{}" (jrules/defaults)) 0)
+        (= (at argv 0) "--rule-files")
+        (do (for [file (.files (jrules/program))] (println "{}" file)) 0)
+        (= (at argv 0) "--rules")
+        (if (= (at argv 1) "") (v/illegal! "--rules needs a file")
+          (let [err (jrules/overlay! (at argv 1))]
+            (if (= err "") (java! (from argv 2)) (v/illegal! err))))
+        :else (java-main! argv)))
+(defn java-main! [(argv u64)] (-> u64)
+  (let [flag (at argv 0) explicit (or (= flag "-cp") (= flag "-classpath") (= flag "--class-path"))
+        path (if explicit (at argv 1) (ns/environment "CLASSPATH"))
+        i (if explicit 2 0) name (at argv i)]
+    (if (or (= name "") (utf/starts? name "-"))
+      (v/illegal! "Usage: --java [--rules FILE] [-cp PATH] CLASS [args]")
+      (do
+        (store! (ns/platform-only) true)
+        (store! (ns/roots) (v/buffer 8))
+        (for [root (split (if (= path "") "." path) ":")] (ns/add-root! (if (= root "") "." root)))
+        (guards/enable! (ns/environment "COIL_CLOJURE_JAVA_GUARDS"))
+        (let [result (java/main! name (from argv (+ i 1)))]
+          (guards/report!)
+          (when (= "1" (ns/environment "COIL_CLOJURE_STATS")) (report!)) result)))))
 (defn usage! [] (-> u64)
   (println "Usage: jolt [-A:ALIAS | -Sdeps EDN]... COMMAND
   -e EXPR | FILE [args] | -m NS [args]
+  --java [--rules FILE] [-cp PATH] CLASS [args]
+  --java --print-rules | --java [--rules FILE] --rule-files
   -M[:ALIAS...] [args]         run the main options of aliases
   build (-m NS | FILE) [--include NS]... [--no-jit | --jit-java] -o OUTPUT
   compat (missing | members | catalog | check | generate) [CLASS[/MEMBER]] [--require NS] [--coil | --clj]
@@ -213,6 +243,7 @@
     (when (= (args/nth i) "--ir") (store! (ev/trace) true) (set! i (+ i 1)))
     (let [cmd (args/nth i)]
       (cond
+        (= cmd "--java") (java! (given (+ i 1)))
         (= cmd "--stats") (do (gc/collect!) (report!) 0)
         (or (= cmd "") (= cmd "-h") (= cmd "--help")) (usage!)
         :else (let [argv (project! (given i))]

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Build against a local native-backend package without editing the checkout or dependency cache."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def fingerprint(path):
+    # Source and rule files can include one another across directories.
+    # Hash paths as well as contents, including new and uncommitted files.
+    digest = hashlib.sha256()
+    for root, dirs, files in os.walk(path):
+        ignored = {"out", "build", "tests", "clients", "tools"} if Path(root) == path else set()
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ignored)
+        for name in sorted(files):
+            file = Path(root) / name
+            if not name.startswith(".") and file.suffix != ".md":
+                digest.update(file.relative_to(path).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def main():
+    backend = Path(sys.argv[1]).resolve()
+    if not (backend / "Coil.toml").is_file():
+        sys.exit(f"Missing local Stogir package at {backend}")
+    if sys.argv[2] == "--id":
+        print(fingerprint(backend))
+        return
+    root = Path(__file__).resolve().parents[1]
+    manifest, count = re.subn(r"^native-backend = .*", lambda _: "native-backend = { path = "
+                              + json.dumps(str(backend), ensure_ascii=False) + " }",
+                              (root / "Coil.toml").read_text(), flags=re.M)
+    if count != 1:
+        sys.exit("Expected a single native-backend dependency in Coil.toml")
+    with tempfile.TemporaryDirectory(dir=root / "build") as directory:
+        project = Path(directory)
+        for source in ("src", "tests"):
+            (project / source).symlink_to(root / source, target_is_directory=True)
+        (project / "Coil.toml").write_text(manifest)
+        sys.exit(subprocess.run(sys.argv[2:], cwd=project).returncode)
+
+
+if __name__ == "__main__":
+    main()

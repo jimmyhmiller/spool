@@ -32,7 +32,8 @@
 (const TERMINATED 5)
 (defstruct Thread
   [(fiber u64) (num i64) (name u64) (target u64) (group u64) (handler u64) (loader u64) (locals u64) (trace u64) (blocker u64) (random u64) (doom u64)
-   (status i64) (priority i64) (daemon bool) (virtual bool) (managed bool) (permit i64) (interrupt i64)])
+   (status i64) (priority i64) (daemon bool) (virtual bool) (managed bool) (permit i64) (interrupt i64)
+   (recent-key u64) (recent-value u64)])
 (defn state [(x u64)] (-> (ptr Thread)) (p/cast (ptr Thread) (v/d x)))
 (defn current [] (-> u64) (sched/owner))
 (defn self [] (-> (ptr Thread)) (state (current)))
@@ -206,7 +207,8 @@
         (when (= v/FAIL (report! x error (if (= 0 (.handler t)) (load (default-handler)) (.handler t))))
           (v/take-error!))))
     (set! (.status t) TERMINATED) (set! (.group t) 0)
-    (set! (.target t) 0) (set! (.handler t) 0) (set! (.locals t) 0)))
+    (set! (.target t) 0) (set! (.handler t) 0) (set! (.locals t) 0)
+    (remember-local! t 0 0)))
 (defn worker :cc (cc/NativeCc::C) [(ctx (ptr i8))] (-> (ptr i8))
   (sched/arrive! ctx)
   (sched/unlock!)
@@ -318,17 +320,34 @@
                       (format! (mut b) "Thread[#{},{},{},{}]" (.num t) (v/string (.name t)) (.priority t)
                           (if (= 0 (.group t)) "" (v/string (v/a (v/d (.group t)))))))
                   (v/finish! (mut b))))))
+; Cache one binding on the Java Thread itself. A carrier can run more
+; than one virtual thread. Neither a carrier nor a compiled call site
+; may remember another thread's value. A zero key means an empty cache,
+; leaving null available as a valid value.
+(defn remember-local! [(t (ptr Thread)) (x u64) (value u64)] (-> void)
+  (set! (.recent-key t) x) (set! (.recent-value t) value))
+(defn recent-local [(x u64)] (-> u64)
+  (let [t (self)] (if (and (!= x 0) (= (.recent-key t) x)) (.recent-value t) v/ABSENT)))
+(defn local-value [(x u64)] (-> u64)
+  (let [hit (recent-local x)]
+    (if (!= hit v/ABSENT) hit
+      (let [t (self) value (col/lookup (.locals t) x v/ABSENT)]
+        (when (and (!= value v/ABSENT) (!= value v/FAIL)) (remember-local! t x value))
+        value))))
+(defn set-local! [(t (ptr Thread)) (x u64) (value u64)] (-> void)
+  (set! (.locals t) (col/assoc (.locals t) x value))
+  (remember-local! t x value))
 (defn local-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname f) args (slice::new argv n) x (arg args 0) y (arg args 1) t (self) m (.locals t)]
-    (cond (= nm "set") (do (set! (.locals t) (col/assoc m x y)) 0)
-          (= nm "remove") (do (set! (.locals t) (col/dissoc m x)) 0)
+    (cond (= nm "set") (do (set-local! t x y) 0)
+          (= nm "remove") (do (set! (.locals t) (col/dissoc m x)) (remember-local! t 0 0) 0)
           (= nm "initialValue") (if (= 0 (v/d x)) 0 (obj/invoke (v/d x) "get" []))
           (= nm "childValue") y
           :else
-          (let [prev (col/lookup m x v/ABSENT)]
+          (let [prev (local-value x)]
             (if (!= prev v/ABSENT) prev
                 (let [r (obj/invoke x "initialValue" [])]
-                  (when (!= r v/FAIL) (set! (.locals t) (col/assoc (.locals t) x r))) r))))))
+                  (when (!= r v/FAIL) (set-local! t x r)) r))))))
 (defn local [(cl String) (supplier u64)] (-> u64)
   (obj/parallel cl supplier (if (= cl "java.lang.InheritableThreadLocal")
                          "get set remove initialValue childValue" "get set remove initialValue")
@@ -401,6 +420,7 @@
 (extern pthread_mach_thread_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u32))
 (extern thread_info :cc (cc/NativeCc::C) [u32 i32 (ptr i32) (ptr u32)] (-> i32))
 (defn thread-bean [] (-> (ptr u64)) (p/alloc-static u64))
+(defn allocation-disabled [] (-> (ptr i64)) (p/alloc-static i64))
 (defn user-ns [] (-> i64)
   (let [port (pthread_mach_thread_np (sched/pthread_self)) (mut count) (: 10 u32)
         info (p/cast (ptr i32) (gc/bytes! 40))]
@@ -408,7 +428,14 @@
         (+ (* 1000000000 (p/cast i64 (load info))) (* 1000 (p/cast i64 (load (index info 1))))) -1)))
 (defn bean-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) x (load argv)]
-    (cond (or (= nm "isCurrentThreadCpuTimeSupported") (= nm "isThreadCpuTimeSupported")) v/TRUE
+    (cond (= nm "isThreadAllocatedMemorySupported") v/TRUE
+          (= nm "isThreadAllocatedMemoryEnabled") (v/boolean (= 0 (atomic/read (allocation-disabled))))
+          (= nm "setThreadAllocatedMemoryEnabled")
+          (do (atomic/store (allocation-disabled) (if (v/truth? (arg (slice::new argv n) 1)) 0 1)) 0)
+          (= nm "getCurrentThreadAllocatedBytes")
+          (if (or (!= 0 (sched/fiber)) (!= 0 (atomic/read (allocation-disabled))))
+              (v/small -1) (v/integer (gc/thread-allocated)))
+          (or (= nm "isCurrentThreadCpuTimeSupported") (= nm "isThreadCpuTimeSupported")) v/TRUE
           (= nm "setThreadCpuTimeEnabled") (do (v/put-d! x (arg (slice::new argv n) 1)) 0)
           (= nm "isThreadCpuTimeEnabled") (v/d x)
           (= (v/d x) v/FALSE) (v/small -1)
@@ -443,8 +470,10 @@
   (bind/parallel-host! "stop-thread!" (fnptr-of stop-op))
   (gc/root! (thread-bean))
   (store! (thread-bean) (obj/parallel "com.sun.management.internal.HotSpotThreadImpl" v/TRUE
-      "getCurrentThreadUserTime getCurrentThreadCpuTime isCurrentThreadCpuTimeSupported isThreadCpuTimeSupported isThreadCpuTimeEnabled setThreadCpuTimeEnabled"
+      "getCurrentThreadUserTime getCurrentThreadCpuTime isCurrentThreadCpuTimeSupported isThreadCpuTimeSupported isThreadCpuTimeEnabled setThreadCpuTimeEnabled getCurrentThreadAllocatedBytes isThreadAllocatedMemorySupported isThreadAllocatedMemoryEnabled setThreadAllocatedMemoryEnabled"
       (bind/address (fnptr-of bean-op))))
+  (obj/parents! "com.sun.management.internal.HotSpotThreadImpl"
+                "com.sun.management.ThreadMXBean java.lang.management.ThreadMXBean java.lang.management.PlatformManagedObject")
   (ty/install-classes! "java.lang" "ThreadLocal InheritableThreadLocal ThreadGroup InterruptedException IllegalThreadStateException IllegalMonitorStateException" true)
   (obj/parents! "java.lang.VirtualThread" "java.lang.Thread java.lang.Runnable")
   (obj/parents! "java.lang.ThreadLocal$SuppliedThreadLocal" "java.lang.ThreadLocal")

@@ -1,0 +1,227 @@
+;;; A Java call site remembers a bounded list of successful resolutions.
+;;; The exact receiver class is the key for virtual and interface calls.
+;;; A nil key denotes an invokestatic or invokespecial. The template is
+;;; stable even when another thread publishes a new native entry.
+(module jvm.dispatch)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "coil.atomic" :as atomic)
+(import "coil.primitive" :as p)
+
+(const CAPACITY 4)
+; The first four classes can all come from initialization. Give the
+; runtime a longer, still bounded, list. Compile at most CAPACITY tests.
+(const RECEIVERS 12)
+; Static and special entries use the length as a constructor bit. A
+; virtual row uses it as a counter for that receiver class alone.
+(defn visit! [(row u64)] (-> void)
+  (when (!= 0 (v/a row)) (atomic/add (v/phase-cell row) 1) (do)))
+; A receiver with no cacheable Java target still makes a previously
+; monomorphic call site unsuitable for speculative receiver inlining.
+(defn miss! [(first u64)] (-> void)
+  (when (and (!= first 0) (!= (v/a first) 0) (= (v/settled-d first) 0))
+    (v/swap-at! first 6 0 v/TRUE) (do)))
+(defn next [(row u64)] (-> u64)
+  (let [other (v/settled-d row)] (if (= other v/TRUE) 0 other)))
+; Runtime-backed receivers such as String are handled before the
+; method cache. Count just the virtual calls it actually dispatched.
+(defn visits [(first u64)] (-> i64)
+  (let [(mut row) first (mut n) 0]
+    (while (!= row 0)
+      (set! n (+ n (v/phase row)))
+      (set! row (next row)))
+    n))
+(defn rank-rows! [(first u64) (rows (ptr u64)) (methods bool)] (-> i64)
+  (let [(mut row) first (mut n) 0]
+    (while (!= row 0)
+      (when (or (not methods) (!= (v/c row) 0))
+        (let [(mut i) n calls (v/phase row)]
+          (while (> i 0)
+            (let [old (load (index rows (- i 1)))]
+              (when (>= (v/phase old) calls) (break))
+              (when (< i CAPACITY) (store! (index rows i) old))
+              (set! i (- i 1))))
+          (when (< i CAPACITY) (store! (index rows i) row))
+          (when (< n CAPACITY) (set! n (+ n 1)))))
+      (set! row (next row)))
+    n))
+(defn rank! [(first u64) (rows (ptr u64))] (-> i64)
+  (rank-rows! first rows true))
+; A second receiver may have a linked entry even when its body does
+; not fit the inlining budget. Keep a direct call for this class.
+(defn alternative [(site u64) (copied u64)] (-> u64)
+  (let [(mut row) (v/settled-d site) (mut best) (: 0 u64) (mut calls) 7]
+    (while (!= row 0)
+      (when (and (!= copied (v/a row)) (!= 0 (v/c row)) (> (v/phase row) calls))
+        (set! best row) (set! calls (v/phase row)))
+      (set! row (next row)))
+    best))
+(defn find [(first u64) (x u64) (static bool)] (-> u64)
+  (block :done
+    (when (= first 0) (return-from :done 0))
+    (when (= (v/a first) 0) (return-from :done (if (or static (!= x 0)) first 0)))
+    (when (v/is? x v/OBJECT)
+      (let [key (v/a x) (mut row) first]
+        (while (!= row 0)
+          (when (= key (v/a row)) (return-from :done row))
+          (set! row (next row)))))
+    0))
+(defn publish! [(site u64) (key u64) (cell u64) (entry u64) (init bool)] (-> void)
+  (let [(mut link) site (mut count) 0 (mut fresh) (: 0 u64)]
+    (while (< count RECEIVERS)
+      (let [old (v/settled-d link)]
+        (if (or (= old 0) (= old v/TRUE))
+          (do (when (= fresh 0)
+                (set! fresh (v/make v/BOX (if (or init (!= key 0)) 1 0) key cell entry 0)))
+              ; On a lost race re-read this link, checking for duplicates.
+              (when (v/swap-at! link 6 old fresh) (break)))
+          (do (when (= key (v/a old)) (break))
+              (set! link old)
+              (set! count (+ count 1))))))))
+
+; A field cell is shared by every use in the class hierarchy. Keep the
+; validated receiver classes on the accessing bytecode's own site. One
+; class takes no allocation. The bounded prefix never changes. Once
+; full, the outer row also carries two recent overflow receivers. This
+; handles alternating subclasses that first appeared after compilation.
+; Only a successful field access can publish a key for this site.
+(defn metadata [(site u64)] (-> u64)
+  (gc/acquire (mut (.meta (v/obj site)))))
+(defn field-keys [(site u64)] (-> u64) (metadata site))
+(defn contains? [(keys u64) (key u64)] (-> bool)
+  (block :done
+    (let [(mut k) keys]
+      (while (v/is? k v/BOX)
+        (when (= key (v/a k)) (return-from :done true))
+        (set! k (v/b k)))
+      (and (!= k 0) (= key k)))))
+(defn record-field! [(site u64) (key u64)] (-> void)
+  (while true
+    (let [old (field-keys site) n (cond (= old 0) 0 (v/is? old v/BOX) (v/length old) :else 1)]
+      (when (contains? old key) (break))
+      (when (>= n CAPACITY)
+        (let [current (gc/acquire (mut (.c (v/obj old))))]
+          ; Races can change the order. Every key was validated for
+          ; this field, and the two entries are independently usable.
+          (unless (or (= key current) (= key (v/settled-d old)))
+            (v/put-d! old current)
+            (v/put-c! old key)))
+        (break))
+      (let [fresh (if (= old 0) key (v/make v/BOX (+ 1 n) key old key key))]
+        (when (v/swap-at! site 2 old fresh) (break))))))
+
+; Reuse the receiver-ranking machinery for Enum.name and Enum.ordinal.
+; A class alone cannot identify an enum value. Each row is keyed by
+; the constant itself and points to its immutable name and ordinal.
+(defn record-enum! [(site u64) (x u64) (entry u64)] (-> void)
+  (let [(mut link) site (mut n) 0]
+    (while (< n RECEIVERS)
+      (let [old (if (= link site) (metadata link) (v/settled-d link))]
+        (cond
+          (= old 0)
+          (when (v/swap-at! link (if (= link site) 2 6) 0 (v/make v/BOX 1 x 0 entry 0)) (break))
+          (= x (v/a old)) (do (visit! old) (break))
+          :else (do (set! n (+ n 1)) (set! link old)))))))
+
+; Type checks can see setup classes before the steady-state types.
+; Track more candidates than will be emitted, then select the
+; busiest. Only counts and a successful revalidation's epoch mutate.
+(const TESTS 8)
+(defn test-tag [(row u64)] (-> i64) (v/number (v/meta row)))
+(defn test-match? [(row u64) (tag i64) (key u64)] (-> bool)
+  (and (= key (v/a row)) (= tag (test-tag row))))
+(defn test-hit [(site u64) (tag i64) (key u64) (epoch u64)] (-> u64)
+  (block :done
+    (let [(mut row) (v/settled-d site)]
+      (while (!= 0 row)
+        (when (test-match? row tag key)
+          (unless (= epoch (gc/acquire (mut (.c (v/obj row))))) (return-from :done 0))
+          (atomic/add (v/phase-cell row) 1)
+          (return-from :done row))
+        (set! row (v/settled-d row))))
+    0))
+(defn record-test! [(site u64) (tag i64) (key u64) (value u64) (epoch u64)] (-> void)
+  (let [(mut link) site (mut n) 0]
+    (while (< n TESTS)
+      (let [old (v/settled-d link)]
+        (cond
+          (and (!= old 0) (not (test-match? old tag key)))
+          (do (set! n (+ n 1)) (set! link old))
+          (and (!= old 0) (= value (v/b old)))
+          (do (v/put-c! old epoch) (atomic/add (v/phase-cell old) 1) (break))
+          :else
+          (let [tail (if (= 0 old) 0 (v/settled-d old))
+                fresh (v/set-meta! (v/make v/BOX 1 key value epoch tail) (v/small tag))]
+            (when (v/swap-at! link 6 old fresh) (break))))))))
+(defn hot-test [(site u64) (skip u64)] (-> u64)
+  (let [(mut best) (: 0 u64) (mut row) (v/settled-d site)]
+    (while (!= 0 row)
+      (when (and (!= skip row) (or (= 0 best) (> (v/phase row) (v/phase best))))
+        (set! best row))
+      (set! row (v/settled-d row)))
+    best))
+; Keep the two busiest candidates. A third or fourth class also
+; qualifies if it accounts for a substantial share of this site's
+; observations. A late class can always fall through to the runtime.
+(defn type-rows! [(site u64) (rows (ptr u64))] (-> i64)
+  (let [n (rank-rows! (v/settled-d site) rows false) (mut keep) 2]
+    (if (<= n 2) n
+      (let [minimum (/ (v/phase (load rows)) 32)]
+        (while (< keep n)
+          (let [calls (v/phase (load (index rows keep)))]
+            (when (or (< calls 8) (< calls minimum)) (break)))
+          (set! keep (+ keep 1)))
+        keep))))
+
+; Allocation and copy sites often alternate between two lengths. Keep
+; both candidates in one tagged word. Each row uses seven bits for the
+; sample, twelve for a saturating vote count. A third value consumes a
+; vote from each occupied row. Lost updates can only affect selection.
+(const LARGE 64)
+(const SHORT-COPY 4)
+(const COPY-ROW 19)
+(const COPY-VOTE 128)
+(const SAMPLE-MASK (- (<< 1 COPY-ROW) 1))
+(const MISS-SHIFT (* 2 COPY-ROW))
+(defn add-vote [(row i64)] (-> i64) (if (< (>> row 7) 4095) (+ row COPY-VOTE) row))
+(defn vote! [(site u64) (sample i64)] (-> void)
+  (let [old (metadata site) bits (if (= 0 old) 0 (v/number old))
+        (mut a) (& bits SAMPLE-MASK) (mut b) (& (>> bits COPY-ROW) SAMPLE-MASK)]
+    (cond (and (>= a COPY-VOTE) (= sample (& a 127))) (set! a (add-vote a))
+          (and (>= b COPY-VOTE) (= sample (& b 127))) (set! b (add-vote b))
+          (< a COPY-VOTE) (set! a (+ COPY-VOTE sample))
+          (< b COPY-VOTE) (set! b (+ COPY-VOTE sample))
+          :else (do (set! a (- a COPY-VOTE)) (set! b (- b COPY-VOTE))))
+    (let [next (| (| a (<< b COPY-ROW)) (& bits (<< SAMPLE-MASK MISS-SHIFT)))]
+      (when (!= next bits) (v/swap-at! site 2 old (v/small next)) (do)))))
+(defn record-sample! [(site u64) (n i64)] (-> void)
+  (vote! site (if (or (< n 0) (>= n LARGE)) LARGE n)))
+(defn record-copy! [(site u64) (src u64) (dst u64) (n i64)] (-> void)
+  (vote! site (if (and (>= n 0) (= (v/b src) (v/b dst)) (= (v/c src) (v/c dst)))
+                (+ (<< (if (> n SHORT-COPY) (+ SHORT-COPY 1) n) 3) (p/cast i64 (v/c src))) LARGE)))
+; Optimized misses are a biased sample. Keep a separate excess-vote
+; counter in the remaining 19 bits. A stable miss can fill a vacant
+; second position but must never evict a length observed in baseline.
+(defn record-miss! [(site u64) (n i64)] (-> void)
+  (let [old (metadata site) bits (if (= 0 old) 0 (v/number old)) row (>> bits MISS-SHIFT)
+        vote (cond (< row COPY-VOTE) (+ COPY-VOTE n)
+                   (= n (& row 127)) (add-vote row)
+                   :else (- row COPY-VOTE))]
+    (when (!= vote row)
+      (v/swap-at! site 2 old (v/small (| (& bits (- (<< 1 MISS-SHIFT) 1)) (<< vote MISS-SHIFT)))) (do))))
+; Low byte is the primary sample. The next byte is the alternative
+; length plus one. Copy paths must have the same checked storage kind.
+(defn lengths [(site u64) (copy bool)] (-> i64)
+  (let [raw (metadata site) bits (if (= 0 raw) 0 (v/number raw))
+        a (& bits SAMPLE-MASK) b (& (>> bits COPY-ROW) SAMPLE-MASK) miss (>> bits MISS-SHIFT)
+        first (if (>= a b) a b) other (if (>= a b) b a)
+        x (& first 127) y (& other 127)]
+    (cond (or (< (>> first 7) 2) (= x LARGE)) LARGE
+          (and (!= y LARGE) (>= (>> other 7) 4)
+               (or (not copy) (and (<= (>> x 3) SHORT-COPY) (<= (>> y 3) SHORT-COPY) (= (& x 7) (& y 7))))
+               (>= (* 8 (>> other 7)) (>> first 7)))
+          (| x (<< (+ 1 (if copy (>> y 3) y)) 8))
+          (and (not copy) (>= (>> miss 7) 32) (!= x (& miss 127)))
+          (| x (<< (+ 1 (& miss 127)) 8))
+          :else x)))
+(defn expected-copy [(site u64)] (-> i64) (lengths site true))

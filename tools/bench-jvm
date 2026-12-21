@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Compare Java startup, warmup and sustained work on Coil and HotSpot."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+
+from rhino_cases import CASES as SCRIPTS, JAR, JAR_HASH
+from jvm_diagnostics import HotSpotLog, CoilLog, counters, gc_windows
+from jvm_samples import compiled_methods, summarize as execution_samples
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "bench/jvm"
+RHINO = ROOT / "bench/rhino"
+COIL = ROOT / "build/clj"
+RULES = ROOT / "src/jvm/java.rules"
+DEST = ROOT / "build/bench-jvm"
+RUNTIMES = ("coil", "jvm")
+KERNELS = {
+    "mandelbrot": (600, "Mandelbrot", "600 × 400 points, up to 128 iterations each"),
+    "collatz": (200000, "Collatz", "200,000 starting values with 64-bit arithmetic"),
+    "integrate": (18000000, "Quadrature", "18 million midpoint evaluations through a Java interface"),
+}
+LAUNCHES, PAIRS = 30, 6
+WARMUP, SAMPLES, BATCH = 32, 32, 4
+SHORT_WINDOWS, SHORT_MS = 20, 25
+WARM_WINDOWS, MEASURE_WINDOWS, WINDOW_MS = SHORT_WINDOWS + 14, 16, 250
+WINDOWS = WARM_WINDOWS + MEASURE_WINDOWS
+ALLOCATION_WARMUP_MS = SHORT_WINDOWS * SHORT_MS + (WARM_WINDOWS - SHORT_WINDOWS) * WINDOW_MS
+ALLOCATION_WINDOWS = 3
+SAMPLE_SECONDS, INTERVAL_MS = 3, 1
+TOLERANCE, STREAK = 1.10, 3
+INTERPRETED = "org.mozilla.javascript.InterpretedFunction"
+LOOP = "org.mozilla.javascript.Interpreter.interpretLoop"
+ENV = {k: v for k, v in os.environ.items()
+       if not k.startswith(("COIL_CLOJURE_", "JOLT_", "DECLARATIVE_"))
+       and k not in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+                     "JDK_JAVAC_OPTIONS")}
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def output(*cmd):
+    p = subprocess.run(cmd, cwd=ROOT, env=ENV, text=True, capture_output=True,
+                       timeout=30)
+    result = (p.stdout + p.stderr).strip()
+    if p.returncode:
+        sys.exit(f"{cmd[0]} exited {p.returncode}\n{result}")
+    return result
+
+
+def timeout(*_):
+    raise TimeoutError("Timed out waiting for the benchmark process")
+
+
+def launch(work, java, vm, args, flags, diagnostic=None):
+    # Use the actual executables. Neither a build wrapper nor macOS's JDK
+    # selector belongs inside the startup timer. Drain stderr separately so
+    # even a large diagnostic trace cannot fill a pipe and stall the child.
+    env = ENV.copy()
+    if vm == "coil":
+        command = [COIL, "--java", *flags]
+        env["COIL_CLOJURE_HOME"] = str(ROOT)
+        if diagnostic == "allocation":
+            env["COIL_CLOJURE_TRACE_GC"] = "1"
+        elif diagnostic:
+            env["COIL_CLOJURE_TRACE_NATIVE"] = "1"
+        if diagnostic == "verify":
+            env["COIL_CLOJURE_EXPLAIN_JAVA_RULES"] = "1"
+            # The Java frame tracer forces calls through the dispatcher.
+            # Only enable it where we need to correlate OSR entry PCs.
+            if "bench.Warm" in args:
+                env["COIL_CLOJURE_TRACE_JAVA"] = "1"
+            else:
+                env["COIL_CLOJURE_JAVA_GUARDS"] = LOOP
+    else:
+        command = [java]
+        if diagnostic == "allocation":
+            command.append("-Xlog:gc=info:stderr:none")
+        elif diagnostic:
+            command += ["-XX:+UnlockDiagnosticVMOptions", "-XX:+LogCompilation", "-XX:LogFile=c2.xml"]
+        if diagnostic == "verify":
+            command.append("-Xlog:jit+compilation=debug:stderr")
+    cmd = command + args
+    with tempfile.TemporaryFile() as log:
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, cwd=work, env=env, stdout=subprocess.PIPE, stderr=log) as p:
+            signal.alarm(120)
+            try:
+                first = p.stdout.readline()
+                observed = time.perf_counter_ns() - start
+                if first and diagnostic == "sample":
+                    capture = subprocess.run(
+                        ["/usr/bin/sample", str(p.pid), str(SAMPLE_SECONDS), str(INTERVAL_MS),
+                         "-file", str(work / "execution.sample")], capture_output=True, timeout=16, env=env)
+                    if capture.returncode:
+                        raise RuntimeError(f"Sampling {vm} failed: {capture.stderr.decode(errors='replace')}")
+                body = p.stdout.read()
+                usage = {}
+                if diagnostic == "allocation":
+                    # Reap just this process. RUSAGE_CHILDREN would mix runs.
+                    _, status, rusage = os.wait4(p.pid, 0)
+                    p.returncode = code = os.waitstatus_to_exitcode(status)
+                    # Darwin getrusage(2) reports the high-water mark in bytes.
+                    usage["peak_rss_bytes"] = rusage.ru_maxrss
+                else:
+                    code = p.wait()
+                elapsed = time.perf_counter_ns() - start
+            except BaseException:
+                p.kill()
+                raise
+            finally:
+                signal.alarm(0)
+        log.seek(0)
+        trace = log.read().decode(errors="replace")
+    if code or not first.endswith(b"\n"):
+        raise RuntimeError(f"{cmd[:9]} exited {code}\n{first!r}{body[:250]!r}\n{trace[-3000:]}")
+    return (dict(first_output_ns=observed, process_ns=elapsed, first_result=first.decode().strip(), **usage),
+            body.decode().splitlines(), trace)
+
+
+def near_warm(times, counts, reference):
+    # Return the start of the first sustained run, never the time spent
+    # confirming it. The first execution was measured separately.
+    elapsed = streak = 0
+    for ns, n in zip(times, counts):
+        if ns / n <= reference * TOLERANCE:
+            if not streak:
+                start = elapsed
+            streak += 1
+            if streak == STREAK:
+                return start
+        else:
+            streak = 0
+        elapsed += ns
+    return None
+
+
+def run_case(work, java, vm, name, case, flags, diagnostic=None):
+    rhino = case["kind"] == "rhino"
+    if rhino:
+        windows = 8 if diagnostic else WINDOWS
+        short = 0 if diagnostic else SHORT_WINDOWS
+        sample = diagnostic == "sample"
+        if sample:
+            windows = (SAMPLE_SECONDS + 2) * 1000 // WINDOW_MS
+        args = ["-cp", f"classes{os.pathsep}{JAR}", "bench.RhinoBench", "sample" if sample else "profile", name,
+                str(case["size"]), case["result"], str(ALLOCATION_WARMUP_MS if sample else short),
+                str(windows), str(WINDOW_MS), str(SHORT_MS),
+                (work / (name + ".js")).read_text()]
+    else:
+        batches = (8, 8) if diagnostic else (WARMUP, SAMPLES)
+        args = ["-cp", "classes", "bench.Warm", name, str(case["size"]), *map(str, batches)]
+    run, lines, trace = launch(work, java, vm, args, flags, diagnostic)
+    if rhino:
+        if run["first_result"] != case["result"] or lines[0] != INTERPRETED:
+            raise ValueError(f"Wrong script path or result for {vm} {name}: {run} {lines[:2]}")
+        init, parse, first = map(int, lines[1].split())
+        rows = [tuple(map(int, line.split())) for line in lines[2:]]
+        if (len(rows) != windows or min(init, parse, first) <= 0 or
+                any(n < 1 or ns < (SHORT_MS if i < short else WINDOW_MS) * 1000000
+                    for i, (n, ns) in enumerate(rows))):
+            raise ValueError(f"Invalid duration or count for {vm} {name}: {lines}")
+        counts = [n for n, _ in rows]
+        times = [ns for _, ns in rows]
+        split = windows // 2 if diagnostic else WARM_WINDOWS
+        # Total time / total work accounts for GC pauses and window overshoot.
+        reference = sum(times[split:]) / sum(counts[split:])
+        run.update(init_ns=init, parse_ns=parse, first_ns=first)
+    else:
+        first = int(lines[0])
+        rows = [tuple(map(int, line.split())) for line in lines[1:]]
+        if (len(rows) != sum(batches) * BATCH or first <= 0 or any(ns <= 0 for ns, _ in rows)):
+            raise ValueError(f"Malformed Java timings for {vm} {name}")
+        oracle = case["results_by_input"]
+        for i, (_, result) in enumerate(rows):
+            seed = input_at(i)
+            if str(result) != oracle.setdefault(str(seed), str(result)):
+                raise ValueError(f"Wrong result for {vm} {name}, call {i+1}, input {seed}")
+        if (run["first_result"] != oracle["0"] or len(oracle) != 16 or
+                len(set(oracle.values())) < 2):
+            raise ValueError(f"Unexpected first result or input coverage for {vm} {name}")
+        times = [ns for ns, _ in rows]
+        counts = [1] * len(rows)
+        split = batches[0] * BATCH
+        batch_ns = [sum(times[i:i+BATCH]) for i in range(0, len(times), BATCH)]
+        mid = median(batch_ns[batches[0]:])
+        reference = mid / BATCH
+        run.update(first_ns=first, batches_ns=batch_ns, median_batch_ns=mid)
+    # The child can already be running its next sample when the parent
+    # receives the first line. Only use nested intervals for this check.
+    active = first + sum(times) + run.get("init_ns", 0) + run.get("parse_ns", 0)
+    if run["first_output_ns"] < first or run["process_ns"] < active:
+        raise ValueError(f"Child clock disagrees with elapsed wall time for {vm} {name}")
+    lag = near_warm(times, counts, reference)
+    run.update(times_ns=times, counts=counts, warm_ns=reference,
+               warmup_operations=sum(counts[:split]), measured_operations=sum(counts[split:]),
+               after_first_ns=lag, work_to_warm_ns=None if lag is None else first + lag)
+    return run, trace
+
+
+def input_at(i):
+    return (5 * (i // BATCH) + i % BATCH) % 16
+
+
+def allocation(work, java, vm, name, case, flags):
+    args = ["-cp", f"classes{os.pathsep}{JAR}", "bench.RhinoAllocation", name, str(case["size"]),
+            (work / (name + ".js")).read_text(), case["result"], str(ALLOCATION_WARMUP_MS),
+            str(WINDOW_MS), str(ALLOCATION_WINDOWS)]
+    run, lines, trace = launch(work, java, vm, args, flags, "allocation")
+    rows = [tuple(map(int, line.split())) for line in lines]
+    if (run["first_result"] != INTERPRETED or len(rows) != ALLOCATION_WINDOWS or
+            any(count <= 0 or size < 0 or ns < WINDOW_MS * 1_000_000 for count, size, ns in rows)):
+        raise RuntimeError(f"Invalid allocation diagnostic for {name} on {vm}: {lines}")
+    collector, events = gc_windows(trace, vm, len(rows))
+    pauses = [e["ns"] for window in events for e in window]
+    counts, allocated, elapsed = map(list, zip(*rows))
+    return dict(warmup_ms=ALLOCATION_WARMUP_MS, window_ms=WINDOW_MS,
+                executions=counts, allocated_bytes=allocated, elapsed_ns=elapsed,
+                bytes_per_script=sum(allocated) / sum(counts), peak_rss_bytes=run["peak_rss_bytes"],
+                collector=collector, pauses=events, pause_count=len(pauses), max_pause_ns=max(pauses, default=None),
+                pause_fraction=sum(pauses) / sum(elapsed), pause_ns_per_script=sum(pauses) / sum(counts))
+
+
+def sample_thread(work, java, vm, name, case, flags):
+    _, trace = run_case(work, java, vm, name, case, flags, "sample")
+    report, xml = work / "execution.sample", work / "c2.xml"
+    log = CoilLog(trace) if vm == "coil" else HotSpotLog(xml)
+    counts = execution_samples(vm, report.read_text(), trace, log)
+    report.unlink()
+    if vm == "jvm":
+        xml.unlink()
+    return counts, log
+
+
+def verify(work, java, name, case, flags):
+    _, jit = run_case(work, java, "jvm", name, case, flags, "verify")
+    _, trace = run_case(work, java, "coil", name, case, flags, "verify")
+    rhino = case["kind"] == "rhino"
+    target = LOOP if rhino else "bench.Warm." + name
+    hotspot = "::".join(target.rsplit(".", 1))
+    levels = sorted(set(map(int, re.findall(r"\b([1-4])\s+" + re.escape(hotspot) + r"\s", jit))))
+    method = re.escape(target)
+    builds = re.findall(r"^optimized " + method + r" (\d+) bytes at ([0-9a-f]+)$", trace, re.M)
+    resumed = re.findall(r"^JVM resumed " + method + r" at bytecode (\d+) via ([0-9a-f]+)$", trace, re.M)
+    transfers = [int(bci) for _, pc in builds for bci, addr in resumed if pc == addr]
+    if 4 not in levels or not builds:
+        raise RuntimeError(f"Expected both compilers to optimize {target}, levels {levels}, builds {builds}")
+    compiled = CoilLog(trace)
+    key = compiled.unique(target)
+    c2 = HotSpotLog(work / "c2.xml").evidence(key)
+    (work / "c2.xml").unlink()
+    coil = {**compiled.evidence(key), **counters(trace, target)}
+    if coil["compilations"] != len(builds) or coil["coil_optimized_bytes"] != int(builds[-1][0]):
+        raise ValueError(f"Inconsistent published code map for {target}")
+    if rhino:
+        if "direct org.mozilla.javascript.Parser.parse " not in trace:
+            raise RuntimeError(f"Expected Rhino to parse the source of {name}")
+    elif not transfers or "deopt " + target + " " in trace:
+        raise RuntimeError(f"Expected sustained execution of optimized {target}")
+    boxes = [dict(method=owner, descriptor=desc, bci=int(bci))
+             for (owner, desc), (_, plan) in sorted(compiled.active.items())
+             for bci in re.findall(r"^expand jvm\.localDouble in " + re.escape(owner) + r" at bytecode (\d+)$",
+                                   plan, re.M)]
+    inlined = {s["callee"] for s in coil["sites"] if s["action"] == "inline"}
+    if not flags:
+        if name == "integrate" and "bench.Warm$Arc.value" not in inlined:
+            raise RuntimeError("Missing interface inlining")
+        if name in ("Numeric", "Mandelbrot"):
+            for callee in ("doGetVar", "doSetVar", "doAdd", "doArithmetic", "doCompare"):
+                counts = [r for r in coil["guards"] if r["bci"] == -1 and r["method"] == callee]
+                if ("org.mozilla.javascript.Interpreter." + callee not in inlined or len(counts) != 1
+                        or counts[0]["misses"] * 20 > counts[0]["count"]):
+                    raise RuntimeError(f"Expected at least 95% fast path coverage in {name} {callee}: {counts}")
+            if not coil["nested"] or not coil["scalar_doubles"]:
+                raise RuntimeError(f"Missing nested arithmetic or scalar replacement in {name}")
+    case["diagnostic"] = dict(target=target, descriptor=key[1], hotspot_levels=levels, transfer_bcis=transfers,
+                              local_doubles=boxes, c2=c2, **coil)
+    if rhino:
+        case["diagnostic"]["allocation"] = {
+            vm: allocation(work, java, vm, name, case, flags) for vm in RUNTIMES}
+        samples = dict(seconds=SAMPLE_SECONDS, interval_ms=INTERVAL_MS, warmup_ms=ALLOCATION_WARMUP_MS)
+        logs = {}
+        for vm in RUNTIMES:
+            samples[vm], logs[vm] = sample_thread(work, java, vm, name, case, flags)
+        case["diagnostic"]["samples"] = samples
+        case["diagnostic"].update(compiled_methods(samples, logs["coil"], logs["jvm"]))
+    print(f"Verified {case['kind']} {name} on both runtimes", flush=True)
+
+
+def startup(work, java, rounds, flags):
+    pairs = []
+    for i in range(rounds):
+        pair = dict(order=RUNTIMES if i % 2 == 0 else RUNTIMES[::-1])
+        for vm in pair["order"]:
+            result, body, _ = launch(work, java, vm, ["-cp", "classes", "bench.Startup"], flags)
+            if result["first_result"] != "42" or body:
+                raise ValueError(f"Unexpected startup output for {vm}")
+            pair[vm] = result
+        pairs.append(pair)
+    return pairs
+
+
+def summarize(pairs):
+    summary = {}
+    for vm in RUNTIMES:
+        runs = [p[vm] for p in pairs]
+        metrics = {}
+        for key in runs[0]:
+            if key in ("after_first_ns", "work_to_warm_ns"):
+                found = [r[key] for r in runs if r[key] is not None]
+                # An unobserved streak is right-censored. Do not silently
+                # discard it or substitute a made-up warmup duration.
+                metrics["reached"] = len(found)
+                metrics[key] = median(found + [float("inf")] * (len(runs)-len(found)))
+                if metrics[key] == float("inf"):
+                    metrics[key] = None
+            elif key.endswith("_ns") and isinstance(runs[0][key], (int, float)):
+                metrics[key] = median(r[key] for r in runs)
+        summary[vm] = metrics
+    return summary
+
+
+def measure(work, java, cases, flags):
+    names = list(cases)
+    for i in range(PAIRS):
+        # Rotate the workloads and alternate the order within each pair.
+        offset = i % len(names)
+        for name in names[offset:] + names[:offset]:
+            case = cases[name]
+            order = RUNTIMES if (i + names.index(name)) % 2 == 0 else RUNTIMES[::-1]
+            pair = {"order": list(order)}
+            for vm in order:
+                pair[vm], _ = run_case(work, java, vm, name, case, flags)
+            case["pairs"].append(pair)
+            print(f"Checked {name}, pair {i+1}/{PAIRS}", flush=True)
+    for case in cases.values():
+        case["median"] = summarize(case["pairs"])
+        c, j = (case["median"][vm]["warm_ns"] for vm in RUNTIMES)
+        case["time_ratio"] = c / j
+
+
+def sources(rhino):
+    paths = [SOURCE / "Startup.java", SOURCE / "Warm.java"]
+    if rhino:
+        paths.extend([RHINO / "RhinoBench.java", SOURCE / "RhinoAllocation.java"])
+    return paths
+
+
+def inputs(work, rhino, flags):
+    paths = sources(rhino)
+    if rhino:
+        paths.extend(RHINO / "js" / (name + ".js") for name in SCRIPTS)
+    if output(COIL, "--java", "--print-rules") != RULES.read_text().strip():
+        raise RuntimeError("The embedded Java rules do not match src/jvm/java.rules. Rebuild build/clj.")
+    # Ask the actual rule reader for the resolved import graph. Bundled
+    # policies are covered by the executable hash.
+    files = output(COIL, "--java", *flags, "--rule-files").splitlines()
+    config = (ROOT / "build/libclj.a.config").read_text().splitlines()
+    local = config[2] if len(config) > 2 else ""
+    return {"coil_sha256": sha(COIL), "rules_sha256": sha(RULES),
+            "rule_files": files, "overlay_sha256": {f: sha(Path(f)) for f in files if Path(f).is_absolute()},
+            "backend_local": bool(local),
+            "backend_revision": local or re.search(r'native-backend = .*sha = "([a-f0-9]+)"',
+                                          (ROOT / "Coil.toml").read_text()).group(1),
+            "source_sha256": {str(p.relative_to(ROOT)): sha(p) for p in paths},
+            "class_sha256": {f.name: sha(f) for f in sorted((work / "classes/bench").glob("*.class"))},
+            "rhino_sha256": sha(JAR) if rhino else None}
+
+
+def prepare(work, jdk, rhino):
+    cases = {k: dict(kind="java", label=label, size=size, description=desc, results_by_input={},
+                     split=WARMUP * BATCH, pairs=[]) for k, (size, label, desc) in KERNELS.items()}
+    if rhino:
+        if not JAR.is_file() or sha(JAR) != JAR_HASH:
+            sys.exit(f"Expected the unmodified org.mozilla:rhino:1.7.15 JAR at {JAR}. See JVM.md.")
+        for name, (size, expected, desc) in SCRIPTS.items():
+            cases[name] = dict(kind="rhino", label=name, size=size, result=str(expected),
+                               description=desc, split=WARM_WINDOWS, pairs=[])
+            (work / (name + ".js")).write_bytes((RHINO / "js" / (name + ".js")).read_bytes())
+    flags = ["--release", "21", "-g", "-d", "classes"]
+    if rhino:
+        flags += ["-cp", str(JAR)]
+    subprocess.run([jdk / "javac", *flags, *sources(rhino)], cwd=work, env=ENV, check=True, timeout=60)
+    return cases
+
+
+def metadata(work, jdk, rhino, flags):
+    return {
+        "platform": platform.platform(), "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
+        "java": output(jdk / "java", "-version"), "javac": output(jdk / "javac", "-version"),
+        "compiler": "javac --release 21 -g", "rhino": "1.7.15" if rhino else None,
+        "runtime_commands": {"jvm": str(jdk / "java"), "coil": ["build/clj", "--java", *flags]},
+        "rules": RULES.read_text(), "overlay": flags[-1] if flags else None,
+        **inputs(work, rhino, flags),
+        "warmup_batches": WARMUP, "measured_batches": SAMPLES, "calls_per_batch": BATCH,
+        "launch_pairs": LAUNCHES, "pairs": PAIRS, "tolerance": TOLERANCE, "streak": STREAK,
+        "windows": WINDOWS if rhino else None, "window_ms": WINDOW_MS if rhino else None,
+        "short_windows": SHORT_WINDOWS if rhino else None, "short_ms": SHORT_MS if rhino else None,
+        "warm_windows": WARM_WINDOWS if rhino else None,
+        "inputs": "Java batch i uses (5*i+j) mod 16 for j = 0,1,2,3. The initial call uses 0.",
+        "timing": "Parent times process launch to first flushed result and exit. Java nanoTime times work.",
+        "warmup": "Active time after the first result, before three consecutive samples at most 10% slower "
+                  "than the process's warm time per operation. Work to warm includes the first call. "
+                  "Null means no such streak was observed.",
+        "statistic": "Median across processes. Java uses the median final batch divided by four. "
+                     "Rhino uses total final-window time divided by total executions. Time ratio is Coil / HotSpot.",
+    }
+
+
+def export(report, work):
+    # Preserve individual operations, warmup and process order. A Rhino
+    # observation is a complete wall-clock window of checked executions.
+    with (work / "samples.csv").open("w", newline="") as samples, \
+            (work / "processes.csv").open("w", newline="") as processes:
+        sw, pw = csv.writer(samples), csv.writer(processes)
+        prefix = ("kind", "workload", "pair", "order", "runtime")
+        sw.writerow((*prefix, "phase", "sample", "batch", "elapsed_ns", "operations", "input", "result"))
+        metrics = ("first_output_ns", "process_ns", "first_result", "init_ns", "parse_ns", "first_ns",
+                   "after_first_ns", "work_to_warm_ns", "warm_ns", "median_batch_ns",
+                   "warmup_operations", "measured_operations")
+        pw.writerow((*prefix, *metrics))
+        for name, case in [("startup", report["startup"]), *report["cases"].items()]:
+            for i, pair in enumerate(case["pairs"], 1):
+                for order, vm in enumerate(pair["order"], 1):
+                    run = pair[vm]
+                    key = (case["kind"], name, i, order, vm)
+                    pw.writerow((*key, *(run.get(k) for k in metrics)))
+                    if name == "startup":
+                        continue
+                    java = case["kind"] == "java"
+                    sw.writerow((*key, "first", 0, 0, run["first_ns"], 1,
+                                 0 if java else case["size"], run["first_result"]))
+                    for j, (ns, n) in enumerate(zip(run["times_ns"], run["counts"])):
+                        phase = "warmup" if j < case["split"] else "measured"
+                        seed = input_at(j) if java else case["size"]
+                        value = case["results_by_input"][str(seed)] if java else case["result"]
+                        sw.writerow((*key, phase, j + 1, j // BATCH + 1 if java else "", ns, n, seed, value))
+    encoded = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    (work / "result.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+    page = (ROOT / "tools/bench-jvm.html").read_text()
+    (work / "index.html").write_text(page.replace("{{DATA}}", encoded.replace("<", "\\u003c")))
+    DEST.mkdir(exist_ok=True)
+    for filename in ("processes.csv", "samples.csv", "result.json", "index.html"):
+        (work / filename).replace(DEST / filename)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--verify-only", action="store_true", help="Check outputs and compilation without measuring")
+    cli.add_argument("--rhino", action="store_true", help="Also run Rhino 1.7.15 in interpreter mode")
+    cli.add_argument("--rules", type=Path, help="Apply a Stogir Java rules file to all Coil processes")
+    opts = cli.parse_args()
+    flags = ["--rules", str(opts.rules.resolve(strict=True))] if opts.rules else []
+    signal.signal(signal.SIGALRM, timeout)
+    jdk = Path(output("/usr/libexec/java_home", "-v", "21").splitlines()[0]) / "bin"
+    java = jdk / "java"
+    if not re.search(r'version "21[."]', output(java, "-version")):
+        sys.exit("Install JDK 21 for the reference comparison.")
+    with tempfile.TemporaryDirectory(prefix="bench-jvm.", dir=ROOT / "build") as d:
+        work = Path(d)
+        cases = prepare(work, jdk, opts.rhino)
+        report = metadata(work, jdk, opts.rhino, flags)
+        startup(work, java, 1, flags)
+        for name, case in cases.items():
+            verify(work, java, name, case, flags)
+        if opts.verify_only:
+            return
+        report["started_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        pairs = startup(work, java, LAUNCHES, flags)
+        report["startup"] = dict(kind="startup", pairs=pairs, median=summarize(pairs))
+        print(f"Verified all {LAUNCHES} launch pairs", flush=True)
+        for vm, stats in report["startup"]["median"].items():
+            print(f"{vm} first output {stats['first_output_ns']/1e6:.3f} ms, "
+                  f"exit {stats['process_ns']/1e6:.3f} ms", flush=True)
+        measure(work, java, cases, flags)
+        report["cases"] = cases
+        report["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if any(report[k] != v for k, v in inputs(work, opts.rhino, flags).items()):
+            raise RuntimeError("Benchmark inputs changed during measurement")
+        export(report, work)
+    for name, case in [("startup", report["startup"]), *cases.items()]:
+        print(name)
+        for vm in RUNTIMES:
+            values = case["median"][vm]
+            print(f"  {vm:4}  " + "  ".join(f"{k[:-3]} {v/1e6:.6f} ms" for k, v in values.items()
+                                             if k.endswith("_ns") and v is not None))
+    print(DEST / "index.html")
+
+
+if __name__ == "__main__":
+    main()

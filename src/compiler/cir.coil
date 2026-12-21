@@ -168,15 +168,22 @@
   (release! g))
 (defn param! [(g (ptr Gen)) (i i64)] (-> u32)
   (if (.direct g) (get (.given g) i) (ld g (.argv g) (* 8 i))))
-(defn begin! [(g (ptr Gen)) (parent (ptr Gen)) (name u64)] (-> void)
+(defn begin-function! [(g (ptr Gen)) (parent (ptr Gen)) (name u64) (own-pool bool)] (-> void)
   (begin-raw! g parent name 3)
   (let [f (.f g)]
     (set! (.argc g) (cir/arg! f op/T-I64 false))
     (set! (.argv g) (cir/arg! f op/T-I64 false))
-    (set! (.pool g) (ld g (ld g (.self g) 32) 24))
+    ; An installed JIT version can own a different constant pool from
+    ; its baseline template. Its frame map roots the buffer. Load its
+    ; final data pointer once so both tables have register-relative
+    ; addresses, even after the buffer grows during code generation.
+    (let [constants (if own-pool (iconst g (p/cast i64 (.constants g))) (ld g (.self g) 32))]
+      (set! (.pool g) (ld g constants 24)))
     (set! (.rt g) (ld g (.pool g) 0))
     (set! (.out g) (cir/alloca! f 8 8))
     (set! (.capacity g) 1)))
+(defn begin! [(g (ptr Gen)) (parent (ptr Gen)) (name u64)] (-> void)
+  (begin-function! g parent name false))
 (defn release! [(g (ptr Gen))] (-> void)
   ; An AOT batch takes ownership of the CIR until it writes the image.
   (when (!= 0 (p/cast u64 (.f g))) (push! (mut (.functions (backend))) (.f g)))
@@ -358,6 +365,17 @@
     (push! (mut (.args g)) n)
     (push! (mut (.args g)) args)
     (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)))
+; Call a unary or binary libm entry with the C floating-point ABI, then
+; restore the standard runtime call signature.
+(defn math! [(g (ptr Gen)) (slot i64) (x u32) (y u32)] (-> u32)
+  (clear! (mut (.args g))) (clear! (mut (.flags g))) (clear! (mut (.types g)))
+  (push! (mut (.args g)) x) (push! (mut (.flags g)) 0)
+  (when (!= y (cir/none)) (push! (mut (.args g)) y) (push! (mut (.flags g)) 0))
+  (push! (mut (.types g)) (cast u8 op/T-F64))
+  (let [target (ld g (.rt g) (* 8 slot))
+        r (cir/call! (.f g) (cir/none) target (field g args) (field g flags) (field g types) false)]
+    (clear! (mut (.flags g))) (for [i (range 0 3)] (push! (mut (.flags g)) 0))
+    (clear! (mut (.types g))) (push! (mut (.types g)) (cast u8 op/T-I64)) r))
 (defn raw-call! [(g (ptr Gen)) (slot i64) (x u32) (n u32) (args u32)] (-> u32)
   (call! g (ld g (.rt g) (* 8 slot)) x n args))
 ; A function of the runtime that takes its arguments in registers and cannot
@@ -395,17 +413,21 @@
     (at! g check)
     (checked! g (raw-call! g link/POLL (.self g) (.argc g) (.argv g)))
     (jump! g skip) (at! g skip)))
-;;; Count a run of the code from here, if it is code that counts.
+;;; Record the counter and branch together so the optimized copy can
+;;; discard them. The caller finishes the slow block and enters ON.
+(defn count-edge! [(g (ptr Gen)) (on u32) (resume bool)] (-> u32)
+  (when (= 0 (.tally g)) (set! (.tally g) (tier/cell! (.constants g))))
+  (let [f (.f g) at (* 8 (v/length (.tally g))) cold (cold! g)
+        left (add g (ld g (.pool g) at) -2) out (cmp g cir/P-SLT left (iconst g 0)) b (cir/cur-block f)]
+    (push! (mut (.counts g)) (cir/store-mem! f (.pool g) left at 8))
+    (branch! g out cold on)
+    (push! (mut (.counts g)) (.term (cir/blk f b)))
+    (at! g cold)
+    (raw-call! g link/HOT (ld g (.pool g) (+ 8 at)) (iconst g (if resume -1 0)) (.self g))))
 (defn count! [(g (ptr Gen))] (-> void)
   (when (.counting g)
-    (when (= 0 (.tally g)) (set! (.tally g) (tier/cell! (.constants g))))
-    (let [f (.f g) at (* 8 (v/length (.tally g))) cold (cold! g) on (block! g)
-          left (add g (ld g (.pool g) at) -2) out (cmp g cir/P-SLT left (iconst g 0)) b (cir/cur-block f)]
-      (push! (mut (.counts g)) (cir/store-mem! f (.pool g) left at 8))
-      (branch! g out cold on)
-      (push! (mut (.counts g)) (.term (cir/blk f b)))
-      (at! g cold) (raw-call! g link/HOT (ld g (.pool g) (+ 8 at)) (iconst g 0) (.self g)) (jump! g on)
-      (at! g on))))
+    (let [on (block! g)]
+      (count-edge! g on false) (jump! g on) (at! g on))))
 ;;; The poll of a specialized loop. Nothing has been published yet when it
 ;;; is asked to stop, so the general code starts over. The optional counter
 ;;; limits calls where somebody always wants a poll, as under fibers.

@@ -1,0 +1,253 @@
+# The Java compiler prices a method in bytes of verified bytecode.
+# Limits are ordinary leaf, loop leaf, and total copied per caller.
+rule java-leaves match module => inline-limits(48, 80, 2048)
+rule java-caller match module => growth-limit(8192)
+
+# Large dispatchers contain many cold arms. Spend the budget on the
+# most frequently executed sites, independent of their bytecode order.
+rule hot-loop match call
+  when site.in_loop and profile.calls >= 8 and default < 192
+  => inline-budget(192)
+rule frequent-helper match call
+  when not site.in_loop and profile.calls >= 8 and default < 128
+  => inline-budget(128)
+rule hot-helper match call
+  when not site.in_loop and profile.calls >= 512 and default < 192
+  => inline-budget(192)
+# A short wrapper can expose a single larger hot operation to callers.
+rule hot-wrapper match call
+  when function.values <= 80 and not site.in_loop and profile.calls >= 512
+       and callee.size > 192 and default < 240
+  => inline-budget(240)
+rule cold-arm match call
+  when function.values > 1024 and profile.calls < 4
+  => inline-budget(0)
+
+# The frontend only expands operations for which it has a checked lowering.
+rule linked-operations match builtin
+  when profile.calls >= 2 and callee.name != "jvm.localDouble" and
+       callee.name != "jvm.loopFields" and callee.name != "jvm.inlineTree" and
+       callee.name != "jvm.loopArray" and callee.name != "jvm.hotSwitch" and
+       callee.name != "jvm.receiverFields" and callee.name != "jvm.inlineBody" and
+       callee.name != "jvm.smallAllocation" and callee.name != "jvm.twoReceivers" and
+       callee.name != "jvm.inlineChain" and callee.name != "jvm.inlineArrays" and
+       callee.name != "jvm.hotBranch" and callee.name != "jvm.smallCopy" and
+       callee.name != "jvm.scalarObject" and callee.name != "jvm.localDeque" and
+       callee.name != "jvm.localDispatch" and callee.name != "jvm.checkedStore" and
+       callee.name != "jvm.arrayMove" and callee.name != "jvm.scalarArguments" and
+       callee.name != "jvm.inlineLoop" and callee.name != "jvm.materialize" and
+       callee.name != "jvm.threadAllocation" and callee.name != "jvm.deepInline" and
+       callee.name != "jvm.finalStatic" and callee.name != "jvm.defaultStores" and
+       callee.name != "jvm.specialCall" and callee.name != "jvm.reuseBudget" and
+       callee.name != "jvm.freshReceiver" and callee.name != "jvm.memberReceiver" and
+       callee.name != "jvm.mixedString" and callee.name != "jvm.dominantPair" and
+       callee.name != "jvm.providerField" and callee.name != "jvm.keepFactory" and
+       callee.name != "jvm.secondLength" and callee.name != "jvm.packedAllocation" and
+       callee.name != "jvm.learnLength"
+  => expand()
+
+# Reuse a successful reference-array assignment under the same array
+# descriptor, element type and class-graph epoch.
+rule checked-stores match builtin
+  when callee.name == "jvm.checkedStore" and profile.calls >= 32
+  => expand()
+
+# Read the constant after the declaring class has finished initializing.
+# The optimizer also requires a proof that no later static store is legal.
+rule final-static match builtin
+  when callee.name == "jvm.finalStatic" and profile.calls >= 2
+  => expand()
+
+# A registered library constant can change when a provider reloads.
+rule provider-field match builtin
+  when callee.name == "jvm.providerField" and profile.calls >= 8
+  => expand()
+
+# Stage a frequently copied small range in registers, including
+# overlapping ranges of the same array.
+rule small-copy match builtin
+  when callee.name == "jvm.smallCopy" and profile.calls >= 32
+  => expand()
+
+# Lower checked, equal-layout bulk transfers to the native move routine.
+rule array-move match builtin
+  when callee.name == "jvm.arrayMove" and profile.calls >= 32
+  => expand()
+
+# Keep a nonescaping constructor result in SSA variables. This includes
+# allocations returned by a fully inlined factory.
+rule scalar-object match builtin
+  when callee.name == "jvm.scalarObject" and profile.calls >= 32
+  => expand()
+
+# A scalar object can be passed through an entire copied helper when
+# every use of the corresponding parameter also stays in the caller.
+rule scalar-arguments match builtin
+  when callee.name == "jvm.scalarArguments" and profile.calls >= 32
+  => expand()
+
+# A previously unseen invocation may require the identity of an object.
+# Reconstruct it before the first escaping argument load.
+rule cold-identity match builtin
+  when callee.name == "jvm.materialize" and profile.calls == 0
+  => expand()
+
+# A method-local ArrayDeque used only as a stack can keep its entries
+# in the current native frame. Longer stacks use the platform deque.
+rule local-deque match builtin
+  when callee.name == "jvm.localDeque" and profile.calls >= 32
+  => expand()
+
+# Hot virtual calls without a reserved transfer point can keep a
+# checked copy and invoke the original method locally on a class miss.
+rule local-dispatch match builtin
+  when callee.name == "jvm.localDispatch" and profile.calls >= 32
+  => expand()
+
+# Keep unobserved table destinations in the baseline tier. An unseen
+# key resumes with the original operand stack at the switch itself.
+rule hot-switch match builtin
+  when callee.name == "jvm.hotSwitch" and profile.calls >= 128
+  => expand()
+
+# Keep a large unvisited conditional body in the baseline method.
+rule hot-branch match builtin
+  when callee.name == "jvm.hotBranch" and profile.calls >= 256
+  => expand()
+
+# A guarded copy can include linked, read-only static calls and a small
+# switch. The whole copy shares one bailout to the original invocation.
+rule inline-tree match builtin
+  when callee.name == "jvm.inlineTree" and profile.calls >= 16
+  => expand()
+
+# If a hot helper cannot be restarted, copy every basic block. Each
+# failing operation keeps its own exception path in the caller.
+rule inline-body match builtin
+  when callee.name == "jvm.inlineBody" and profile.calls >= 32
+  => expand()
+
+# A linked invokespecial can call a private method or enter a superclass
+# method on the current receiver. It must pass the whole-body checks.
+rule special-calls match builtin
+  when callee.name == "jvm.specialCall" and profile.calls >= 64
+  => expand()
+
+# Scalar replacement can eliminate an entire copied constructor or
+# accessor. Reconsider hot calls that did not fit the first time.
+rule reuse-budget match builtin
+  when callee.name == "jvm.reuseBudget" and profile.calls >= 128
+  => expand()
+
+# A complete helper can already be optimizing away a factory result.
+# Preserve its call boundary when a partial copy would lose the factory.
+rule keep-factory match builtin
+  when callee.name == "jvm.keepFactory" and profile.calls >= 128
+  => expand()
+
+# Copy the entire control flow of short loop helpers. Backedges poll
+# the runtime in the caller, without creating an extra transfer entry.
+rule inline-loop match builtin
+  when callee.name == "jvm.inlineLoop" and profile.calls >= 256
+  => expand()
+
+# After pricing direct calls, spend the remaining budget on the next
+# level of the call tree inside complete method copies.
+rule inline-chain match builtin
+  when callee.name == "jvm.inlineChain" and profile.calls >= 128
+  => expand()
+
+# Beyond the first two levels, require another hot edge. Every level
+# competes for the original caller's remaining budget.
+rule deep-inline match builtin
+  when callee.name == "jvm.deepInline" and profile.calls >= 256
+  => expand()
+
+# A pair of concrete types can share one guarded dispatch. Each
+# candidate consumes its own budget and needs its own hot profile.
+rule two-receivers match builtin
+  when callee.name == "jvm.twoReceivers" and profile.calls >= 32
+  => expand()
+
+# Keep the two common receivers if the rest account for at most 5%.
+rule dominant-pair match builtin
+  when callee.name == "jvm.dominantPair" and profile.calls >= 64
+  => expand()
+
+# A String and a linked class can share the same virtual call site.
+rule mixed-string match builtin
+  when callee.name == "jvm.mixedString" and profile.calls >= 32
+  => expand()
+
+# Keep one hot receiver's storage address alongside its local.
+rule loop-fields match builtin
+  when callee.name == "jvm.loopFields" and profile.calls >= 64
+  => expand()
+
+# Check an unchanged instance receiver once for the whole method.
+rule receiver-fields match builtin
+  when callee.name == "jvm.receiverFields" and profile.calls >= 16
+  => expand()
+
+# Validate one frequently dereferenced final member on method entry.
+# Uses still load the field and compare identities before relying on it.
+rule member-receiver match builtin
+  when callee.name == "jvm.memberReceiver" and profile.calls >= 64
+  => expand()
+
+# new proves an exact, non-null receiver allocated outside the heap image.
+rule fresh-receiver match builtin
+  when callee.name == "jvm.freshReceiver" and profile.calls >= 32
+  => expand()
+
+# Initialize fixed layouts directly after reserving their heap slot.
+rule small-allocation match builtin
+  when callee.name == "jvm.smallAllocation" and profile.calls >= 32
+  => expand()
+
+# Check two common array lengths before the variable-size allocator.
+rule second-length match builtin
+  when callee.name == "jvm.secondLength" and profile.calls >= 128
+  => expand()
+
+# Revisit the plan after a sustained run of misses at a one-size site.
+rule learn-length match builtin
+  when callee.name == "jvm.learnLength" and profile.calls >= 128
+  => expand()
+
+# Larger primitive payloads have their own pointer-free allocation.
+rule packed-allocation match builtin
+  when callee.name == "jvm.packedAllocation" and profile.calls >= 128
+  => expand()
+
+# Elide literal writes of the default value into a fresh array when
+# the bytecode itself proves the index is in bounds.
+rule default-stores match builtin
+  when callee.name == "jvm.defaultStores" and profile.calls >= 32
+  => expand()
+
+# Allocate in the current thread's size class. When the page fills, the
+# normal allocator takes care of free slots, refills and collection.
+rule thread-allocation match builtin
+  when callee.name == "jvm.threadAllocation" and profile.calls >= 64
+  => expand()
+
+# Repeated reads of a packed array whose storage cannot be widened.
+rule loop-array match builtin
+  when callee.name == "jvm.loopArray" and profile.calls >= 64
+  => expand()
+
+# Carry checked array layouts through hot calls copied into a loop.
+rule inline-arrays match builtin
+  when callee.name == "jvm.inlineArrays" and profile.calls >= 128
+  => expand()
+
+# Keep a temporary boxed double local to its caller until it escapes.
+rule local-numbers match builtin
+  when callee.name == "jvm.localDouble" and profile.calls >= 8
+  => expand()
+
+# Direct the machine backend with the observed Java branch frequencies.
+rule observed-edges match branch
+  when profile.available and profile.calls >= 8
+  => weights(profile.taken, profile.other)

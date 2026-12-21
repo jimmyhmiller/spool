@@ -1,0 +1,701 @@
+#!/bin/sh
+# The same class files must agree with Java in both tiers, including when
+# a guard fails after live effects or part way through a synchronized loop.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d "$root/build/adaptive-tests.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+export COIL_CLOJURE_HOME="$root" JOLT_NO_USER_DEPS=1
+unset CLASSPATH COIL_CLOJURE_TRACE_NATIVE COIL_CLOJURE_TRACE_JAVA COIL_CLOJURE_JIT_SYNC
+unset COIL_CLOJURE_JAVA_RULES COIL_CLOJURE_EXPLAIN_JAVA_RULES COIL_CLOJURE_JAVA_GUARDS
+cd "$work"
+vm=$root/build/clj
+javac --release 21 -g -d classes "$root"/tests/jvm/adaptive/*.java
+jar cf program.jar -C classes .
+java -cp classes fixture.Adaptive 'hello world' λ >expected
+java -cp classes fixture.Primitives >numbers
+java -cp classes fixture.Concurrent >concurrent
+java -cp classes fixture.Monitors >monitors
+java -cp classes fixture.Rules >rule-results
+java -cp classes fixture.Allocation >allocation
+java -cp classes fixture.Linked >linked
+java -cp classes fixture.Phases >phases
+java -cp classes fixture.Bodies >bodies
+java -cp classes fixture.ArrayArguments >arrays
+java -cp classes fixture.Branches >branches
+java -cp classes fixture.Builtins >builtins
+java -cp classes fixture.ScalarObjects >objects
+java -cp classes fixture.LocalDeque >deques
+java -cp classes fixture.Budget >budget-results
+# The first cell's constructor and accessor take 15 bytes. The 21-byte
+# helper can only fit after those two calls have disappeared.
+cat >budget.rules <<'RULES'
+rule small match module => inline-limits(48,80,37)
+rule driver match call when caller.name == "fixture.Budget.main" => inline-budget(0)
+RULES
+check_budget() {
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+        "$vm" --java --rules budget.rules -cp classes fixture.Budget >actual 2>trace
+    diff -u budget-results actual
+    awk '/^copy budget / { if ($5 > $7 || $9 > $11 || $13 > $15) exit 1 }' trace
+}
+check_budget
+grep -q '^copy reuse fixture.Budget.through removed 2 bytes 15 added 1$' trace
+grep -q '^inline body fixture.Budget.add in fixture.Budget.through ' trace
+test "$(grep -Fc 'scalar object fixture.Budget$Cell in fixture.Budget.through ' trace)" -eq 2
+printf '%s\n' 'disable reuse-budget' >>budget.rules
+check_budget
+if grep -Eq '^copy reuse |^inline body fixture.Budget.add in fixture.Budget.through ' trace; then
+    echo 'The disabled budget rule still recovered a call' >&2
+    exit 1
+fi
+test "$(grep -Fc 'scalar object fixture.Budget$Cell in fixture.Budget.through ' trace)" -eq 1
+java -cp classes fixture.FactoryBudget >factory-results
+check_factory() {
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+        "$vm" --java --rules factory.rules -cp classes fixture.FactoryBudget >actual 2>trace
+    diff -u factory-results actual
+    grep -Fq 'inside fixture.FactoryBudget.read at call 1 from fixture.FactoryBudget.create at bytecode 8 scalar object' trace
+}
+cat >factory.rules <<'RULES'
+rule small match module => inline-limits(48,80,20)
+rule driver match call when caller.name == "fixture.FactoryBudget.main" => inline-budget(0)
+RULES
+check_factory
+grep -Fq 'keep factory fixture.FactoryBudget.outer fixture.FactoryBudget.outer (I)I 1 fixture.FactoryBudget.read (I)I 1 fixture.FactoryBudget.create (I)Lfixture/FactoryBudget$Cell;' trace
+grep -q '^expand fixture.FactoryBudget.read in fixture.FactoryBudget.outer ' trace
+grep -q '^copy budget fixture.FactoryBudget.outer sites 0 of .* bytes 0 of 20 ' trace
+printf '%s\n' 'disable keep-factory' >>factory.rules
+check_factory
+grep -q '^inline body fixture.FactoryBudget.read in fixture.FactoryBudget.outer ' trace
+if grep -q '^keep factory ' trace; then
+    echo 'Disabled factory protection still ran' >&2
+    exit 1
+fi
+printf '%s\n' 'rule driver match call when caller.name == "fixture.FactoryBudget.main" => inline-budget(0)' >factory.rules
+check_factory
+grep -q '^inline body fixture.FactoryBudget.read in fixture.FactoryBudget.outer ' trace
+grep -Fq 'inside fixture.FactoryBudget.outer at call 1 from fixture.FactoryBudget.create at bytecode 8 scalar object' trace
+# Java 8 also uses invokespecial for a private method on another receiver.
+javac --release 8 -Xlint:-options -g -d special "$root/tests/jvm/adaptive/Special.java"
+java -cp special fixture.Special >special-results
+check_special() {
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+        "$vm" --java "$@" -cp special fixture.Special >actual 2>trace
+    diff -u special-results actual
+}
+check_special
+for name in 'Parent.<init>' 'Parent.compute' 'Child.use'; do
+    grep -Fq 'inline body fixture.Special$'"$name" trace
+done
+test "$(grep -Fc 'fresh receiver fixture.Special$Child in fixture.Special.direct ' trace)" -eq 2
+grep -q '^inside fixture.Special.direct .* from fixture.Special.fixed .* fresh receiver ' trace
+test "$(grep -Fc 'member receiver fixture.Special$Child in fixture.Special$Holder.read ' trace)" -eq 5
+if grep -q 'from fixture.Special.changed .*fresh receiver fixture.Special\$Child' trace; then
+    echo 'Reused an allocation class after a possible reassignment' >&2
+    exit 1
+fi
+if grep -Fq 'inline body fixture.Special$Parent.locked' trace; then
+    echo 'Copied a synchronized superclass call' >&2
+    exit 1
+fi
+printf '%s\n' 'disable fresh-receiver' 'disable member-receiver' >special.rules
+check_special --rules special.rules
+if grep -Eq '(fresh|member) receiver ' trace; then
+    echo 'A disabled receiver rule still shortened a dispatch' >&2
+    exit 1
+fi
+printf '%s\n' 'disable special-calls' >special.rules
+check_special --rules special.rules
+if grep -Eq 'inline body fixture.Special\$(Parent\.|Child\.use)' trace; then
+    echo 'The disabled special-calls rule still copied an invokespecial' >&2
+    exit 1
+fi
+# Identical putstatic instructions on the two sides of the version-53
+# boundary. The declaring class may write its final field only on 52.
+printf '%s\n' 'disable final-static' >static.rules
+for release in 8 9; do
+    javac --release "$release" -Xlint:-options -g -d final "$root/tests/jvm/adaptive/FinalFields.java"
+    python3 "$root/tests/jvm/adaptive/make-final.py" 'final/fixture/FinalFields$Writes.class'
+    java -cp final fixture.FinalFields >fields
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=256 \
+        "$vm" --java -cp final fixture.FinalFields >actual 2>trace
+    diff -u fields actual
+    for field in NUMBER WIDE SINGLE REAL EMPTY KEY DATA; do
+        grep -Fq 'fold static fixture.FinalFields$Values.'"$field" trace
+    done
+    grep -Fq 'fold static fixture.FinalFields$Writes.stable' trace
+    if grep -Fq 'fold static fixture.FinalFields$Writes.token' trace; then
+        test "$release" -eq 9
+    else
+        test "$release" -eq 8
+    fi
+    if grep -Fq 'fold static fixture.FinalFields$Values.changing' trace; then
+        echo 'Folded a mutable field' >&2
+        exit 1
+    fi
+    COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=256 \
+        "$vm" --java --rules static.rules -cp final fixture.FinalFields >actual 2>trace
+    diff -u fields actual
+    if grep -q 'fold static ' trace; then
+        echo 'The disabled final-static rule still folded fields' >&2
+        exit 1
+    fi
+done
+# The seven-element initialization loop also counts toward promotion.
+# Give the allocation sites enough executions to establish their length.
+COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=1024 \
+    "$vm" --java -cp classes fixture.Allocation >actual 2>trace
+diff -u allocation actual
+for desc in '[B' '[I' '[S' '[J' '[F' '[D' '[C' '[Z' '[Ljava.lang.Object;' '[[I'; do
+    grep -Fq " $desc fixture.Allocation.arrays " trace
+done
+grep -Fq ' [Ljava.lang.Object; fixture.Allocation.empty ' trace
+grep -Eq '^JVM layout thread [0-9]+ [^ ]+ fixture.Allocation.arrays ' trace
+grep -Fq 'JVM layout thread 80 fixture.Allocation$Packet fixture.Allocation.publish ' trace
+grep -Fq 'JVM layout thread 104 [B fixture.Allocation.publish ' trace
+grep -Fq 'JVM layout thread 64 java.lang.Double fixture.Allocation.publish ' trace
+test "$(grep -c '^expand jvm.defaultStores in fixture.Allocation.literals ' trace)" -eq 11
+printf '%s\n' 'disable thread-allocation' >heap.rules
+COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=1024 \
+    "$vm" --java --rules heap.rules -cp classes fixture.Allocation >actual 2>trace
+grep -q '^JVM layout runtime ' trace
+if grep -q '^JVM layout thread ' trace; then
+    echo 'Disabled inline allocator still ran' >&2
+    exit 1
+fi
+diff -u allocation actual
+printf '%s\n' 'disable small-allocation' 'disable default-stores' >heap.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=1024 \
+    "$vm" --java --rules heap.rules -cp classes fixture.Allocation >actual 2>trace
+if grep -Eq '^JVM layout |expand jvm.defaultStores' trace; then
+    echo 'Disabled allocation specialization still ran' >&2
+    exit 1
+fi
+diff -u allocation actual
+
+java -cp classes fixture.ArrayShapes >shapes
+check_shapes() {
+    COIL_CLOJURE_GC_HEADROOM_MB=4 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_TRACE_NATIVE=1 \
+        COIL_CLOJURE_OPTIMIZE_AFTER=1024 "$vm" --java "$@" -cp classes fixture.ArrayShapes >actual 2>trace
+    diff -u shapes actual
+    grep -q '^JVM layout .* \[D fixture.ArrayShapes.scattered .* length 6$' trace
+    if grep -q '^refresh fixture.ArrayShapes.scattered ' trace; then
+        echo 'Rare misses displaced the primary array length' >&2
+        exit 1
+    fi
+}
+check_shapes
+grep -q '^refresh fixture.ArrayShapes.varying ' trace
+grep -q '^JVM layout thread 112 \[D fixture.ArrayShapes.varying .* length 5$' trace
+grep -q '^JVM layout thread 152 \[D fixture.ArrayShapes.varying .* length 9$' trace
+grep -q '^JVM layout thread 136 \[Ljava.lang.Object; fixture.ArrayShapes.varying .* length 9$' trace
+for rule in learn-length second-length; do
+    printf 'disable %s\n' "$rule" >shapes.rules
+    check_shapes --rules shapes.rules
+    if grep -Eq '^refresh fixture.ArrayShapes.varying |^JVM layout .* fixture.ArrayShapes.varying .* length 9$' trace; then
+        echo "The disabled $rule rule still added a second length" >&2
+        exit 1
+    fi
+done
+printf '%s\n' 'disable thread-allocation' >shapes.rules
+check_shapes --rules shapes.rules
+grep -q '^JVM layout runtime 152 \[D fixture.ArrayShapes.varying .* length 9$' trace
+printf '%s\n' 'disable packed-allocation' >shapes.rules
+check_shapes --rules shapes.rules
+grep -q '^JVM layout thread 136 \[Ljava.lang.Object; fixture.ArrayShapes.varying .* length 9$' trace
+if grep -q '^JVM layout .* \[D fixture.ArrayShapes.varying .* length 9$' trace; then
+    echo 'Disabled packed allocation still emitted a separate payload' >&2
+    exit 1
+fi
+
+for limit in 0 1 128 2000; do
+    export COIL_CLOJURE_OPTIMIZE_AFTER=$limit
+    "$vm" --java -cp classes fixture.Adaptive 'hello world' λ >actual
+    diff -u expected actual
+    CLASSPATH=program.jar "$vm" --java fixture.Primitives >actual
+    diff -u numbers actual
+    "$vm" --java -cp classes fixture.Concurrent >actual
+    diff -u concurrent actual
+    "$vm" --java -cp classes fixture.Monitors >actual
+    diff -u monitors actual
+    "$vm" --java -cp classes fixture.Rules >actual
+    diff -u rule-results actual
+    "$vm" --java -cp classes fixture.Linked >actual
+    diff -u linked actual
+    "$vm" --java -cp classes fixture.Phases >actual
+    diff -u phases actual
+    "$vm" --java -cp classes fixture.Bodies >actual
+    diff -u bodies actual
+    "$vm" --java -cp classes fixture.ArrayArguments >actual
+    diff -u arrays actual
+    "$vm" --java -cp classes fixture.Branches >actual
+    diff -u branches actual
+    "$vm" --java -cp classes fixture.Builtins >actual
+    diff -u builtins actual
+    "$vm" --java -cp classes fixture.ScalarObjects >actual
+    diff -u objects actual
+    "$vm" --java -cp classes fixture.LocalDeque >actual
+    diff -u deques actual
+done
+
+check_deques() {
+    COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_TRACE_JAVA=1 COIL_CLOJURE_JIT_SYNC=1 \
+    COIL_CLOJURE_OPTIMIZE_AFTER=512 COIL_CLOJURE_GC_HEADROOM_MB=4 \
+        "$vm" --java "$@" -cp classes fixture.LocalDeque >actual 2>trace
+    diff -u deques actual
+}
+check_deques
+grep -Fq 'JVM resumed fixture.LocalDeque.run ' trace
+for m in run poll remove; do
+    grep -Fq "local deque java.util.ArrayDeque in fixture.LocalDeque.$m " trace
+done
+if grep -E '^local deque ' trace | grep -Eq 'escape|bothEnds|alias'; then
+    echo 'Local deque optimization missed an escaping or unsupported use' >&2
+    exit 1
+fi
+printf '%s\n' 'disable local-deque' >deque.rules
+check_deques --rules deque.rules
+if grep -q 'local deque ' trace; then
+    echo 'Disabled local deque specialization still ran' >&2
+    exit 1
+fi
+
+# Compile the consumers as roots too, independently of how the driver's
+# loop spends its inlining budget.
+cat >object.rules <<'RULES'
+rule standalone match call
+  when caller.name == "fixture.ScalarObjects.main"
+  => inline-budget(0)
+RULES
+check_objects() {
+    COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+        "$vm" --java --rules object.rules -cp classes fixture.ScalarObjects >actual 2>trace
+    diff -u objects actual
+}
+check_objects
+grep -Fq 'scalar object fixture.ScalarObjects$Entry in fixture.ScalarObjects.direct ' trace
+grep -Fq 'scalar object fixture.ScalarObjects$Bits in fixture.ScalarObjects.wide ' trace
+grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.update ' trace
+grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.forwarded ' trace
+grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.late ' trace
+test "$(grep -Fc 'materialize fixture.ScalarObjects$Pair in fixture.ScalarObjects.late ' trace)" -eq 2
+grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.throughLoop ' trace
+grep -Fq 'inline body fixture.ScalarObjects.mutate in fixture.ScalarObjects.throughLoop ' trace
+grep -Eq '^JVM allocation fields fixture.ScalarObjects\$Pair fixture.ScalarObjects.prepared [^ ]+ [0-9]+ fixture.ScalarObjects.repeatedly ' trace
+test "$(grep -Fc 'scalar object fixture.ScalarObjects$Entry in fixture.ScalarObjects.two ' trace)" -eq 2
+test "$(grep -c '^inside fixture.ScalarObjects.fromFactory .* scalar object ' trace)" -eq 2
+if grep -E 'scalar object ' trace | grep -Eq 'observable|escape|alias|reassign|Effect|Published|Mutable|guarded|monitored|indirect|unknown|nestedUse'; then
+    echo 'Scalar replacement lost an effect, alias or escaping identity' >&2
+    exit 1
+fi
+printf '%s\n' 'disable cold-identity' 'disable inline-loop' >>object.rules
+check_objects
+if grep -Eq '^materialize |^inline body fixture.ScalarObjects.mutate in fixture.ScalarObjects.throughLoop ' trace; then
+    echo 'Disabled materialization or loop copying still ran' >&2
+    exit 1
+fi
+printf '%s\n' 'disable scalar-arguments' >>object.rules
+check_objects
+grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.update ' trace
+if grep -Fq 'scalar object fixture.ScalarObjects$Pair in fixture.ScalarObjects.forwarded ' trace; then
+    echo 'Scalar replacement crossed a call despite the disabled rule' >&2
+    exit 1
+fi
+printf '%s\n' 'disable scalar-object' >>object.rules
+check_objects
+if grep -q 'scalar object ' trace; then
+    echo 'Disabled scalar replacement still ran' >&2
+    exit 1
+fi
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java -cp classes fixture.Builtins >actual 2>trace
+diff -u builtins actual
+for op in java.lang.String.equals java.lang.String.hashCode java.lang.Object.equals \
+          java.lang.String.substring java.lang.String.indexOf java.lang.Double.parseDouble \
+          java.lang.Long.valueOf java.lang.Integer.valueOf \
+          java.lang.Object.hashCode java.util.Objects.equals jvm.checkcast jvm.instanceof; do
+    grep -Fq "expand $op in fixture.Builtins." trace
+done
+grep -Fq 'expand java.lang.String.getChars in fixture.Builtins.copyChars ' trace
+grep -Fq 'expand jvm.new in fixture.Builtins.copyChars ' trace
+grep -Fq 'expand java.lang.String.<init> in fixture.Builtins.copyChars ' trace
+grep -Fq 'expand java.lang.String.<init> in fixture.Builtins.fromChars ' trace
+for op in java.lang.StringBuilder.append java.util.ArrayDeque.isEmpty java.util.ArrayDeque.poll \
+          java.util.List.add java.util.Arrays.fill; do
+    grep -Fq "expand $op" trace
+done
+grep -Fq 'expand java.lang.System.arraycopy in fixture.Builtins.copy ' trace
+grep -Eq '^copy lengths (2 3|3 2) in fixture.Builtins.copy ' trace
+grep -Fq 'expand java.lang.System.arraycopy in fixture.Builtins.copyZero ' trace
+test "$(grep -Fc 'expand java.lang.System.arraycopy in fixture.Builtins.bulk ' trace)" -eq 2
+test "$(grep -Fc 'expand java.lang.System.arraycopy in fixture.Builtins.copyPacked ' trace)" -eq 4
+grep -Fq 'inline fixture.Builtins$A.next in fixture.Builtins.late ' trace
+grep -Fq 'expand fixture.Builtins$Option.name in fixture.Builtins.name ' trace
+grep -Fq 'expand java.lang.Enum.ordinal in fixture.Builtins.ordinal ' trace
+grep -Fq 'expand java.lang.ThreadLocal.get in fixture.Builtins.binding ' trace
+grep -Fq 'expand java.lang.Class.isInstance in fixture.Builtins.instance ' trace
+grep -Fq 'expand jvm.classLiteral in fixture.Builtins.source ' trace
+for op in hashCode equals length charAt; do
+    grep -Fq "mixed string java.lang.CharSequence.$op in fixture.Builtins.mixed " trace
+done
+for op in toUpperCase toLowerCase; do
+    grep -Fq "expand java.lang.String.$op in fixture.Builtins.convert " trace
+done
+printf '%s\n' 'disable small-copy' 'disable array-move' 'disable local-dispatch' 'disable mixed-string' >copy.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules copy.rules -cp classes fixture.Builtins >actual 2>trace
+diff -u builtins actual
+if grep -q 'expand java.lang.System.arraycopy' trace; then
+    echo 'Disabled array copy specialization still ran' >&2
+    exit 1
+fi
+if grep -q 'mixed string ' trace; then
+    echo 'Disabled mixed String dispatch still ran' >&2
+    exit 1
+fi
+if grep -Fq 'inline fixture.Builtins$A.next in fixture.Builtins.late ' trace; then
+    echo 'Disabled late receiver inlining still ran' >&2
+    exit 1
+fi
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_TRACE_JAVA=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    COIL_CLOJURE_JAVA_GUARDS=fixture.Branches.run "$vm" --java -cp classes fixture.Branches >actual 2>trace
+diff -u branches actual
+grep -q '^split branch in fixture.Branches.run ' trace
+grep -q '^reprofile fixture.Branches.run ' trace
+grep -q '^guard fixture.Branches.run .* branch -3 .* [1-9]' trace
+awk '/^split branch in fixture.Branches.run / { target[$NF]=1 }
+     /^JVM resumed fixture.Branches.run / { if ($6 in target) resumed[$6]=1 }
+     END { if (length(resumed) < 2) exit 1 }' trace
+printf '%s\n' 'disable hot-branch' >branches.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules branches.rules -cp classes fixture.Branches >actual 2>trace
+diff -u branches actual
+if grep -q '^split branch ' trace; then
+    echo "The disabled hot-branch rule still split a conditional" >&2
+    exit 1
+fi
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java -cp classes fixture.ArrayArguments >actual 2>trace
+diff -u arrays actual
+grep -q '^inline fixture.ArrayArguments.move in fixture.ArrayArguments.run ' trace
+test "$(grep -c '^hoist argument in fixture.ArrayArguments.run ' trace)" -eq 3
+grep -q '^expand jvm.checkedStore in fixture.ArrayArguments.assign ' trace
+printf '%s\n' 'disable inline-arrays' 'disable checked-stores' >arrays.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules arrays.rules -cp classes fixture.ArrayArguments >actual 2>trace
+diff -u arrays actual
+grep -q '^inline fixture.ArrayArguments.move in fixture.ArrayArguments.run ' trace
+if grep -Eq '^hoist argument |^expand jvm.checkedStore ' trace; then
+    echo "Disabled array rules still expanded an operation" >&2
+    exit 1
+fi
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java -cp classes fixture.Bodies >actual 2>trace
+diff -u bodies actual
+grep -q '^inline body fixture.Bodies\$Item.<init> in fixture.Bodies.run ' trace
+grep -q '^inline body fixture.Bodies.apply in fixture.Bodies.run ' trace
+grep -q '^inline body fixture.Bodies.check in fixture.Bodies.run ' trace
+grep -q '^inside fixture.Bodies.nested .* from fixture.Bodies.outer .* inline body fixture.Bodies.read$' trace
+grep -q '^inside fixture.Bodies.nested .* from fixture.Bodies.checked .* inline body fixture.Bodies.load$' trace
+grep -q '^inside fixture.Bodies.parity .* from fixture.Bodies.even .* inline body fixture.Bodies.odd$' trace
+if grep -q '^inside fixture.Bodies.parity .* from fixture.Bodies.odd .* inline .*fixture.Bodies.even$' trace; then
+    echo 'The compiler repeated a method in a recursive inline chain' >&2
+    exit 1
+fi
+printf '%s\n' 'disable deep-inline' >chains.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules chains.rules -cp classes fixture.Bodies >actual 2>trace
+diff -u bodies actual
+grep -q '^inside fixture.Bodies.nested .* from fixture.Bodies.outer .* inline body fixture.Bodies.read$' trace
+if grep -q '^inside fixture.Bodies.nested .* inline body fixture.Bodies.checked$' trace; then
+    echo 'The disabled deep-inline rule still copied a third level' >&2
+    exit 1
+fi
+printf '%s\n' 'disable inline-chain' >chains.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules chains.rules -cp classes fixture.Bodies >actual 2>trace
+diff -u bodies actual
+grep -q '^inline body fixture.Bodies.outer in fixture.Bodies.nested ' trace
+if grep -q '^inside fixture.Bodies.nested .* inline body fixture.Bodies.read$' trace; then
+    echo "The disabled inline-chain rule still copied a nested method" >&2
+    exit 1
+fi
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java -cp classes fixture.Phases >actual 2>trace
+diff -u phases actual
+grep -q '^split switch in fixture.Phases.table ' trace
+grep -q '^reprofile fixture.Phases.table ' trace
+awk '/^optimized fixture.Phases.table / { n++ } END { if (n != 4) exit 1 }' trace
+printf '%s\n' 'disable hot-switch' >table.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java --rules table.rules -cp classes fixture.Phases >actual 2>trace
+diff -u phases actual
+if grep -q '^split switch ' trace; then
+    echo 'Disabled switch specialization still ran' >&2
+    exit 1
+fi
+
+printf '%s\n' 'rule no-inline match call => inline-budget(0)' >calls.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=128 \
+    "$vm" --java --rules calls.rules -cp classes fixture.Linked >actual 2>trace
+diff -u linked actual
+for callee in zeroArgs asDouble asLong scale divide loop; do
+    grep -q "^primitive call fixture.Linked.$callee in fixture.Linked.run " trace
+done
+grep -q '^primitive call fixture.Linked$Calculation.calc in fixture.Linked.exercise ' trace
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JIT_SYNC=1 COIL_CLOJURE_OPTIMIZE_AFTER=512 \
+    "$vm" --java -cp classes fixture.Monitors >actual 2>trace
+diff -u monitors actual
+for method in stat add; do
+    grep -Fq "monitor call fixture.Monitors.$method in fixture.Monitors.step " trace
+    grep -Fq "primitive call fixture.Monitors.$method in fixture.Monitors.step " trace
+done
+grep -Fq 'monitor call fixture.Monitors.tick in fixture.Monitors.add ' trace
+grep -Fq 'split branch in fixture.Monitors.add ' trace
+if grep -Eq '^inline (body )?fixture.Monitors.(stat|add|tick) ' trace; then
+    echo 'Copied a synchronized body without its monitor' >&2
+    exit 1
+fi
+
+# The ordinary runs above race the background worker. In this diagnostic
+# run, wait at the promotion threshold so a one-off miss cannot happen
+# before installation. Verify the actual native return paths as well.
+export COIL_CLOJURE_JIT_SYNC=1
+traced() {
+    COIL_CLOJURE_TRACE_JAVA=1 COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=$1 \
+        "$vm" --java --class-path program.jar fixture.Adaptive 'hello world' λ >actual 2>trace ||
+        { tail -80 trace >&2; exit 1; }
+    diff -u expected actual
+}
+traced 0
+if grep -Eq '^(optimized fixture\.|JVM resumed |deopt fixture\.)' trace; then
+    echo 'Unexpected Java tier change with optimization disabled' >&2
+    exit 1
+fi
+traced 128
+awk '
+    /^direct / { direct[$2] = $NF }
+    /^optimized / { compiled[$2,$NF] = 1; versions[$2]++ }
+    /^inline fixture.Adaptive\$Add.apply in / { inlineAt[$4] = $NF }
+    /^inline fixture.Adaptive.smear in fixture.Adaptive.dispatch / { staticCall = 1 }
+    /^deopt / { bailout[$2] = $NF }
+    /^JVM resumed / {
+        if (compiled[$3,$NF]) osr[$3] = 1
+        if ($NF == direct[$3] && $6 == bailout[$3]) resumed[$3] = 1
+    }
+    END {
+        split("dispatch guarded repeat change", names)
+        for (i in names) {
+            m = "fixture.Adaptive." names[i]
+            if (!(m in inlineAt) || !resumed[m] || bailout[m] != (names[i] == "repeat" ? 0 : inlineAt[m])) exit 1
+        }
+        if (!staticCall || versions["fixture.Adaptive.dispatch"] != 2 ||
+            !osr["fixture.Adaptive.repeat"] || !osr["fixture.Adaptive.change"] ||
+            !osr["fixture.Adaptive.visit"]) exit 1
+    }
+' trace || {
+    grep -E '^(direct|optimized|inline|deopt|JVM resumed) ' trace >&2
+    echo 'Missing Java inline, loop transfer or guard invalidation' >&2
+    exit 1
+}
+
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=128 \
+    "$vm" --java -cp classes fixture.Primitives >actual 2>trace
+diff -u numbers actual
+grep -q '^unroll fixture.Primitives.counted ' trace
+if grep -q '^unroll fixture.Primitives.shorter ' trace; then
+    echo 'Unrolled a loop with a changing bound' >&2
+    exit 1
+fi
+
+reject() {
+    message=$1
+    shift
+    if "$vm" --java "$@" >output 2>&1; then
+        echo "Accepted invalid Java entry $*" >&2
+        exit 1
+    fi
+    grep -Fq "$message" output || { cat output >&2; exit 1; }
+}
+reject 'Usage: --java' -cp classes
+reject 'needs a file' --rules
+printf '%s\n' 'rule unknown match function => no-vectorize()' >invalid.rules
+reject 'unsupported Java rule action' --rules invalid.rules -cp classes fixture.Rules
+printf '%s\n' 'rule bad match call when callee.callsites > 0 => inline-budget(0)' >invalid.rules
+reject 'callee.callsites' --rules invalid.rules -cp classes fixture.Rules
+printf '%s\n' 'rule bad match module => growth-limit(-1)' >invalid.rules
+reject 'invalid.rules:1:' --rules invalid.rules -cp classes fixture.Rules
+
+# Use the installed executable for every policy, including the defaults.
+"$vm" --java --print-rules >defaults
+cmp "$root/src/jvm/java.rules" defaults
+with_rules() {
+    COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_EXPLAIN_JAVA_RULES=1 COIL_CLOJURE_OPTIMIZE_AFTER=128 \
+        "$vm" --java "$@" -cp classes fixture.Rules >actual 2>trace ||
+        { tail -60 trace >&2; exit 1; }
+    diff -u rule-results actual
+    grep -q '^optimized fixture.Rules.dispatch ' trace
+}
+# Isolate retryable traces from complete copies of their enclosing
+# methods. A whole-body copy may safely contain volatile loads and
+# aliased stores that are deliberately illegal in a retryable trace.
+with_rules
+grep -q '^inline pair in fixture.Rules.pair ' trace
+grep -q '^inline fixture.Rules\$Plus.value in fixture.Rules.pair ' trace
+grep -q '^inline body fixture.Rules\$Times.value in fixture.Rules.pair ' trace
+grep -Fq 'rule dominant-pair in fixture.Rules.pair ' trace
+printf '%s\n' 'disable dominant-pair' >dominant.rules
+with_rules --rules dominant.rules
+grep -q '^dispatch 3 classes in fixture.Rules.pair ' trace
+printf '%s\n' 'rule limit-second match call when callee.name == "fixture.Rules$Times.value" => inline-budget(0)' >mixed.rules
+with_rules --rules mixed.rules
+grep -q '^mixed pair in fixture.Rules.pair ' trace
+grep -Fq 'inline fixture.Rules$Plus.value in fixture.Rules.pair ' trace
+grep -Fq 'linked alternative fixture.Rules$Times in fixture.Rules.pair ' trace
+printf '%s\n' 'disable inline-body' 'disable two-receivers' >paths.rules
+COIL_CLOJURE_JAVA_GUARDS=fixture.Rules.combineAt with_rules --rules paths.rules
+if grep -Eq '^inline (body|pair) |^mixed pair ' trace; then
+    echo 'Disabled whole-body or two-receiver inlining still ran' >&2
+    exit 1
+fi
+awk '/^inline fixture.Rules.word in fixture.Rules.dispatch / && $NF > 1024 { found++ }
+     END { if (found != 1) exit 1 }' trace
+grep -q '^expand fixture.Rules.work in fixture.Rules.calling ' trace
+grep -q '^hoist fields in fixture.Rules.walk for local 0$' trace
+grep -q '^guard receiver in fixture.Rules\$Point.sum ' trace
+grep -q '^guard receiver in fixture.Rules\$Point.<init> ' trace
+grep -q '^hoist array in fixture.Rules.readBytes for local 0$' trace
+grep -q '^hoist array in fixture.Rules.readBooleans for local 0$' trace
+test "$(grep -c '^expand jvm.booleanArray in fixture.Rules.readBooleans ' trace)" -ge 2
+grep -Fq 'dispatch 4 classes in fixture.Rules.choose at bytecode' trace
+grep -Eq '^dispatch 4 classes in fixture.Rules.choose .* first fixture.Rules\$Last$' trace
+grep -q '^inline fixture.Rules.combine in fixture.Rules.combineAt ' trace
+grep -q '^copy switch in fixture.Rules.combineAt .* with 3 arms$' trace
+grep -q '^scalar Double in fixture.Rules.combineAt from product ' trace
+awk '
+    /^guard fixture.Rules.combineAt / {
+        if ($4 == "combine" && $5 == -1 && $6 > 9000 && $7 >= 4 && $7 < 20) outer++
+        if ($4 == "product" && $5 == 1 && $6 > 3000 && $7 == 0) inner++
+    }
+    END { if (outer != 1 || inner != 1) exit 1 }
+' trace
+grep -q '^inline fixture.Rules.copy in fixture.Rules.copyAt ' trace
+grep -q '^inline fixture.Rules.update in fixture.Rules.updates ' trace
+grep -q '^expand fixture.Rules.readAfterWrite in fixture.Rules.updates ' trace
+grep -q '^expand fixture.Rules.alias in fixture.Rules.ordered ' trace
+grep -q '^expand fixture.Rules.guardedLoad in fixture.Rules.ordered ' trace
+grep -q '^expand java.lang.Number.intValue in fixture.Rules.number ' trace
+grep -q '^expand java.lang.CharSequence.length in fixture.Rules.unit ' trace
+grep -q '^expand java.lang.CharSequence.charAt in fixture.Rules.unit ' trace
+COIL_CLOJURE_JAVA_GUARDS=fixture.Rules.known COIL_CLOJURE_JIT_SYNC=1 with_rules --rules paths.rules
+awk '/^guard fixture.Rules.known .* inspect -1 / && $6 > 9000 && $7 < 5 { ok++ }
+     END { if (ok != 1) exit 1 }' trace
+COIL_CLOJURE_JAVA_GUARDS=fixture.Rules.fifth COIL_CLOJURE_JIT_SYNC=1 with_rules --rules paths.rules
+awk '/^guard fixture.Rules.fifth .* read -1 / && $6 > 9000 && $7 == 0 { ok++ }
+     END { if (ok != 1) exit 1 }' trace
+test "$(grep -c '^expand jvm.localDouble in fixture.Rules.boxes ' trace)" -eq 2
+grep -q 'rule local-numbers in fixture.Rules.boxes ' trace
+grep -q 'rule observed-edges in fixture.Rules.copy .*edge weights' trace
+if grep -Eq '^inline fixture.Rules.(alias|guardedLoad|readAfterWrite) ' trace; then
+    echo 'Inlined a possible read after a staged store or a volatile read' >&2
+    exit 1
+fi
+for op in getfield putfield getstatic putstatic aaload aastore instanceof checkcast; do
+    grep -q "^expand jvm\.$op in fixture.Rules\." trace
+done
+cat >limits.rules <<'RULES'
+override java-caller match module => growth-limit(1024)
+disable linked-operations
+disable observed-edges
+RULES
+printf '%s\n' 'import "limits.rules"' >app.rules
+"$vm" --java --rules app.rules --rule-files >files
+printf '%s\n' java.rules "$(pwd -P)/limits.rules" "$(pwd -P)/app.rules" >expected-files
+diff -u expected-files files
+with_rules --rules app.rules
+if grep -Eq '^(inline .* in fixture.Rules.dispatch |expand )|rule observed-edges ' trace; then
+    echo 'Java caller size limit or disable directive was ignored' >&2
+    exit 1
+fi
+cat >app.rules <<'RULES'
+disable local-numbers
+disable inline-tree
+disable loop-fields
+disable receiver-fields
+disable loop-array
+rule word-limit match call
+  when caller.name == "fixture.Rules.dispatch" and
+       callee.name == "fixture.Rules.word" and profile.calls >= 10
+  => inline-budget(0)
+rule scalar match function when function.name == "fixture.Primitives.counted" => no-unroll()
+override observed-edges match branch
+  when function.name == "fixture.Rules.copy" and profile.available
+  => weights(0, 5)
+RULES
+COIL_CLOJURE_JAVA_RULES="$work/app.rules" with_rules
+grep -q 'rule word-limit .*inline budget 0 bytes' trace
+grep -q 'rule observed-edges in fixture.Rules.copy .*edge weights 0 5' trace
+if grep -Eq '^inline fixture.Rules.word in fixture.Rules.dispatch |^expand jvm.localDouble |^scalar Double |^nested |^hoist (fields|array) |^guard receiver ' trace; then
+    echo 'Java site budget was ignored' >&2
+    exit 1
+fi
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=128 COIL_CLOJURE_EXPLAIN_JAVA_RULES=1 \
+    "$vm" --java --rules app.rules -cp classes fixture.Primitives >actual 2>trace
+diff -u numbers actual
+grep -q 'rule scalar in fixture.Primitives.counted' trace
+if grep -q '^unroll fixture.Primitives.counted ' trace; then
+    echo 'Java no-unroll directive was ignored' >&2
+    exit 1
+fi
+reject 'main must be public static void main(String[])' -classpath classes fixture.BadMain
+CLASSPATH=classes reject 'ClassNotFoundException' -cp . fixture.Adaptive
+# A Java-only launch still has access to installed platform providers.
+# A .clj file on the Java class path must not replace one.
+mkdir -p shadow/coil/java
+printf '%s\n' '(throw (Exception. "user provider loaded"))' >shadow/coil/java/locale.clj
+java -cp shadow:program.jar fixture.PlatformProvider >expected-platform
+"$vm" --java -cp shadow:program.jar fixture.PlatformProvider >platform
+diff -u expected-platform platform
+printf '{:paths ["program.jar"]}\n' >deps.edn
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_OPTIMIZE_AFTER=256 \
+    "$vm" "$root/tests/jvm/adaptive/provider.clj" >actual 2>trace
+grep -Fq 'provider field java.util.Locale.ROOT in fixture.Builtins.root ' trace
+printf '%s\n' 'disable provider-field' >provider.rules
+COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_JAVA_RULES="$work/provider.rules" COIL_CLOJURE_OPTIMIZE_AFTER=256 \
+    "$vm" "$root/tests/jvm/adaptive/provider.clj" >actual 2>trace
+if grep -q 'provider field ' trace; then
+    echo 'Disabled library field specialization still ran' >&2
+    exit 1
+fi
+# Run the same fixtures from a linked application without the source JAR.
+cat >launch.clj <<'CLJ'
+(fixture.Adaptive/main (into-array String ["hello world" "λ"]))
+(fixture.Primitives/main (into-array String []))
+CLJ
+"$vm" build --jit-java launch.clj -o adaptive
+"$vm" build --no-jit launch.clj -o fixed
+mkdir empty
+mv launch.clj saved.clj
+mv program.jar saved.jar
+cat expected numbers >combined
+for app in adaptive fixed; do
+    (cd empty && COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_TRACE_JAVA=1 \
+        COIL_CLOJURE_OPTIMIZE_AFTER=128 "../$app") >actual 2>trace ||
+        { tail -80 trace >&2; exit 1; }
+    diff -u combined actual
+    if [ "$app" = adaptive ]; then
+        grep -q '^JVM resumed fixture.Adaptive.visit ' trace
+        grep -q '^deopt fixture.Adaptive.dispatch ' trace
+    elif grep -Eq '^(JVM compile |JVM resumed |deopt fixture\.)' trace; then
+        echo 'Unexpected Java compilation or transfer in an AOT executable' >&2
+        exit 1
+    fi
+done
+echo 'Java launcher, primitive operations, promotion, loop transfers and deoptimization passed'

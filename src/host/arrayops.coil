@@ -80,13 +80,21 @@
   (let [(mut b) (utf/builder)]
     (format! (mut b) "arraycopy: {} index {} out of bounds for {}[{}]" role i (kind x) (v/length x))
     (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+(defn copy-refs! [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
+  (when (> n 0)
+    (gc/write! (v/a y))
+    (v/move-words! (p/cast u64 (index (v/raw (v/a y)) j)) (p/cast u64 (index (v/raw (v/a x)) i)) n))
+  0)
 (defn arraycopy [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
-  (if (and (v/is? x v/ARRAY) (v/is? y v/ARRAY) (= (v/b x) (v/b y)) (>= i 0) (>= j 0) (>= n 0)
+  ; A host operation can widen a packed array without changing its
+  ; descriptor. Bulk copying is safe only with equal storage formats.
+  (if (and (v/is? x v/ARRAY) (v/is? y v/ARRAY) (= (v/b x) (v/b y)) (= (v/c x) (v/c y))
+           (>= i 0) (>= j 0) (>= n 0)
            (<= n (v/length x)) (<= i (- (v/length x) n)) (<= n (v/length y)) (<= j (- (v/length y) n)))
     (if (v/packed? x)
       (let [w (v/stride (v/c x))]
         (c/memmove (index (p/cast (ptr i8) (v/a y)) (* j w)) (index (p/cast (ptr i8) (v/a x)) (* i w)) (cast isize (* n w))) 0)
-      (do (gc/write! (v/a y)) (v/move-words! (p/cast u64 (index (v/raw (v/a y)) j)) (p/cast u64 (index (v/raw (v/a x)) i)) n) 0))
+      (copy-refs! x i y j n))
     (checked-copy x i y j n)))
 (defn checked-copy [(x u64) (i i64) (y u64) (j i64) (n i64)] (-> u64)
   (block :done
@@ -115,10 +123,7 @@
               (let [a (ar/element (v/string (v/b y)) (v/item x (+ i k)))]
                 (when (= a v/FAIL) (return-from :done a))
                 (v/put-item! y (+ j k) a))) 0)
-        :else
-        (do (when (> n 0)
-              (c/memmove (p/cast (ptr i8) (index (v/raw (v/a y)) j))
-                         (p/cast (ptr i8) (index (v/raw (v/a x)) i)) (p/cast isize (* n 8)))) 0)))))
+        :else (copy-refs! x i y j n)))))
 (defn copy-range [(x u64) (start i64) (n i64) (cl u64)] (-> u64)
   (if (= 0 x) (null! false)
       (let [kind (if (v/is? cl v/CLASS) (v/a cl) (v/b x)) dest (ar/allocate kind n (ar/fill kind))]
@@ -275,6 +280,13 @@
   (block :done
     (for [i (range start end)]
       (unless (v/is? (arg xs i) v/LONG) (return-from :done false))) true))
+; A validated reference range belongs to one backing allocation. Mark
+; it once and publish each element with the usual release semantics.
+(defn fill-refs! [(to u64) (n i64) (value u64)] (-> u64)
+  (when (> n 0)
+    (gc/write! to)
+    (for [i (range 0 n)] (gc/publish! (index (v/raw to) i) value)))
+  0)
 (defn typed-store! [(op String) (xs (slice u64))] (-> u64)
   (block :done
     (let [n (len xs) x (arg xs 0) desc (v/string (v/b x)) search (= op "binarySearch")
@@ -294,7 +306,8 @@
         (when (< a b)
           (let [val (ar/element desc item)]
             (when (= val v/FAIL) (return-from :done val))
-            (for [i (range a b)] (v/put-item! x i val))))
+            (if prim (for [i (range a b)] (v/put-item! x i val))
+              (do (fill-refs! (p/cast u64 (index (v/raw (v/a x)) a)) (- b a) val) (do)))))
         0))))
 (defn required! [(msg u64)] (-> u64)
   (if (= msg v/FAIL) msg (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") msg))))

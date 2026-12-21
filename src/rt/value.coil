@@ -105,6 +105,8 @@
 (const IDENTITY-KEY 83)
 (const WEAK-KEY 84)
 (const JAVA-SITE 85)
+; Private transfer record consumed by the Java invocation trampoline.
+(const JAVA-FRAME 86)
 ;;; Native collection flavors in OBJECT.n (user-defined instances have 0).
 (const JLIST 1)
 (const JCOLLECTION 2)
@@ -302,6 +304,13 @@
   (let [x (gc/object! (* 8 DIRECT-WORDS))]
     (store! (obj x) (Obj :tag BUILTIN :n 0 :meta NIL :a entry :b name :c 0 :d 0))
     (store! (index (raw x) 7) extra) (store! (index (raw x) 8) 0) (store! (index (raw x) 9) one) x))
+; A linked Java class uses the spare b word in its handle's interface
+; table for the owner. A host class with the same name has no such link.
+(defn linked-class :inline (Always) [(cl u64)] (-> u64)
+  (if (and (!= 0 cl) (!= 0 (c cl))) (gc/acquire (mut (.b (obj (c cl))))) 0))
+(defn java-owner :inline (Always) [(v u64)] (-> u64)
+  (if (is? v OBJECT) (linked-class (a v)) 0))
+(defn instance-fields :inline (Always) [(v u64)] (-> u64) (+ v (cast u64 (sizeof Obj))))
 (defn clone [(v u64)] (-> u64)
   (cond (and (is? v BUILTIN) (> (gc/words-in v) 8))
     (let [x (builtin-wide (a v) (b v) (c v) (at v 7) (at v 8))] (store! (obj x) (load (obj v))) x)
@@ -309,6 +318,11 @@
     (let [x (builtin-with (a v) (b v) (c v) (at v 7))] (store! (obj x) (load (obj v))) x)
     (and (is? v RECORD) (> (length v) 2))
     (wide-record (length v) (a v) (b v) (meta v) (c v))
+    ; Java fields follow the header. This also keeps the entire instance
+    ; intact when a host operation clones it to change metadata.
+    (!= 0 (java-owner v))
+    (let [n (gc/words-in v) x (gc/overwrite! (* n 8))]
+      (block-copy! x 0 v 0 n) x)
     (and (is? v VECTOR) (> (length v) 32) (= (c v) 0))
     (let [n (length v) x (tail-space! n (a v) (b v) (meta v))]
       (block-copy! (vector-tail x) 0 (vector-tail v) 0 (- n (tail-start n)))
@@ -342,12 +356,27 @@
 ;;; text, see hash/string-hash.
 ;;; The high bit of the count marks an interned, slash-free name. These
 ;;; can be shared by new symbols without splitting and interning again.
+;;; The next bit selects the Java hash in the high word, including zero.
+;;; A string longer than COUNT-MASK can still be used without caching its
+;;; scalar count.
 (const SIMPLE-NAME (: 0x80000000 u32))
-(const COUNT-MASK (: 0x7fffffff u32))
+(const JAVA-HASH (: 0x40000000 u64))
+(const COUNT-MASK (: 0x3fffffff u32))
 (defn cache-offset [(n i64)] (-> i64) (& (+ 24 n) -8))
 (defn text-cache [(x u64)] (-> (ptr u32))
   (p/cast (ptr u32) (+ x (p/cast u64 (cache-offset (length x))))))
+(defn text-word :inline (Always) [(x u64)] (-> u64)
+  (gc/acquire (p/cast (ptr u64) (text-cache x))))
+; A hash calculation can race with a scalar count or a different kind
+; of hash. Keep the first hash, and publish the tag and value together.
+(defn remember-text! [(x u64) (mask u64) (bits u64)] (-> void)
+  (let [slot (p/cast (ptr i64) (text-cache x)) (mut old) (text-word x)]
+    (while (= 0 (& old mask))
+      (let [seen (p/cast u64 (atomic/cas slot (p/cast i64 old) (p/cast i64 (| old bits))))]
+        (when (= old seen) (break))
+        (set! old seen)))))
 (defn simple-name? [(x u64)] (-> bool) (!= 0 (& SIMPLE-NAME (load (text-cache x)))))
+; Only the producer of a fresh, unpublished string can set this directly.
 (defn cache-count! [(x u64) (n i64)] (-> void)
   (when (< n (cast i64 COUNT-MASK))
     (let [slot (text-cache x)] (store! slot (| (& SIMPLE-NAME (load slot)) (cast u32 (+ 1 n)))))))

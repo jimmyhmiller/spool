@@ -96,3 +96,61 @@ Lcallback:
     add sp, sp, #160
     ret
     .cfi_endproc
+
+// Snapshot the nonvolatile registers into the caller's 20-word stack
+// array. The stack scan must include the caller's entire frame, including
+// spills and saves of its own caller's registers below that array.
+.p2align 2
+.globl _coil_clj_stack_roots
+.private_extern _coil_clj_stack_roots
+_coil_clj_stack_roots:
+    stp x19, x20, [x0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    stp d8, d9, [x0, #96]
+    stp d10, d11, [x0, #112]
+    stp d12, d13, [x0, #128]
+    stp d14, d15, [x0, #144]
+    mov x0, sp
+    ret
+
+// Skip whole blocks with no possible pointers into the young generation.
+// x0 = first word, x1 = exclusive limit, x2 = base, x3 = byte extent.
+// Return the start of the first candidate block or the unscanned tail.
+// Both comparisons are unsigned. A word one byte into an object can
+// be the last remaining pointer to it, so do not mask alignment bits.
+.p2align 4
+.globl _coil_clj_skip_blocks
+.private_extern _coil_clj_skip_blocks
+_coil_clj_skip_blocks:
+    sub x9, x1, x0
+    cmp x9, #64
+    b.lo Lscan_done
+    dup v4.2d, x2
+    dup v5.2d, x3
+Lscan_again:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    sub v0.2d, v0.2d, v4.2d
+    sub v1.2d, v1.2d, v4.2d
+    sub v2.2d, v2.2d, v4.2d
+    sub v3.2d, v3.2d, v4.2d
+    cmhi v0.2d, v5.2d, v0.2d
+    cmhi v1.2d, v5.2d, v1.2d
+    cmhi v2.2d, v5.2d, v2.2d
+    cmhi v3.2d, v5.2d, v3.2d
+    orr v0.16b, v0.16b, v1.16b
+    orr v2.16b, v2.16b, v3.16b
+    orr v0.16b, v0.16b, v2.16b
+    umaxv s0, v0.4s
+    fmov w10, s0
+    cbnz w10, Lscan_done
+    add x0, x0, #64
+    sub x9, x9, #64
+    cmp x9, #64
+    b.hs Lscan_again
+Lscan_done:
+    ret

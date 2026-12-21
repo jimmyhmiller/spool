@@ -1,0 +1,103 @@
+;;; If-conversion for small, side-effect-free expressions in verified
+;;; bytecode. Both alternatives must push one value without consuming
+;;; any inputs below the branch. Neither may throw or change a local.
+(module jvm.flow)
+(import "jvm.bytecode" :as bc :use [between? Instruction Plan])
+(import "jvm.classfile" :as cf)
+(import "coil.primitive" :as p)
+(defn pure? [(p (ptr Plan)) (q (ptr Instruction))] (-> bool)
+  (let [k (.op q)]
+    (or (between? k 1 17) (between? k 21 25)
+        (and (between? k 18 20) (between? (.tag (cf/cp (.file p) (.a q))) 3 6))
+        (between? k 96 107) (= k 110) (= k 111) (between? k 116 131) (between? k 133 147))))
+(defn arm [(p (ptr Plan)) (from i64) (end i64) (base i64) (jump bool)] (-> i64)
+  (block :done
+    (let [(mut at) from (mut work) 0]
+      (while (< at end)
+        (let [q (bc/at p at)]
+          (when (and (!= at from) (.leader q)) (return-from :done 0))
+          (when (and jump (= (.op q) 167) (= (.next q) end) (> (.a q) end))
+            (return-from :done (.a q)))
+          (when (or (>= work 8) (not (pure? p q)) (< (- (.depth q) (.pops q)) base))
+            (return-from :done 0))
+          (set! work (+ work 1)) (set! at (.next q))))
+      (if jump 0 end))))
+(defn choose! [(p (ptr Plan)) (q (ptr Instruction))] (-> void)
+  (let [a (.next q) b (.a q) base (- (.depth q) (.pops q))]
+    (when (and (< a b) (= 0 (.incoming (bc/at p a))) (= 1 (.incoming (bc/at p b)))
+               (!= 0 (p/cast u64 (.entry (bc/at p a)))) (!= 0 (p/cast u64 (.entry (bc/at p b)))))
+      (let [end (arm p a b base true)]
+        (when (and (> end b) (= (+ base 1) (.depth (bc/at p end))) (= (arm p b end base false) end))
+          (set! (.join q) end)
+          (set! (.absorbed (bc/at p a)) true)
+          (set! (.absorbed (bc/at p b)) true))))))
+; Array literals compile to newarray followed by dup, index, value,
+; xastore. Only a contiguous prefix can be removed. Every predecessor
+; must see the same fresh array, and no other write may have touched it.
+(defn int-literal [(q (ptr Instruction))] (-> i64)
+  (let [k (.op q)]
+    (cond (between? k 2 8) (- k 3) (between? k 16 17) (.a q) :else -1)))
+(defn defaults! [(p (ptr Plan)) (q (ptr Instruction)) (n i64)] (-> void)
+  (let [ref (= 189 (.op q)) kind (- (.a q) 4)
+        ; JVM newarray types 4..11, in order from boolean through long.
+        value (if ref 1 (get [3 3 11 14 3 3 3 9] kind))
+        store (if ref 83 (get [84 85 81 82 84 86 79 80] kind))
+        (mut at) (.next q)]
+    (while (< at (.size p))
+      (let [dup (bc/at p at)]
+        (unless (and (= 89 (.op dup)) (not (.leader dup)) (< (.next dup) (.size p))) (break))
+        (let [index (bc/at p (.next dup)) i (int-literal index)]
+          (unless (and (<= 0 i) (< i n) (not (.leader index)) (< (.next index) (.size p))) (break))
+          (let [zero (bc/at p (.next index))]
+            (unless (and (= value (.op zero)) (not (.leader zero)) (< (.next zero) (.size p))) (break))
+            (let [write (bc/at p (.next zero))]
+              (unless (and (= store (.op write)) (not (.leader write))) (break))
+              (set! (.redundant write) true)
+              (set! at (.next write)))))))))
+(defn plan! [(p (ptr Plan))] (-> void)
+  (when (= 0 (.handlers (.method p)))
+    (let [(mut at) 0 (mut length) -1]
+      (while (< at (.size p))
+        (let [q (bc/at p at)]
+          (when (bc/conditional? (.op q)) (choose! p q))
+          (when (and (.defaults q) (> length 0) (not (.leader q))) (defaults! p q length))
+          (set! length (int-literal q))
+          (set! at (.next q)))))))
+
+;;; Recognize a single-entry counted loop. The header loads an int local
+;;; and an invariant upper bound, then exits on >=. An optional early exit
+;;; can occur in any iteration. Reject calls, handlers and other control
+;;; flow so that copying the body never introduces a second resume point.
+;;; Return the bytecode offset of the final unit increment, or zero.
+(defn counted [(p (ptr Plan)) (pc i64)] (-> i64)
+  (block :done
+    (let [head (bc/at p pc) index (.a head) m (.method p)]
+      (when (or (!= (.op head) 21) (!= 0 (.depth head)) (!= 1 (.incoming head))
+                (!= 0 (.handlers m)) (> (.size p) 1024) (> (.locals m) 64))
+        (return-from :done 0))
+      (let [limit (bc/at p (.next head)) k (.op limit)
+            bound (if (= k 21) (.a limit) -1)]
+        (unless (and (= 0 (.incoming limit)) (or (= k 21) (between? k 2 8) (= k 16) (= k 17)))
+          (return-from :done 0))
+        (let [test (bc/at p (.next limit)) end (.a test) (mut at) (.next test) (mut work) 0]
+          (unless (and (= 0 (.incoming test)) (= 162 (.op test)) (> end at) (!= index bound))
+            (return-from :done 0))
+          (while (and (< at end) (< work 48))
+            (let [q (bc/at p at) op (.op q) a (.a q)]
+              (when (!= 0 (.incoming q)) (return-from :done 0))
+              (cond
+                (and (= 132 op) (= a index))
+                (let [back (bc/at p (.next q))]
+                  (return-from :done
+                    (if (and (= 1 (.b q)) (= 0 (.depth q)) (= 167 (.op back))
+                             (= 0 (.incoming back)) (= (.a back) pc) (= (.next back) end)) at 0)))
+                (or (between? op 54 58) (= op 132))
+                (when (or (= a index) (= a bound)
+                          (and (or (= op 55) (= op 57)) (or (= (+ 1 a) index) (= (+ 1 a) bound))))
+                  (return-from :done 0))
+                (bc/conditional? op)
+                (unless (and (= a end) (= (.depth q) (.pops q))) (return-from :done 0))
+                (or (pure? p q) (between? op 148 152)) (do)
+                :else (return-from :done 0))
+              (set! at (.next q)) (set! work (+ 1 work)))))
+        0))))

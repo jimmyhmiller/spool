@@ -57,23 +57,30 @@
 ;;; that fit in 53 bits and a power of ten up to the 22nd are both exact as
 ;;; doubles, so that one division gives the nearest double. All other texts
 ;;; go to the library, which takes a lock for the locale.
-(defn parse-real [(s String)] (-> u64)
+; The fast case yields only finite numbers. Reserve a NaN encoding
+; for the full parser, including actual NaN inputs. The Java compiler
+; can consume the successful bits without allocating a numeric box.
+(const FULL-PARSE (: 0xffffffffffffffff u64))
+(defn decimal-bits [(s String)] (-> u64)
   (block :done
     (let [size (len s) signed (and (> size 0) (or (= (get s 0) #\-) (= (get s 0) #\+)))
           (mut i) (if signed 1 0) (mut n) (: 0 i64) (mut digits) 0 (mut scale) 0 (mut dot) false]
       (while (< i size)
         (let [c (get s i)]
           (cond (and (>= c #\0) (<= c #\9))
-                (do (when (> n 900719925474098) (return-from :done (library-real s)))
+                (do (when (> n 900719925474098) (return-from :done FULL-PARSE))
                     (set! n (+ (* n 10) (p/cast i64 (- c #\0)))) (set! digits (+ digits 1))
                     (when dot (set! scale (+ scale 1))))
                 (and (= c #\.) (not dot)) (set! dot true)
-                :else (return-from :done (library-real s))))
+                :else (return-from :done FULL-PARSE)))
         (set! i (+ i 1)))
-      (if (or (= digits 0) (> scale 22)) (library-real s)
+      (if (or (= digits 0) (> scale 22)) FULL-PARSE
         (let [(mut power) 1.0]
           (for [k (range 0 scale)] (set! power (* power 10.0)))
-          (let [x (/ (cast f64 n) power)] (v/floating (if (= (get s 0) #\-) (* x -1.0) x))))))))
+          (let [x (/ (cast f64 n) power)] (v/bits (if (= (get s 0) #\-) (* x -1.0) x))))))))
+(defn parse-real [(s String)] (-> u64)
+  (let [bits (decimal-bits s)]
+    (if (= bits FULL-PARSE) (library-real s) (v/one v/DOUBLE bits))))
 (defn library-real [(s String)] (-> u64)
   (let [txt (v/text s) start (p/cast (ptr i8) (data (v/string txt)))
         (mut end) start x (strtod start (mut end))]

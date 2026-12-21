@@ -3,6 +3,7 @@
 (module clj.hash)
 (import "clj.host-math" :as jm)
 (import "clj.value" :as v)
+(import "clj.utf" :as utf)
 (import "clj.numeric" :as num)
 (import "clj.big" :as b)
 (import "coil.primitive" :as p)
@@ -30,9 +31,9 @@
 (defn long-hash :inline (Always) [(x i64)] (-> u32)
   (if (< (p/cast u64 x) (p/cast u64 KNOWN)) (load (index HASHES x)) (mixed-long x)))
 (defn java-suffix [(s String) (prefix u32)] (-> u32)
-  (let [(mut h) prefix]
-    (for [r (runes s)]
-      (let [n (.value r)]
+  (let [(mut h) prefix (mut i) 0]
+    (while (< i (len s))
+      (let [n (cast u32 (utf/java-next s (mut i)))]
         (if (< n 65536)
             (set! h (p/iadd (p/imul h 31) n))
             (do (set! h (p/iadd (p/imul h 31) (+ 55296 (>> (- n 65536) 10))))
@@ -55,21 +56,29 @@
           (when (>= c 128) (return-from :done (java-suffix (sub s i n) h)))
           (set! h (step h c)) (set! i (+ 1 i))))
       h)))
-;;; A text keeps the hash that persistent maps ask for. Every step from the
-;;; one of Java to it can be undone, so that it also tells that one. Zero
-;;; stands for no hash yet.
+;;; A text keeps the first kind of hash requested. Persistent maps and
+;;; Java collections can share a text, so convert on a cross-runtime use.
 (defn mixed [(h u32)] (-> u32) (if (= h 0) 0 (final (mix 0 h) 4)))
 (defn unmixed [(r u32)] (-> u32)
   (let [a (p/imul (^ r (>> r 16)) 0x7ed1b41d)
         b (p/imul (^ (^ a (>> a 13)) (>> a 26)) 0xa5cb9243)
         k (rotl (p/imul (p/isub (^ (^ b (>> b 16)) 4) 0xe6546b64) 0xcccccccd) 19)]
     (p/imul (rotl (p/imul k 0x56ed309b) 17) 0xdee13bb1)))
-(defn keep-hash! :inline (Never) [(x u64)] (-> u32)
-  (let [h (java (v/string x))] (store! (index (v/text-cache x) 1) (mixed h)) h))
+(defn keep-hash! :inline (Never) [(x u64) (raw bool)] (-> u32)
+  (let [h (java (v/string x)) r (if raw h (mixed h))
+        bits (if (or raw (= 0 r)) (| (<< (cast u64 h) 32) v/JAVA-HASH) (<< (cast u64 r) 32))]
+    (v/remember-text! x (| 0xffffffff00000000 v/JAVA-HASH) bits)
+    r))
 (defn text-hash [(x u64)] (-> u32)
-  (let [cached (load (index (v/text-cache x) 1))] (if (!= cached 0) (unmixed cached) (keep-hash! x))))
-(defn string-hash [(x u64)] (-> u32)
-  (let [cached (load (index (v/text-cache x) 1))] (if (!= cached 0) cached (mixed (keep-hash! x)))))
+  (let [word (v/text-word x) cached (cast u32 (>> word 32))]
+    (cond (!= 0 (& word v/JAVA-HASH)) cached
+          (!= cached 0) (unmixed cached)
+          :else (keep-hash! x true))))
+(defn string-hash :inline (Always) [(x u64)] (-> u32)
+  (let [word (v/text-word x) cached (cast u32 (>> word 32))]
+    (cond (!= 0 (& word v/JAVA-HASH)) (mixed cached)
+          (!= cached 0) cached
+          :else (keep-hash! x false))))
 ;;; Consume signed decimal text without allocating it. Build the Java
 ;;; polynomial from right to left and prepend a pre-hashed constant.
 (defn decimal [(prefix u32) (value i64)] (-> u32)

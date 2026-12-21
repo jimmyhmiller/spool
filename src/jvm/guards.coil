@@ -1,0 +1,46 @@
+;;; Optional, untimed instrumentation of one optimized method. Measure
+;;; entries and successful exits separately, so a miss inside a nested
+;;; copy can be attributed to the guard at its original bytecode offset.
+(module jvm.guards)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.cir" :as e :use [Gen])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "coil.primitive" :as p)
+
+(defn head [] (-> (ptr u64)) (p/alloc-static u64))
+(defn enable! [(method String)] (-> void)
+  (unless (= method "")
+    (gc/root! (head))
+    (store! (head) (v/one v/BOX (v/text method)))))
+(defn bump! [(g (ptr Gen)) (row u64)] (-> void)
+  (cir/op2! (.f g) op/OP-ATOMIC-RMW op/T-I64 (e/add g (e/lit g row) 8) (e/iconst g 1) 112 8)
+  (do))
+(defn enter! [(g (ptr Gen)) (call i64) (method u64) (pc i64)] (-> u64)
+  (let [list (load (head))]
+    (if (or (= list 0) (!= (v/string (.name g)) (v/string (v/a list)))) 0
+      (let [exits (v/one v/BOX (v/small call))
+            row (v/make v/BOX 0 method (v/small pc) exits 0)]
+        (while true
+          (let [next (v/settled-d list)]
+            (v/put-d! row next)
+            (when (v/swap-at! list 6 next row) (break))))
+        (bump! g row)
+        exits))))
+(defn success! [(g (ptr Gen)) (exits u64)] (-> void)
+  (when (!= exits 0) (bump! g exits)))
+; A table dispatch has many successes but only one shared failure edge.
+(const SWITCH -2)
+(const BRANCH -3)
+(defn report! [] (-> void)
+  (let [list (load (head))]
+    (when (!= list 0)
+      (let [(mut row) (v/settled-d list)]
+        (while (!= 0 row)
+          (let [exits (v/c row) passed (v/phase exits) total (v/phase row)]
+            (when (> total 0)
+              (eprintln "guard {} {} {} {} {} {}" (v/string (v/a list))
+                        (v/number (v/a exits)) (v/string (v/a row)) (v/number (v/b row)) total
+                        (if (<= (v/number (v/b row)) SWITCH) passed (- total passed)))))
+          (set! row (v/settled-d row)))))))

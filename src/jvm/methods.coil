@@ -35,18 +35,66 @@
     (format! (mut b) "{}.{}{}" (l/name (v/a cell)) (v/string (.name m)) (v/string (.desc m)))
     (v/finish! (mut b))))
 (defn code [(cell u64)] (-> u64)
-  (if (!= (v/d cell) 0) (v/d cell)
-    (let [took (sched/take!) owner (v/a cell) m (l/info cell) run (.run (compiler))
-          compiled (cond (!= 0 (v/d cell)) (v/d cell)
-                         (= 0 (.code m))
-                         (v/error! (if (cf/has? (.flags m) cf/NATIVE) "java.lang.UnsatisfiedLinkError"
-                                     "java.lang.AbstractMethodError") (v/string (qualified cell)))
-                         (= 0 (p/cast u64 (p/cast (ptr i8) run)))
-                         (v/error! "java.lang.LinkageError" (v/string (v/join "No AOT code for " (v/string (qualified cell)))))
-                         :else (do (when (load (trace)) (eprintln "JVM compile {}" (v/string (qualified cell))))
-                                   (run owner (.file (l/class owner)) m)))]
-      (when (!= compiled v/FAIL) (v/put-d! cell compiled))
-      (sched/drop! took) compiled)))
+  ; The first caller publishes a complete method template. Later calls
+  ; acquire that template here and its current entry separately in run!.
+  (let [cached (v/settled-d cell)]
+    (if (!= cached 0) cached
+      (let [took (sched/take!) owner (v/a cell) m (l/info cell) run (.run (compiler))
+            compiled (cond (!= 0 (v/d cell)) (v/d cell)
+                           (= 0 (.code m))
+                           (v/error! (if (cf/has? (.flags m) cf/NATIVE) "java.lang.UnsatisfiedLinkError"
+                                       "java.lang.AbstractMethodError") (v/string (qualified cell)))
+                           (= 0 (p/cast u64 (p/cast (ptr i8) run)))
+                           (v/error! "java.lang.LinkageError" (v/string (v/join "No AOT code for " (v/string (qualified cell)))))
+                           :else (do (when (load (trace)) (eprintln "JVM compile {}" (v/string (qualified cell))))
+                                     (run owner (.file (l/class owner)) m)))]
+        (when (!= compiled v/FAIL) (v/put-d! cell compiled))
+        (sched/drop! took) compiled))))
+;;; At a transfer the callee returns a private record instead of calling
+;;; into the other tier itself. This unwinds the old native frame first.
+;;; The outer invocation retains class initialization and monitor ownership.
+(defn transfer :cc (cc/NativeCc::C) [(target u64) (shape i64) (slots (ptr u64))] (-> u64)
+  (let [count (& shape 0xFFFFFFFF) bci (>> shape 32)]
+    (v/make v/JAVA-FRAME bci target (v/duplicate (p/cast u64 slots) count count) 0 0)))
+(defn resume :inline (Never) [(fun u64) (frame u64)] (-> u64)
+  (let [target (v/a frame) bci (v/length frame)
+        run (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) target))
+        result (run fun (- -1 bci) (v/raw (v/b frame)))]
+    (when (load (trace))
+      (eprintln "JVM resumed {} at bytecode {} via {:x}" (v/string (v/d fun)) bci target))
+    result))
+(defn run-entry! [(fun u64) (argc i64) (argv (ptr u64))] (-> u64)
+  ; Pair the tier installer's release store with this acquire. Any
+  ; invocation already in progress keeps using its published version.
+  ; A direct call can encode the primitive calling convention in argc,
+  ; so do not use it to construct a slice of the argument vector.
+  (let [pc (gc/acquire (mut (.a (v/obj fun))))
+        run (p/cast (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64) (p/cast (ptr i8) pc))
+        (mut r) (run fun argc argv)]
+    (while (v/is? r v/JAVA-FRAME) (set! r (resume fun r)))
+    r))
+(defn run! [(fun u64) (args (slice u64))] (-> u64)
+  (run-entry! fun (len args) (data args)))
+; A cached synchronized call targets this entry, never the method's
+; unprotected body. Resolve the instance lock before a primitive result
+; can overwrite argv[0]. OSR and deoptimization stay inside the monitor.
+(defn monitored :cc (cc/NativeCc::C) [(adapter u64) (argc i64) (argv (ptr u64))] (-> u64)
+  (let [lock (if (= 0 (v/c adapter)) (load argv) (v/c adapter))]
+    (if (= v/FAIL (monitor/enter! lock)) v/FAIL
+      (let [r (run-entry! (v/b adapter) argc argv)]
+        (if (= v/FAIL (monitor/exit! lock)) v/FAIL r)))))
+(defn cached-entry [(cell u64)] (-> u64)
+  (let [fun (v/settled-d cell) flags (v/length cell)]
+    (cond (or (= fun 0) (load (trace))) 0
+          (not (cf/has? flags cf/SYNCHRONIZED)) fun
+          :else
+          (let [lock (if (cf/has? flags cf/STATIC) (.handle (l/class (v/a cell))) 0)]
+            (v/make v/BOX 0 (bind/address (fnptr-of monitored)) fun lock 0)))))
+(defn enter [(fun u64) (args (slice u64))] (-> u64)
+  (if (not (sched/bound?)) (run! fun args)
+    (let [word (sched/suspend!) held (sched/mine?)]
+      (when held (sched/unlock!))
+      (let [r (run! fun args)] (when held (sched/lock!)) (sched/recover! word) r))))
 (defn invoke [(cell u64) (args (slice u64))] (-> u64)
   (block :done
     (let [flags (v/length cell) static (cf/has? flags cf/STATIC) owner (v/a cell)]
@@ -58,8 +106,8 @@
         (let [r (if (cf/has? flags cf/SYNCHRONIZED)
           (let [lock (if static (.handle (l/class owner)) (get args 0))]
             (if (= v/FAIL (monitor/enter! lock)) v/FAIL
-              (let [r (inv/apply fun args)] (if (= v/FAIL (monitor/exit! lock)) v/FAIL r))))
-          (inv/apply fun args))]
+              (let [r (enter fun args)] (if (= v/FAIL (monitor/exit! lock)) v/FAIL r))))
+          (enter fun args))]
           (when (and (= r v/FAIL) (load (trace)))
             (let [ex (load (v/pending))]
               (eprintln "JVM throw {} from {}" (ty/cls-name (ty/of ex)) (v/string (qualified cell)))))
@@ -94,17 +142,13 @@
   (block :done
     (unless (v/is? x v/OBJECT) (return-from :done false))
     (when (= (v/a x) (v/d cell)) (return-from :done true))
-    (let [(mut owner) (l/owner-of x)]
-      (when (or (= owner 0) (not (v/is? (v/d x) v/BOX)) (!= (v/b (v/d x)) owner))
-        (return-from :done false))
-      (while (!= owner 0)
-        (when (= owner (v/a cell))
-          (when (= 0 (v/d cell)) (v/put-d! cell (v/a x)))
-          (return-from :done true))
-        (set! owner (.parent (l/class owner))))
-      false)))
+    (unless (and (l/subclass? (l/owner-of x) (v/a cell))
+                 (< (+ (.slot (l/info cell)) (/ (sizeof v/Obj) 8)) (gc/words-in x)))
+      (return-from :done false))
+    (when (= 0 (v/d cell)) (v/put-d! cell (v/a x)))
+    true))
 (defn field-value :inline (Always) [(slots u64) (m (ptr cf/Member))] (-> u64)
-  (gc/acquire (index (v/raw slots) (.slot m))))
+  (val/field-value (.desc m) (gc/acquire (index (v/raw slots) (.slot m)))))
 (defn access [(cell u64) (x u64) (write bool) (value u64)] (-> u64)
   (block :done
     (let [m (l/info cell) i (.slot m) owner (v/a cell) static (cf/has? (.flags m) cf/STATIC)
@@ -112,8 +156,9 @@
       (when (and static (= v/FAIL (l/initialize! owner))) (return-from :done v/FAIL))
       (when (and (not static) (not (receiver? cell x)))
         (return-from :done (v/error! "java.lang.IncompatibleClassChangeError" (v/string (qualified cell)))))
-      (let [slots (if static (v/a (.statics (l/class owner))) (v/a (v/d x)))]
-        (if write (do (v/put! slots i (val/narrow type value)) 0) (field-value slots m))))))
+      (let [slots (if static (v/a (.statics (l/class owner))) (v/instance-fields x))]
+        (if write (do (v/put! slots i (val/field-bits (.desc m) (val/narrow type value))) 0)
+          (field-value slots m))))))
 ; Overload resolution is needed only on entry from Clojure. Java call sites
 ; already contain the descriptor, including the return type.
 (defstruct Choice [(cell u64) (score i64) (tied bool)])

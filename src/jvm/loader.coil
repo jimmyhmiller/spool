@@ -2,6 +2,7 @@
 ;;; Java code. A class owns one initialization cell shared by all its fields.
 (module jvm.loader)
 (import "jvm.classfile" :as cf)
+(import "jvm.values" :as val)
 (import "jvm.image" :as image)
 (import "jvm.bridge" :as bridge)
 (import "clj.value" :as v)
@@ -26,7 +27,7 @@
 (import "coil.string" :use [format!])
 
 (defstruct Class [(file (ptr cf/File)) (handle u64) (parent u64) (faces u64)
-                  (fields u64) (methods u64) (statics u64) (defaults u64)
+                  (fields u64) (methods u64) (statics u64) (field-count i64)
                   (init u64) (constants u64) (enum-info u64)])
 (defn class [(raw u64)] (-> (ptr Class)) (p/cast (ptr Class) raw))
 (defn classes [] (-> (ptr u64)) (p/alloc-static u64))
@@ -39,13 +40,11 @@
   (store! (initialize-fn) initialize) (store! (virtual-fn) virtual))
 (defn name [(owner u64)] (-> String) (v/string (.name (.file (class owner)))))
 (defn loaded [(name String)] (-> u64) (v/lookup (load (classes)) name))
-; The interface table belongs to the class handle for its entire lifetime.
-; Its spare b word is the back pointer to the linked class, or nil for
-; classes provided by the host. In particular a different class handle
-; with the same binary name does not inherit this link.
-(defn owner-of [(object u64)] (-> u64)
-  (if (and (v/is? object v/OBJECT) (!= 0 (v/a object)))
-    (gc/acquire (mut (.b (v/obj (v/c (v/a object)))))) 0))
+(defn owner-of [(object u64)] (-> u64) (v/java-owner object))
+(defn subclass? [(owner u64) (base u64)] (-> bool)
+  (let [(mut c) owner]
+    (while (and (!= c 0) (!= c base)) (set! c (.parent (class c))))
+    (!= c 0)))
 (defn valid-name? [(s String)] (-> bool)
   (block :done
     (let [(mut dot) true]
@@ -69,10 +68,6 @@
                       (Err [_] (v/error! "java.io.IOException" (v/string where))))))
                 :else (do))))
       0)))
-(defn default-value [(type u64)] (-> u64)
-  (let [s (v/string type)]
-    (cond (= s "float") (v/float32 0) (= s "double") (v/floating 0.0)
-          (ty/primitive? s) (v/small 0) :else 0)))
 (defn constant [(f (ptr cf/File)) (i i64)] (-> u64)
   (let [c (cf/cp f i)] (if (= 8 (.tag c)) (v/intern (v/string (.value c))) (.value c))))
 ; A member cell holds the declaring class, the class file member, its
@@ -120,7 +115,7 @@
   (block :done
     (let [c (class raw) nm (v/string (.name f))
           parent (if (= 0 (.parent f)) 0 (resolve! (v/string (.parent f))))
-          bases (v/buffer 3) methods (v/table) defaults (v/buffer 4) statics (v/buffer 4)]
+          bases (v/buffer 3) methods (v/table) statics (v/buffer 4)]
       (when (= parent v/FAIL) (return-from :done v/FAIL))
       (set! (.file c) f) (set! (.parent c) parent) (set! (.faces c) (v/buffer 2))
       (set! (.fields c) (v/table)) (set! (.methods c) (v/table))
@@ -133,7 +128,7 @@
           (v/append! bases item)))
       (when (!= 0 parent)
         (inherit! methods (.handle (class parent)))
-        (for [v (v/view (.defaults (class parent)))] (v/append! defaults v)))
+        (set! (.field-count c) (.field-count (class parent))))
       (let [cl (ty/named nm)]
         (set! (.handle c) cl)
         (v/add! (load (ty/flags)) (.name f) (v/small (& (.flags f) 0x761F)))
@@ -146,16 +141,17 @@
             (unless (and (= method "remove") (!= 0 (v/lookup methods method)))
               (expose! methods (v/intern method)))))
         (for [x (v/view (.fields f))]
-          (let [m (cf/member x) static (cf/has? (.flags m) cf/STATIC)
-                list (if static statics defaults) idx (.initial m)
-                initial (if (and static (> idx 0)) (constant f idx) (default-value (.result (.sig m))))]
-            (set! (.slot m) (v/length list))
-            (v/append! list initial)
+          (let [m (cf/member x) static (cf/has? (.flags m) cf/STATIC) idx (.initial m)]
+            (if static
+              (do (set! (.slot m) (v/length statics))
+                  (v/append! statics (if (> idx 0) (val/field-bits (.desc m) (constant f idx)) 0)))
+              (do (set! (.slot m) (.field-count c))
+                  (set! (.field-count c) (+ 1 (.field-count c)))))
             (add! (.fields c) raw m)
             (when (and (not static) (cf/has? (.flags m) cf/PUBLIC))
               (expose! methods (.name m))
               (expose! methods (v/join "-" (v/string (.name m)))))))
-        (set! (.defaults c) defaults) (set! (.statics c) statics)
+        (set! (.statics c) statics)
         (for [x (v/view (.methods f))]
           (let [m (cf/member x)]
             (add! (.methods c) raw m)
@@ -204,7 +200,11 @@
           (= 3 (v/phase cell)) (v/error! "java.lang.NoClassDefFoundError" (v/string (v/join "Could not initialize class " (name owner))))
           (and (!= (v/d cell) 0) (= (v/d cell) (sched/owner))) 0
           :else (col/delay! cell))))
+; All Java field offsets are relative to the receiver. Keep the d word
+; available for native superclass state. Interior roots
+; and barriers mark the allocation that contains the field slots.
 (defn new-object [(owner u64)] (-> u64)
-  (let [c (class owner) base (.defaults c) n (v/length base)
-        storage (v/duplicate (v/a base) n n)]
-    (v/make v/OBJECT 0 (.handle c) (col/map-new) 0 (v/two v/BOX storage owner))))
+  (let [c (class owner) x (gc/values! (+ (sizeof v/Obj) (* 8 (.field-count c))))]
+    (set! (.tag (v/obj x)) v/OBJECT)
+    (set! (.a (v/obj x)) (.handle c)) (set! (.b (v/obj x)) (col/map-new))
+    x))

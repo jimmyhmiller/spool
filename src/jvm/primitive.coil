@@ -1,0 +1,175 @@
+;;; JVM primitive values stay in native SSA variables. Integers have their
+;;; Java sign extension, including the low 32 bits after int overflow.
+;;; Only the common method ABI and runtime helpers use clj.value objects.
+(module jvm.primitive)
+(import "jvm.verify" :as verify :use [INT LONG FLOAT DOUBLE])
+(import "jvm.classfile" :as cf)
+(import "jvm.bytecode" :use [between?])
+(import "clj.value" :as v)
+(import "clj.links" :as link)
+(import "clj.cir" :as e :use [Gen])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "coil.primitive" :as p)
+
+(defn type-of [(t i64)] (-> i64)
+  (cond (= t FLOAT) op/T-F32 (= t DOUBLE) op/T-F64 :else op/T-I64))
+(defn bin [(g (ptr Gen)) (code i64) (a u32) (b u32)] (-> u32)
+  (cir/op2! (.f g) code op/T-I64 a b 0 0))
+(defn extend [(g (ptr Gen)) (x u32) (bits i64)] (-> u32)
+  (cir/op1! (.f g) op/OP-SEXT op/T-I64 x bits 0))
+(defn cast-to [(g (ptr Gen)) (code i64) (type i64) (x u32)] (-> u32)
+  (cir/op1! (.f g) code type x 0 0))
+(defn bits [(g (ptr Gen)) (t i64) (x u32)] (-> u32)
+  (if (or (= t FLOAT) (= t DOUBLE)) (cast-to g op/OP-BITCAST op/T-I64 x) x))
+(defn from-bits [(g (ptr Gen)) (t i64) (x u32)] (-> u32)
+  (if (or (= t FLOAT) (= t DOUBLE)) (cast-to g op/OP-BITCAST (type-of t) x) x))
+; Exact static signatures. These operations cannot throw, run Java
+; callbacks, or expose a reference to a temporary primitive value.
+(const DOUBLE-BITS 320)
+(const DOUBLE-RAW 321)
+(const TO-DOUBLE 322)
+(const FLOAT-BITS 323)
+(const FLOAT-RAW 324)
+(const TO-FLOAT 325)
+(const INFINITE 326)
+(const FINITE 327)
+(const FLOOR 328)
+(const CEIL 329)
+(const SQRT 330)
+(const ABS 331)
+(defn intrinsic? [(code i64)] (-> bool) (between? code DOUBLE-BITS ABS))
+(defn intrinsic [(r (ptr cf/Constant))] (-> i64)
+  (let [cl (v/string (.owner r)) nm (v/string (.name r)) sig (v/string (.desc r))]
+    (cond
+      (= cl "java.lang.Double")
+      (cond (and (= sig "(D)J") (= nm "doubleToLongBits")) DOUBLE-BITS
+            (and (= sig "(D)J") (= nm "doubleToRawLongBits")) DOUBLE-RAW
+            (and (= sig "(J)D") (= nm "longBitsToDouble")) TO-DOUBLE
+            (and (= sig "(D)Z") (= nm "isInfinite")) INFINITE
+            (and (= sig "(D)Z") (= nm "isFinite")) FINITE
+            :else 0)
+      (= cl "java.lang.Float")
+      (cond (and (= sig "(F)I") (= nm "floatToIntBits")) FLOAT-BITS
+            (and (= sig "(F)I") (= nm "floatToRawIntBits")) FLOAT-RAW
+            (and (= sig "(I)F") (= nm "intBitsToFloat")) TO-FLOAT
+            :else 0)
+      (and (= sig "(D)D") (or (= cl "java.lang.Math") (= cl "java.lang.StrictMath")))
+      (cond (= nm "floor") FLOOR (= nm "ceil") CEIL (= nm "sqrt") SQRT (= nm "abs") ABS :else 0)
+      :else 0)))
+(defn intrinsic! [(g (ptr Gen)) (code i64) (x u32)] (-> u32)
+  (cond
+    (= code TO-DOUBLE) (from-bits g DOUBLE x)
+    (= code TO-FLOAT) (from-bits g FLOAT x)
+    (or (= code INFINITE) (= code FINITE))
+    (let [magnitude (bin g op/OP-AND (bits g DOUBLE x) (e/iconst g 0x7fffffffffffffff))]
+      (e/cmp g (if (= code INFINITE) cir/P-EQ cir/P-ULT) magnitude (e/iconst g 0x7ff0000000000000)))
+    (or (= code FLOOR) (= code CEIL))
+    (e/math! g (+ link/MATH (if (= code FLOOR) 15 16)) x (cir/none))
+    (= code SQRT) (cir/op1-inst! (.f g) op/OP-FSQRT op/T-F64 x 0 0)
+    (= code ABS) (cir/op1-inst! (.f g) op/OP-FABS op/T-F64 x 0 0)
+    :else
+    (let [single (or (= code FLOAT-BITS) (= code FLOAT-RAW)) raw (bits g (if single FLOAT DOUBLE) x)
+          result (if (or (= code DOUBLE-RAW) (= code FLOAT-RAW)) raw
+                   (let [nan (cir/op2! (.f g) op/OP-FCMP op/T-I64 x x cir/F-UNE 0)]
+                     (cir/op3! (.f g) op/OP-SELECT op/T-I64 nan
+                               (e/iconst g (if single 0x7fc00000 0x7ff8000000000000)) raw 0 0)))]
+      (if single (extend g result 32) result))))
+(defn box! [(g (ptr Gen)) (t i64) (x u32)] (-> u32)
+  (cond (= t INT) (e/add g (bin g op/OP-ADD x x) 1)
+        (between? t LONG DOUBLE)
+        (let [slot (cond (= t LONG) link/INTEGER (= t FLOAT) link/JAVA-FLOAT :else link/FLOAT)
+              zero (e/iconst g 0)]
+          (e/raw-call! g slot (bits g t x) zero zero))
+        :else x))
+(defn unbox! [(g (ptr Gen)) (t i64) (x u32)] (-> u32)
+  (cond (= t INT) (bin g op/OP-ASHR x (e/iconst g 1))
+        (= t LONG)
+        (let [small (e/block! g) wide (e/cold! g) done (e/block! g) slot (e/local! g) one (e/iconst g 1)]
+          (e/branch! g (bin g op/OP-AND x one) small wide)
+          (e/at! g small) (e/assign! g slot (bin g op/OP-ASHR x one)) (e/jump! g done)
+          (e/at! g wide) (e/assign! g slot (e/ld g x 24)) (e/jump! g done)
+          (e/at! g done) (e/use! g slot))
+        (or (= t FLOAT) (= t DOUBLE))
+        (let [d (cir/load-mem! (.f g) op/T-F64 x 24 8 false)]
+          (if (= t FLOAT) (cast-to g op/OP-FPTRUNC op/T-F32 d) d))
+        :else x))
+(defn constant [(g (ptr Gen)) (t i64) (x u64)] (-> u32)
+  (cond (= t FLOAT) (cir/const! (.f g) op/T-F32 (v/b x) 0)
+        (= t DOUBLE) (cir/const! (.f g) op/T-F64 (v/a x) 0)
+        :else (e/iconst g (v/number x))))
+(defn convert [(g (ptr Gen)) (k i64) (x u32)] (-> u32)
+  (cond (= k 133) x ; int values are already sign extended
+        (= k 136) (extend g x 32)
+        (between? k 134 138) (cast-to g op/OP-SITOFP (type-of (verify/cast-to k)) x)
+        (= k 141) (cast-to g op/OP-FPEXT op/T-F64 x)
+        (= k 144) (cast-to g op/OP-FPTRUNC op/T-F32 x)
+        (between? k 139 143)
+        (cir/op1! (.f g) op/OP-FPTOSI op/T-I64 x (if (or (= k 139) (= k 142)) 32 64) 0)
+        (= k 146) (bin g op/OP-AND x (e/iconst g 65535))
+        :else (extend g x (if (= k 145) 8 16))))
+(defn negate [(g (ptr Gen)) (t i64) (x u32)] (-> u32)
+  (cond (or (= t FLOAT) (= t DOUBLE)) (cast-to g op/OP-FNEG (type-of t) x)
+        (= t INT) (extend g (bin g op/OP-SUB (e/iconst g 0) x) 32)
+        :else (bin g op/OP-SUB (e/iconst g 0) x)))
+; For exact int operands with a positive dividend and nonzero divisor,
+; drem is the integer remainder converted back to double. Round-trip
+; through 32 bits: every int including the saturation limits has an
+; exact double representation. Leave negative zero and NaNs to fmod.
+(defn double-remainder [(g (ptr Gen)) (x u32) (y u32)] (-> u32)
+  (let [a (convert g 142 x) b (convert g 142 y) zero (e/iconst g 0)
+        exact (bin g op/OP-AND (test g 151 cir/P-EQ x (convert g 135 a))
+                               (test g 151 cir/P-EQ y (convert g 135 b)))
+        safe (bin g op/OP-AND (e/cmp g cir/P-SGT a zero) (e/cmp g cir/P-NE b zero))
+        small (e/block! g) other (e/block! g) done (e/block! g) result (cir/new-var! (.f g) op/T-F64)]
+    (e/branch! g (bin g op/OP-AND exact safe) small other)
+    (e/at! g small)
+    (e/assign! g result (convert g 135 (bin g op/OP-SREM a b)))
+    (e/jump! g done)
+    (e/at! g other)
+    (e/assign! g result (e/math! g link/JAVA-FMOD x y))
+    (e/jump! g done)
+    (e/at! g done)
+    (e/use! g result)))
+; Every float input and its exact non-NaN remainder can be represented
+; in the wider format accepted by fmod.
+(defn remainder [(g (ptr Gen)) (t i64) (x u32) (y u32)] (-> u32)
+  (if (= t DOUBLE) (if (.counting g) (e/math! g link/JAVA-FMOD x y) (double-remainder g x y))
+    (convert g 144 (e/math! g link/JAVA-FMOD (convert g 141 x) (convert g 141 y)))))
+; Doubling a value by addition has the same IEEE rounding and signed
+; zero behavior as multiplication by two. It needs no constant register.
+(defn two? [(g (ptr Gen)) (t i64) (x u32)] (-> bool)
+  (let [a (cir/val (.f g) x)]
+    (and (= op/OP-CONST (cast i64 (.op a)))
+         (= (.imm a) (if (= t FLOAT) 0x40000000 0x4000000000000000)))))
+(defn binary [(g (ptr Gen)) (k i64) (t i64) (x u32) (y u32)] (-> u32)
+  (if (or (= t DOUBLE) (= t FLOAT))
+    (let [code (cond (< k 100) op/OP-FADD (< k 104) op/OP-FSUB (< k 108) op/OP-FMUL :else op/OP-FDIV)]
+      (cond (and (= code op/OP-FMUL) (two? g t x)) (cir/op2! (.f g) op/OP-FADD (type-of t) y y 0 0)
+            (and (= code op/OP-FMUL) (two? g t y)) (cir/op2! (.f g) op/OP-FADD (type-of t) x x 0 0)
+            :else (cir/op2! (.f g) code (type-of t) x y 0 0)))
+    (let [code (cond (< k 100) op/OP-ADD (< k 104) op/OP-SUB (< k 108) op/OP-MUL
+                     (< k 112) op/OP-SDIV (< k 116) op/OP-SREM
+                     (< k 122) op/OP-SHL (< k 124) op/OP-ASHR (< k 126) op/OP-LSHR
+                     (< k 128) op/OP-AND (< k 130) op/OP-OR :else op/OP-XOR)
+          a (if (= k 124) (bin g op/OP-AND x (e/iconst g 4294967295)) x)
+          b (if (between? k 120 125) (bin g op/OP-AND y (e/iconst g (if (= t INT) 31 63))) y)
+          r (bin g code a b)]
+      (if (and (= t INT) (or (< k 112) (= k 120) (= k 124))) (extend g r 32) r))))
+(defn comparison [(k i64)] (-> i64)
+  (cond (or (= k 153) (= k 159) (= k 165) (= k 198)) cir/P-EQ
+        (or (= k 154) (= k 160) (= k 166) (= k 199)) cir/P-NE
+        (or (= k 155) (= k 161)) cir/P-SLT (or (= k 156) (= k 162)) cir/P-SGE
+        (or (= k 157) (= k 163)) cir/P-SGT :else cir/P-SLE))
+;;; FCMPG/DCMPG order NaN above all numbers. FCMPL/DCMPL put it below.
+(defn test [(g (ptr Gen)) (k i64) (predicate i64) (a u32) (b u32)] (-> u32)
+  (if (= k 148) (e/cmp g predicate a b)
+    (let [high (or (= k 150) (= k 152))
+          f (cond (= predicate cir/P-EQ) cir/F-OEQ (= predicate cir/P-NE) cir/F-UNE
+                  (= predicate cir/P-SLT) (if high cir/F-OLT cir/F-ULT)
+                  (= predicate cir/P-SLE) (if high cir/F-OLE cir/F-ULE)
+                  (= predicate cir/P-SGT) (if high cir/F-UGT cir/F-OGT)
+                  :else (if high cir/F-UGE cir/F-OGE))]
+      (cir/op2! (.f g) op/OP-FCMP op/T-I64 a b f 0))))
+(defn compare [(g (ptr Gen)) (k i64) (a u32) (b u32)] (-> u32)
+  (bin g op/OP-SUB (test g k cir/P-SGT a b) (test g k cir/P-SLT a b)))

@@ -9,6 +9,14 @@ functions. The first build needs access to that revision. The comparison
 also needs a checkout of Jolt, a Chez installation with its kernel
 development files, the Clojure CLI, a JDK and Python 3.
 
+For [Java startup, warmup and sustained execution on Coil and HotSpot](JVM.md#measure-java-startup-and-warmup),
+run `make bench-jvm`. It requires the Coil build, JDK 21 and Python 3.
+Use `make bench-jvm ARGS=--rhino` to include the JavaScript interpreter
+from the unmodified Rhino 1.7.15 JAR. The report at
+`build/bench-jvm/index.html` includes separate compiler diagnostics.
+Use `tools/bench-jvm --rhino --rules app.rules` to apply one
+[custom Java policy](JVM.md#customize-the-java-optimizer) to the comparison.
+
 ## Thread safety
 
 **Rebuild old Coil Clojure programs that use cached pools or futures before

@@ -1,0 +1,91 @@
+;;; Exercise generation boundaries with the only strong reference to a
+;;; young allocation in an older object's payload. Run the internal cycle
+;;; single-threaded without publishing this test's native stack, so a
+;;; stale register cannot accidentally keep the allocation alive.
+(module clj.heap-test)
+(import "clj.heap" :as gc)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defn root [] (-> (ptr u64)) (p/alloc-static u64))
+(defn releases [] (-> (ptr i64)) (p/alloc-static i64))
+(defn release :cc (cc/NativeCc::C) [(x u64)] (-> void)
+  (store! (releases) (+ 1 (load (releases)))))
+(defn write! [(x u64) (i i64) (value u64)] (-> void)
+  (store! (index (p/cast (ptr u64) x) i) value))
+; Exercise every vector lane, both ends of the half-open address range,
+; and all possible tail sizes at each 8-byte alignment. The helper
+; returns the start of the first block that needs scalar inspection.
+(defn blocks! [] (-> void)
+  (let [(mut words) (p/zeroed (array u64 48)) storage (p/cast u64 (p/cast (ptr u64) (mut words)))
+        young (: 0x123456780000 u64) span (: 0x30000 u64)]
+    (for [skip (range 0 8)]
+      (let [start (+ storage (p/cast u64 (* 8 skip)))]
+        (for [i (range 0 40)] (write! start i (if (= 0 (& i 1)) (- young 1) (+ young span))))
+        (for [n (range 0 41)]
+          (let [end (+ start (p/cast u64 (* 8 n)))
+                tail (+ start (p/cast u64 (* 8 (& n -8))))]
+            (when (!= tail (gc/coil_clj_skip_blocks start end young span)) (panic "outside candidate range"))
+            (when (!= tail (gc/coil_clj_skip_blocks start end young 0)) (panic "empty nursery"))
+            (for [i (range 0 n)]
+              (let [block-at (+ start (p/cast u64 (* 8 (& i -8))))]
+                (write! start i (if (= 0 (& i 1)) young (- (+ young span) 1)))
+                (when (!= block-at (gc/coil_clj_skip_blocks start end young span))
+                  (panic "missed candidate {} in {} words" i n))
+                (write! start i (if (= 0 (& i 1)) (- young 1) (+ young span)))))))))))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (blocks!)
+  (gc/start!)
+  (gc/root! (root))
+  (store! (root) (gc/values! 160))
+  (gc/seal!)
+  (let [s (gc/state) image (load (root)) owner (gc/values! (- (* 2 gc/MIB) 8))
+        small (gc/values! 56) other (gc/values! 56)]
+    (gc/write! image)
+    (write! image 0 owner) (write! owner 0 small) (write! owner 1 other)
+    ; Never keep a snapshot of a suspended stack.
+    (write! image 1 (p/cast u64 (gc/stack-range)))
+    (gc/cycle! s false) (gc/cycle! s false)
+    (when (> (.minors s) 0) (panic "retained stack range"))
+    (write! image 1 0)
+    (gc/cycle! s false)
+    (when (or (= (.minors s) 0) (not (gc/recorded? small))) (panic "expected a mature graph"))
+    (let [object (gc/values! (* 2 gc/PAGE)) tail (gc/values! 32)
+          weak (gc/weak! object) last (gc/weak! tail)]
+      (write! image 2 weak) (write! image 3 last)
+      (gc/on-free! object (fnptr-of release))
+      (write! object 3 tail)
+      (write! small 6 (+ object (p/cast u64 (+ gc/PAGE 40))))
+      (gc/cycle! s false)
+      (when (or (!= object (gc/weak-value weak)) (!= tail (gc/weak-value last)) (!= 0 (load (releases))))
+        (panic "lost old-to-young interior reference"))
+      (write! small 6 0)
+      (write! owner 231011 tail)
+      (gc/cycle! s false)
+      (when (or (!= 0 (gc/weak-value weak)) (!= tail (gc/weak-value last)) (!= 1 (load (releases))))
+        (panic "young references or cleanup"))
+      (write! owner 231011 0)
+      (gc/cycle! s false)
+      (when (!= 0 (gc/weak-value last)) (panic "stale remembered reference")))
+    ; Check both ends of runs and positions on either side of a page.
+    (let [positions [(: 2 i64) 3 4 5 8189 8190 8191 8192 8193 262140 262141 262142]]
+      (for [i (range 0 (len positions))]
+        (let [x (gc/values! 32)]
+          (write! owner (get positions i) x)
+          (write! image (+ i 6) (gc/weak! x))))
+      (gc/cycle! s false)
+      (for [i (range 0 (len positions))]
+        (let [ref (load (index (p/cast (ptr u64) image) (+ i 6)))]
+          (when (= 0 (gc/weak-value ref)) (panic "lost reference at offset {}" (get positions i))))))
+    ; Let enough cycles pass to rebuild the prefix from a full trace.
+    (for [i (range 0 gc/MINOR-LIMIT)] (gc/cycle! s false))
+    (when (= 0 (.minors s)) (panic "did not renew the mature graph"))
+    (let [weak (gc/weak! owner)]
+      (write! image 4 weak)
+      (write! image 0 0)
+      (gc/cycle! s true)
+      (when (or (> (.minors s) 0) (!= (.young s) (.image-pages s))
+                (!= 0 (gc/weak-value weak)) (!= 1 (load (releases))))
+        (panic "full collection did not revisit the entire graph"))))
+  (println "Heap generation, interior references, weak references and cleanup passed")
+  0)

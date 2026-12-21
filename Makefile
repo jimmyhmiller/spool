@@ -2,7 +2,7 @@
 OPT ?= --backend native -O2
 COIL ?= $(if $(COIL_CLOJURE_COIL),$(COIL_CLOJURE_COIL),$(if $(wildcard build/toolchain/bin/coil),$(abspath build/toolchain/bin/coil),coil))
 all: build/clj
-sources := $(shell find src -name '*.coil') Coil.toml
+sources := $(shell find src -name '*.coil') src/jvm/java.rules Coil.toml
 build/darwin-arm64.o: src/ffi/darwin-arm64.S
 	@mkdir -p build
 	/usr/bin/clang -c $< -o $@
@@ -13,7 +13,17 @@ members := $(sort $(wildcard runtime/compat/*.coil))
 # macOS make compares timestamps to the second. Compare the compiler and
 # flags of each successful build directly, including rapid option changes.
 compiler := $(shell command -v "$(COIL)")
-config = printf '%s\n' "$(compiler)" "$(OPT)"
+STOGIR ?= $(COIL_CLOJURE_STOGIR)
+build-coil := "$(COIL)"
+ifneq ($(strip $(STOGIR)),)
+backend-id := $(shell tools/stogir-local "$(STOGIR)" --id)
+ifeq ($(backend-id),)
+$(error Cannot identify STOGIR=$(STOGIR))
+endif
+build-coil := tools/stogir-local "$(STOGIR)" "$(abspath $(compiler))"
+sources += tools/stogir-local
+endif
+config = printf '%s\n' "$(compiler)" "$(OPT)" "$(backend-id)"
 changed = $(shell $(config) | cmp -s - $(1).config || echo FORCE)
 build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module $(compiler) $(call changed,build/jvm-members.o)
 	@mkdir -p build
@@ -22,7 +32,7 @@ build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module $(compi
 objects := build/darwin-arm64.o build/image-arm64.o build/jvm-members.o
 build/libclj.a: $(sources) $(objects) $(compiler) $(call changed,build/libclj.a)
 	@mkdir -p build
-	"$(COIL)" build src/launcher.coil --release --lib $(OPT) -o $@
+	$(build-coil) build src/launcher.coil --release --lib $(OPT) -o "$(abspath $@)"
 	/usr/bin/ar rcs $@ $(objects)
 	@$(config) > $@.config
 build/stage0: build/libclj.a bootstrap/host.ir bootstrap/character.bin tools/link-image
@@ -46,7 +56,7 @@ clean:
 
 build/corpus: $(sources) tests/corpus.coil $(objects) $(compiler) $(call changed,build/corpus)
 	@mkdir -p build
-	"$(COIL)" build tests/corpus.coil --release $(OPT) -licucore -lz -lcompression $(foreach obj,$(objects),--link-flag $(obj)) -o $@
+	$(build-coil) build tests/corpus.coil --release $(OPT) -licucore -lz -lcompression $(foreach obj,$(objects),--link-flag "$(abspath $(obj))") -o "$(abspath $@)"
 	@$(config) > $@.config
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
@@ -61,9 +71,20 @@ test-aot: build/clj
 test-host: build/clj
 	COIL_CLOJURE_COIL="$(COIL)" tests/host/run
 
-.PHONY: test-jvm
-test-jvm: build/clj
+build/heap-test: src/rt/heap.coil src/rt/scheduler.coil tests/heap.coil build/darwin-arm64.o $(compiler) $(call changed,build/heap-test)
+	$(build-coil) build tests/heap.coil --release $(OPT) --link-flag "$(abspath build/darwin-arm64.o)" -o "$(abspath $@)"
+	@$(config) > $@.config
+.PHONY: test-heap test-jvm
+test-heap: build/heap-test
+	./build/heap-test
+test-jvm: build/clj test-heap
 	tests/jvm/run
+	tests/jvm/adaptive/run
+	python3 tests/jvm/diagnostics.py
+
+.PHONY: bench-jvm
+bench-jvm: build/clj
+	tools/bench-jvm $(ARGS)
 
 # Only the compiler and its dependencies belong in this executable.
 # Application sources and macro namespaces come from the caller's src/.

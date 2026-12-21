@@ -46,6 +46,20 @@
         (= type "byte") (v/small (p/cast i64 (p/cast i8 (v/number x))))
         (= type "short") (v/small (p/cast i64 (p/cast i16 (v/number x))))
         :else x))
+; Fields have one aligned word each. The descriptor distinguishes raw
+; primitive payloads from references, including null. A boxed number
+; stored through an Object field always retains its reference identity.
+(defn field-bits [(desc u64) (x u64)] (-> u64)
+  (cond (!= 1 (v/length desc)) x
+        (= (v/string desc) "D") (v/a x)
+        (= (v/string desc) "F") (v/b x)
+        :else (p/cast u64 (v/number x))))
+(defn field-value [(desc u64) (word u64)] (-> u64)
+  (cond (!= 1 (v/length desc)) word
+        (= (v/string desc) "D") (v/one v/DOUBLE word)
+        (= (v/string desc) "F") (v/float32 (p/cast u32 word))
+        (= (v/string desc) "J") (v/integer (p/cast i64 word))
+        :else (v/small (p/cast i64 word))))
 (defn args-in [(receiver u64) (types u64) (args (slice u64))] (-> u64)
   (block :done
     (let [out (v/buffer (+ 1 (len args)))]
@@ -64,8 +78,18 @@
 (defn primitive-array [(kind i64)] (-> u64)
   (v/intern (cond (= kind 4) "[Z" (= kind 5) "[C" (= kind 6) "[F" (= kind 7) "[D"
                   (= kind 8) "[B" (= kind 9) "[S" (= kind 10) "[I" :else "[J")))
-(defn allocate [(desc u64) (n i64)] (-> u64)
-  (ar/allocate desc n (if (= "[Z" (v/string desc)) v/FALSE 0)))
+; The storage code of a linked array type is fixed. Booleans use boxed
+; elements initialized to false, distinct from a null reference array.
+(const BOOLEANS -1)
+(defn array-code [(desc u64)] (-> i64)
+  (let [name (v/string desc)] (if (= name "[Z") BOOLEANS (cast i64 (ar/storage-code name)))))
+(defn allocate-as :inline (Always) [(desc u64) (n i64) (code i64)] (-> u64)
+  (cond (or (< n 0) (> n 2147483647) (= code BOOLEANS))
+        (ar/allocate desc n (if (= code BOOLEANS) v/FALSE 0))
+        (!= code 0) (v/zeros n desc (cast u64 code))
+        (<= n v/SHORT-COPY) (v/short-array n desc)
+        :else (v/object-array n desc)))
+(defn allocate [(desc u64) (n i64)] (-> u64) (allocate-as desc n (array-code desc)))
 (defn multi [(desc u64) (sizes (slice u64)) (index i64)] (-> u64)
   (block :done
     (let [n (v/number (get sizes index)) array (allocate desc n)]

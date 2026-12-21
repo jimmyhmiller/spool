@@ -1,0 +1,485 @@
+;;; Scalar replacement for a verified, nonescaping new/dup/<init>.
+;;; One result local may receive either an ordinary reference or values
+;;; from a fully copied factory's returns. Each field has a CIR variable
+;;; and a separate flag distinguishes real objects (including null).
+;;; No execution path can observe the identity of a removed allocation.
+(module jvm.scalar)
+(import "jvm.bytecode" :as bc :use [Plan Instruction between?])
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.verify" :as verify)
+(import "jvm.flow" :as flow)
+(import "jvm.profile" :as profile)
+(import "jvm.platform" :as platform)
+(import "jvm.rules" :as rules)
+(import "clj.heap" :as gc)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "coil.primitive" :as p)
+
+(const FIELDS 8)
+(defstruct Object [(owner u64) (active u32) (slots (array u32 FIELDS))])
+(defn object [(raw u64)] (-> (ptr Object)) (p/cast (ptr Object) raw))
+(defn slot [(obj (ptr Object)) (i i64)] (-> (ptr u32))
+  (index (p/cast (ptr u32) (mut (.slots obj))) i))
+
+; Never resolve a new class here. Require a field declared directly on
+; the exact initialized class, including for a previously cold read.
+(defn member [(owner u64) (plan (ptr Plan)) (q (ptr Instruction))] (-> u64)
+  (let [r (cf/cp (.file plan) (.a q))]
+    (if (!= (l/name owner) (v/string (.owner r))) 0
+      (let [cell (l/find-own owner (v/string (.name r)) (v/string (.desc r)) false)]
+        (if (or (= cell 0) (cf/has? (v/length cell) (| cf/STATIC cf/VOLATILE))) 0 cell)))))
+
+; Translate a local slot in a constructor to an argument position. Java
+; doubles and longs occupy two local slots but one operand position.
+(defn parameter [(m (ptr cf/Member)) (local i64)] (-> i64)
+  (block :done
+    (let [params (.params (.sig m)) (mut i) 1]
+      (for [j (range 0 (v/length params))]
+        (when (= i local) (return-from :done (+ j 1)))
+        (set! i (+ i (verify/width (verify/kind (vec/nth params j)))))))
+    -1))
+(defn self? [(q (ptr Instruction))] (-> bool)
+  (and (= 25 (.op q)) (= 0 (.a q))))
+
+; Accept only Object.<init>() followed by a sequence of assignments
+; this.field = argument, null, or a primitive literal. Decode the actual
+; linked method, even if it was too deep for another inline decision.
+; A binding holds the argument position (0 for a literal), field and
+; literal bits. The verifier has already checked their operand types.
+(defn bindings [(owner u64) (cell u64)] (-> u64)
+  (block :done
+    (let [f (.file (l/class owner)) m (l/info cell)]
+      (when (or (!= owner (v/a cell)) (!= "<init>" (v/string (.name m)))
+                (cf/has? (.flags m) (| cf/STATIC (| cf/SYNCHRONIZED cf/NATIVE)))
+                (!= 0 (.handlers m)) (= 0 (.code m)) (> (v/length (.code m)) 80)
+                (!= "java.lang.Object" (v/string (.parent f)))
+                (!= 0 (l/find-own owner "finalize" "()V" true)))
+        (return-from :done 0))
+      (let [p (bc/decode f m) out (v/buffer 2)]
+        (verify/verify! p)
+        (unless (bc/ok? p) (return-from :done 0))
+        (let [first (bc/at p 0)]
+          (unless (and (self? first) (< (.next first) (.size p))) (return-from :done 0))
+          (let [init (bc/at p (.next first)) (mut pc) (.next init)]
+            (unless (= 183 (.op init)) (return-from :done 0))
+            (let [r (cf/cp f (.a init))]
+              (unless (and (= "java.lang.Object" (v/string (.owner r)))
+                           (= "<init>" (v/string (.name r))) (= "()V" (v/string (.desc r))))
+                (return-from :done 0)))
+            (while (< pc (.size p))
+              (let [q (bc/at p pc)]
+                (when (and (= 177 (.op q)) (= (.next q) (.size p))) (return-from :done out))
+                (unless (and (self? q) (< (.next q) (.size p))) (return-from :done 0))
+                (let [src (bc/at p (.next q)) k (.op src)
+                      arg (cond (between? k 21 25) (parameter m (.a src))
+                                (between? k 1 17) 0 :else -1)]
+                  (when (or (< arg 0) (>= (.next src) (.size p))) (return-from :done 0))
+                  (let [write (bc/at p (.next src))]
+                    (unless (= 181 (.op write)) (return-from :done 0))
+                    (let [field (member owner p write)
+                          literal (cond (= k 1) 0 (<= k 8) (- k 3) (<= k 10) (- k 9)
+                                        (or (= k 11) (= k 14)) 0 (= k 12) 1065353216
+                                        (= k 13) 1073741824 (= k 15) 4607182418800017408
+                                        :else (.a src))]
+                      (when (= field 0) (return-from :done 0))
+                      (v/append! out (v/make v/BOX arg field (v/small literal) 0 0)))
+                    (set! pc (.next write))))))))))
+    0))
+
+; A straight-line argument expression may call arbitrary code, but no
+; instruction in it can consume, duplicate or store a protected operand.
+; The enclosing method has no handlers, and any exception leaves it.
+(defn expression? [(p (ptr Plan)) (q (ptr Instruction)) (first i64)] (-> bool)
+  (let [k (.op q)]
+    (and (>= (- (.depth q) (.pops q)) first)
+         (or (flow/pure? p q) (and (= k 18) (= 8 (.tag (cf/cp (.file p) (.a q)))))
+             (and (= k 19) (= 8 (.tag (cf/cp (.file p) (.a q)))))
+             (= k 178) (= k 180) (= k 182) (= k 184) (= k 185) (= k 190)
+             (between? k 46 53)))))
+; There must be a single surviving alias after the constructor.
+(defn initializer [(p (ptr Plan)) (alloc (ptr Instruction))] (-> i64)
+  (block :done
+    (when (or (!= 187 (.expansion alloc)) (!= 0 (.depth alloc)) (.in-loop alloc)
+              (>= (.next alloc) (.size p))) (return-from :done 0))
+    (let [dup (bc/at p (.next alloc)) (mut pc) (.next dup)]
+      (unless (and (= 89 (.op dup)) (= 0 (.incoming dup))) (return-from :done 0))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q)]
+          (when (!= 0 (.incoming q)) (return-from :done 0))
+          (when (and (= k 183) (= profile/LINKED-CALL (.expansion q)) (!= 0 (.aliases q))
+                     (= 1 (v/length (.aliases q))) (= 1 (- (.depth q) (.pops q)))
+                     (= (.locals (.method p)) (v/number (v/item (.aliases q) 0))))
+            (return-from :done pc))
+          (unless (expression? p q 2) (return-from :done 0))
+          (set! pc (.next q)))))
+    0))
+
+; A receiver allocated here has an exact class. Recognize only genuine
+; one-field getter/setter bodies on that class. This also checks cold
+; uses in branches that were never seen by the method profiler.
+(defn accessor [(owner u64) (p (ptr Plan)) (call (ptr Instruction))] (-> u64)
+  (block :done
+    (let [r (cf/cp (.file p) (.a call)) write (= 2 (.pops call))]
+      (unless (and (= (l/name owner) (v/string (.owner r)))
+                   (if write (= 0 (.result call)) (and (= 1 (.pops call)) (!= 0 (.result call)))))
+        (return-from :done 0))
+      (let [cell (l/find-own owner (v/string (.name r)) (v/string (.desc r)) true)]
+        (when (= 0 cell) (return-from :done 0))
+        (let [m (l/info cell)]
+          (when (or (cf/has? (.flags m) (| cf/STATIC (| cf/SYNCHRONIZED cf/NATIVE)))
+                    (!= 0 (.handlers m)) (= 0 (.code m)) (> (v/length (.code m)) 8))
+            (return-from :done 0))
+          (let [body (bc/decode (.file (l/class owner)) m)]
+            (verify/verify! body)
+            (unless (bc/ok? body) (return-from :done 0))
+            (let [first (bc/at body 0) (mut pc) (.next first)]
+              (unless (and (self? first) (< pc (.size body))) (return-from :done 0))
+              (when write
+                (let [src (bc/at body pc)]
+                  (unless (and (between? (.op src) 21 25) (= 1 (.a src))) (return-from :done 0))
+                  (set! pc (.next src))))
+              (when (>= pc (.size body)) (return-from :done 0))
+              (let [field (bc/at body pc)]
+                (unless (and (= (.op field) (if write 181 180)) (< (.next field) (.size body)))
+                  (return-from :done 0))
+                (let [end (bc/at body (.next field))]
+                  (unless (and (= (.next end) (.size body))
+                               (if write (= (.op end) 177) (between? (.op end) 172 176)))
+                    (return-from :done 0)))
+                (member owner body field)))))))))
+
+; Reject even a partial overwrite by a two-slot primitive. A negative
+; store denotes a formal parameter, which must also never be reassigned.
+(defn single? [(p (ptr Plan)) (local i64) (store i64)] (-> bool)
+  (block :done
+    (let [m (.method p) (mut pc) 0
+          first (+ (.slots (.sig m)) (if (cf/has? (.flags m) cf/STATIC) 0 1))]
+      (when (>= store 0)
+        (let [save (bc/at p store)]
+          (unless (and (= 58 (.op save)) (= local (.a save)) (not (.in-loop save))
+                       (= 0 (.incoming save)) (>= local first)) (return-from :done false))))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q)]
+          (when (or (and (or (= k 55) (= k 57)) (= local (+ 1 (.a q))))
+                    (and (= local (.a q)) (!= pc store) (or (between? k 54 58) (= k 132))))
+            (return-from :done false))
+          (set! pc (.next q)))))
+    true))
+
+; An invokevirtual can only take a scalar argument if dispatch has no
+; slow edge. Prove that this call's receiver is a local initialized by
+; exactly one linked new/dup/constructor of the profiled concrete class.
+(defn exact? [(p (ptr Plan)) (call i64) (base i64) (key u64)] (-> bool)
+  (block :done
+    (let [owner (v/linked-class key) (mut at) 0 (mut local) -1]
+      (when (= 0 owner) (return-from :done false))
+      (while (< at call)
+        (let [q (bc/at p at)]
+          (cond (and (= 25 (.op q)) (= base (.depth q))) (set! local (.a q))
+                (or (!= 0 (.incoming q)) (not (expression? p q (+ base 1)))) (set! local -1)
+                :else (do))
+          (set! at (.next q))))
+      (when (< local 0) (return-from :done false))
+      (set! at 0)
+      (while (< at call)
+        (let [q (bc/at p at)]
+          (when (and (= 187 (.expansion q)) (= owner (v/settled-d (.profile q))))
+            (let [pc (initializer p q)]
+              (when (and (> pc 0) (< (.next (bc/at p pc)) call)
+                         (single? p local (.next (bc/at p pc))))
+                (return-from :done true))))
+          (set! at (.next q)))))
+    false))
+
+(defn argument-local [(m (ptr cf/Member)) (arg i64)] (-> i64)
+  (let [params (.params (.sig m)) first (if (cf/has? (.flags m) cf/STATIC) 0 1) (mut slot) first]
+    (if (< arg first) 0
+      (do (for [i (range 0 (- arg first))]
+            (set! slot (+ slot (verify/width (verify/kind (vec/nth params i))))))
+          slot))))
+
+; Add proposed operations to a private list. The caller installs them
+; only after all aliases have been accounted for. A zero field denotes
+; a complete virtual call whose receiver was proven exact.
+(defn use! [(uses u64) (q (ptr Instruction)) (field u64)] (-> void)
+  (v/append! uses (v/two v/BOX (p/cast u64 q) field)))
+(defn argument! [(p (ptr Plan)) (targets u64) (pc i64) (arg i64) (owner u64) (known bool) (uses u64)] (-> bool)
+  (block :done
+    (when (= targets 0) (return-from :done false))
+    (let [site (profile/target targets pc) q (bc/at p pc)]
+      (when (or (= 0 site) (!= 0 (v/d site))) (return-from :done false))
+      (let [inner (p/cast (ptr Plan) (v/b site)) m (.method inner)]
+        (when (or (= 0 (.whole inner)) (!= 0 (.handlers m))) (return-from :done false))
+        (when (= 182 (.op q))
+          (unless (or (and known (= arg 0) (= owner (v/linked-class (v/a site))))
+                      (exact? p pc (- (.depth q) (.pops q)) (v/a site)))
+            (return-from :done false))
+          (use! uses q 0))
+        (uses! inner (.children inner) (argument-local m arg) -1 -1 owner known uses)))))
+
+; Follow one operand until the instruction that consumes it. In a Java
+; compound assignment, dup/getfield consumes a second copy while leaving
+; the original receiver underneath the expression for the new value.
+(defn consumer! [(p (ptr Plan)) (targets u64) (load-ref (ptr Instruction)) (owner u64)
+                 (known bool) (uses u64)] (-> bool)
+  (block :done
+    (let [base (.depth load-ref) (mut pc) (.next load-ref)]
+      (when (and (< pc (.size p)) (= 89 (.op (bc/at p pc))))
+        (let [dup (bc/at p pc)]
+          (when (or (!= 0 (.incoming dup)) (>= (.next dup) (.size p))) (return-from :done false))
+          (let [read (bc/at p (.next dup))]
+            (unless (and (= 180 (.op read)) (= 0 (.incoming read))) (return-from :done false))
+            (let [field (member owner p read)]
+              (when (= field 0) (return-from :done false))
+              (use! uses read field))
+            (set! pc (.next read)))))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q) arg (- base (- (.depth q) (.pops q)))]
+          (when (!= 0 (.incoming q)) (return-from :done false))
+          (when (>= arg 0)
+            (let [field (cond (!= arg 0) 0 (or (= k 180) (= k 181)) (member owner p q)
+                              (= k 182) (accessor owner p q) :else 0)]
+              (when (!= 0 field) (use! uses q field) (return-from :done true))
+              (return-from :done (and (or (= k 184) (= k 182)) (< arg (.pops q))
+                                      (argument! p targets pc arg owner known uses)))))
+          (unless (expression? p q (+ base 1)) (return-from :done false))
+          (set! pc (.next q)))))
+    false))
+; An unseen call may publish an otherwise private value. Only permit
+; materialization when no earlier copy of its local can still be on the
+; operand stack. Start at an empty stack and reject intervening joins
+; and loads of that same local. The test is conservative for nested
+; expressions like x.set(x.unknown()), which must keep a real object.
+(defn isolated? [(p (ptr Plan)) (local i64) (at i64)] (-> bool)
+  (let [(mut pc) 0 (mut clear) false]
+    (while (<= pc at)
+      (let [q (bc/at p pc)]
+        (cond (= 0 (.depth q)) (set! clear true)
+              (!= 0 (.incoming q)) (set! clear false)
+              :else (do))
+        (when (and (< pc at) (= 25 (.op q)) (= local (.a q))) (set! clear false))
+        (set! pc (.next q))))
+    clear))
+(defn cold-argument? [(p (ptr Plan)) (at i64) (local i64)] (-> bool)
+  (block :done
+    (let [arg (bc/at p at) base (.depth arg) (mut pc) (.next arg)]
+      (while (< pc (.size p))
+        (let [q (bc/at p pc)]
+          (when (!= 0 (.incoming q)) (return-from :done false))
+          (when (<= (- (.depth q) (.pops q)) base)
+            (return-from :done
+              (and (= 184 (.op q)) (!= 0 (.profile q)) (= 0 (.calls q)) (isolated? p local at)
+                   (rules/expand? p pc (profile/method-name (.name (.file p)) (.name (.method p)))
+                                  "jvm.materialize" (.calls q)))))
+          (unless (expression? p q (+ base 1)) (return-from :done false))
+          (set! pc (.next q)))))
+    false))
+(defn uses! [(p (ptr Plan)) (targets u64) (local i64) (store i64) (returned i64)
+             (owner u64) (known bool) (uses u64)] (-> bool)
+  (block :done
+    (unless (single? p local store) (return-from :done false))
+    (let [(mut pc) 0]
+      (while (< pc (.size p))
+        (let [q (bc/at p pc)]
+          (when (and (= 25 (.op q)) (= local (.a q)) (!= pc returned))
+            (cond (< pc store) (return-from :done false)
+                  (and known (>= store 0) (< returned 0) (cold-argument? p pc local))
+                  (use! uses q 0)
+                  (not (consumer! p targets q owner known uses)) (return-from :done false)
+                  :else (do)))
+          (set! pc (.next q)))))
+    true))
+
+; Once a virtual constructor finishes, this path must return that
+; object. Permit straight-line mutations between the store and return.
+; Other branches of the factory may still return ordinary references.
+(defn returns! [(p (ptr Plan)) (targets u64) (end i64) (owner u64) (uses u64)] (-> bool)
+  (block :done
+    (let [save (bc/at p end) local (.a save) (mut pc) (.next save)]
+      (when (!= 0 (.incoming save)) (return-from :done false))
+      (when (= 176 (.op save)) (return-from :done true))
+      (unless (= 58 (.op save)) (return-from :done false))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q)]
+          (when (or (!= 0 (.incoming q)) (bc/conditional? k) (bc/switch? k)
+                    (= 167 k) (between? k 172 177) (= k 191))
+            (return-from :done false))
+          (when (and (= 25 k) (= local (.a q)) (< (.next q) (.size p)))
+            (let [r (bc/at p (.next q))]
+              (when (and (= 176 (.op r)) (= 0 (.incoming r)))
+                (return-from :done (uses! p targets local end pc owner true uses)))))
+          (set! pc (.next q)))))
+    false))
+
+(defn result! [(p (ptr Plan)) (targets u64) (pc i64) (owner u64) (known bool) (uses u64)] (-> bool)
+  (let [q (bc/at p pc) k (.op q)]
+    (cond (= k 58) (uses! p targets (.a q) pc -1 owner known uses)
+          (and (= 0 (.incoming q)) (= 1 (.pops q)) (or (= k 180) (= k 182)))
+          (let [field (if (= 180 k) (member owner p q) (accessor owner p q))]
+            (if (= 0 field) false (do (use! uses q field) true)))
+          :else false)))
+
+(defn install! [(uses u64) (group u64)] (-> void)
+  (for [use (v/view uses)]
+    (let [q (p/cast (ptr Instruction) (v/a use)) field (v/b use)]
+      (cond (= 25 (.op q)) (set! (.replacement q) (v/one v/BOX group))
+            (= field 0) (set! (.exact q) true)
+            :else (set! (.replacement q) (v/make v/BOX (.slot (l/info field)) group field 0 0))))))
+
+; Return the group shared by the allocation, initialization and uses.
+(defn candidate [(caller (ptr Plan)) (targets u64) (store i64) (p (ptr Plan)) (at i64)
+                 (name String) (prior u64)] (-> u64)
+  (block :done
+    (let [alloc (bc/at p at) pc (initializer p alloc)]
+      (when (or (= pc 0) (!= 0 (.replacement alloc))) (return-from :done prior))
+      (let [init (bc/at p pc) end (.next init) owner (v/settled-d (.profile alloc))
+            target (v/settled-d (.profile init))]
+        (when (or (>= end (.size p)) (= 0 target) (= owner 0)
+                  (not (between? (.field-count (l/class owner)) 1 FIELDS))
+                  (and (!= prior 0) (!= owner (.owner (object prior))))
+                  (not (rules/expand? p at name "jvm.scalarObject" (.calls alloc))))
+          (return-from :done prior))
+        (let [writes (bindings owner (v/b target))]
+          (when (= writes 0) (return-from :done prior))
+          (let [(mut group) prior uses (v/buffer 2)
+                chain (rules/expand? p at name "jvm.scalarArguments" (.calls alloc))]
+            (when (and (!= caller p) (not (returns! p (if chain (.children p) 0) end owner uses)))
+              (return-from :done prior))
+            (when (= 0 group)
+              (unless (and (result! caller (if chain targets 0) (if (= caller p) end store) owner (= caller p) uses)
+                           (> (v/length uses) 0))
+                (return-from :done 0))
+              (set! group (gc/values! (sizeof Object)))
+              (set! (.owner (object group)) owner))
+            (install! uses group)
+            (set! (.replacement alloc) (v/one v/BOX group))
+            (set! (.replacement init) (v/make v/BOX 0 group writes 0 0))
+            group))))))
+
+; Values held in locals must be created outside loops. A factory whose
+; result is consumed immediately can also run in a loop. Reset its
+; parallel fields at each invocation, including before a null return.
+(defn plan! [(p (ptr Plan)) (name String) (targets u64)] (-> u64)
+  (block :done
+    (when (or (= targets 0) (> (.size p) profile/MAX-HELPER) (!= 0 (.handlers (.method p)))) (return-from :done 0))
+    (let [(mut pc) 0 (mut out) (.groups p)]
+      (when (and (!= 0 out) (>= (v/length out) 8)) (return-from :done out))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) (mut group) (: 0 u64)]
+          (cond
+            (!= 0 (.group q)) (do)
+            (= 187 (.expansion q)) (set! group (candidate p targets 0 p pc name 0))
+            (and (= 184 (.op q)) (= verify/REF (.result q)) (< (.next q) (.size p))
+                 (let [k (.op (bc/at p (.next q)))] (or (= k 58) (= k 180) (= k 182))))
+            (let [site (profile/target targets pc)]
+              (when (!= 0 site)
+                (let [inner (p/cast (ptr Plan) (v/b site))]
+                  (when (and (!= 0 (.whole inner)) (= 0 (.handlers (.method inner))))
+                    (let [callee (profile/method-name (.name (.file inner)) (.name (.method inner))) (mut at) 0]
+                      (while (< at (.size inner))
+                        (let [step (bc/at inner at)]
+                          (when (= 187 (.expansion step))
+                            (set! group (candidate p targets (.next q) inner at callee group)))
+                          (set! at (.next step)))))))))
+            :else (do))
+          (when (!= group 0)
+            (set! (.group q) group)
+            (when (= out 0) (set! out (v/buffer 2)))
+            (v/append! out group)
+            (when (= 8 (v/length out)) (break)))
+          (set! pc (.next q))))
+      out)))
+
+; When a useful call did not fit, run escape analysis before emitting
+; code. Keep successful groups for lowering. A newly copied body may
+; allow another group to be proved, but must never replace an old one.
+(defn reclaim! [(p (ptr Plan)) (targets u64) (b (ptr profile/Budget))] (-> void)
+  (when (and (!= 0 targets) (> (v/length targets) 0))
+    (let [name (profile/method-name (.name (.file p)) (.name (.method p))) (mut keep) 0]
+      (set! (.groups p) (plan! p name targets))
+      (for [site (v/view targets)]
+        (if (!= 0 (.replacement (bc/at p (v/length site))))
+          (profile/refund! b site)
+          (let [(mut t) site]
+            (v/put-item! targets keep site)
+            (set! keep (+ 1 keep))
+            (while (and (!= t 0) (!= t v/TRUE))
+              (let [child (p/cast (ptr Plan) (v/b t))]
+                (when (!= 0 (.whole child)) (reclaim! child (.children child) b)))
+              (set! t (v/d t))))))
+      (v/set-length! targets keep))))
+
+; A private deque used only through its front is a stack. Restrict the
+; receiver to one definition and each use to a single straight-line
+; sequence. Neither the receiver nor the new value may refer to the
+; deque through a second local. The only optional intermediate work is
+; loading an argument and reading one field from that argument.
+(const CAPACITY 16)
+(defn deque-call [(p (ptr Plan)) (pc i64) (local i64)] (-> i64)
+  (block :done
+    (let [(mut at) pc (mut arg) false (mut field) false]
+      (while (< at (.size p))
+        (let [q (bc/at p at) k (.op q)]
+          (when (!= 0 (.incoming q)) (return-from :done 0))
+          (cond
+            (and (= 182 k) (= (.pops q) (if arg 2 1))
+                 (= platform/QUEUE (platform/method-id k (cf/cp (.file p) (.a q)))))
+            (return-from :done at)
+            (and (not arg) (or (and (= k 25) (!= local (.a q))) (= k 1)
+                               (and (or (= k 18) (= k 19)) (= 8 (.tag (cf/cp (.file p) (.a q)))))))
+            (set! arg true)
+            (and arg (not field) (= k 180) (= verify/REF (.result q))) (set! field true)
+            :else (return-from :done 0))
+          (set! at (.next q)))))
+    0))
+(defn deque-uses [(p (ptr Plan)) (store i64)] (-> u64)
+  (block :done
+    (let [save (bc/at p store) local (.a save) m (.method p) (mut pc) 0
+          first (+ (.slots (.sig m)) (if (cf/has? (.flags m) cf/STATIC) 0 1))
+          uses (v/buffer 4)]
+      (unless (and (= 58 (.op save)) (= 0 (.incoming save)) (>= local first)) (return-from :done 0))
+      (while (< pc (.size p))
+        (let [q (bc/at p pc) k (.op q)]
+          (when (= local (.a q))
+            (when (and (!= pc store) (or (between? k 54 58) (= k 132))) (return-from :done 0))
+            (when (= k 25)
+              (let [at (deque-call p (.next q) local)]
+                (when (or (< pc store) (= at 0)) (return-from :done 0))
+                (v/append! uses (v/small at)))))
+          (set! pc (.next q))))
+      (if (= 0 (v/length uses)) 0 uses))))
+; Require an observed, successful no-argument platform constructor. Its
+; sole surviving alias must be the value immediately saved by astore.
+(defn deque-at! [(p (ptr Plan)) (pc i64) (name String)] (-> i64)
+  (block :done
+    (let [alloc (bc/at p pc)]
+      (when (or (!= 0 (.depth alloc)) (.in-loop alloc) (>= (.next alloc) (.size p))
+                (!= "java.util.ArrayDeque" (v/string (.value (cf/cp (.file p) (.a alloc))))))
+        (return-from :done 0))
+      (let [dup (bc/at p (.next alloc))]
+        (unless (and (= 89 (.op dup)) (= 0 (.incoming dup)) (< (.next dup) (.size p))) (return-from :done 0))
+        (let [init (bc/at p (.next dup)) site (.profile init) store (.next init)]
+          (unless (and (= 183 (.op init)) (= 0 (.incoming init)) (< store (.size p)) (!= site 0)
+                       (!= 0 (.aliases init)) (= 1 (v/length (.aliases init)))
+                       (= v/TRUE (gc/acquire (mut (.meta (v/obj site)))))
+                       (rules/expand? p pc name "jvm.localDeque" (.calls alloc)))
+            (return-from :done 0))
+          (let [uses (deque-uses p store)]
+            (when (= 0 uses) (return-from :done 0))
+            (set! (.deque alloc) true)
+            (set! (.deque init) true)
+            (for [at (v/view uses)] (set! (.deque (bc/at p (v/number at))) true))
+            (+ 1 (.a (bc/at p store)))))))))
+(defn local-deque! [(p (ptr Plan)) (name String)] (-> i64)
+  (block :done
+    (when (and (= 0 (.handlers (.method p))) (<= (.size p) 512))
+      (let [(mut pc) 0]
+        (while (< pc (.size p))
+          (let [q (bc/at p pc)]
+            (when (and (= 187 (.op q)) (> (.calls q) 0))
+              (let [local (deque-at! p pc name)]
+                (when (> local 0) (return-from :done local))))
+            (set! pc (.next q))))))
+    0))

@@ -1,0 +1,176 @@
+;;; Java platform signatures shared by baseline, AOT and tiered code.
+;;; An unrecognized receiver always continues into normal Java dispatch.
+(module jvm.platform)
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.values" :as val)
+(import "clj.arrayops" :as ao)
+(import "clj.boxed" :as boxed)
+(import "clj.charset" :as cs)
+(import "clj.lists" :as lists)
+(import "clj.locale" :as locale)
+(import "clj.threads" :as th)
+(import "clj.text-buffer" :as tb)
+(import "clj.types" :as ty)
+(import "clj.value" :as v)
+(import "clj.scheduler" :as sched)
+(import "coil.primitive" :as p)
+
+; Nonzero expansion codes below 256 are JVM memory opcodes. Platform
+; operations must match the entire method descriptor and invocation kind.
+(const BOX-DOUBLE 256)
+(const BOX-BOOL 257)
+(const IS-NAN 258)
+(const DOUBLE-VALUE 259)
+(const BOOL-VALUE 260)
+(const BOOL-TRUE 261)
+(const BOOL-FALSE 262)
+(const BOOL-EQUALS 263)
+(const ARRAYCOPY 264)
+(const EQUALS 265)
+(const OBJECT-INIT 266)
+(const BOX-INT 267)
+(const BOX-LONG 268)
+(const INT-VALUE 269)
+(const QUEUE 270)
+(const THREAD-LOCAL 271)
+(const PARSE-DOUBLE 272)
+(const STRING-CHARS 273)
+(const APPEND-STRING 274)
+(const APPEND-CHAR 275)
+(const LIST-ADD 276)
+(const FILL-REFS 277)
+(const IS-INSTANCE 278)
+(const LOCALE-UPPER 279)
+(const LOCALE-LOWER 280)
+(defn boolean-field [(r (ptr cf/Constant))] (-> i64)
+  (if (and (= "java.lang.Boolean" (v/string (.owner r))) (= "Ljava/lang/Boolean;" (v/string (.desc r))))
+    (cond (= "TRUE" (v/string (.name r))) BOOL-TRUE (= "FALSE" (v/string (.name r))) BOOL-FALSE :else 0) 0))
+(defn wrapper? [(owner String)] (-> bool)
+  (or (= owner "java.lang.Number") (= owner "java.lang.Double") (= owner "java.lang.Float")
+      (= owner "java.lang.Byte") (= owner "java.lang.Short") (= owner "java.lang.Integer")
+      (= owner "java.lang.Long")))
+(defn method-id [(k i64) (r (ptr cf/Constant))] (-> i64)
+  (let [owner (v/string (.owner r))
+        name (v/string (.name r)) sig (v/string (.desc r))]
+    (cond (and (= k 182) (= owner "java.lang.Class") (= name "isInstance")
+               (= sig "(Ljava/lang/Object;)Z")) IS-INSTANCE
+          (and (= k 184) (= owner "java.lang.Double") (= name "valueOf")
+               (= sig "(D)Ljava/lang/Double;")) BOX-DOUBLE
+          (and (= k 184) (= owner "java.lang.Boolean") (= name "valueOf")
+               (= sig "(Z)Ljava/lang/Boolean;")) BOX-BOOL
+          (and (= k 184) (= owner "java.lang.Double") (= name "isNaN") (= sig "(D)Z")) IS-NAN
+          (and (= k 184) (= owner "java.lang.Double") (= name "parseDouble")
+               (= sig "(Ljava/lang/String;)D")) PARSE-DOUBLE
+          (and (= k 183) (= owner "java.lang.String") (= name "<init>")
+               (or (= sig "([C)V") (= sig "([CII)V"))) STRING-CHARS
+          (and (= k 182) (= owner "java.lang.String") (= sig "(Ljava/util/Locale;)Ljava/lang/String;"))
+          (cond (= name "toUpperCase") LOCALE-UPPER (= name "toLowerCase") LOCALE-LOWER :else 0)
+          (and (= k 182) (= owner "java.lang.StringBuilder") (= name "append"))
+          (cond (= sig "(Ljava/lang/String;)Ljava/lang/StringBuilder;") APPEND-STRING
+                (= sig "(C)Ljava/lang/StringBuilder;") APPEND-CHAR :else 0)
+          (and (or (and (= k 185) (or (= owner "java.util.List") (= owner "java.util.Collection")))
+                   (and (= k 182) (= owner "java.util.ArrayList")))
+               (= name "add") (= sig "(Ljava/lang/Object;)Z")) LIST-ADD
+          (and (= k 184) (= owner "java.util.Arrays") (= name "fill")
+               (or (= sig "([Ljava/lang/Object;IILjava/lang/Object;)V")
+                   (= sig "([Ljava/lang/Object;Ljava/lang/Object;)V"))) FILL-REFS
+          (and (= k 182) (wrapper? owner)
+               (= name "doubleValue") (= sig "()D")) DOUBLE-VALUE
+          (and (= k 182) (= owner "java.lang.Boolean") (= name "booleanValue") (= sig "()Z")) BOOL-VALUE
+          (and (= k 182) (= owner "java.lang.Boolean") (= name "equals")
+               (= sig "(Ljava/lang/Object;)Z")) BOOL-EQUALS
+          (and (= k 183) (= owner "java.lang.Object") (= name "<init>") (= sig "()V")) OBJECT-INIT
+          (and (= k 184) (= owner "java.lang.System") (= name "arraycopy")
+               (= sig "(Ljava/lang/Object;ILjava/lang/Object;II)V")) ARRAYCOPY
+          (and (= k 184) (= owner "java.util.Objects") (= name "equals")
+               (= sig "(Ljava/lang/Object;Ljava/lang/Object;)Z")) EQUALS
+          (and (= k 184) (= owner "java.lang.Integer") (= name "valueOf")
+               (= sig "(I)Ljava/lang/Integer;")) BOX-INT
+          (and (= k 184) (= owner "java.lang.Long") (= name "valueOf")
+               (= sig "(J)Ljava/lang/Long;")) BOX-LONG
+          (and (= k 182) (wrapper? owner) (= name "intValue") (= sig "()I")) INT-VALUE
+          (and (= k 182) (= owner "java.lang.ThreadLocal") (= name "get")
+               (= sig "()Ljava/lang/Object;")) THREAD-LOCAL
+          (and (= k 182) (= owner "java.util.ArrayDeque")
+               (or (and (or (= name "poll") (= name "removeFirst")) (= sig "()Ljava/lang/Object;"))
+                   (and (= name "addFirst") (= sig "(Ljava/lang/Object;)V"))
+                   (and (= name "isEmpty") (= sig "()Z")))) QUEUE
+          :else 0)))
+(defn bit [(yes bool)] (-> u64) (v/small (if yes 1 0)))
+; Locale instances are provided by a library. Use its regular lookup
+; under the scheduler lock, then convert the immutable text outside it.
+; An unchanged string must keep its identity.
+(defn change-case [(text u64) (language u64) (upper bool)] (-> u64)
+  (let [took (sched/take!) loc (locale/of language)]
+    (sched/drop! took)
+    (if (= loc v/FAIL) v/FAIL
+      (let [s (v/string text) out (locale/change-case s upper loc)]
+        (if (and (!= out v/FAIL) (= (v/string out) s)) text out)))))
+(defn append! [(x u64) (y u64) (unit bool)] (-> u64)
+  (let [took (sched/take!)]
+    (if unit (tb/append-code! x (& 65535 (p/cast i64 y)))
+      (if (= y 0) (tb/append-text! x "null") (tb/append! x y)))
+    (sched/drop! took) x))
+; A plain ArrayList is the only receiver accepted by this operation.
+; Use the list's normal mutation logic to preserve iterator invalidation.
+(defn add-one! [(x u64) (y u64)] (-> u64)
+  (let [took (sched/take!) b (lists/buffer x)]
+    (lists/ensure! x (+ 1 (v/length b))) (v/append! b y) (lists/bump! b)
+    (sched/drop! took) (v/small 1)))
+(defn apply [(id i64) (x u64) (args (slice u64)) (r (ptr cf/Constant))] (-> u64)
+  (cond
+    (= id OBJECT-INIT) (if (!= 0 (l/owner-of x)) x v/ABSENT)
+    (and (or (= id APPEND-STRING) (= id APPEND-CHAR)) (v/is? x v/STRING-BUILDER) (= 0 (v/length x)))
+    (let [y (get args 1)]
+      (cond (= id APPEND-CHAR) (append! x (p/cast u64 (v/number y)) true)
+            (or (= 0 y) (v/is? y v/STR)) (append! x y false)
+            :else v/ABSENT))
+    (and (= id LIST-ADD) (v/flavor? x v/JLIST) (!= 0 (v/a x)) (= (v/a x) (load (lists/array-class)))
+         (= (v/c x) 0) (v/is? (v/d x) v/BOX)
+         (= 0 (lists/flags x)) (= 0 (v/b (v/d x))))
+    (add-one! x (get args 1))
+    (and (= id FILL-REFS) (v/is? x v/ARRAY) (!= 0 (v/b x)) (> (v/length (v/b x)) 2))
+    (ao/typed-store! "fill" args)
+    (= id ARRAYCOPY)
+    (ao/arraycopy x (v/number (get args 1)) (get args 2) (v/number (get args 3)) (v/number (get args 4)))
+    (= id EQUALS)
+    (let [y (get args 1)]
+      (cond (= x y) (v/small 1) (= x 0) (v/small 0)
+            (v/is? x v/STR) (bit (and (v/is? y v/STR) (= (v/string x) (v/string y))))
+            :else v/ABSENT))
+    (= id BOX-INT) (val/box 1 (v/number x) true)
+    (= id BOX-LONG) (val/box 0 (v/number x) true)
+    (= id PARSE-DOUBLE) (boxed/parse-real x false)
+    (and (= id STRING-CHARS) (v/is? x v/CLASS))
+    (let [a (get args 1)]
+      (if (and (v/is? a v/ARRAY) (= (v/c a) v/A-CHAR))
+        (if (= (len args) 2) (cs/from-array a 0 (v/length a) 0)
+          (cs/from-array a (v/number (get args 2)) (v/number (get args 3)) 0))
+        v/ABSENT))
+    (and (or (= id LOCALE-UPPER) (= id LOCALE-LOWER)) (v/is? x v/STR))
+    (change-case x (get args 1) (= id LOCALE-UPPER))
+    (= id BOX-DOUBLE) x
+    (= id BOX-BOOL) (v/boolean (!= 0 (& 1 (v/number x))))
+    (= id IS-NAN) (let [d (v/as-float x)] (bit (!= d d)))
+    (and (= id BOOL-VALUE) (v/is? x v/BOOL)) (bit (= x v/TRUE))
+    (and (= id BOOL-EQUALS) (v/is? x v/BOOL)) (bit (= x (get args 1)))
+    (= id DOUBLE-VALUE)
+    (cond (v/is? x v/DOUBLE) x
+          (v/is? x v/FLOAT) (v/floating (v/as-float x))
+          (v/is? x v/LONG) (v/floating (cast f64 (v/number x)))
+          :else v/ABSENT)
+    (and (= id INT-VALUE) (v/is? x v/LONG)) (v/small (p/cast i64 (p/cast i32 (v/number x))))
+    ; A missing binding must run initialValue. Only a hit for the exact
+    ; platform class bypasses full host dispatch.
+    (and (= id THREAD-LOCAL) (v/is? x v/OBJECT) (= 0 (v/c x))
+         (= "java.lang.ThreadLocal" (ty/cls-name (v/a x))))
+    (th/local-value x)
+    (and (= id QUEUE) (v/flavor? x v/JCOLLECTION) (= "java.util.ArrayDeque" (ty/cls-name (v/a x)))
+         (lists/has? x lists/DEQUE) (not (lists/has? x (| lists/READONLY lists/REVERSE))))
+    (let [took (sched/take!) name (v/string (.name r)) size (v/length (lists/buffer x))
+          result (cond (= name "isEmpty") (bit (= 0 size))
+                       (= name "addFirst") (lists/deque-add! x (get args 1) true)
+                       :else (lists/take-end! x size 0 (= name "poll")))]
+      (sched/drop! took) result)
+    :else v/ABSENT))

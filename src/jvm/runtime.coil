@@ -8,18 +8,27 @@
 (import "jvm.bridge" :as bridge)
 (import "jvm.methods" :as method)
 (import "jvm.dynamic" :as dyn)
+(import "jvm.dispatch" :as dispatch)
 (import "jvm.values" :as val)
+(import "jvm.platform" :as platform)
 (import "clj.value" :as v)
-(import "clj.invoke" :as inv)
+(import "clj.arrayops" :as ao)
+(import "clj.heap" :as gc)
 (import "jvm.strings" :as strings)
 (import "clj.hash" :as h)
+(import "clj.numeric" :as num)
 (import "clj.print" :as pr)
 (import "clj.types" :as ty)
+(import "clj.threads" :as th)
 (import "clj.arrays" :as ar)
+(import "clj.lists" :as lists)
 (import "clj.interop" :as host)
 (import "clj.links" :as link)
 (import "clj.bind" :as bind :use [arg])
+(import "clj.providers" :as prov)
 (import "clj.scheduler" :as sched)
+(import "clj.tier" :as tier)
+(import "coil.atomic" :as atomic)
 (import "clj.tables" :as tab)
 (import "clj.throwable" :as err)
 (import "clj.monitors" :as monitor)
@@ -28,6 +37,7 @@
 (import "clj.references" :as refs)
 (import "clj.utf" :as utf)
 (import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
 (import "coil.string" :use [format!])
 
@@ -54,6 +64,9 @@
             (if (= n v/FAIL) n (val/box (val/wrapper name) (v/number n) false)))
           (= owner 0) (host/construct name args)
           (and (= name "java.lang.Object") (= (len args) 0)) receiver
+          ; Number() delegates to Object() and declares no instance
+          ; fields. Its subclasses supply all four numeric conversions.
+          (and (= name "java.lang.Number") (= (len args) 0) (ty/isa? (v/a receiver) name)) receiver
           (= name "java.lang.Enum") (enum-init! owner receiver args)
           (and (l/abstract-base? name) (= (len args) 0))
           (do (v/put-b! receiver (v/two v/BOX 0 (ty/named name)))
@@ -81,8 +94,7 @@
         (let [owner (l/owner-of x)]
           (if (or (= 0 owner) (not (ty/isa? (v/a x) "java.lang.Cloneable")))
             (v/error! "java.lang.CloneNotSupportedException" (ty/cls-name (ty/of x)))
-            (let [n (v/length (.defaults (l/class owner))) slots (v/duplicate (v/a (v/d x)) n n)]
-              (v/make v/OBJECT (v/length x) (v/a x) (v/b x) (v/c x) (v/two v/BOX slots owner)))))
+            (v/clone x)))
         :else (v/error! "java.lang.NoSuchMethodError" name)))
 (defn native [(op i64) (r (ptr cf/Constant)) (x u64) (args (slice u64))] (-> u64)
   (let [owner (v/string (.owner r)) name (v/string (.name r)) sig (.sig r)
@@ -105,7 +117,7 @@
     (if (= r0 v/ABSENT) (call-site 0 op r args) r0)))
 ; Only publish a direct entry after a successful invocation. In particular
 ; a call made recursively by <clinit> must not allow another thread to
-; skip initialization. Synchronized methods always take their monitor.
+; skip initialization. Synchronized entries own the entire monitor scope.
 (defn call-site [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (= op 184) x (if static 0 (get args 0)) name (v/string (.name r)) desc (v/string (.desc r))]
@@ -119,30 +131,123 @@
             (problem! "java.lang.NoSuchMethodError" r)
             (= cell 0)
             (let [took (sched/take!) result (native op r x (if static args (subslice args 1 (len args))))]
+              ; Remember a successful platform constructor separately
+              ; from a linked Java constructor or superclass call.
+              (when (and (= op 183) (!= 0 site) (= 0 owner) (= name "<init>") (= desc "()V")
+                         (= "java.util.ArrayDeque" (v/string (.owner r)))
+                         (v/flavor? result v/JCOLLECTION) (= 0 (gc/acquire (mut (.meta (v/obj site))))))
+                (v/swap-at! site 2 0 v/TRUE) (do))
+              ; The host supplies Enum.name and ordinal only when no
+              ; Java method was found. Record the immutable enum row
+              ; after observing that exact constant return its value.
+              (when (and (= op 182) (!= 0 site) (!= 0 owner) (!= result v/FAIL)
+                         (or (and (= name "name") (= desc "()Ljava/lang/String;"))
+                             (and (= name "ordinal") (= desc "()I"))))
+                (let [row (tab/enum-entry x)]
+                  (when (and (!= row 0) (= result (if (= name "name") (v/a row) (v/small (v/length row)))))
+                    (dispatch/record-enum! site x row))))
               (sched/drop! took) result)
             (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
             :else
             (let [result (method/invoke cell args) init (= name "<init>")]
-              (when (and (!= site 0) (= 0 (v/d site)) (!= result v/FAIL)
-                         (not (cf/has? (v/length cell) cf/SYNCHRONIZED))
+              (when (and (!= site 0) (!= result v/FAIL)
                          (or (not static) (l/initialized? (v/a cell))))
                 (let [key (if dynamic (v/a x) 0)
-                      entry (if (load (method/trace)) 0 (v/d cell))]
-                  (v/put-d! site (v/make v/BOX (if init 1 0) key cell entry 0))))
+                      entry (method/cached-entry cell)]
+                  (dispatch/publish! site key cell entry init)))
               (if (and init (!= result v/FAIL)) x result))))))))
 ; Method descriptors and arities are fixed at the call site. Virtual
 ; calls guard the actual receiver class. Tracing still sees every throw.
 (defn invoke :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [cached (v/settled-d site) op (v/length site) args (slice::new argv n)
-        x (if (= op 184) 0 (load argv))]
-    (if (and (!= 0 cached) (if (= 0 (v/a cached)) (or (= op 184) (!= x 0))
-                             (and (v/is? x v/OBJECT) (= (v/a x) (v/a cached)))))
-      (let [f (v/c cached) result (if (= f 0) (method/invoke (v/b cached) args) (inv/apply f args))]
-        (if (and (= 1 (v/length cached)) (!= result v/FAIL)) x result))
-      (call-site site op (reference site) args))))
+  (let [first (v/settled-d site) op (v/length site) args (slice::new argv n)
+        x (if (= op 184) 0 (load argv)) cached (dispatch/find first x (= op 184))]
+    (if (!= cached 0)
+      (let [f (v/c cached) result (if (= f 0) (method/invoke (v/b cached) args) (method/enter f args))]
+        (when (or (= op 182) (= op 185)) (dispatch/visit! cached))
+        (if (and (= op 183) (= 1 (v/length cached)) (!= result v/FAIL)) x result))
+      (do (dispatch/miss! first)
+        (call-site site op (reference site) args)))))
 (defn string-call :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [result (strings/apply (v/number (v/c site)) (slice::new argv n))]
     (if (= result v/ABSENT) (invoke site n argv) result)))
+; Guarded String.hashCode has no arguments to box or exception to
+; deliver. Keep the cached hash representation private to clj.hash.
+(defn string-hash :cc (cc/NativeCc::C) [(s u64) (unused i64) (argv (ptr u64))] (-> u64)
+  (p/cast u64 (p/cast i64 (p/cast i32 (h/text-hash s)))))
+(defn locale-case :cc (cc/NativeCc::C) [(s u64) (language i64) (upper (ptr u64))] (-> u64)
+  (platform/change-case s (p/cast u64 language) (!= 0 (p/cast u64 upper))))
+(defn parse-decimal :cc (cc/NativeCc::C) [(s u64) (unused i64) (argv (ptr u64))] (-> u64)
+  (num/decimal-bits (v/string s)))
+(defn box-integer :cc (cc/NativeCc::C) [(bits u64) (kind i64) (unused (ptr u64))] (-> u64)
+  (val/box kind (p/cast i64 bits) true))
+(defn substring :cc (cc/NativeCc::C) [(s u64) (start i64) (end (ptr u64))] (-> u64)
+  (strings/part s start (p/cast i64 end)))
+(defn index-of :cc (cc/NativeCc::C) [(s u64) (needle i64) (start (ptr u64))] (-> u64)
+  (p/cast u64 (v/number (strings/search s (p/cast u64 needle) (p/cast i64 start) false))))
+; These entries receive checked ranges. Widening does not allocate or
+; poll. Keep the array object live across the allocating decode.
+(defn widen :cc (cc/NativeCc::C) [(to u64) (n i64) (from (ptr u64))] (-> u64)
+  (utf/widen-ascii! (p/cast (ptr u16) to) (p/cast (ptr u8) from) n) 0)
+(defn from-chars :cc (cc/NativeCc::C) [(a u64) (off i64) (count (ptr u64))] (-> u64)
+  (utf/decode (index (p/cast (ptr u16) (v/a a)) off) (p/cast i64 count)))
+(defn append :cc (cc/NativeCc::C) [(x u64) (y i64) (unit (ptr u64))] (-> u64)
+  (platform/append! x (p/cast u64 y) (!= 0 (p/cast u64 unit))))
+(defn list-add :cc (cc/NativeCc::C) [(x u64) (y i64) (unused (ptr u64))] (-> u64)
+  (platform/add-one! x (p/cast u64 y)))
+(defn fill-refs :cc (cc/NativeCc::C) [(to u64) (n i64) (value (ptr u64))] (-> u64)
+  (ao/fill-refs! to n (p/cast u64 value)))
+; Class.isInstance has a dynamic target as well as a dynamic argument.
+; The site's metadata owns the argument profiles for one exact Class.
+; Other Class receivers still use their own assignability test.
+(defn is-instance [(site u64) (cl u64) (x u64)] (-> u64)
+  (block :done
+    (unless (v/is? cl v/CLASS) (return-from :done v/ABSENT))
+    (when (= 0 (dispatch/metadata site)) (v/swap-at! site 2 0 (v/one v/BOX cl)) (do))
+    (let [row (dispatch/metadata site) tag (v/tag x) now (ty/epoch)
+          key (if (= cl (v/a row)) (test-key x tag) 0)
+          hit (if (= key 0) 0 (dispatch/test-hit row tag key now))]
+      (when (!= hit 0) (return-from :done (v/b hit)))
+      (let [value (platform/bit (and (!= x 0) (ty/isa? (ty/of x) (ty/cls-name cl))))]
+        (when (!= 0 key) (dispatch/record-test! row tag key value now))
+        value))))
+(defn platform-call :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [id (v/number (v/c site))
+        result (if (= id platform/IS-INSTANCE) (is-instance site (load argv) (load (index argv 1)))
+                 (platform/apply id (load argv) (slice::new argv n) (reference site)))]
+    (when (and (= id platform/ARRAYCOPY) (= result 0))
+      (dispatch/record-copy! site (load argv) (load (index argv 2)) (v/number (load (index argv 4)))))
+    (when (and (or (= id platform/THREAD-LOCAL) (= id platform/OBJECT-INIT)
+                   (= id platform/LIST-ADD) (= id platform/QUEUE))
+               (!= result v/ABSENT) (!= result v/FAIL)
+               (= (dispatch/metadata site) 0))
+      (v/swap-at! site 2 0 (v/a (load argv))) (do))
+    (if (= result v/ABSENT) (invoke site n argv) result)))
+(defn recent-binding :cc (cc/NativeCc::C) [(x u64) (unused i64) (argv (ptr u64))] (-> u64)
+  (th/recent-local x))
+; Both ranges and identical storage have already been checked. An
+; interior address names the same remembered-set entry as its base.
+(defn move-refs :cc (cc/NativeCc::C) [(to u64) (n i64) (from (ptr u64))] (-> u64)
+  (when (> n 0) (gc/write! to) (v/move-words! to (p/cast u64 from) n))
+  0)
+(defn move-bytes :cc (cc/NativeCc::C) [(to u64) (bytes i64) (from (ptr u64))] (-> u64)
+  (v/move-bytes! to (p/cast u64 from) bytes)
+  0)
+(defn access! [(site u64) (cell u64) (x u64) (write bool) (value u64)] (-> u64)
+  (let [result (method/access cell x write value)]
+    (when (and (!= result v/FAIL) (!= 0 x))
+      (dispatch/record-field! site (v/a x)))
+    result))
+; A library can replace a registered constant. Only remember an ordinary
+; reference value, never the result of a method, delayed field, or a
+; lookup spanning a registration. A later registration changes the type
+; epoch. Refresh the old guard only if the object is still identical.
+(defn remember-static! [(site u64) (cl String) (name String) (result u64) (epoch u64)] (-> void)
+  (when (and (= epoch (ty/epoch)) (!= result v/FAIL) (!= result v/ABSENT)
+             (!= 0 (prov/provider-of cl)))
+    (let [cell (prov/static-cell cl name) row (dispatch/metadata site)]
+      (when (and (v/is? cell v/BOX) (= 0 (v/length cell)) (= result (v/a cell)) (not (prov/method? result)))
+        (if (and (!= 0 row) (= result (v/a row))) (v/put-c! row epoch)
+          (do (v/swap-at! site 2 row (v/make v/BOX 0 result 0 epoch 0)) (do)))))))
 (defn field-op [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [static (< op 180) write (or (= op 179) (= op 181)) x (if static 0 (get args 0))
@@ -158,48 +263,156 @@
                      (and (= name "out") (v/is? base v/BYTE-OUT) (= "Ljava/io/OutputStream;" (v/string (.desc r))))))
             (if write (do (v/put-c! base (get args 1)) 0) (v/c base))
             (and (= owner 0) (not write))
-            (let [took (sched/take!) result (if static (host/static cl name []) (host/member x name []))]
+            (let [took (sched/take!) now (ty/epoch)
+                  result (if static (host/static cl name []) (host/member x name []))]
+              (when (and static (> (v/length (.desc r)) 1))
+                (remember-static! site cl name result now))
               (sched/drop! took) (val/input (v/string (.result (.sig r))) result))
             (= cell 0) (problem! "java.lang.NoSuchFieldError" r)
             (not (method/compatible? cell static)) (problem! "java.lang.IncompatibleClassChangeError" r)
-            :else (do (v/put-d! site cell) (method/access cell x write value))))))))
+            ; Only the declaring class may write its own static final
+            ; field. From version 53 on the writer must be <clinit>.
+            ; Validate before publishing a cell to either compiler tier.
+            (and (= op 179) (cf/has? (v/length cell) cf/FINAL)
+                 (or (!= (v/a site) (v/a cell))
+                     (and (>= (.major (.file (l/class (v/a cell)))) 53) (= 0 (v/number (v/c site))))))
+            (problem! "java.lang.IllegalAccessError" r)
+            :else (do (v/put-d! site cell) (access! site cell x write value))))))))
 ; A linked field is shared across subclasses. Bypass the slow receiver
-; check only for the class that was validated by method/access. Static
+; check only for classes already validated by method/access. Static
 ; reads use the storage of the declaring class after initialization.
 (defn field :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [cell (v/settled-d site) op (v/length site) write (or (= op 179) (= op 181))
         x (if (< op 180) 0 (load argv))]
     (cond
+      (and (= 0 cell) (= 178 op))
+      (let [row (dispatch/metadata site)]
+        (if (and (!= 0 row) (= (gc/acquire (mut (.c (v/obj row))))
+                                (gc/acquire (index (v/raw (load (link/entries))) link/EPOCH))))
+          (v/a row)
+          (field-op site op (reference site) (slice::new argv n))))
       (= 0 cell) (field-op site op (reference site) (slice::new argv n))
-      (and (= 180 op) (v/is? x v/OBJECT) (= (v/a x) (v/d cell)))
-      (method/field-value (v/a (v/d x)) (l/info cell))
+      (and (= 180 op) (v/is? x v/OBJECT) (dispatch/contains? (dispatch/field-keys site) (v/a x)))
+      (method/field-value (v/instance-fields x) (l/info cell))
       (and (= 178 op) (l/initialized? (v/a cell)))
       (method/field-value (v/a (.statics (l/class (v/a cell)))) (l/info cell))
       (and (>= op 180) (= 0 x)) (val/null!)
-      :else (method/access cell x write (if write (load (index argv (- n 1))) 0)))))
+      :else (access! site cell x write (if write (load (index argv (- n 1))) 0)))))
 (defn array-op :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
-  (val/array-op (v/length site) (slice::new argv n)))
+  (let [k (v/length site) epoch (if (= k 83) (ty/epoch) 0)
+        result (val/array-op k (slice::new argv n))]
+    ; Only record an assignment accepted by the runtime. Fix one
+    ; narrower array descriptor at this site. Sample its actual element
+    ; types separately, so a value stored in Object[] cannot train it.
+    (when (and (= k 83) (= 0 result))
+      (let [desc (v/b (load argv)) x (load (index argv 2))]
+        (when (and (!= x 0) (> (v/length desc) 2) (!= (v/string desc) "[Ljava.lang.Object;"))
+          (let [tag (v/tag x) key (test-key x tag)]
+            (when (and (!= 0 key) (or (= desc (dispatch/metadata site)) (v/swap-at! site 2 0 desc)))
+              (dispatch/record-test! site tag key desc epoch))))))
+    ; baload and bastore share an opcode between byte[] and boolean[].
+    ; Only the latter needs a different layout from the default.
+    (when (and (or (= k 51) (= k 84)) (!= v/FAIL result) (= 0 (v/settled-d site))
+               (= "[Z" (v/string (v/b (load argv)))))
+      (v/put-d! site v/TRUE))
+    result))
+; The class of these representations depends only on the tag and the
+; discriminant below. Cached answers are invalidated by the same
+; class-graph epoch as the host's instance checks. Revalidate a known
+; result in place so native code can use it again after a class load.
+(defn test-key [(x u64) (tag i64)] (-> u64)
+  (cond (or (= tag v/T-NIL) (= tag v/DOUBLE) (= tag v/FLOAT) (= tag v/STR) (= tag v/BOOL) (= tag v/CHAR)) v/TRUE
+        (or (= tag v/LONG) (= tag v/BIGINT)) (v/small (ty/variant x tag))
+        (and (= tag v/OBJECT) (= 0 (v/length x))) (v/a x)
+        (= tag v/ARRAY) (v/b x)
+        :else 0))
+(defn type-test [(site u64) (op i64) (x u64)] (-> u64)
+  (block :done
+    (let [tag (v/tag x) key (test-key x tag) now (ty/epoch)
+          hit (if (= 0 key) 0 (dispatch/test-hit site tag key now))]
+      (when (!= 0 hit)
+        (return-from :done (if (= op 193) (v/b hit) x)))
+      (let [name (v/string (.value (reference site))) owner (l/resolve name)]
+        (when (= owner v/FAIL) (return-from :done v/FAIL))
+        (let [yes (and (!= x 0) (ty/isa? (ty/of x) name)) value (v/small (if yes 1 0))]
+          (when (and (!= 0 key) (or (= op 193) yes (= x 0)) (or (!= 0 owner) (not (bridge/candidate? name))))
+            (dispatch/record-test! site tag key value now))
+          (cond (= op 193) value (or (= x 0) yes) x :else (err/cast-error! x name)))))))
 (defn class-op [(site u64) (op i64) (r (ptr cf/Constant)) (args (slice u64))] (-> u64)
   (block :done
     (let [name (v/string (.value r)) cached (v/settled-d site)
           owner (if (= 0 cached) (l/resolve name) cached) x (arg args 0)]
       (when (= owner v/FAIL) (return-from :done v/FAIL))
       (when (and (!= owner 0) (= cached 0)) (v/put-d! site owner))
-      (cond (= op 187) (if (= owner 0) (ty/named name) (method/allocate owner))
-            (= op 189) (val/allocate (ar/descriptor (ty/named name)) (v/number x))
+      (cond (= op 187)
+            (if (!= owner 0) (method/allocate owner)
+              ; A platform new pushes a class handle. Only the matching
+              ; constructor allocates the object and updates its aliases.
+              (let [cl (ty/named name)]
+                (when (and (not (bridge/candidate? name)) (= 0 (dispatch/metadata site)))
+                  (v/swap-at! site 2 0 cl) (do))
+                cl))
             (= op 197)
             (do (for [n args]
                   (when (< (v/number n) 0) (return-from :done (val/allocate (.value r) (v/number n)))))
                 (val/multi (.value r) args 0))
-            (= op 192) (if (or (= x 0) (ty/isa? (ty/of x) name)) x (err/cast-error! x name))
-            (= op 193) (v/small (if (and (!= 0 x) (ty/isa? (ty/of x) name)) 1 0))
-            :else (ty/named name)))))
+            :else
+            ; A class literal resolves without running its initializer.
+            ; Never reuse a class handle across a remapping of its name.
+            (let [now (ty/epoch) cl (ty/named name) row (dispatch/metadata site)]
+              (when (or (!= 0 owner) (not (bridge/candidate? name)))
+                (cond (= 0 row) (do (v/swap-at! site 2 0 (v/make v/BOX 0 cl 0 now 0)) (do))
+                      (and (= cl (v/a row)) (!= now (gc/acquire (mut (.c (v/obj row)))))) (v/put-c! row now)
+                      :else (do)))
+              cl)))))
+(defn new-array [(site u64) (op i64) (n i64)] (-> u64)
+  (block :done
+    (when (= (v/c site) (v/small 1)) (dispatch/record-sample! site n))
+    (let [cached (v/settled-d site)]
+      (when (!= 0 cached) (return-from :done (val/allocate cached n)))
+      (let [desc (if (= op 188) (val/primitive-array (v/number (v/b site)))
+                   (let [name (v/string (.value (reference site)))]
+                     (when (= (l/resolve name) v/FAIL) (return-from :done v/FAIL))
+                     (ar/descriptor (ty/named name))))]
+        (v/put-d! site desc)
+        (val/allocate desc n)))))
+(defn allocate-object :cc (cc/NativeCc::C) [(owner u64) (n i64) (argv (ptr u64))] (-> u64)
+  (l/new-object owner))
+; Generated code initializes every traced word before its next safepoint.
+(defn reserve :cc (cc/NativeCc::C) [(mode u64) (bytes i64) (argv (ptr u64))] (-> u64)
+  (gc/small-storage! bytes mode))
+; Move a private stack to a regular deque, preserving the order of the
+; original addFirst calls. All entries are non-null. The operation that
+; required materialization will be executed once by the normal runtime.
+(defn materialize-deque :cc (cc/NativeCc::C) [(items u64) (n i64) (unused (ptr u64))] (-> u64)
+  (let [took (sched/take!) (mut out) (host/construct "java.util.ArrayDeque" [])]
+    (unless (= out v/FAIL)
+      (for [i (range 0 n)]
+        (when (= v/FAIL (lists/deque-add! out (v/at items i) true))
+          (set! out v/FAIL) (break))))
+    (sched/drop! took)
+    out))
+(defn allocate-array :cc (cc/NativeCc::C) [(code u64) (n i64) (desc (ptr u64))] (-> u64)
+  (val/allocate-as (p/cast u64 desc) n (p/cast i64 code)))
+; Sampling a later, common length takes place on the slow path only.
+; The row belongs to this plan, while the histogram is shared with
+; baseline code. Repeated misses also install pending worker results.
+(defn learn-length :cc (cc/NativeCc::C) [(code u64) (n i64) (row (ptr u64))] (-> u64)
+  (let [watch (p/cast u64 row) site (v/a watch)]
+    (when (between? n 0 (v/number (v/meta watch)))
+      (dispatch/record-miss! site n)
+      (when (= 63 (& (atomic/add (v/phase-cell watch) 1) 63))
+        (let [lengths (dispatch/lengths site false)]
+          (when (or (= n (& lengths 255)) (= n (- (>> lengths 8) 1)))
+            (tier/refresh! (v/b watch) (v/c watch) (v/number (v/d watch)))))))
+    (val/allocate-as (v/settled-d site) n (p/cast i64 code))))
 (defn execute :cc (cc/NativeCc::C) [(site u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [op (v/length site) a (v/number (v/b site)) args (slice::new argv n) x (arg args 0)]
     (cond
       (between? op 96 152) (math/compute op x (arg args 1))
-      (= op 188) (val/allocate (val/primitive-array a) (v/number x))
+      (or (= op 188) (= op 189)) (new-array site op (v/number x))
       (= op 191) (if (= 0 x) (val/null!) (v/raise! x))
+      (or (= op 192) (= op 193)) (type-test site op x)
       (= op 194) (monitor/enter! x)
       (= op 195) (monitor/exit! x)
       :else
@@ -210,13 +423,56 @@
 (defn handler :cc (cc/NativeCc::C) [(name u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (load (v/pending))]
     (if (and (!= x 0) (or (= name 0) (ty/isa? (ty/of x) (v/string name)))) (v/take-error!) v/ABSENT)))
+(defn single :cc (cc/NativeCc::C) [(bits u64) (n i64) (args (ptr u64))] (-> u64)
+  (v/float32 (p/cast u32 bits)))
+; Already linked and checked by the generated code. Use the same
+; remembered-set barrier and release store as all other reference writes.
+(defn write-slot :cc (cc/NativeCc::C) [(slots u64) (i i64) (value (ptr u64))] (-> u64)
+  (v/put! slots i (p/cast u64 value)) 0)
+; Unexpected subclasses share all inherited field offsets. Check the
+; complete layout once, without publishing a new speculative key.
+(defn receiver :cc (cc/NativeCc::C) [(x u64) (raw i64) (argv (ptr u64))] (-> u64)
+  (let [owner (p/cast u64 raw)]
+    (if (and (l/subclass? (l/owner-of x) owner)
+             (>= (gc/words-in x) (+ (/ (sizeof v/Obj) 8) (.field-count (l/class owner))))) 1 0)))
+; A direct Java call has already unwound its native frame. As in
+; methods/run!, resume as many times as the callee transfers tiers.
+(defn transferred :cc (cc/NativeCc::C) [(fun u64) (bits i64) (args (ptr u64))] (-> u64)
+  (let [(mut result) (p/cast u64 bits)]
+    (while (v/is? result v/JAVA-FRAME) (set! result (method/resume fun result)))
+    result))
 (defn init! [] (-> void)
+  (link/install! link/JAVA-MOVE-REFS (fnptr-of move-refs))
+  (link/install! link/JAVA-MOVE-BYTES (fnptr-of move-bytes))
+  (link/install! link/JAVA-LOCAL (fnptr-of recent-binding))
+  (link/install! link/JAVA-RESUME (fnptr-of transferred))
   (val/init!)
   (l/init! (bind/address (fnptr-of method/initialize)) (bind/address (fnptr-of method/virtual)))
   (link/install! link/JAVA (fnptr-of execute))
+  (link/install! link/JAVA-NEW (fnptr-of allocate-object))
+  (link/install! link/JAVA-RECEIVER (fnptr-of receiver))
+  (link/install! link/JAVA-STORAGE (fnptr-of reserve))
+  (link/install! link/JAVA-DEQUE (fnptr-of materialize-deque))
+  (link/install! link/JAVA-NEW-ARRAY (fnptr-of allocate-array))
+  (link/install! link/JAVA-LEARN-LENGTH (fnptr-of learn-length))
+  (link/install! link/JAVA-FLOAT (fnptr-of single))
+  (link/install! link/JAVA-WRITE (fnptr-of write-slot))
+  (link/install! link/JAVA-TRANSFER (fnptr-of method/transfer))
   (link/install! link/JAVA-FIELD (fnptr-of field))
   (link/install! link/JAVA-INVOKE (fnptr-of invoke))
   (link/install! link/JAVA-ARRAY (fnptr-of array-op))
+  (link/install! link/JAVA-PLATFORM (fnptr-of platform-call))
   (link/install! link/JAVA-TEXT (fnptr-of string-call))
+  (link/install! link/JAVA-STRING-HASH (fnptr-of string-hash))
+  (link/install! link/JAVA-LOCALE-CASE (fnptr-of locale-case))
+  (link/install! link/JAVA-DECIMAL (fnptr-of parse-decimal))
+  (link/install! link/JAVA-BOX-INTEGER (fnptr-of box-integer))
+  (link/install! link/JAVA-SUBSTRING (fnptr-of substring))
+  (link/install! link/JAVA-INDEX (fnptr-of index-of))
+  (link/install! link/JAVA-WIDEN (fnptr-of widen))
+  (link/install! link/JAVA-FROM-CHARS (fnptr-of from-chars))
+  (link/install! link/JAVA-APPEND (fnptr-of append))
+  (link/install! link/JAVA-LIST-ADD (fnptr-of list-add))
+  (link/install! link/JAVA-FILL-REFS (fnptr-of fill-refs))
   (link/install! link/JAVA-CATCH (fnptr-of handler))
   (set! (.invoke (bridge/loader)) (fnptr-of method/request)))

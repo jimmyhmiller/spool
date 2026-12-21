@@ -6,6 +6,8 @@
 (import "clj.utf" :as utf)
 (import "clj.characters" :as ch)
 (import "clj.java-string" :as js)
+(import "clj.hash" :as h)
+(import "coil.slice" :use [subslice])
 (import "clj.heap" :as gc)
 (import "coil.primitive" :as p)
 (import "coil.math" :use [min max])
@@ -16,26 +18,10 @@
 (defstruct View [(text u64) (cycle i64) (units i64) (data (ptr u16))])
 (defstruct Cache [(rows (array View 32))])
 (defn views [] (-> (ptr Cache)) (p/alloc-thread-local Cache))
-; Java strings can contain isolated surrogate code units, for example
-; after substring splits a pair. utf/decode preserves them as three
-; bytes. A Unicode scalar iterator would replace each invalid byte.
 (defn widen [(x u64)] (-> View)
-  (let [s (v/string x) n (len s) out (p/cast (ptr u16) (gc/bytes! (* 2 (+ n 1))))
-        (mut i) 0 (mut j) 0]
-    (while (< i n)
-      (let [lead (get s i)
-            surrogate (and (= lead 237) (< (+ i 2) n)
-                           (= 160 (& (get s (+ i 1)) 224)) (= 128 (& (get s (+ i 2)) 192)))
-            cp (cond (< lead 128) (cast i64 lead)
-                     surrogate (+ 0xd000 (+ (<< (cast i64 (& (get s (+ i 1)) 63)) 6)
-                                             (cast i64 (& (get s (+ i 2)) 63))))
-                     :else (cast i64 (.value (rune-at s i))))]
-        (when (> cp 65535)
-          (store! (index out j) (p/cast u16 (+ 55296 (>> (- cp 65536) 10)))) (set! j (+ j 1)))
-        (store! (index out j) (p/cast u16 (if (> cp 65535) (+ 56320 (& 1023 cp)) cp)))
-        (set! j (+ j 1))
-        (set! i (cond (< lead 128) (+ i 1) surrogate (+ i 3) :else (next-boundary s i)))))
-    (View :text x :cycle (gc/cycles) :units j :data out)))
+  (let [s (v/string x) out (p/cast (ptr u16) (gc/bytes! (* 2 (+ (len s) 1))))
+        units (utf/encode-units! s out)]
+    (View :text x :cycle (gc/cycles) :units units :data out)))
 (defn view [(x u64)] (-> View)
   (let [i (cast i64 (& (^ (>> x 4) (>> x 11)) 31))
         row (index (p/cast (ptr View) (views)) i)]
@@ -59,11 +45,25 @@
     (for [j (range 0 n)]
       (unless (= (ch/unit source (+ i j)) (ch/unit pattern j)) (return-from :done false)))
     true))
+; In ASCII the Java index is already a byte offset. Start at that
+; offset, including when a split repeatedly searches the same text.
+; Avoid constructing a temporary String for indexOf(int, int).
+(defn ascii-index [(x u64) (needle u64) (from i64)] (-> i64)
+  (let [s (v/string x) start (max 0 from) end (len s)]
+    (cond
+      (v/small? needle)
+      (let [c (v/number needle)]
+        (if (or (< c 0) (>= c 128) (>= start end)) -1
+          (utf/find-byte s (cast u8 c) start end)))
+      (= (v/length needle) 0) (min start end)
+      :else (utf/find-bytes s (v/string needle) start end))))
 (defn search [(x u64) (needle u64) (from i64) (last bool)] (-> u64)
   (block :done
     (when (and (v/small? needle) (or (< (v/number needle) 0) (> (v/number needle) 1114111)))
       (return-from :done (v/small -1)))
     (unless (or (v/small? needle) (v/is? needle v/STR)) (return-from :done v/ABSENT))
+    (when (and (not last) (utf/ascii? x))
+      (return-from :done (v/small (ascii-index x needle from))))
     (let [pattern (if (v/small? needle) (utf/single (v/number needle)) needle)]
       (when (= (v/length pattern) 0)
         (return-from :done (v/small (min (size x) (max (if last -1 0) from)))))
@@ -82,11 +82,15 @@
 (const PART 2)
 (const INDEX 3)
 (const LAST 4)
-(const HOST 5)
+(const HASH-CODE 5)
+(const COPY-CHARS 6)
+(const HOST 7)
 (defn method-id [(r (ptr cf/Constant)) (n i64)] (-> i64)
   (let [owner (v/string (.owner r)) nm (v/string (.name r))]
     (cond
       (not (or (= owner "java.lang.String") (= owner "java.lang.CharSequence") (= owner "java.lang.Object"))) -1
+      (and (= nm "hashCode") (= (v/string (.desc r)) "()I")) HASH-CODE
+      (and (= owner "java.lang.String") (= nm "getChars") (= (v/string (.desc r)) "(II[CI)V")) COPY-CHARS
       (and (= n 0) (= nm "length")) LENGTH
       (and (= n 1) (= nm "charAt")) CHAR-AT
       (and (= nm "substring") (or (= n 1) (= n 2))) PART
@@ -97,6 +101,8 @@
 (defn apply [(id i64) (args (slice u64))] (-> u64)
   (let [x (get args 0) y (if (> (len args) 1) (get args 1) 0)]
     (cond (or (< id 0) (not (v/is? x v/STR))) v/ABSENT
+          (= id HASH-CODE) (v/small (p/cast i64 (p/cast i32 (h/text-hash x))))
+          (= id COPY-CHARS) (js/copy-chars x (subslice args 1 5))
           (= id LENGTH) (v/small (size x))
           (= id CHAR-AT) (char-at x (v/number y))
           (= id PART) (part x (v/number y) (if (= (len args) 3) (v/number (get args 2)) (size x)))
