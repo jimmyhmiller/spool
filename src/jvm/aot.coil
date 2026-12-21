@@ -22,8 +22,11 @@
 (import "clj.utf" :as utf)
 (import "coil.primitive" :as p :use [zeroed])
 
+(defstruct Group [(methods u64) (classes u64)])
+(defn group [] (-> Group)
+  (Group :methods (v/buffer cg/CAPACITY) :classes (v/buffer cg/CAPACITY)))
 (defstruct Build [(index (ptr im/Output)) (code (ptr im/Output)) (seen u64)
-                  (pool (ptr cg/Pool)) (methods u64) (classes u64) (current u64) (size i64)])
+                  (pool (ptr cg/Pool)) (queued Group) (active Group) (current u64) (size i64)])
 (defn append! [(w (ptr im/Output)) (payload (slice u8))] (-> void)
   (im/size! w (len payload))
   (extend! (mut (.stream w)) (data payload) (len payload)) (do))
@@ -36,11 +39,11 @@
 ; Emit in classpath and declaration order. A class starts at a method
 ; index, possibly the same as the following class if it has no code.
 ; Its stream can stay open across batches, even for very large classes.
-(defn flush! [(build (ptr Build))] (-> u64)
+(defn consume! [(build (ptr Build))] (-> u64)
   (block :done
-    (let [b (.pool build) methods (.methods build) w (.code build) classes (.classes build)
+    (let [b (.pool build) w (.code build) methods (.methods (.active build)) classes (.classes (.active build))
           n (v/length methods) (mut next) 0]
-      (cg/run! b methods)
+      (cg/join! b)
       (for [i (range 0 (+ n 1))]
         (while (and (< next (v/length classes)) (= i (v/length (v/item classes next))))
           (let [item (v/item classes next) bytes (v/b item)]
@@ -59,13 +62,20 @@
       (cg/clear-functions! methods)
       (v/clear! (v/a classes) 0 (v/length classes))
       (v/set-length! classes 0)
+      0)))
+(defn submit! [(build (ptr Build))] (-> u64)
+  (if (= v/FAIL (consume! build)) v/FAIL
+    (let [empty (.active build)]
+      (set! (.active build) (.queued build))
+      (set! (.queued build) empty)
       (set! (.size build) 0)
+      (cg/start! (.pool build) (.methods (.active build)))
       0)))
 (defn emit! [(build (ptr Build)) (name u64) (bytes u64)] (-> u64)
   (block :done
-    (let [parsed (cf/parse bytes (v/string name)) methods (.methods build) classes (.classes build)]
+    (let [parsed (cf/parse bytes (v/string name)) queued (field build queued)]
       (when (= parsed v/FAIL) (return-from :done v/FAIL))
-      (v/append! classes (v/make v/BOX (v/length methods) name bytes 0 0))
+      (v/append! (.classes queued) (v/make v/BOX (v/length (.methods queued)) name bytes 0 0))
       (let [f (cf/file parsed)]
         ; Providers referenced only by Java must be recorded before the
         ; Clojure image is closed. This also covers interfaces and method
@@ -81,12 +91,12 @@
             (when (!= 0 (.code m))
               (let [g (lower/lower! 0 f m true)]
                 (when (= g v/FAIL) (return-from :done v/FAIL))
-                (v/append! methods g)
+                (v/append! (.methods queued) g)
                 (set! (.size build) (+ (.size build) (v/length (.code m))))
-                (when (or (>= (v/length methods) cg/CAPACITY) (>= (.size build) 49152))
-                  (when (= v/FAIL (flush! build)) (return-from :done v/FAIL))))))))
-      (when (>= (v/length classes) cg/CAPACITY)
-        (when (= v/FAIL (flush! build)) (return-from :done v/FAIL)))
+                (when (or (>= (v/length (.methods queued)) cg/CAPACITY) (>= (.size build) 49152))
+                  (when (= v/FAIL (submit! build)) (return-from :done v/FAIL))))))))
+      (when (>= (v/length (.classes queued)) cg/CAPACITY)
+        (when (= v/FAIL (submit! build)) (return-from :done v/FAIL)))
       (v/add! (.seen build) name v/TRUE)
       0)))
 (defn class! [(build (ptr Build)) (file String)] (-> u64)
@@ -142,14 +152,19 @@
     (set! (.index job) (p/cast (ptr im/Output) (mut index)))
     (set! (.code job) (p/cast (ptr im/Output) (mut code)))
     (set! (.seen job) seen)
-    (set! (.classes job) (v/buffer cg/CAPACITY))
+    (set! (.queued job) (group))
     (set! (.pool job) pool)
-    (set! (.methods job) (v/buffer cg/CAPACITY))
+    (set! (.active job) (group))
     (im/bytes! (mut index) image/MAGIC)
     (im/word! (mut index) 0) (im/word! (mut index) 0)
-    (let [compiled (if (= v/FAIL (roots! (mut job))) v/FAIL (flush! (mut job)))
+    (let [compiled (if (or (= v/FAIL (roots! (mut job))) (= v/FAIL (submit! (mut job))))
+                       v/FAIL (consume! (mut job)))
           n (v/length seen) methods (len (.entries code))]
-      (if (= compiled v/FAIL) (cg/clear-functions! (.methods job)) (pack! (mut job)))
+      (if (= compiled v/FAIL)
+        (do (cg/join! pool)
+            (cg/clear-functions! (.methods (.active job)))
+            (cg/clear-functions! (.methods (.queued job))))
+        (pack! (mut job)))
       (im/counts! (mut index) (len image/MAGIC) n)
       (im/counts! (mut index) (+ 8 (len image/MAGIC)) methods)
       (let [result (cond (= compiled v/FAIL) v/FAIL (= n 0) 0

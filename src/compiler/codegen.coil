@@ -23,7 +23,7 @@
 (defn largest-first :cc (cc/NativeCc::C) [(a (ref Task)) (b (ref Task))] (-> i64)
   (- (len (.values (.f b))) (len (.values (.f a)))))
 (defstruct Pool [(tasks (ArrayList Task)) (order (ArrayList i64)) (outputs (ArrayList machine/Compiled))
-                  (ta (ptr asm/Asm)) (workers (ptr crew/Crew)) (limit i64)])
+                  (ta (ptr asm/Asm)) (workers (ptr crew/Crew)) (limit i64) (running bool)])
 (defn work! [(b (ptr Pool)) (work (ptr machine/Work)) (owner bool)] (-> void)
   (loop
     (let [i (crew/take! (.workers b) owner)]
@@ -53,7 +53,10 @@
     (set! (.f g) (p/cast (ptr cir/Func) 0))
     item))
 (defn function [(item u64)] (-> (ptr cir/Func)) (p/cast (ptr cir/Func) (v/a item)))
-(defn run! [(b (ptr Pool)) (functions u64)] (-> void)
+;;; The producer keeps the function records rooted and immutable until
+;;; join!. It can lower the next batch while the native workers run.
+(defn start! [(b (ptr Pool)) (functions u64)] (-> void)
+  (when (.running b) (panic "another code generation batch is still running"))
   (let [n (v/length functions)]
     (when (> n 0)
       (while (< (len (.outputs b)) n)
@@ -66,7 +69,19 @@
       ; diagnostics, including a user-selected single compiling thread.
       (when (> (.limit b) 1) (sl/sort (slice (.tasks b)) (fnptr-of largest-first)) (do))
       (crew/begin! (.workers b) (Order::new n) (slice::new (.data (.order b)) n) (field b limit))
-      (work! b (e/workspace!) true))))
+      (set! (.running b) true)
+      ; Normally the caller's first take starts the helper threads.
+      ; Start one here so progress doesn't depend on the caller joining.
+      (crew/hold! (.workers b))
+      (crew/another! (.workers b))
+      (crew/release! (.workers b)))))
+(defn join! [(b (ptr Pool))] (-> void)
+  (when (.running b)
+    (work! b (e/workspace!) true)
+    (set! (.running b) false)))
+(defn run! [(b (ptr Pool)) (functions u64)] (-> void)
+  (start! b functions)
+  (join! b))
 ; Borrow the output until the next batch. A caller that needs the code
 ; later must copy the bytes and keep the corresponding line table.
 (defn result [(b (ptr Pool)) (item u64) (i i64)] (-> (ptr machine/Compiled))
