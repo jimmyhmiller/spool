@@ -54,7 +54,8 @@
                  (sites u64) (cell u64) (targets u64) (loops bool) (fresh-locals bool)
                  (boxes u32) (box-bytes i64) (objects bool)
                  (deque-local i64) (deque-top u32) (deque-items u32)
-                 (caller-pc i64) (receiver-class u64) (handlers u64) (outer u64) (continuation u32)])
+                 (caller-pc i64) (receiver-class u64) (handlers u64) (outer u64) (continuation u32)
+                 (called-from i64) (starts u64)])
 (defn place [(x (ptr Emit)) (i i64) (t i64)] (-> u32)
   (let [slot (index (.vars x) i) key (cond (= t verify/FLOAT) 1 (= t verify/DOUBLE) 2 :else 0)
         address (index (p/cast (ptr u32) (mut (.vars slot))) key)]
@@ -189,18 +190,21 @@
       ; The test has consumed its operands. Resume where it leads, with
       ; that block's exact verifier frame. No effect is replayed.
       ; A local Double or scalar object needs its native frame.
-      (and (!= 0 (.cell x)) (!= 0 (.unseen q)) (= 0 (.box-bytes x))
-           (not (.objects x))
-           (.resume (bc/at (.plan x) (.unseen q))) (not (tier/last-version? (.cell x))))
-      (let [cold (e/cold! g) taken (= (.unseen q) (.a q)) exits (guards/enter! g (.pc x) (v/intern "branch") guards/BRANCH)]
+      (and (!= 0 (.unseen q))
+           (or (!= 0 (.outer x))
+               (and (!= 0 (.cell x)) (= 0 (.box-bytes x)) (not (.objects x))
+                    (.resume (bc/at (.plan x) (.unseen q))) (not (tier/last-version? (.cell x))))))
+      (let [cold (e/cold! g) taken (= (.unseen q) (.a q)) exits (guards/enter! g (if (= 0 (.outer x)) (.pc x) (.caller-pc x)) (v/intern "branch") guards/BRANCH)]
         (when (load (tier/trace))
-          (eprintln "split branch in {} at bytecode {} resumes at {}" (v/string (.name g)) (.pc x) (.unseen q)))
+          (if (= 0 (.outer x))
+              (eprintln "split branch in {} at bytecode {} resumes at {}" (v/string (.name g)) (.pc x) (.unseen q))
+              (log-site! x "split branch" (profile/method-name (.name (.file (.plan x))) (.name (.method (.plan x)))))))
         (if taken (e/branch! g test cold (dest x (.next q))) (e/branch! g test (dest x (.a q)) cold))
         (e/at! g cold)
         (when (!= 0 exits) (guards/bump! g exits))
         ; Resuming after the branch skips its baseline edge counter.
         (guards/bump! g (.profile q))
-        (cold-edge! x (.unseen q)))
+        (if (= 0 (.outer x)) (cold-edge! x (.unseen q)) (finish-copy! x (.unseen q))))
       :else
       (do (when (<= (.a q) (.pc x)) (poll! x))
           (let [f (.f g) b (cir/cur-block f)]
@@ -870,10 +874,13 @@
 ; synchronized entry wraps the body with its monitor. Java callers have
 ; already suspended their host domain. Always load the current entry.
 (defn call-template! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (fun u32)] (-> void)
-  (let [g (.g x) n (.pops q)]
-    (let [argc (linked-arguments! x q base)
-          entry (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g fun 24) 6 8)
-          word (e/call! g entry fun (e/iconst g argc) (.out g))]
+  (let [g (.g x) argc (linked-arguments! x q base)
+        entry (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g fun 24) 6 8)]
+    (call-result! x q base fun (e/call! g entry fun (e/iconst g argc) (.out g)) (.pops q))))
+; What the call Q of FUN gave is WORD. It had N words of arguments.
+(defn call-result! [(x (ptr Emit)) (q (ptr Instruction)) (base i64) (fun u32) (word u32) (n i64)] (-> void)
+  (let [g (.g x)]
+    (do
       (if (wide? (.result q)) (wide-result! x q base fun word)
         (let [slot (e/local! g) pointer (e/block! g) transfer (e/cold! g) done (e/block! g)]
           (e/clear-args! g n)
@@ -1627,6 +1634,9 @@
               (let [token (tier/version (.cell x))]
                 (when (= 0 (v/c token)) (v/put-c! token (v/buffer 4)))
                 (v/append! (v/c token) (v/small pc))))
+            (when (and (.resume q) (.counting g))
+              (when (= 0 (.starts x)) (set! (.starts x) (v/buffer 4)))
+              (v/append! (.starts x) (v/small pc)))
             (when (and (.resume q) (or (.counting g) (.backward-target q)))
               ; Ordinary invocations skip the entire resume dispatcher.
               (when (= normal (cir/none))
@@ -1653,6 +1663,24 @@
   (let [g (.g x)]
     (transfer-at! x (e/raw-call! g link/JAVA-REPROFILE (e/lit g (.cell x)) (e/iconst g (.pc x))
                                 (e/lit g (tier/version (.cell x)))) resume)))
+; A copy of a method does not have the way to RESUME. Its first code goes on
+; from there with the same variables, and the call that was copied gets what
+; it returns. The method around it stays in its code.
+(defn finish-copy! [(x (ptr Emit)) (resume i64)] (-> void)
+  (let [g (.g x) exits (.exits (.plan x)) outer (p/cast (ptr Emit) (.outer x)) call (bc/at (.plan outer) (.pc outer))
+        saved (.place g) (mut root) outer]
+    (while (!= 0 (.outer root)) (set! root (p/cast (ptr Emit) (.outer root))))
+    (when (and (!= 0 (.cell root)) (not (tier/last-version? (.cell root))))
+      (e/raw-call! g link/JAVA-REPROFILE (e/lit g (.cell root)) (e/iconst g (.pc root)) (e/lit g (tier/version (.cell root))))
+      (do))
+    ; Who is asked for a trace finds the method in its first code.
+    (e/place! g (.called-from x))
+    (let [n (frame! x resume false)]
+      (when (> n (.capacity g)) (set! (.capacity g) n))
+      (call-result! outer call (- (.depth call) (.pops call)) (e/lit g (v/b exits))
+        (e/raw-call! g link/JAVA-TRANSFER (e/iconst g (tier/first-code exits)) (e/iconst g (| (<< resume 32) n)) (.out g)) n))
+    (e/jump! g (.continuation x))
+    (e/place! g saved)))
 (defn resume-count! [(x (ptr Emit))] (-> void)
   (let [g (.g x) on (e/block! g) send (e/cold! g) entry (e/count-edge! g on (.pc x))]
     (e/branch! g (e/cmp g cir/P-NE entry (e/iconst g 0)) send on)
@@ -1829,7 +1857,7 @@
     (set! (.g inner) g) (set! (.plan inner) p) (set! (.owner inner) owner)
     (set! (.caller-pc inner) (if (= 0 (.outer x)) (.pc x) (.caller-pc x)))
     (set! (.receiver-class inner) (cond (or init known) owner :else (v/linked-class receiver)))
-    (set! (.outer inner) (p/cast u64 x)) (set! (.continuation inner) (e/block! g))
+    (set! (.outer inner) (p/cast u64 x)) (set! (.continuation inner) (e/block! g)) (set! (.called-from inner) saved)
     (set! (.targets inner) (if (= 0 (.children p)) (v/buffer 0) (.children p)))
     (e/enter-copy! g (v/settled-d (.whole p)))
     (body! inner)
@@ -1955,6 +1983,8 @@
           (e/assign! g (.deque-top x) (e/iconst g 0))
           (set! (.deque-items x) (cir/alloca! (.f g) (* scalar/CAPACITY 8) 8))
           (for [i (range 0 scalar/CAPACITY)] (e/st! g (.deque-items x) (* i 8) (e/iconst g 0))))))
+    (when (!= 0 (.exits p))
+      (if (or (.objects x) (profile/replaced? p)) (profile/keep-all! p) (do (profile/reach! p) (do))))
     ; A complete copy may execute repeatedly in an enclosing loop.
     ; Only the top-level invocation owns local boxing storage.
     (when (= 0 (.outer x))
@@ -1964,7 +1994,7 @@
     (set! (.crowd x) (cir/none))
     (for [i (range 0 n)]
       (let [q (bc/at p i)]
-        (when (and (not (.absorbed q)) (!= 0 (p/cast u64 (.entry q))))
+        (when (and (not (.absorbed q)) (not (.unreached q)) (!= 0 (p/cast u64 (.entry q))))
           (store! (index blocks i) (e/block! g)))
         (when (and (= (.crowd x) (cir/none)) (or (.backward-target q) (bc/switch? (.op q))))
           (set! (.crowd x) (e/ld g (.rt g) (* 8 link/CROWD))))))
@@ -2000,7 +2030,7 @@
               (let [local (index slots i)]
                 (unless (.fixed local) (set! (.fresh local) 0))))
             (set! (.fresh-locals x) false))
-          (set! live (!= 0 (p/cast u64 (.entry q))))
+          (set! live (and (not (.unreached q)) (!= 0 (p/cast u64 (.entry q)))))
           (when live
             (e/at! g (dest x pc))
             (for [i (range 0 (.depth (.entry q)))]
@@ -2088,6 +2118,7 @@
               (eprintln "JVM method {:x} {:x} {} {}" out (v/a out) (v/string label) (v/string (.desc method))))
             (when (and (!= out v/FAIL) (or (.loops x) (!= 0 (.sites x))))
               (profile/remember! method (.sites x))
+              (when (!= 0 (.starts x)) (tier/starts! (.tally g) (.starts x)))
               (tier/specialize! (.tally g)
                 (v/make v/BOX (if (.loops x) 1 0) owner (p/cast u64 file) (p/cast u64 method) (.sites x)) (fnptr-of specialize!)))
             (e/release! g)

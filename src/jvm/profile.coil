@@ -17,6 +17,8 @@
 (import "clj.vector" :as vec)
 (import "clj.heap" :as gc)
 (import "clj.tier" :as tier)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as p)
 
 ; Scan by bytecode order, spend the copying budget by measured frequency.
@@ -27,7 +29,7 @@
 (const TRIES 48)
 (const COPIES 48)
 (const ANALYSES (* 3 COPIES))
-(const LEVELS 8)
+(const LEVELS 15)
 (defn virtual? [(k i64)] (-> bool) (or (= k 182) (= k 185)))
 (defn stable-load? [(k i64)] (-> bool) (or (= k 48) (= k 49) (= k 51) (= k 52)))
 (const BOOLEAN-LOAD 256)
@@ -276,7 +278,9 @@
         (< kind 0) -1
         :else (let [bytes (if (rules/expand? p pc name "jvm.packedAllocation" calls) 128 v/SHORT-ARRAY)]
                 (min (- dispatch/LARGE 1) (/ (- bytes 1) (v/stride (p/cast u64 kind)))))))
-(defn snapshot! [(p (ptr Plan)) (name String) (sites u64) (ranked u64)] (-> void)
+; EXITS is the cell of a method that is copied whole, if its first code can
+; go on for the copy, or 0.
+(defn snapshot! [(p (ptr Plan)) (name String) (sites u64) (ranked u64) (exits u64)] (-> void)
   (for [s (v/view sites)]
     (let [pc (v/number (v/b s)) q (bc/at p pc) k (.op q) calls (v/phase s)]
       (set! (.visits q) calls)
@@ -286,9 +290,10 @@
           (rules/weights! p pc name calls other)
           ; Use real observations here, even when a user rule assigns
           ; different weights for machine code scheduling.
-          (let [unseen (cond (= ranked 0) 0 (and (> calls 0) (= other 0)) (skipped-block p q false)
+          (let [unseen (cond (and (= ranked 0) (= exits 0)) 0
+                             (and (> calls 0) (= other 0)) (skipped-block p q false)
                              (and (> other 0) (= calls 0)) (skipped-block p q true) :else 0)]
-            (when (and (!= 0 unseen) (rules/expand? p pc name "jvm.hotBranch" (max calls other)))
+            (when (and (!= 0 unseen) (or (!= ranked 0) (tier/starts-at? exits unseen)) (rules/expand? p pc name "jvm.hotBranch" (max calls other)))
               (set! (.profile q) (if (= other 0) fallthrough s))
               (set! (.unseen q) unseen)
               (set! (.expanded p) true))))
@@ -477,7 +482,7 @@
       (let [p (bc/decode (.file owner) m) sites (gc/acquire (mut (.sites m)))]
         (verify/verify! p)
         (unless (bc/ok? p) (return-from :done 0))
-        (when (!= 0 sites) (snapshot! p name sites 0))
+        (when (!= 0 sites) (snapshot! p name sites 0 0))
         (when (>= depth 0)
           (flow/plan! p)
           ; A select must not expose a reference kept as a scalar.
@@ -517,11 +522,52 @@
 ; A whole-body inline can execute arbitrary effects before returning.
 ; It needs a direct template for source locations. Do not recursively
 ; copy the caller or create OSR entries inside another method's frame.
+; Mark what no way that was seen leads to, and return the size of the rest.
+(defn reach! [(p (ptr Plan))] (-> i64)
+  (let [(mut work) (ArrayList::new [i64] (malloc-allocator)) handlers (.handlers (.method p)) (mut bytes) 0]
+    (for [i (range 0 (.size p))] (set! (.unreached (bc/at p i)) true))
+    (push! (mut work) 0)
+    (while (> (len work) 0)
+      (while (> (len work) 0)
+        (let [pc (get work (- (len work) 1)) q (bc/at p pc) k (.op q)]
+          (pop! (mut work))
+          (when (.unreached q)
+            (set! (.unreached q) false)
+            (set! bytes (+ bytes (- (.next q) pc)))
+            (when (or (= k 167) (and (bc/conditional? k) (!= (.a q) (.unseen q))) (bc/switch? k)) (push! (mut work) (.a q)))
+            (when (bc/switch? k)
+              (for [i (range 0 (/ (v/length (.cases q)) 2))] (push! (mut work) (v/number (v/item (.cases q) (+ 1 (* 2 i)))))))
+            (unless (or (bc/exits? k) (>= (.next q) (.size p)) (and (bc/conditional? k) (= (.next q) (.unseen q))))
+              (push! (mut work) (.next q))))))
+      (when (!= 0 handlers)
+        (for [i (range 0 (v/length handlers))]
+          (let [h (cf/handler (v/item handlers i))]
+            (when (and (.unreached (bc/at p (.target h)))
+                       (block :covered
+                         (do (for [pc (range (.start h) (.end h))]
+                               (when (and (!= 0 (.next (bc/at p pc))) (not (.unreached (bc/at p pc)))) (return-from :covered true)))
+                             false)))
+              (push! (mut work) (.target h)))))))
+    (free! (mut work))
+    bytes))
+; A copy that holds an object in variables cannot hand it to other code.
+(defn replaced? [(p (ptr Plan))] (-> bool)
+  (block :found
+    (do (for [i (range 0 (.size p))]
+          (let [q (bc/at p i)]
+            (when (or (.exact q) (!= 0 (.replacement q)) (!= 0 (.group q))) (return-from :found true))))
+        false)))
+(defn keep-all! [(p (ptr Plan))] (-> void)
+  (set! (.exits p) 0)
+  (for [i (range 0 (.size p))]
+    (set! (.unseen (bc/at p i)) 0) (set! (.unreached (bc/at p i)) false)))
 (defn whole [(caller (ptr Plan)) (pc i64) (name String) (callee String)
              (hit u64) (calls i64) (limit i64) (tries (ptr i64))] (-> u64)
   (block :done
-    (let [cell (v/b hit) m (l/info cell) n (v/length (.code m)) flags (.flags m)]
-      (when (or (<= (load tries) 0) (> n limit) (= m (.method caller))
+    (let [cell (v/b hit) m (l/info cell) size (v/length (.code m)) flags (.flags m)
+          exits (tier/cell-of (v/settled-d cell))]
+      (when (or (<= (load tries) 0) (and (> size limit) (or (= 0 exits) (= 0 (gc/acquire (mut (.sites m))))))
+                (= m (.method caller))
                 (= 0 (v/c hit)) (= 0 (.expansion (bc/at caller pc)))
                 (cf/has? flags cf/SYNCHRONIZED) (cf/has? flags cf/NATIVE)
                 (> (+ (.locals m) (.stack m)) 64)
@@ -533,20 +579,24 @@
         (mark! p)
         (verify/verify! p)
         (unless (bc/ok? p) (return-from :done 0))
-        (while (< at n)
+        (when (!= 0 sites) (snapshot! p callee sites 0 exits))
+        (set! (.exits p) exits)
+        (let [n (reach! p)]
+        (when (> n limit) (return-from :done 0))
+        (while (< at size)
           (let [q (bc/at p at)]
-            (when (.backward-target q) (set! loop true))
-            (when (and (not (cf/has? flags cf/STATIC)) (= 0 (.a q))
-                       (or (between? (.op q) 54 58) (= (.op q) 132)))
-              (return-from :done 0))
-            (when (between? (.op q) 172 177) (set! returns true))
+            (unless (.unreached q)
+              (when (and (.backward-target q) (not (.unreached (bc/at p (.last-backedge q))))) (set! loop true))
+              (when (and (not (cf/has? flags cf/STATIC)) (= 0 (.a q))
+                         (or (between? (.op q) 54 58) (= (.op q) 132)))
+                (return-from :done 0))
+              (when (between? (.op q) 172 177) (set! returns true)))
             (set! at (.next q))))
         (unless returns (return-from :done 0))
         (when (and loop (or (> n 96) (not (rules/expand? caller pc name "jvm.inlineLoop" calls))))
           (return-from :done 0))
-        (when (!= 0 sites) (snapshot! p callee sites 0))
         (set! (.whole p) cell) (set! (.copied p) n) (set! (.enclosing p) (p/cast u64 caller))
-        (p/cast u64 p)))))
+        (p/cast u64 p))))))
 ; In a copied factory, an instance method taking a reference can mutate
 ; the new result using another scalar object. A restartable trace would
 ; require real Java references at its fallback. Prefer a complete copy
@@ -641,7 +691,7 @@
         parent (v/two v/BOX (p/cast u64 p) (v/text name)) (mut pc) 0]
     (while (< pc (.size p))
       (let [q (bc/at p pc)]
-        (when (and (= LINKED-CALL (.expansion q))
+        (when (and (= LINKED-CALL (.expansion q)) (not (.unreached q))
                    (or (!= (.op q) 183) (!= 0 (.aliases q)) (rules/expand? p pc name "jvm.specialCall" (.calls q)))
                    (or (not (virtual? (.op q))) (.leader q) (rules/expand? p pc name "jvm.localDispatch" (.calls q)))
                    (rules/expand? p pc name "jvm.inlineChain" (.calls q))
@@ -653,7 +703,7 @@
   (let [ranked (v/buffer TRIES)]
     (set! (.room b) (.spread (rules/limits)))
     (set! (.tries b) ANALYSES) (set! (.left b) COPIES)
-    (snapshot! p name sites ranked)
+    (snapshot! p name sites ranked 0)
     (set! (.ranked b) (> (v/length ranked) 0))
     (loop-array! p name)
     (let [work (v/buffer 4) out (select! p name ranked work b)]
