@@ -67,18 +67,27 @@ test-jvm: build/clj
 
 # Only the compiler and its dependencies belong in this executable.
 # Application sources and macro namespaces come from the caller's src/.
-build/cljsc build/cljsc-jit: build/clj tests/cljs/deps.edn $(shell find stdlib tools/cljs -type f)
+build/cljsc build/cljsc-jit: cljs-entry = coil.cljs
+build/cljsc build/cljsc-jit: cljs-source = tools/cljs
+build/cljsc build/cljsc-jit: $(shell find tools/cljs -type f)
+build/cljsc-bench-jit: cljs-entry = coil.cljs-bench
+build/cljsc-bench-jit: cljs-source = tools/cljs-bench
+build/cljsc-bench-jit: $(shell find tools/cljs-bench -type f)
+build/cljsc-jit build/cljsc-bench-jit: java-option = --jit-java
+build/cljsc build/cljsc-jit build/cljsc-bench-jit: build/clj tests/cljs/deps.edn $(shell find stdlib -type f)
 	@set -eu; dir=$$(mktemp -d "$(abspath build)/cljsc.XXXXXXXX"); \
 	trap 'rm -rf "$$dir"' EXIT; cp tests/cljs/deps.edn "$$dir"; \
-	cp -R tools/cljs "$$dir/src"; cd "$$dir"; \
+	cp -R $(cljs-source) "$$dir/src"; cd "$$dir"; \
 	unset CLASSPATH JOLT_PATH JOLT_PWD; \
-	JOLT_NO_USER_DEPS=1 COIL_CLOJURE_HOME="$(CURDIR)" "$(abspath build/clj)" build $(if $(filter build/cljsc-jit,$@),--jit-java) -m coil.cljs -o "$(abspath $@)"
+	JOLT_NO_USER_DEPS=1 COIL_CLOJURE_HOME="$(CURDIR)" "$(abspath build/clj)" build $(java-option) -m $(cljs-entry) -o "$(abspath $@)"
 
-.PHONY: test-cljs bench-cljs
+.PHONY: test-cljs bench-cljs bench-cljs-warm
 test-cljs: build/cljsc
 	tests/cljs/run
 bench-cljs: build/cljsc
 	tools/bench-cljs
+bench-cljs-warm: build/cljsc-bench-jit
+	tools/bench-cljs --warm
 
 .PHONY: bench
 bench: build/clj

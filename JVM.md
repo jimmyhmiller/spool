@@ -54,6 +54,16 @@ the compiler, preparing dependencies, the independent index checks and
 running Node happen outside the timer. See `build/bench-cljs/index.html`
 and `build/bench-cljs/result.json` for the measured pair.
 
+`make bench-cljs-warm` times clean builds in two long-lived processes.
+Both run [the same loop](tools/cljs-bench/coil/cljs_bench.clj) through
+`cljs.cli/main` with the standard compiler indexes. Calling `cljs.main/-main`
+would shut down the agent pools after the first build. Coil precompiles
+the Clojure code in this runner with `--jit-java` and compiles Java methods
+on demand. Each process warms up for 10 builds, then measures 20 builds
+with a new compiler environment and empty output paths. The timer excludes
+startup, moving outputs and verifying them. The benchmark runs every output
+in Node and writes `build/bench-cljs-warm/index.html` and `result.json`.
+
 ### Profile the compiler build
 
 To sample the process that creates `cljsc`, use Xcode's Time Profiler on
@@ -166,5 +176,6 @@ does not implement the JVM security model or a full JVM verifier.
 Support for the Java standard library is bounded by the runtime's native
 implementations. There is no fallback process running a JVM. JNI, arbitrary
 bootstrap methods and legacy `jsr` / `ret` subroutines are unsupported.
-Application builds check class formats and bytecode up front. A missing
-platform dependency can surface on first use.
+Application builds check class formats up front. Default AOT builds also
+verify method bytecode during the build. A missing platform dependency
+can surface on first use.
