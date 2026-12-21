@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Run the same Rhino compiler, interpreter and precompiled JS on Coil and HotSpot."""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "bench/rhino"
+DEST = ROOT / "build/bench-rhino"
+JAR = Path.home() / ".m2/repository/org/mozilla/rhino/1.7.15/rhino-1.7.15.jar"
+JAR_HASH = "2427fdcbc149ca0a25ccfbb7c71b01f39ad42708773a47816cd2342861766b63"
+JSC = "org.mozilla.javascript.tools.jsc.Main"
+FLAGS = ["-opt", "9", "-version", "200", "-nosource", "-encoding", "UTF-8",
+         "-package", "scripts"]
+# Each script receives 'input' in the global scope. Check the integer result
+# on every invocation, including warmup. Hello is only a launch measurement.
+CASES = {
+    "Hello": (0, 42, "Evaluate 6 × 7"),
+    "Numeric": (10000, 314149265, "Sum 10,000 alternating terms"),
+    "Mandelbrot": (24, 9880, "Iterate a 24 × 24 grid up to 40 times"),
+    "Fibonacci": (15, 610, "Compute fib(15) recursively"),
+    "Sieve": (1500, 165040, "Sum primes through 1,500"),
+    "Trees": (8, 98176, "Build and traverse a depth-8 binary tree"),
+    "Closures": (256, 1910599, "Map, filter and reduce 256 values"),
+    "Words": (64, 86016, "Count 576 words by string key"),
+    "Orders": (64, 397805, "Parse 64 JSON rows and round-trip totals"),
+}
+RUNTIMES = ("coil", "jvm")
+MODES = ("jsc", "source")
+LAUNCHES, FORKS, WARMUP_MS, WINDOWS, WINDOW_MS = 12, 6, 3000, 5, 400
+ENV = {k: v for k, v in os.environ.items()
+       if not k.startswith(("COIL_CLOJURE_", "JOLT_", "DECLARATIVE_"))
+       and k not in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")}
+TRACE = dict(ENV, COIL_CLOJURE_TRACE_JAVA="1", COIL_CLOJURE_STATS="1")
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def output(*cmd):
+    return subprocess.check_output(cmd, cwd=ROOT, env=ENV, text=True, timeout=30).strip()
+
+
+def run(cmd, cwd, env=ENV):
+    p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=180)
+    if p.returncode:
+        raise RuntimeError(f"{cmd[0]} exited {p.returncode}\n{p.stdout}{p.stderr}")
+    return p
+
+
+def traced(cmd, cwd, linked):
+    p = run(cmd, cwd, TRACE)
+    if ("JVM AOT image:" not in p.stderr or "JVM compile " in p.stderr or
+            not re.search(r", 0 compiled at run time\b", p.stderr) or
+            any(f"JVM AOT link {name} " not in p.stderr for name in linked)):
+        raise RuntimeError(f"Missing AOT evidence for {linked}\n{p.stderr}")
+    return p
+
+
+def build(base, name):
+    path = base / name
+    p = run([ROOT / "build/clj", "build", "--no-jit", "-m", "bench." + name, "-o", path],
+            base, dict(TRACE, COIL_CLOJURE_HOME=str(ROOT), JOLT_NO_USER_DEPS="1"))
+    match = re.search(r"JVM AOT compiled (\d+) classes, (\d+) methods, (\d+) bytes", p.stderr)
+    if not match:
+        raise RuntimeError(p.stderr)
+    classes, methods, code = map(int, match.groups())
+    return dict(classes=classes, methods=methods, code_bytes=code,
+                executable_bytes=path.stat().st_size, sha256=sha(path))
+
+
+def classes(directory):
+    return {x.relative_to(directory).as_posix(): dict(bytes=x.stat().st_size, sha256=sha(x))
+            for x in sorted(directory.rglob("*.class"))}
+
+
+def prepare(base, jdk):
+    shutil.copytree(SRC / "src", base / "src")
+    shutil.copytree(SRC / "js", base / "js")
+    (base / "empty").mkdir()
+    deps = base / "deps.edn"
+    deps.write_text(f'{{:paths ["src" "{JAR}"]}}\n')
+    compiler = build(base, "jsc")
+    js = [f"js/{name}.js" for name in CASES]
+    javac, java = jdk / "javac", jdk / "java"
+    compilers = {"coil": [base / "jsc"], "jvm": [java, "-cp", JAR, JSC]}
+    for rt in RUNTIMES:
+        command = [*compilers[rt], *FLAGS, "-d", rt, *js]
+        if rt == "coil":
+            traced(command, base, [JSC, "org.mozilla.classfile.ClassFileWriter"])
+        else:
+            run(command, base)
+    generated = classes(base / "coil")
+    if (generated.keys() != {f"scripts/{name}.class" for name in CASES}
+            or generated != classes(base / "jvm")):
+        raise ValueError("Rhino jsc emitted missing or different class files")
+
+    # The only copy used below is the one emitted by the standalone compiler.
+    # Both runtimes receive precisely this archive, including the Java driver.
+    run([javac, "--release", "21", "-g", "-cp", JAR,
+         "-d", base / "coil", SRC / "RhinoBench.java"], base)
+    archive = base / "scripts.jar"
+    with zipfile.ZipFile(archive, "w") as z:
+        for name in classes(base / "coil"):
+            z.writestr(zipfile.ZipInfo(name), (base / "coil" / name).read_bytes())
+    deps.write_text(f'{{:paths ["src" "scripts.jar" "{JAR}"]}}\n')
+    app = build(base, "rhino")
+    drivers = {"coil": [base / "rhino"],
+               "jvm": [java, "-cp", f"{archive}{os.pathsep}{JAR}", "bench.RhinoBench"]}
+    commands = {}
+    for rt in RUNTIMES:
+        commands[rt, "compile", "All"] = [*compilers[rt], *FLAGS, "-d", "output", *js]
+        for mode in MODES:
+            for name, (size, expected, _) in CASES.items():
+                commands[rt, mode, name] = [*drivers[rt], mode, name, str(size), str(expected)]
+    return commands, dict(compiler=compiler, app=app, generated=generated,
+                          archive_sha256=sha(archive), archive_bytes=archive.stat().st_size)
+
+
+def arguments(base, commands, rt, mode, name, warm):
+    cmd = commands[rt, mode, name]
+    if mode == "compile":
+        return cmd
+    timing = (WARMUP_MS, WINDOWS, WINDOW_MS) if warm else (0, 0, 0)
+    source = [(base / f"js/{name}.js").read_text()] if mode == "source" else []
+    return [*cmd, *map(str, timing), *source]
+
+
+def script_class(mode, name):
+    return "scripts." + name if mode == "jsc" else "org.mozilla.javascript.InterpretedFunction"
+
+
+def check(text, mode, name, warm):
+    lines = text.splitlines()
+    if (lines[:2] != [script_class(mode, name), str(CASES[name][1])] or
+            len(lines) != 2 + (WINDOWS if warm else 0)):
+        raise ValueError(f"{mode} {name} returned unexpected output: {text}")
+    if not warm:
+        return {}
+    pairs = [tuple(map(int, line.split())) for line in lines[2:]]
+    if any(n < 1 or ns < WINDOW_MS * 1000000 for n, ns in pairs):
+        raise ValueError(f"Invalid time window: {pairs}")
+    count = sum(n for n, _ in pairs)
+    ns = sum(t for _, t in pairs)
+    return dict(executions=count, timed_ns=ns, ns_per_script=ns / count)
+
+
+def verify(base, commands):
+    for mode in MODES:
+        for name in CASES:
+            for rt in RUNTIMES:
+                cmd = arguments(base, commands, rt, mode, name, False)
+                if rt == "coil":
+                    p = traced(cmd, base / "empty", ["bench.RhinoBench", script_class(mode, name)])
+                    parsed = "JVM AOT link org.mozilla.javascript.Parser " in p.stderr
+                    if parsed != (mode == "source"):
+                        raise ValueError(f"Unexpected parser use in {mode} {name}")
+                else:
+                    p = run(cmd, base / "empty")
+                check(p.stdout, mode, name, False)
+    print("Verified both paths, class bytes, script results and no runtime native compilation.", flush=True)
+
+
+def expired(*_):
+    raise TimeoutError("Rhino benchmark exceeded 90 seconds in a single process")
+
+
+def measure(cmd, cwd):
+    # wait4 gives per-child CPU and macOS peak RSS, with no polling delay
+    # and no shell or timing executable between the parent and the child.
+    with tempfile.TemporaryFile() as log:
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, cwd=cwd, env=ENV, stdout=log, stderr=log) as p:
+            signal.alarm(90)
+            try:
+                _, status, r = os.wait4(p.pid, 0)
+                elapsed = time.perf_counter_ns() - start
+                p.returncode = os.waitstatus_to_exitcode(status)
+            except BaseException:
+                p.kill()
+                raise
+            finally:
+                signal.alarm(0)
+        log.seek(0)
+        text = log.read().decode()
+    if p.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} exited {p.returncode}\n{text}")
+    return text, dict(wall_ms=elapsed / 1e6, user_ms=1000 * r.ru_utime, system_ms=1000 * r.ru_stime,
+                      cpu_ms=1000 * (r.ru_utime + r.ru_stime), peak_rss_bytes=r.ru_maxrss)
+
+
+def distribution(values):
+    q1, med, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return dict(median=med, q1=q1, q3=q3, minimum=min(values), maximum=max(values))
+
+
+def collect(base, commands, generated, warm):
+    rounds = FORKS if warm else LAUNCHES
+    tasks = [(m, n) for m in MODES for n in CASES if not warm or n != "Hello"]
+    if not warm:
+        tasks.append(("compile", "All"))
+    samples = {task: {rt: [] for rt in RUNTIMES} for task in tasks}
+    rng = random.Random(427)
+    offset = {task: i % 2 for i, task in enumerate(tasks)}
+    label = "warm" if warm else "launch"
+    for i in range(rounds):
+        rng.shuffle(tasks)
+        for j, task in enumerate(tasks):
+            mode, name = task
+            order = RUNTIMES if (i + offset[task]) % 2 == 0 else RUNTIMES[::-1]
+            for rt in order:
+                cmd = arguments(base, commands, rt, mode, name, warm)
+                if mode == "compile":
+                    text, stats = measure(cmd, base)
+                    if text or classes(base / "output") != generated:
+                        raise ValueError(f"Different jsc output from {rt}: {text}")
+                    shutil.rmtree(base / "output")
+                else:
+                    text, stats = measure(cmd, base / "empty")
+                    stats.update(check(text, mode, name, warm))
+                samples[task][rt].append(stats)
+            if warm:
+                print(f"{label} {i+1}/{rounds} · {j+1}/{len(tasks)} pairs checked · {mode} {name}", flush=True)
+        if not warm:
+            print(f"{label} {i+1}/{rounds} checked", flush=True)
+    rows = []
+    for (mode, name), results in samples.items():
+        row = dict(mode=mode, name=name)
+        for rt, runs in results.items():
+            row[rt] = {k: distribution([s[k] for s in runs]) for k in runs[0]}
+        rows.append(row)
+        metric = "ns_per_script" if warm else "wall_ms"
+        scale = 1e6 if warm else 1
+        c, j = (row[rt][metric]["median"] / scale for rt in RUNTIMES)
+        print(f"{label:6} {mode:7} {name:11} Coil {c:9.4f} ms  JVM {j:9.4f} ms", flush=True)
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-only", action="store_true")
+    opts = parser.parse_args()
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        sys.exit("Run this benchmark on Apple Silicon macOS.")
+    if not JAR.is_file() or sha(JAR) != JAR_HASH:
+        sys.exit(f"Expected the unmodified Maven org.mozilla/rhino 1.7.15 at {JAR}. See JVM.md.")
+    jdk = Path(output("/usr/libexec/java_home", "-v", "21")) / "bin"
+    java = output(jdk / "java", "--version")
+    if not re.search(r"\b21[. ]", java):
+        sys.exit("Install OpenJDK 21 for the reference JVM and javac.")
+    signal.signal(signal.SIGALRM, expired)
+    result = dict(machine=output("sysctl", "-n", "machdep.cpu.brand_string"),
+                  macos=platform.mac_ver()[0], java=java, rhino="1.7.15", jar_sha256=JAR_HASH,
+                  revision=output("git", "rev-parse", "HEAD"),
+                  clj_sha256=sha(ROOT / "build/clj"), started=datetime.now(timezone.utc).isoformat(),
+                  cases={k: dict(input=v, expected=e, description=d, sha256=sha(SRC / f"js/{k}.js"))
+                         for k, (v, e, d) in CASES.items()}, flags=FLAGS,
+                  launches=LAUNCHES, forks=FORKS, warmup_ms=WARMUP_MS,
+                  windows=WINDOWS, window_ms=WINDOW_MS)
+    with tempfile.TemporaryDirectory(prefix="rhino.", dir=ROOT / "build") as tmp:
+        base = Path(tmp)
+        commands, result["images"] = prepare(base, jdk)
+        verify(base, commands)
+        if opts.verify_only:
+            return
+        for key in ("launch", "warm"):
+            result[key] = collect(base, commands, result["images"]["generated"], key == "warm")
+        result["finished"] = datetime.now(timezone.utc).isoformat()
+        template = Path(__file__).with_suffix(".html").read_text()
+        encoded = json.dumps(result, ensure_ascii=False, indent=2)
+        (base / "result.json").write_text(encoded + "\n")
+        (base / "index.html").write_text(template.replace("__RHINO_DATA__", encoded.replace("<", r"\u003c")))
+        DEST.mkdir(exist_ok=True)
+        for name in ("jsc", "rhino", "scripts.jar", "result.json", "index.html"):
+            (base / name).replace(DEST / name)
+        print(DEST / "index.html")
+
+
+if __name__ == "__main__":
+    main()
