@@ -1,6 +1,7 @@
 ;;; Project compilation. The assembler and system linker put Coil's PIC
 ;;; functions in __TEXT. No source files are needed to load a compiled unit.
 (module clj.build)
+(import "clj.aot" :as aot)
 (import "clj.coil-modules" :as coilmod)
 (import "clj.collections" :as col)
 (import "clj.value" :as v)
@@ -20,7 +21,7 @@
 (import "clj.java-io" :as jio)
 (import "clj.paths" :as path)
 (import "clj.streams" :as io)
-(import "coil.primitive" :as p)
+(import "coil.primitive" :as p :use [zeroed])
 (import "coil.libc" :as libc)
 (import "coil.alloc" :as alloc)
 (import "coil.time" :as time)
@@ -47,8 +48,11 @@
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
         (let [path (v/qualified (v/string dir) "app")
               java-path (v/join (v/string path) ".java")
-              result (if (or (= v/FAIL (record! key script (v/string java-path)))
-                             (= v/FAIL (im/app! key (v/string path)))
+              (mut plan) (zeroed aot/Plan)
+              recorded (do (aot/begin! (mut plan) false) (record! key script (v/string java-path) (mut plan)))
+              images (aot/end! (mut plan) (!= recorded v/FAIL))
+              result (if (or (= v/FAIL recorded)
+                             (= v/FAIL (im/app! key (v/string path) images))
                              (= v/FAIL (pack! (v/join (v/string path) ".jar"))))
                        v/FAIL (link! name (v/string path) jit))]
           (for [suffix [".code" ".compact" ".data" ".symbols"]]
@@ -133,7 +137,7 @@
           (for [x (v/view (load (ns/include)))]
             (v/append! form (col/list-of [(v/symbol "" "quote") (v/symbol "" (v/string x))])))
           (let [r (ev/evaluate! (col/list-of (v/view form)))] (store! (im/active) old) r)))))
-(defn record! [(key u64) (script String) (java-path String)] (-> u64)
+(defn record! [(key u64) (script String) (java-path String) (plan (ptr aot/Plan))] (-> u64)
   (block :done
     (let [entry (v/string key)]
       (when (= v/FAIL (reg/push-frame! (col/assoc (col/map-new) (reg/find-var "clojure.core" "*compile-files*") v/TRUE)))
@@ -142,7 +146,7 @@
       (let [val (tags/compile!) val (if (= val v/FAIL) val (include!))
             val (cond (= val v/FAIL) val (!= script "") (ev/unit! key (v/text script) 0)
                       :else (ns/ensure-lib! (v/symbol "" entry) true))
-            val (if (= val v/FAIL) val (java/build! java-path))
+            val (if (= val v/FAIL) val (java/build! java-path (field plan pool)))
             val (if (= val v/FAIL) val (ev/provide-wanted!)) val (if (= val v/FAIL) val (claims!)) val (if (= val v/FAIL) val (natives!))
             val (if (= val v/FAIL) val (paths!))]
         (store! (im/recording) false)

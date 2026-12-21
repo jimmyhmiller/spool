@@ -3,7 +3,8 @@
 ;;; Parsing does not link superclasses or run Java static initializers.
 (module jvm.aot)
 (import "jvm.classfile" :as cf)
-(import "jvm.codegen" :as cg)
+(import "clj.codegen" :as cg)
+(import "clj.cir" :as e)
 (import "jvm.bridge" :as bridge)
 (import "jvm.image" :as image)
 (import "jvm.loader" :as loader)
@@ -22,7 +23,7 @@
 (import "coil.primitive" :as p :use [zeroed])
 
 (defstruct Build [(index (ptr im/Output)) (code (ptr im/Output)) (seen u64)
-                  (batch cg/Batch) (classes u64) (current u64) (size i64)])
+                  (pool (ptr cg/Pool)) (methods u64) (classes u64) (current u64) (size i64)])
 (defn append! [(w (ptr im/Output)) (payload (slice u8))] (-> void)
   (im/size! w (len payload))
   (extend! (mut (.stream w)) (data payload) (len payload)) (do))
@@ -37,9 +38,9 @@
 ; Its stream can stay open across batches, even for very large classes.
 (defn flush! [(build (ptr Build))] (-> u64)
   (block :done
-    (let [b (field build batch) w (.code build) classes (.classes build)
-          n (v/length (.methods b)) (mut next) 0]
-      (cg/run! b)
+    (let [b (.pool build) methods (.methods build) w (.code build) classes (.classes build)
+          n (v/length methods) (mut next) 0]
+      (cg/run! b methods)
       (for [i (range 0 (+ n 1))]
         (while (and (< next (v/length classes)) (= i (v/length (v/item classes next))))
           (let [item (v/item classes next) bytes (v/b item)]
@@ -50,16 +51,19 @@
             (append! w (slice::new (bs/ptr-of bytes) (v/length bytes)))
             (set! next (+ next 1))))
         (when (< i n)
-          (cg/write! b i w)
+          (let [item (v/item methods i) f (v/b item) out (cg/result b item i)]
+            (v/set-length! f (len (.code out)))
+            (v/put-a! f (p/cast u64 (.data (.code out))))
+            (im/write-template! w f (e/locations (v/c item) out)))
           (when (!= (.bad w) 0) (return-from :done (v/illegal! (v/string (.bad w)))))))
-      (cg/clear-methods! b)
+      (cg/clear-functions! methods)
       (v/clear! (v/a classes) 0 (v/length classes))
       (v/set-length! classes 0)
       (set! (.size build) 0)
       0)))
 (defn emit! [(build (ptr Build)) (name u64) (bytes u64)] (-> u64)
   (block :done
-    (let [parsed (cf/parse bytes (v/string name)) methods (.methods (.batch build)) classes (.classes build)]
+    (let [parsed (cf/parse bytes (v/string name)) methods (.methods build) classes (.classes build)]
       (when (= parsed v/FAIL) (return-from :done v/FAIL))
       (v/append! classes (v/make v/BOX (v/length methods) name bytes 0 0))
       (let [f (cf/file parsed)]
@@ -132,20 +136,20 @@
             (when (= v/FAIL (directory! build x "")) (return-from :done v/FAIL))
             :else (do))))
       0)))
-(defn build! [(prefix String)] (-> u64)
+(defn build! [(prefix String) (pool (ptr cg/Pool))] (-> u64)
   (let [(mut index) (im/create) (mut code) (im/create) seen (v/table)
         (mut job) (zeroed Build)]
     (set! (.index job) (p/cast (ptr im/Output) (mut index)))
     (set! (.code job) (p/cast (ptr im/Output) (mut code)))
     (set! (.seen job) seen)
     (set! (.classes job) (v/buffer cg/CAPACITY))
-    (cg/init! (mut (.batch job)))
+    (set! (.pool job) pool)
+    (set! (.methods job) (v/buffer cg/CAPACITY))
     (im/bytes! (mut index) image/MAGIC)
     (im/word! (mut index) 0) (im/word! (mut index) 0)
     (let [compiled (if (= v/FAIL (roots! (mut job))) v/FAIL (flush! (mut job)))
           n (v/length seen) methods (len (.entries code))]
-      (cg/release! (mut (.batch job)))
-      (when (!= compiled v/FAIL) (pack! (mut job)))
+      (if (= compiled v/FAIL) (cg/clear-functions! (.methods job)) (pack! (mut job)))
       (im/counts! (mut index) (len image/MAGIC) n)
       (im/counts! (mut index) (+ 8 (len image/MAGIC)) methods)
       (let [result (cond (= compiled v/FAIL) v/FAIL (= n 0) 0

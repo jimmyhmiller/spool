@@ -24,11 +24,11 @@
 (import "coil.alloc" :use [malloc-allocator])
 
 (defstruct Output [(stream (ArrayList u8)) (code (ArrayList u8)) (symbols (ArrayList u8))
-                   (entries (ArrayList i64)) (initializers u64) (names u64) (procedures u64) (bad u64)])
+                   (entries (ArrayList i64)) (initializers u64) (optimized u64) (names u64) (procedures u64) (bad u64)])
 (defn create [] (-> Output)
   (Output :stream (ArrayList::new [u8] (malloc-allocator)) :code (ArrayList::new [u8] (malloc-allocator))
           :symbols (ArrayList::new [u8] (malloc-allocator))
-          :entries (ArrayList::new [i64] (malloc-allocator)) :initializers (col/map-new)
+          :entries (ArrayList::new [i64] (malloc-allocator)) :initializers (col/map-new) :optimized 0
           :names (v/table) :procedures (col/map-new) :bad 0))
 (defn byte! [(w (ptr Output)) (n u64)] (-> void) (push! (mut (.stream w)) (p/cast u8 n)) (do))
 (defn unsigned! [(w (ptr Output)) (n u64)] (-> void)
@@ -85,14 +85,22 @@
           (append-code! w f))))
   (size! w (v/length f))
   (text! w (v/d f)))
+; A procedure used while expanding macros may have different machine
+; code in this image. Keep its own name, literal pool and identity.
+(defn optimized [(w (ptr Output)) (f u64)] (-> u64)
+  (if (= 0 (.optimized w)) 0 (col/lookup (.optimized w) (v/integer (p/cast i64 (v/a f))) 0)))
 ; An entry for arguments in registers: 0 for a bridge, or code with 1, or 2
 ; if functions were copied into it.
 (defn entry! [(w (ptr Output)) (f u64)] (-> void)
   (if (= 0 (v/b f)) (byte! w 0)
-    (let [m (v/meta (frames/find-frame (v/a f)))]
-      (byte! w (if (= 0 m) 1 2)) (code! w f) (when (!= 0 m) (copies! w m)))))
+    (let [image (optimized w f)
+          m (if (= 0 image) (v/meta (frames/find-frame (v/a f))) (v/b image))]
+      (byte! w (if (= 0 m) 1 2)) (code! w (if (= 0 image) f image)) (when (!= 0 m) (copies! w m)))))
 (defn write-function! [(w (ptr Output)) (f u64)] (-> void)
-  (write-template! w f (v/meta (frames/find-frame (v/a f)))))
+  (let [image (optimized w f)]
+    (if (= image 0)
+      (write-template! w f (v/meta (frames/find-frame (v/a f))))
+      (write-template! w (v/make v/FN (v/length image) (v/a image) (v/b f) (v/c f) (v/d f)) (v/b image)))))
 (defn write-template! [(w (ptr Output)) (f u64) (m u64)] (-> void)
   (let [pool (v/b f)]
     (when (!= 0 (v/c f)) (invalid! w f))
@@ -240,8 +248,9 @@
   (let [key (v/text (v/string name)) library (v/boolean (> (v/length (load (units))) 0))
         unit (v/make v/BOX 0 key path (v/buffer 32) library)]
     (v/add! (load (units)) key unit)))
-(defn app! [(entry u64) (prefix String)] (-> u64)
+(defn app! [(entry u64) (prefix String) (images u64)] (-> u64)
   (let [(mut w) (create) all (reg/each (load (units)))]
+    (set! (.optimized w) images)
     (header! (mut w) "CLA05")
     (text! (mut w) entry) (size! (mut w) (v/length all))
     (for [unit (v/view all)]

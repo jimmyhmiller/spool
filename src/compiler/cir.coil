@@ -178,14 +178,8 @@
     (set! (.out g) (cir/alloca! f 8 8))
     (set! (.capacity g) 1)))
 (defn release! [(g (ptr Gen))] (-> void)
-  (push! (mut (.functions (backend))) (.f g))
-  (free-lists! g))
-; A batch can have hundreds of generators. Keeping all their high-water
-; marks in the runtime's small pool would retain the largest graphs.
-(defn discard! [(g (ptr Gen))] (-> void)
-  (tier/release! (.f g))
-  (free-lists! g))
-(defn free-lists! [(g (ptr Gen))] (-> void)
+  ; An AOT batch takes ownership of the CIR until it writes the image.
+  (when (!= 0 (p/cast u64 (.f g))) (push! (mut (.functions (backend))) (.f g)))
   (free! (mut (.locals g)))
   (free! (mut (.captures g)))
   (free! (mut (.shapes g)))
@@ -251,11 +245,11 @@
     (set! (.near settings) 0)
     (machine/compile-using! (p/cast (ptr machine/Module) 0) settings f ta 0 2 -1 true out
                             (machine/optimized! work) (field work arena))))
-(defn assembled! [(g (ptr Gen)) (out (ptr machine/Compiled))] (-> void)
+(defn assembled! [(name u64) (optimized bool) (out (ptr machine/Compiled))] (-> void)
   (let [b (backend)]
     (when (!= (len (.reloc-at out)) 0)
-      (panic "non-PIC output for {}" (v/string (.name g))))
-    (when (.optimize g) (set! (.optimized b) (+ 1 (.optimized b))))
+      (panic "non-PIC output for {}" (v/string name)))
+    (when optimized (set! (.optimized b) (+ 1 (.optimized b))))
     (set! (.count b) (+ 1 (.count b)))))
 ; The result is borrowed until the next assembly on this thread.
 (defn assemble! [(g (ptr Gen))] (-> (ptr machine/Compiled))
@@ -266,21 +260,21 @@
         out (if (.optimize g)
               (do (optimize! work (field b ta) f (field b fresh)) (field b fresh))
               (do (machine/compile-quick! work f (field b ta) true) (field work out)))]
-    (assembled! g out)
+    (assembled! (.name g) (.optimize g) out)
     out))
-(defn locations [(g (ptr Gen)) (out (ptr machine/Compiled))] (-> u64)
-  (if (and (= 0 (.copies g)) (<= (len (.rows out)) 2)) 0
+(defn locations [(copies u64) (out (ptr machine/Compiled))] (-> u64)
+  (if (and (= 0 copies) (<= (len (.rows out)) 2)) 0
     (let [rows (v/buffer (len (.rows out)))]
       (for [i (range 0 (/ (len (.rows out)) 2))]
         (v/append! rows (v/small (cast i64 (get (.rows out) (* 2 i)))))
         (v/append! rows (v/small (frames/widen (cast i64 (get (.rows out) (+ 1 (* 2 i))))))))
-      (v/two v/BOX rows (if (= 0 (.copies g)) (v/buffer 0) (.copies g))))))
+      (v/two v/BOX rows (if (= 0 copies) (v/buffer 0) copies)))))
 (defn complete! [(g (ptr Gen))] (-> u64)
   (let [b (backend)]
     (if (!= (.failed b) 0) v/FAIL
       (let [out (assemble! g) pc (code/place! (.arena b) (.code out) 0)
             f (frames/register! (v/make v/FN (len (.code out)) pc (.constants g) 0 (.name g)))
-            m (locations g out)]
+            m (locations (.copies g) out)]
         (when (load (trace))
           (eprintln "{} {} {} bytes at {:x}" (if (.optimize g) "optimized" "direct") (v/string (.name g)) (len (.code out)) pc))
         (when (!= m 0) (v/set-meta! (frames/find-frame pc) m) (do))

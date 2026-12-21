@@ -1,9 +1,9 @@
-;;; Compile independent Java methods in bounded batches. Only the owner
+;;; Compile independent functions in bounded batches. Only the owner
 ;;; enters the language runtime. Workers borrow finished CIR and write to
 ;;; distinct output slots until the owner has joined the batch.
-(module jvm.codegen)
+(module clj.codegen)
 (import "clj.cir" :as e :use [Gen])
-(import "clj.image" :as im)
+(import "clj.tier" :as tier)
 (import "clj.threads" :as th)
 (import "clj.value" :as v)
 (import "coil.alloc" :use [malloc-allocator])
@@ -22,9 +22,9 @@
 (defstruct Task [(f (ptr cir/Func)) (slot i64)])
 (defn largest-first :cc (cc/NativeCc::C) [(a (ref Task)) (b (ref Task))] (-> i64)
   (- (len (.values (.f b))) (len (.values (.f a)))))
-(defstruct Batch [(methods u64) (tasks (ArrayList Task)) (order (ArrayList i64)) (outputs (ArrayList machine/Compiled))
+(defstruct Pool [(tasks (ArrayList Task)) (order (ArrayList i64)) (outputs (ArrayList machine/Compiled))
                   (ta (ptr asm/Asm)) (workers (ptr crew/Crew)) (limit i64)])
-(defn work! [(b (ptr Batch)) (work (ptr machine/Work)) (owner bool)] (-> void)
+(defn work! [(b (ptr Pool)) (work (ptr machine/Work)) (owner bool)] (-> void)
   (loop
     (let [i (crew/take! (.workers b) owner)]
       (when (= i crew/NO-TASK) (break))
@@ -33,12 +33,11 @@
       (crew/done! (.workers b) i []))))
 (defn worker :cc (cc/NativeCc::C) [(arg (ptr i8))] (-> (ptr i8))
   (let [work (machine/work-create)]
-    (work! (p/cast (ptr Batch) arg) work false)
+    (work! (p/cast (ptr Pool) arg) work false)
     (machine/work-free! work)
     arg))
-(defn init! [(b (ptr Batch))] (-> void)
+(defn init! [(b (ptr Pool))] (-> void)
   (let [a (malloc-allocator) settings (.settings (e/workspace!))]
-    (set! (.methods b) (v/buffer CAPACITY))
     (set! (.tasks b) (ArrayList::new [Task] a))
     (set! (.order b) (ArrayList::new [i64] a))
     (set! (.outputs b) (ArrayList::new [machine/Compiled] a))
@@ -47,33 +46,39 @@
                            (> (.threads settings) 0) (.threads settings)
                            :else (min crew/MOST-THREADS (th/processors))))
     (set! (.workers b) (crew/create (fnptr-of worker) (p/cast (ptr i8) b)))))
-(defn method [(b (ptr Batch)) (i i64)] (-> (ptr Gen)) (p/cast (ptr Gen) (v/item (.methods b) i)))
-(defn run! [(b (ptr Batch))] (-> void)
-  (let [n (v/length (.methods b))]
+; Keep the name, constants and inline locations traced until emission. The
+; generator itself lives on the compiler stack and can be reused at once.
+(defn take! [(g (ptr Gen)) (template u64)] (-> u64)
+  (let [item (v/make v/BOX 0 (p/cast u64 (.f g)) template (.copies g) 0)]
+    (set! (.f g) (p/cast (ptr cir/Func) 0))
+    item))
+(defn function [(item u64)] (-> (ptr cir/Func)) (p/cast (ptr cir/Func) (v/a item)))
+(defn run! [(b (ptr Pool)) (functions u64)] (-> void)
+  (let [n (v/length functions)]
     (when (> n 0)
       (while (< (len (.outputs b)) n)
         (push! (mut (.order b)) (len (.outputs b)))
         (push! (mut (.outputs b)) (machine/compiled-none)))
       (clear! (mut (.tasks b)))
       (for [i (range 0 n)]
-        (push! (mut (.tasks b)) (Task :f (.f (method b i)) :slot i)))
-      ; Start long methods first. Keep the original order for backend
+        (push! (mut (.tasks b)) (Task :f (function (v/item functions i)) :slot i)))
+      ; Start long functions first. Keep the original order for backend
       ; diagnostics, including a user-selected single compiling thread.
       (when (> (.limit b) 1) (sl/sort (slice (.tasks b)) (fnptr-of largest-first)) (do))
       (crew/begin! (.workers b) (Order::new n) (slice::new (.data (.order b)) n) (field b limit))
       (work! b (e/workspace!) true))))
-(defn write! [(b (ptr Batch)) (i i64) (image (ptr im/Output))] (-> void)
-  (let [g (method b i) out (elem (mut (.outputs b)) i)]
-    (e/assembled! g out)
-    (let [f (v/make v/FN (len (.code out)) (p/cast u64 (.data (.code out))) (.constants g) 0 (.name g))]
-      (im/write-template! image f (e/locations g out)))))
-(defn clear-methods! [(b (ptr Batch))] (-> void)
-  (for [g (v/view (.methods b))] (e/discard! (p/cast (ptr Gen) g)))
-  (v/clear! (v/a (.methods b)) 0 (v/length (.methods b)))
-  (v/set-length! (.methods b) 0))
-(defn release! [(b (ptr Batch))] (-> void)
+; Borrow the output until the next batch. A caller that needs the code
+; later must copy the bytes and keep the corresponding line table.
+(defn result [(b (ptr Pool)) (item u64) (i i64)] (-> (ptr machine/Compiled))
+  (let [out (elem (mut (.outputs b)) i)]
+    (e/assembled! (v/d (v/b item)) true out)
+    out))
+(defn clear-functions! [(functions u64)] (-> void)
+  (for [item (v/view functions)] (tier/release! (function item)))
+  (v/clear! (v/a functions) 0 (v/length functions))
+  (v/set-length! functions 0))
+(defn release! [(b (ptr Pool))] (-> void)
   (crew/dismiss! (.workers b))
-  (clear-methods! b)
   (for [i (range 0 (len (.outputs b)))]
     (machine/compiled-free! (elem (mut (.outputs b)) i)))
   (free! (mut (.outputs b)))
