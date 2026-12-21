@@ -679,10 +679,13 @@
                     (known-receiver? x base cell) (operand x base)
                     :else (instance-slots! x base (dispatch/field-keys (.profile q)) miss))]
     (if (or (= k 178) (= k 180))
-      ; Only nonvolatile primitive fields allow relaxed ordering.
+      ; Two reads of a field that is not volatile may give one value, and
+      ; a read after a write in the same thread the value written. What a
+      ; reference leads to was stored before it with release ordering, and
+      ; is read through an address that depends on it.
       (let [member (and (= k 180) (= cell (.member-cell x)) (= (.origin (stack x base)) CHECKED-RECEIVER))
-            order (if (and ordinary (!= (.result q) verify/REF)) 7 6)
-            value (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g slots (* i 8)) order 8)]
+            value (if ordinary (e/ld g slots (* i 8))
+                    (cir/op1-inst! (.f g) op/OP-ATOMIC-LOAD op/T-I64 (e/add g slots (* i 8)) 6 8))]
         (put! x base (prim/from-bits g (.result q) value))
         (when member (set! (.origin (stack x base)) RECEIVER-MEMBER)))
       (let [pos (- (.depth q) 1) t (.kind (stack x pos)) stage (!= 0 (p/cast u64 pending))]
@@ -1305,7 +1308,11 @@
         (let [cl (dispatch/metadata (.profile q))]
           (if (= 0 cl) (runtime! x q base)
             (let [miss (e/cold! g) obj (operand x base)]
-              (instance! g obj cl miss)
+              ; It does nothing to an instance of any linked class.
+              (if (v/compact? cl)
+                (do (reference! g obj miss)
+                    (guard! g (e/cmp g cir/P-EQ (e/ld-tag g obj) (e/iconst g v/INSTANCE)) miss))
+                (instance! g obj cl miss))
               (fallback! x q base verify/REF miss)))))
       (and (between? code 180 181) (known-receiver? x base (v/settled-d (.profile q))))
       (field-body! x q base (v/settled-d (.profile q)) (cir/none))
