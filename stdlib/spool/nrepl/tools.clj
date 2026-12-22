@@ -24,7 +24,7 @@
         (nil? x) []
         :else (str x)))
 
-(defmacro ^:private defop
+(defmacro defop
   "An op under its name with cider/ in front, and under the older one without."
   [op doc args & body]
   `(nrepl/defop ~[(str "cider/" op) op] ~doc ~args ~@body))
@@ -141,6 +141,10 @@
 
 ;; -- errors ---------------------------------------------------------------------
 
+(defn exception-replies
+  "The causes of an exception as replies."
+  [e] (mapv sendable (errors/causes e)))
+
 (defn- send-causes! [msg e]
   (swap! (:state (:session msg)) assoc :analyzed e)
   (doseq [c (errors/causes e)] (reply! msg (sendable c))))
@@ -251,7 +255,7 @@
 (defn- inspected [i] {:value (pr-str (seq (:rendered i))) :path (pr-str (seq (:path i)))})
 (defn- step! [{:keys [session]} f & args]
   (inspected (:inspector (swap! (:state session) update :inspector #(apply f (or % (inspect/start nil)) args)))))
-(defn- inspect! [msg x] (step! msg (fn [_] (inspect/start x (inspector-options msg)))))
+(defn inspect! [msg x] (step! msg (fn [_] (inspect/start x (inspector-options msg)))))
 
 (swap! nrepl/value-replies assoc ::inspect (fn [msg value] (when (:inspect msg) (inspect! msg value))))
 

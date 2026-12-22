@@ -36,6 +36,10 @@
 (defonce ^{:doc "Functions of a message and a value. The first that returns a map has it sent instead of the printed value."}
   value-replies (atom {}))
 (defonce ^:private afterwards (atom {}))
+(defonce ^{:doc "Functions of the function that sent replies over a connection which has ended."} disconnected (atom {}))
+(defn on-disconnect! "Has a function called when a connection ends." [k f] (swap! disconnected assoc k f))
+(defonce ^{:doc "Gives {:readers {TAG FUNCTION} :evaluate (fn [form]) :load (fn [reader path name])} for a
+  message that is not to be evaluated as usual, or nil."} evaluation (atom nil))
 (defn after-evaluation!
   "Have F called with each message that evaluated something, once it is done."
   [k f]
@@ -195,7 +199,7 @@
   (reply! msg {:err (main/err->msg e)})
   (reply! msg {:status ["eval-error"] :ex (str (class e)) :root-ex (str (class (main/root-cause e)))}))
 
-(defn- read-form [rdr end]
+(defn read-form "The next form, or END." [rdr end]
   (try (read {:read-cond :allow :eof end} rdr)
        (catch ThreadDeath e (throw e))
        ;; As clojure.main does, so that it is reported as an error of the source.
@@ -206,16 +210,19 @@
 
 (defn- evaluate-all! [msg ^Reader reader path]
   (let [f (printer msg)
+        {:keys [readers evaluate]} (when-let [f @evaluation] (f msg))
+        evaluate (or evaluate eval)
         rdr (clojure.lang.LineNumberingPushbackReader. reader)
         end (Object.)]
     (when-let [line (:line msg)] (when (integer? line) (.setLineNumber rdr (int line))))
-    (binding [*file* (or path "NO_SOURCE_PATH")
+    (binding [*data-readers* (merge *data-readers* readers)
+              *file* (or path "NO_SOURCE_PATH")
               *source-path* (if path (.getName (File. ^String path)) "NO_SOURCE_FILE")]
       (try
         (loop []
           (let [form (read-form rdr end)]
             (when-not (identical? form end)
-              (let [value (eval form)]
+              (let [value (evaluate form)]
                 (set! *3 *2) (set! *2 *1) (set! *1 value)
                 (send-value! msg f value))
               (recur))))
@@ -238,6 +245,8 @@
             ;; code went to another.
                     (when (and ns (identical? *ns* asked)) (set! *ns* before))))))))
 
+(defn- load-as-usual [reader path file-name] (clojure.lang.Compiler/load reader path file-name))
+
 (defop "load-file" "Evaluate the contents of a whole file, `file`."
   [{:keys [file file-path file-name] :as msg}]
   (if (nil? file) {:status ["error" "no-file"]}
@@ -245,8 +254,8 @@
                 (fn []
                   (let [before *ns*]
                     (try
-                      (let [value (clojure.lang.Compiler/load (StringReader. file) (or file-path "NO_SOURCE_PATH")
-                                                              (or file-name "NO_SOURCE_FILE"))]
+                      (let [value ((or (when-let [f @evaluation] (:load (f msg))) load-as-usual) (StringReader. file) (or file-path "NO_SOURCE_PATH")
+                                                                                                 (or file-name "NO_SOURCE_FILE"))]
                         (set! *ns* before)
                         (send-value! msg (printer msg) value))
                       (catch ThreadDeath e (throw e))
@@ -328,7 +337,8 @@
       (loop []
         (when-let [msg (try (bencode/read-message in) (catch java.io.IOException _ nil))]
           (handle msg send!)
-          (recur))))))
+          (recur)))
+      (doseq [f (vals @disconnected)] (f send!)))))
 
 (defn- daemon! [thread-name f]
   (doto (Thread. ^Runnable f ^String thread-name) (.setDaemon true) (.start)))

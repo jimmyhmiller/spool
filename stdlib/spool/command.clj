@@ -8,6 +8,7 @@
             [spool.ide.symbols :as symbols]
             [spool.launch :as launch]
             [spool.nrepl :as nrepl]
+            [spool.nrepl.debugger]
             [spool.nrepl.tools]
             [spool.repl])
   (:import (java.io File)))
