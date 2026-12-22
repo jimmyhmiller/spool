@@ -82,6 +82,9 @@
 (let [r (ev "(range)" :nrepl.middleware.print/quota 50 :nrepl.middleware.print/stream? "1" :nrepl.middleware.print/buffer-size 20)]
   (check 50 (count (apply str (all :value r)))) (assert (< 2 (count (all :value r))))
   (assert (contains? (statuses r) "nrepl.middleware.print/truncated")))
+;; No part ends within a character.
+(let [r (ev "(apply str (repeat 9 \"\\ud83d\\ude00\"))" :nrepl.middleware.print/stream? 1 :nrepl.middleware.print/buffer-size 4)]
+  (check (pr-str (apply str (repeat 9 "\ud83d\ude00"))) (apply str (all :value r))) (assert (= 3 (count (all :value r)))))
 (check "(0 1 2 3 4 5 6 7 8 9)" (apply str (all :value (ev "(range 10)" :nrepl.middleware.print/stream? 1 :nrepl.middleware.print/buffer-size 5))))
 ;; What editors call the printers, and the options of each.
 (let [code "(array-map :first {:a [1 2 3] :b \"text\"} :second {:a [1 2 3] :b \"text\"})"

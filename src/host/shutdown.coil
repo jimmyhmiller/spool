@@ -31,6 +31,27 @@
       (while (th/alive? t) (when (= v/FAIL (th/join! t sched/FOREVER)) (v/take-error!) (do))))
     (c/exit code)))
 
+;;; A program can take ^C for itself, as the REPL does. A thread of its own
+;;; waits for the next one then, and the hooks do not run for it.
+(defn interrupts [] (-> (ptr (array i32 2))) (p/alloc-static (array i32 2)))
+(defn on-interrupt :cc (cc/NativeCc::C) [(signal i32)] (-> void)
+  (let [(mut byte) (cast u8 signal)] (c/write (get (load (interrupts)) 1) (p/cast (ptr i8) (mut byte)) 1) (do)))
+(defn next-interrupt :cc (cc/NativeCc::C) [(unused u64)] (-> i64)
+  (let [(mut byte) (: 0 u8)]
+    (while (!= 1 (c/read (get (load (interrupts)) 0) (p/cast (ptr i8) (mut byte)) 1)))
+    (cast i64 byte)))
+(defn take-interrupts! [] (-> u64)
+  (let [took (sched/take!)
+        ok (or (!= 0 (get (load (interrupts)) 1))
+               (and (= 0 (os/pipe-cloexec (p/cast (ptr i32) (interrupts))))
+                    (= 0 (plat/handle! 2 (p/cast u64 (p/cast (ptr i8) (fnptr-of on-interrupt))) plat/SA-RESTART))))]
+    (sched/drop! took)
+    (if ok 0 (v/error! "java.io.IOException" (os/errno-message (os/errno))))))
+(defn interrupt-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= (bind/opname self) "take-interrupts!") (take-interrupts!)
+        (= 0 (get (load (interrupts)) 1)) (v/error! "java.lang.IllegalStateException" "take-interrupts! comes first")
+        :else (v/small (sched/block! (fnptr-of next-interrupt) 0))))
+
 ;;; A signal only leaves its number for the thread that waits for it.
 (defn on-signal :cc (cc/NativeCc::C) [(signal i32)] (-> void)
   (let [(mut byte) (cast u8 signal)] (c/write (get (load (ends)) 1) (p/cast (ptr i8) (mut byte)) 1) (do)))
@@ -51,7 +72,8 @@
                   ; SIGHUP, SIGINT and SIGTERM, as a JVM does, but for one that
                   ; whoever started this process had it ignore.
                   (for [signal [1 2 15]]
-                    (when (!= 1 (plat/handler-of (cast i32 signal)))
+                    (when (and (!= 1 (plat/handler-of (cast i32 signal)))
+                               (or (!= signal 2) (= 0 (get (load (interrupts)) 1))))
                       (plat/handle! (cast i32 signal) (p/cast u64 (p/cast (ptr i8) (fnptr-of on-signal))) plat/SA-RESTART) (do)))
                   0))))))
 (defn hook? [(x u64)] (-> bool) (and (v/object? x) (ty/isa? (ty/of x) "java.lang.Thread")))
@@ -80,4 +102,7 @@
                                (for [t (v/view old)] (when (!= t x) (v/append! all t) (do)))
                                (gc/publish! (hooks) all) v/TRUE))]
       (sched/drop! took) result)))
-(defn init! [] (-> void) (gc/root! (hooks)) (store! (hooks) (v/buffer 0)))
+(defn init! [] (-> void)
+  (gc/root! (hooks)) (store! (hooks) (v/buffer 0))
+  (plat/watch-pipes!)
+  (bind/host! "take-interrupts! next-interrupt" (fnptr-of interrupt-op)))

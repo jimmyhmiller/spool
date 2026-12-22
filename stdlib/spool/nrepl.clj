@@ -171,11 +171,18 @@
   (let [buffer (StringBuilder.)
         left (volatile! quota)
         flush! (fn [] (when (pos? (.length buffer)) (let [s (str buffer)] (.setLength buffer 0) (emit s))))
+        parts! (fn []
+                 (let [s (str buffer) size (count s)]
+                   (.setLength buffer 0)
+                   (loop [from 0]
+                     (if (<= n (- size from))
+                       (do (emit (subs s from (+ from n))) (recur (+ from (long n))))
+                       (.append buffer (subs s from))))))
         put! (fn [^String s]
                (let [more @left s (if (and more (< more (count s))) (subs s 0 more) s)]
                  (.append buffer s)
                  (when more (vreset! left (- more (count s))))
-                 (when (<= n (.length buffer)) (flush!))))
+                 (when (<= n (.length buffer)) (parts!))))
         write! (fn [^String s]
                  (let [over? (and @left (< @left (count s)))] (put! s) (when over? (throw spent))))]
     (proxy [Writer] []

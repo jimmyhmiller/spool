@@ -1,6 +1,6 @@
 (ns spool.terminal
   "The terminal of the process: size, raw input a key at a time, and the few
-  movements that a line editor needs. macOS, through its own C library."
+  movements that a line editor needs, through the C library."
   (:require [clojure.string :as str]
             [spool.ffi :as ffi]))
 
@@ -14,15 +14,16 @@
 (ffi/defcfn ^:private c-read "read" [:int :pointer :size_t] :ssize_t :blocking)
 (ffi/defcfn ^:private c-raise "raise" [:int] :int)
 
-(def ^:private termios-size 72)
-(def ^:private oflag-offset 8)
+(def ^:private linux? (= "Linux" (System/getProperty "os.name")))
+(def ^:private termios-size (if linux? 60 72))
+(def ^:private oflag-offset (if linux? 4 8))
 (def ^:private OPOST 1)
-(def ^:private ONLCR 2)
+(def ^:private ONLCR (if linux? 4 2))
 (def ^:private TCSANOW 0)
 (def ^:private TCSADRAIN 1)
-(def ^:private TIOCGWINSZ 0x40087468)
+(def ^:private TIOCGWINSZ (if linux? 0x5413 0x40087468))
 (def ^:private POLLIN 1)
-(def ^:private SIGTSTP 18)
+(def ^:private SIGTSTP (if linux? 20 18))
 
 (defn interactive?
   "Whether both input and output are a terminal that understands more than text."

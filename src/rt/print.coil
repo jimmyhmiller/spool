@@ -1,5 +1,7 @@
 (module clj.print)
 (import "clj.scheduler" :as sched)
+(import "clj.platform" :as plat)
+(import "coil.os" :as os)
 (import "clj.digits" :as dg)
 (import "clj.hashcode" :as hc)
 (import "clj.hash" :as h)
@@ -38,7 +40,9 @@
 (defn console [(fd i32)] (-> (ptr sched/Guard))
   (index (p/cast (ptr sched/Guard) (p/alloc-static (array sched/Guard 3))) (p/cast i64 fd)))
 (defn write-out :cc (cc/NativeCc::C) [(raw u64)] (-> i64)
-  (let [o (p/cast (ptr Output) raw)] (p/cast i64 (c/write (.fd o) (.from o) (.size o)))))
+  (let [o (p/cast (ptr Output) raw) n (c/write (.fd o) (.from o) (.size o))]
+    (when (< n 0) (plat/write-failed! (.fd o) (os/errno)))
+    (p/cast i64 n)))
 (defn write-fd [(fd i32) (s String)] (-> u64)
   (sched/holding (console fd) (write-all fd s)))
 (defn write-all [(fd i32) (s String)] (-> u64)
@@ -119,11 +123,14 @@
           (= f (/ -1.0 0.0)) (push-str! (mut buf) (if str? "-Infinity" "##-Inf"))
           :else (dg/render-real! (mut buf) f (v/is? x v/FLOAT)))))
 (defn limit [(v u64)] (-> i64) (if (v/is? v v/LONG) (v/number v) -1))
-(defstruct Style [(dup bool) (readable bool) (meta bool) (level i64) (length i64) (active u64)])
+;;; TARGET is the writer that gets a long text in parts while it is made, 0 if
+;;; the text is wanted whole.
+(defstruct Style [(dup bool) (readable bool) (meta bool) (level i64) (length i64) (active u64) (target u64)])
+(const PART 8192)
 (defn style [(readable bool)] (-> Style)
   (let [dup (v/truth? (reg/core "*print-dup*"))]
     (Style :dup dup :readable (or dup readable) :meta (or dup (and readable (v/truth? (reg/core "*print-meta*"))))
-           :level (if dup -1 (limit (reg/core "*print-level*"))) :length (if dup -1 (limit (reg/core "*print-length*"))) :active 0)))
+           :level (if dup -1 (limit (reg/core "*print-level*"))) :length (if dup -1 (limit (reg/core "*print-length*"))) :active 0 :target 0)))
 ; Namespace-map syntax is valid only when every key has the same
 ; nonempty namespace. Keep the original entry order for the print walk.
 (defn shared-ns [(entries u64)] (-> u64)
@@ -169,6 +176,11 @@
             (push! (mut out) 32))
           (when (= v/FAIL (emit! (mut out) (if map? (col/nth elem 1 0) elem) style (+ 1 depth) false true))
             (return-from :done v/FAIL)))
+        ; A short text goes out in one piece. A long one, perhaps without an
+        ; end, does not wait for its last element.
+        (when (and (!= 0 (.target style)) (>= (len out) PART))
+          (when (= v/FAIL (append! (.target style) (v/text (as-str out)))) (return-from :done v/FAIL))
+          (clear! (mut out)))
         (set! i (+ 1 i)) (set! s (col/next-of s)))
       (push! (mut out) (p/cast u8 end)) 0)))
 (defn reference? [(x u64)] (-> bool)
@@ -402,6 +414,12 @@
             (store! p 92) (store! (index p 1) (cast u8 c)) s)
           v/ABSENT)))))
 (defn render [(x u64) (readable bool) (str? bool) (methods bool)] (-> u64)
+  (render-to 0 x readable str? methods))
+;;; Print X to the writer W.
+(defn print-to! [(w u64) (x u64) (readable bool) (methods bool)] (-> u64)
+  (append! w (render-to w x readable false methods)))
+;;; The text of X, or what is left of it after the parts that TARGET got.
+(defn render-to [(target u64) (x u64) (readable bool) (str? bool) (methods bool)] (-> u64)
   (block :done
     (let [t (v/tag x)]
       (when (and (not str?) (or (= t v/STR) (= t v/KEY) (= t v/SYM) (= t v/LONG) (= t v/CHAR))
@@ -409,7 +427,7 @@
                  (or (not methods) (= 0 (pm/custom x))))
         (let [s (scalar x t readable)]
           (when (!= s v/ABSENT) (return-from :done s)))))
-    (let [(mut sb) (utf/builder) r (emit! (mut sb) x (style readable) 0 str? methods)]
+    (let [(mut sb) (utf/builder) (mut how) (style readable) r (do (set! (.target how) target) (emit! (mut sb) x how 0 str? methods))]
       (if (= r v/FAIL) r (v/finish! (mut sb))))))
 (defn pr [(x u64)] (-> u64) (render x true false true))
 (defn decimal-text [(x i64)] (-> u64)
@@ -492,9 +510,9 @@
   (let [op (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
       (= op "__pr-str1") (render x (v/truth? (reg/core "*print-readably*")) false true)
-      (= op "__pr-to") (append! y (render x (v/truth? (reg/core "*print-readably*")) false false))
-      (= op "__pr-out") (append! (reg/core "*out*") (render x (v/truth? (reg/core "*print-readably*")) false true))
-      (= op "__print-out") (append! (reg/core "*out*") (render x false false true))
+      (= op "__pr-to") (print-to! y x (v/truth? (reg/core "*print-readably*")) false)
+      (= op "__pr-out") (print-to! (reg/core "*out*") x (v/truth? (reg/core "*print-readably*")) true)
+      (= op "__print-out") (print-to! (reg/core "*out*") x false true)
       (= op "__append")
       (let [w (reg/core "*out*") f (ty/method w "append")]
         (if (= f 0) (append! w (string x)) (inv/two f w (string x))))

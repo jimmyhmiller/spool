@@ -5,7 +5,6 @@
   REPL of clojure.main."
   (:require [clojure.main :as main]
             [clojure.string :as str]
-            [spool.ffi :as ffi]
             [spool.ide.layout :as layout]
             [spool.ide.symbols :as symbols]
             [spool.line-editor :as editor]
@@ -13,33 +12,12 @@
 
 ;; -- ^C -------------------------------------------------------------------------
 
-(ffi/defcfn ^:private c-signal "signal" [:int :pointer] :pointer)
-(ffi/defcfn ^:private c-kqueue "kqueue" [] :int)
-(ffi/defcfn ^:private c-kevent "kevent" [:int :pointer :int :pointer :int :pointer] :int :blocking)
-
-(def ^:private SIGINT 2)
-(def ^:private EVFILT_SIGNAL -6)
-(def ^:private EV_ADD 1)
-(def ^:private EV_CLEAR 0x20)
-(def ^:private SIG_IGN 1)
-
 (defn- on-interrupt!
   "Call F on a thread of its own at each SIGINT, which has no other effect."
   [f]
-  ;; A kernel queue reports a signal even when the process ignores it.
-  (c-signal SIGINT SIG_IGN)
-  (let [queue (c-kqueue)
-        event (ffi/alloc 32)]
-    (ffi/write event :int64 SIGINT 0)
-    (ffi/write event :int16 EVFILT_SIGNAL 8)
-    (ffi/write event :uint16 (bit-or EV_ADD EV_CLEAR) 10)
-    (ffi/write event :uint32 0 12)
-    (ffi/write event :int64 0 16)
-    (ffi/write event :int64 0 24)
-    (when (neg? (c-kevent queue event 1 0 0 0))
-      (throw (IllegalStateException. (str "kevent failed: " (ffi/errno-message (ffi/errno))))))
-    (doto (Thread. (fn [] (loop [] (when (pos? (c-kevent queue 0 0 event 1 0)) (f)) (recur))) "interrupts")
-      (.setDaemon true) (.start))))
+  (spool.host/take-interrupts!)
+  (doto (Thread. (fn [] (loop [] (spool.host/next-interrupt) (f) (recur))) "interrupts")
+    (.setDaemon true) (.start)))
 
 ;; -- printing ---------------------------------------------------------------------
 

@@ -534,11 +534,22 @@
 ;; linked refers to its functions, since the binary looks them up by name.
 (defn- linker-flags [[kind x dir]]
   (if (= "archive" kind)
-    [(str "-Wl,-force_load," x)]
+    (if (= :darwin (current-platform))
+      [(str "-Wl,-force_load," x)]
+      ["-Wl,--whole-archive" x "-Wl,--no-whole-archive"])
     (cond-> [] (seq dir) (conj (str "-L" dir)) true (conj (str "-l" x)))))
 
+;; Apple's own one, and the one that tools/link-image takes on Linux.
+(defn- c-compiler []
+  (if (= :darwin (current-platform))
+    "/usr/bin/clang"
+    (or (System/getenv "CC")
+        (some (fn [dir] (let [f (java.io.File. ^String dir "clang")] (when (.canExecute f) (.getPath f))))
+              (str/split (or (System/getenv "PATH") "") #":"))
+        "cc")))
+
 (defn- clang [args]
-  (let [p (.start (doto (java.lang.ProcessBuilder. ^java.util.List (into ["/usr/bin/clang"] args))
+  (let [p (.start (doto (java.lang.ProcessBuilder. ^java.util.List (into [(c-compiler)] args))
                     (.redirectErrorStream true)))]
     (.close (.getOutputStream p))
     (let [out (slurp (.getInputStream p))] {:status (.waitFor p) :out out})))
@@ -584,9 +595,11 @@
   (when-let [archives (seq (distinct (map second (filter #(= "archive" (first %)) statics))))]
     (with-temp-dir
       (fn [dir]
-        (let [so (str dir "/native-static.dylib")
-              {:keys [status out]} (clang (concat ["-dynamiclib" "-undefined" "dynamic_lookup" "-Wl,-all_load"]
-                                                  archives ["-o" so]))]
+        (let [so (str dir "/native-static.so")
+              {:keys [status out]} (clang (concat (if (= :darwin (current-platform))
+                                                    (concat ["-dynamiclib" "-undefined" "dynamic_lookup" "-Wl,-all_load"] archives)
+                                                    (concat ["-shared" "-Wl,--whole-archive"] archives ["-Wl,--no-whole-archive"]))
+                                                  ["-o" so]))]
           (when-not (zero? status)
             (throw (ex-info (str "cannot link the :static archives " (str/join ", " archives) ": " (str/trim out))
                             {:archives (vec archives)})))
