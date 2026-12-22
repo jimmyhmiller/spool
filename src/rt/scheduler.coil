@@ -68,9 +68,15 @@
 (defstruct Slice
   [(wait Waiter) (process u64) (pause (fnptr (cc/NativeCc::C) [i64] void)) (until i64)
    (pinned i64) (outside bool) (pending u64) (unwind u64) (masked bool) (kill bool)
-   (assist (fnptr (cc/NativeCc::C) [bool] bool))])
+   (assist (fnptr (cc/NativeCc::C) [bool] bool))
+   ; Held while a notice is sent or taken together with what kind it is.
+   (gate i64)
+   ; Whether the notice is only to be raised where the fiber waits.
+   (gentle bool)])
 (defstruct Thread [(state i64) (mine bool) (domain u64) (ticks i64) (collisions i64) (patience i64) (wakes u64) (since i64) (call u64) (lent u64) (fiber u64) (outer-low u64) (outer-high u64) (next u64) (owner u64) (locals u64) (low u64) (high u64) (limit u64) (zone u64) (open bool) (perch (ptr i8)) (handle u64) (doom u64)
-   (wait Waiter) (bed (array u64 8)) (doze (array u64 6))])
+   (wait Waiter) (bed (array u64 8)) (doze (array u64 6))
+   ; The channel operation that the thread waits for. See clj.ports.
+   (request u64)])
 ;;; Waiters whose keys have the same hash, oldest first. A bucket fills a
 ;;; cache line.
 (defstruct Bucket
@@ -119,7 +125,14 @@
 ;;; its next poll raises.
 (defn interrupted? [] (-> bool)
   (if (= 0 (fiber)) (!= 0 (atomic/read (verdict (current))))
-    (and (!= 0 (atomic/read (notice (active)))) (not (.masked (active))))))
+    (and (!= 0 (atomic/read (notice (active)))) (not (.masked (active))) (not (.gentle (active))))))
+;;; The same where it waits, or could have to. A gentle kill is raised only
+;;; there, so that it never comes between two steps that belong together. If
+;;; the fiber is dying of a kill already, it lets the cleanup finish.
+(defn called-off? [] (-> bool)
+  (if (= 0 (fiber)) (!= 0 (atomic/read (verdict (current))))
+    (let [a (active)]
+      (and (!= 0 (atomic/read (notice a))) (not (.masked a)) (or (not (.gentle a)) (= 0 (.unwind a)))))))
 (defn verdict :inline (Always) [(t (ptr Thread))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.doom t))))
 ;;; Send a thread a throwable, for Thread.stop. It counts for the crowd until
 ;;; the thread takes it, so that running code polls. The caller holds the
@@ -164,7 +177,10 @@
 (defn open-zone! [(t (ptr Thread))] (-> void)
   (set-zone! (.zone t) false) (set! (.open t) true) (join!) (count-zones! 1) (overflow! t))
 (defn overflow! [(t (ptr Thread))] (-> void)
-  (if (!= 0 (.fiber t)) (do (atomic/cas (notice (p/cast (ptr Slice) (.fiber t))) 0 OVERFLOW) (do))
+  (if (!= 0 (.fiber t))
+    (let [s (p/cast (ptr Slice) (.fiber t))]
+      ; What is there already will do, if it does not wait.
+      (when (!= 0 (atomic/cas (notice s) 0 OVERFLOW)) (set! (.gentle s) false)))
     (when (= 0 (atomic/cas (verdict t) 0 OVERFLOW)) (join!))))
 ; The address of the limit of the only thread, while there is one.
 (defn sole [] (-> (ptr u64)) (p/alloc-static u64))
@@ -203,11 +219,30 @@
   (let [ex (p/cast u64 (atomic/xchg (verdict t) 0))] (when (!= 0 ex) (part!)) ex))
 ; Another thread sets this, and then looks for what the fiber waits for.
 (defn notice :inline (Always) [(s (ptr Slice))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.pending s))))
+;;; A notice and whether it is a kill change together. Nobody polls while it
+;;; has the gate, so the world cannot stop meanwhile.
+(defn turnstile :inline (Always) [(s (ptr Slice))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.gate s))))
+;;; Send a fiber a throwable. An interrupt never takes the place of a kill
+;;; that is still to be raised, and neither does a gentle kill. Returns
+;;; whether the fiber will get this one.
+(defn send-notice! [(s (ptr Slice)) (ex u64) (kill bool) (gentle bool)] (-> bool)
+  (latch! (turnstile s))
+  (let [taken (and (.kill s) (!= 0 (atomic/read (notice s))) (or gentle (not kill)))]
+    (unless taken (set! (.kill s) kill) (set! (.gentle s) gentle) (atomic/store (notice s) (p/cast i64 ex)))
+    (unlatch! (turnstile s)) (not taken)))
+;;; Take it back, unless it has been raised or another one took its place.
+(defn retract! [(s (ptr Slice)) (ex u64)] (-> bool)
+  (latch! (turnstile s))
+  (let [got (= (p/cast i64 ex) (atomic/cas (notice s) (p/cast i64 ex) 0))]
+    (when got (set! (.kill s) false) (set! (.gentle s) false)) (unlatch! (turnstile s)) got))
 (defn take-interrupt! [] (-> u64)
-  (cond (not (interrupted?)) 0 (= 0 (fiber)) (acquit! (current))
-    :else (let [a (active) ex (p/cast u64 (atomic/xchg (notice a) 0))]
-      (when (.kill a) (set! (.unwind a) ex) (set! (.kill a) false))
-      ex)))
+  (cond (not (called-off?)) 0 (= 0 (fiber)) (acquit! (current))
+    :else (let [a (active)]
+      (latch! (turnstile a))
+      (let [ex (p/cast u64 (atomic/xchg (notice a) 0))]
+        (when (.kill a) (set! (.unwind a) ex) (set! (.kill a) false))
+        (set! (.gentle a) false)
+        (unlatch! (turnstile a)) ex))))
 (defn owner [] (-> u64) (.owner (current)))
 (defn multiple? [] (-> bool) (> (.count (runtime)) 1))
 ;;; The crowd is one more than the number of reasons for running code to
@@ -476,6 +511,9 @@
     (when (mine?) (atomic/store (held) HELD))
     (set! (.live (runtime)) true)))
 (defn now [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 6)))
+;;; The clock of System.nanoTime. It stands still while the machine sleeps,
+;;; which the one of now does not, so the two must not be compared.
+(defn uptime [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 8)))
 (const FOREVER 9223372036854775807)
 (defn deadline [(nanos i64)] (-> i64)
   (let [t (now)] (cond (<= nanos 0) t (> nanos (- FOREVER t)) FOREVER :else (+ t nanos))))
@@ -619,15 +657,20 @@
 ;;; Wake the one who has just begun to wait, if they are all alike. It is
 ;;; the most likely not to be asleep yet. Report if there was anybody.
 (defn signal-latest! [(key u64)] (-> bool) (notify! key LATEST))
-;;; Wake a certain thread or fiber from whatever it waits for.
+;;; Wake a certain thread or fiber from whatever it waits for. It can wake by
+;;; itself at any time and begin to wait for another key, whose bucket is not
+;;; the one we have shut then. The key is set before the waiter is linked, so
+;;; look at the key first: if it belongs here, so does the link.
 (defn disturb! [(w (ptr Waiter))] (-> void)
-  (when (= LINKED (atomic/read (phase w)))
-    (let [b (bucket (.key w))]
-      (shut! b)
-      (let [linked (= LINKED (.state w))]
-        (when linked (unlink! b w TAKEN))
-        (open! b)
-        (when linked (rouse! (p/cast u64 w)))))))
+  (let [key (p/cast (ptr i64) (mut (.key w))) (mut again) true]
+    (while (and again (= LINKED (atomic/read (phase w))))
+      (let [b (bucket (p/cast u64 (atomic/read key)))]
+        (shut! b)
+        (let [here (= (p/cast u64 b) (p/cast u64 (bucket (p/cast u64 (atomic/read key))))) linked (and here (= LINKED (atomic/read (phase w))))]
+          (when linked (unlink! b w TAKEN))
+          (open! b)
+          (when here (set! again false))
+          (when linked (rouse! (p/cast u64 w))))))))
 (defn disturb-owner :cc (cc/NativeCc::C) [(node u64) (x u64)] (-> void)
   (let [t (p/cast (ptr Thread) node)]
     (when (and (= x (.owner t)) (= 0 (.fiber t))) (disturb! (p/cast (ptr Waiter) (mut (.wait t)))))))

@@ -1,0 +1,203 @@
+;;; What all threads, fibers and go blocks are doing at one moment, for tools.
+;;; Nobody keeps books for this while programs run. A snapshot stops the world
+;;; as a collection does, so that every stack and every wait is at rest,
+;;; copies plain words, and lets the world go on before it makes anything of
+;;; them. It allocates nothing in between: if there is too little room, it
+;;; starts over with more.
+(module clj.inspect)
+(import "clj.async" :as async)
+(import "clj.fibers" :as fib)
+(import "clj.ports" :as ports)
+(import "clj.context" :as ctx)
+(import "clj.frames" :as frames)
+(import "clj.monitors" :as mon)
+(import "clj.scheduler" :as sched)
+(import "clj.threads" :as th)
+(import "clj.throwable" :as err)
+(import "clj.types" :as ty)
+(import "clj.value" :as v)
+(import "clj.vector" :as vec)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+
+;;; Every task has a row of words, and its share of two lists: one with a
+;;; channel and whether it is for a put, for each operation that it waits
+;;; for, and one with the return addresses on its stack.
+(const HANDLE 0)
+(const THREAD 1)
+(const STATE 2)
+(const BODY 3)
+(const PLACE 4)
+(const WAIT 5)
+(const OBJECT 6)
+(const LINKS 7)
+(const LINK-COUNT 8)
+(const PCS 9)
+(const PC-COUNT 10)
+(const WIDTH 11)
+; What a task waits for.
+(const NOTHING 0)
+(const CHANNEL 1)
+(const MONITOR 2)
+(const SLEEP 3)
+(const VALUE 4)
+(const OTHER 5)
+(const DEPTH 256)
+(defstruct Shot [(rows u64) (links u64) (pcs u64) (row-room i64) (link-room i64) (pc-room i64) (n i64) (ln i64) (pn i64) (frames bool)])
+
+(defn put! [(xs u64) (room i64) (i i64) (x u64)] (-> void) (when (< i room) (v/put! xs i x)))
+(defn field! [(s (ptr Shot)) (k i64) (x u64)] (-> void) (put! (.rows s) (* WIDTH (.row-room s)) (+ k (* WIDTH (.n s))) x))
+(defn link! [(s (ptr Shot)) (x u64) (write bool)] (-> void)
+  (put! (.links s) (.link-room s) (.ln s) x) (put! (.links s) (.link-room s) (+ 1 (.ln s)) (v/boolean write))
+  (set! (.ln s) (+ 2 (.ln s))))
+;;; Whether frame records, pairs of the caller's frame and the return
+;;; address, lead from here to the first one of the stack, which has none.
+(defn chain? [(from u64) (high u64)] (-> bool)
+  (let [(mut at) from (mut good) true (mut left) 100000]
+    (while (and good (!= at 0) (> left 0))
+      (if (or (!= 0 (& at 15)) (>= (+ at 8) high)) (set! good false)
+        (let [next (load (p/cast (ptr u64) at))]
+          (if (and (!= next 0) (<= next at)) (set! good false) (set! at next))))
+      (set! left (- left 1)))
+    (and good (> left 0))))
+;;; The registers of a stack at rest are at its end, x29 and x30 together as
+;;; in a frame record, so the first complete chain starts with them.
+(defn walk! [(s (ptr Shot)) (low u64) (high u64)] (-> void)
+  (let [start (.pn s)]
+    (when (and (.frames s) (!= low 0))
+      (let [(mut at) (& (+ low 15) 0xfffffffffffffff0) (mut found) false]
+        (while (and (not found) (< (+ at 8) high))
+          (let [next (load (p/cast (ptr u64) at)) pc (load (p/cast (ptr u64) (+ at 8)))]
+            (if (and (> pc 4096) (> next at) (chain? next high)) (set! found true) (set! at (+ at 16)))))
+        (when found
+          (while (and (!= at 0) (< (- (.pn s) start) DEPTH))
+            (let [pc (load (p/cast (ptr u64) (+ at 8)))]
+              (when (> pc 4096) (put! (.pcs s) (.pc-room s) (.pn s) pc) (set! (.pn s) (+ 1 (.pn s))))
+              (set! at (load (p/cast (ptr u64) at))))))))
+    (field! s PCS (v/small start)) (field! s PC-COUNT (v/small (- (.pn s) start)))))
+(defn channels! [(s (ptr Shot)) (raw u64)] (-> void)
+  (let [r (p/cast (ptr ports/Request) raw) (mut link) (.registrations r)]
+    (while (!= 0 link)
+      (let [node (v/a link) x (v/c link)]
+        ; One that has been served is not in a queue any more.
+        (when (!= 0 (v/a node)) (link! s x (= (v/a node) (.puts (ports/state x))))))
+      (set! link (v/b link)))))
+(defn wait! [(s (ptr Shot)) (x u64) (w (ptr sched/Waiter)) (request u64)] (-> void)
+  (let [t (th/state x) from (.ln s) asleep (= sched/LINKED (.state w))]
+    (field! s LINKS (v/small from))
+    (let [kind (cond (!= 0 request) (do (channels! s request) CHANNEL)
+                     (and (= th/BLOCKED (.status t)) (!= 0 (.key w))) (do (field! s OBJECT (.object (mon/monitor (.key w)))) MONITOR)
+                     (not asleep) NOTHING
+                     (= x (.key w)) SLEEP
+                     (!= 0 (.awaits t)) (do (field! s OBJECT (.awaits t)) VALUE)
+                     :else OTHER)]
+      (field! s WAIT (v/small kind))
+      (field! s LINK-COUNT (v/small (/ (- (.ln s) from) 2))))))
+(defn begin! [(s (ptr Shot)) (x u64) (t u64)] (-> void)
+  (for [k (range 0 WIDTH)] (field! s k 0))
+  (field! s HANDLE x) (field! s THREAD t))
+; The process of a go block, or of another body whose value has a channel.
+(defn process [(body u64)] (-> u64)
+  (if (and (v/is? body v/BUILTIN) (!= 0 (v/c body)) (= "go" (v/string (v/b body)))) (v/c body) 0))
+(defn fiber! [(s (ptr Shot)) (x u64)] (-> void)
+  (let [f (fib/state x) t (.thread f) raw (process (.body f)) stack (.stack f)]
+    (begin! s x t)
+    (field! s STATE (v/small (.status f)))
+    (field! s BODY (.body f))
+    (when (!= 0 raw)
+      (let [proc (async/process raw)]
+        (when (and (.cps proc) (!= 0 (.step proc)) (v/is? (.step proc) v/FN)) (field! s PLACE (.step proc)))))
+    (wait! s t (fib/waiter f) (p/cast u64 (atomic/read (fib/registration f))))
+    (if (or (= 0 stack) (= fib/RUNNING (.status f)))
+      (if (= fib/RUNNING (.status f)) (mounted! s x) (walk! s 0 0))
+      (let [st (p/cast (ptr ctx/Stack) stack)] (walk! s (.low (.span st)) (.high (.span st)))))
+    (set! (.n s) (+ 1 (.n s)))))
+; A running fiber's stack is that of its carrier for now.
+(defn mounted! [(s (ptr Shot)) (x u64)] (-> void)
+  (let [(mut node) (.head (sched/runtime)) mine (p/cast u64 (fib/state x)) (mut low) (: 0 u64) (mut high) (: 0 u64)]
+    (while (!= 0 node)
+      (let [t (p/cast (ptr sched/Thread) node)]
+        (when (= mine (.fiber t)) (set! low (.low t)) (set! high (.high t)))
+        (set! node (.next t))))
+    (walk! s low high)))
+(defn carrier? [(x u64)] (-> bool)
+  (let [f (.target (th/state x))] (and (v/is? f v/BUILTIN) (= "fiber-carrier" (v/string (v/b f))))))
+(defn thread! [(s (ptr Shot)) (t (ptr sched/Thread))] (-> void)
+  (let [x (.owner t)]
+    ; A thread of a library that calls back has no object.
+    (when (and (= 0 (.fiber t)) (!= x 0) (not (carrier? x)))
+      (begin! s 0 x)
+      (field! s BODY (.target (th/state x)))
+      (field! s STATE (v/small (.status (th/state x))))
+      (wait! s x (p/cast (ptr sched/Waiter) (mut (.wait t))) (.request t))
+      (walk! s (.low t) (.high t))
+      (set! (.n s) (+ 1 (.n s))))))
+; Only while the world is stopped, when nobody has the latch of the registry.
+(defn shoot! [(s (ptr Shot))] (-> bool)
+  (set! (.n s) 0) (set! (.ln s) 0) (set! (.pn s) 0)
+  (let [(mut node) (.head (sched/runtime))]
+    (while (!= 0 node) (thread! s (p/cast (ptr sched/Thread) node)) (set! node (.next (p/cast (ptr sched/Thread) node)))))
+  (let [(mut raw) (load (fib/registry))]
+    (while (!= 0 raw) (fiber! s (.owner (fib/link raw))) (set! raw (.next (fib/link raw)))))
+  (and (<= (.n s) (.row-room s)) (<= (.ln s) (.link-room s)) (<= (.pn s) (.pc-room s))))
+(defn snapshot! [(frames bool)] (-> (ptr Shot))
+  (let [raw (v/slots (/ (+ 7 (sizeof Shot)) 8)) s (p/cast (ptr Shot) raw) (mut done) false]
+    (set! (.frames s) frames)
+    (set! (.row-room s) 64) (set! (.link-room s) 256) (set! (.pc-room s) (if frames 1024 1))
+    (while (not done)
+      (set! (.rows s) (v/slots (* WIDTH (.row-room s)))) (set! (.links s) (v/slots (.link-room s))) (set! (.pcs s) (v/slots (.pc-room s)))
+      ; Without another thread there is nothing to stop.
+      (when (sched/stop-world!)
+        (set! done (shoot! s))
+        (sched/start-world!))
+      (unless done
+        (set! (.row-room s) (max (.row-room s) (+ 16 (.n s) (/ (.n s) 4))))
+        (set! (.link-room s) (max (.link-room s) (+ 32 (.ln s) (/ (.ln s) 4))))
+        (set! (.pc-room s) (max (.pc-room s) (+ 1 (.pn s) (/ (.pn s) 4))))))
+    s))
+;;; Where some code is from: an element of a stack trace, or nil.
+(defn place [(code u64)] (-> u64)
+  (let [b (v/buffer 1) entry (if (= code 0) 0 (frames/find-frame code))]
+    (if (= 0 entry) 0 (do (v/append! b entry) (v/at (v/a (err/as-array b)) 0)))))
+;;; A function is given by its code, and any other body by its class.
+(defn origin [(body u64)] (-> u64)
+  (let [raw (process body)]
+    (cond (!= raw 0) (place (.origin (async/process raw)))
+          (= body 0) 0
+          (v/is? body v/FN) (place (v/a body))
+          (v/is? body v/BUILTIN) (v/b body)
+          :else (ty/of body))))
+(defn kind [(handle u64) (thread u64) (body u64)] (-> u64)
+  (let [raw (process body)]
+    (v/kw (cond (= handle 0) "thread" (!= raw 0) (if (.go (async/process raw)) "go" "io-thread")
+                (= (.pool (.worker (fib/state handle))) (load (fib/thread-pool))) (if (.virtual (th/state thread)) "virtual-thread" "thread")
+                :else "fiber"))))
+(defn trace [(s (ptr Shot)) (from i64) (n i64)] (-> u64)
+  (let [b (v/buffer 8)]
+    (for [i (range from (+ from n))] (frames/add! b (v/at (.pcs s) i)))
+    (err/as-array b)))
+(defn links [(s (ptr Shot)) (from i64) (n i64)] (-> u64)
+  (let [b (v/buffer (+ 1 (* 2 n)))]
+    (for [i (range from (+ from (* 2 n)))] (v/append! b (v/at (.links s) i)))
+    (vec/from (v/view b))))
+;;; For each task: its kind, the fiber if it has one, the thread, a number for
+;;; its state, where its body is from, where it goes on, a number for what it
+;;; waits for, that object, channels each followed by whether it is a put, and
+;;; the stack.
+(defn tasks [(want bool)] (-> u64)
+  (let [s (snapshot! want) out (v/buffer (+ 1 (.n s)))]
+    (for [i (range 0 (.n s))]
+      (let [row (p/cast (ptr u64) (+ (.rows s) (cast u64 (* 8 (* i WIDTH))))) handle (load (index row HANDLE)) thread (load (index row THREAD))
+            body (load (index row BODY)) step (load (index row PLACE))]
+        (v/append! out
+          (vec/from [(kind handle thread body) handle thread (load (index row STATE)) (origin body)
+                     (if (= step 0) 0 (place (v/a step)))
+                     (load (index row WAIT)) (load (index row OBJECT))
+                     (links s (v/number (load (index row LINKS))) (v/number (load (index row LINK-COUNT))))
+                     (if want (trace s (v/number (load (index row PCS))) (v/number (load (index row PC-COUNT)))) 0)]))))
+    (vec/from (v/view out))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (tasks (v/truth? (arg (slice::new argv n) 0))))
+(defn init! [] (-> void) (bind/parallel-host! "task-snapshot" (fnptr-of op)))

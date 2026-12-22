@@ -5,14 +5,11 @@
 ;; Ported from clojure.core.reducers (Rich Hickey), Clojure 1.12's
 ;; src/clj/clojure/core/reducers.clj, with its docstrings.
 ;;
-;; DIVERGENCE from the JVM: fold is sequential. The JVM's fold forks its halves
-;; onto a ForkJoinPool; here the same halves are reduced one after the other. A
-;; vector still splits exactly as on the JVM (halving until a piece holds n or
-;; fewer elements, each piece reduced from (combinef) and the pieces joined with
-;; combinef), so a combinef sees the same pieces and fold gives the same answer,
-;; foldcat the same Cat shape. A map is reduced whole with its key and value,
-;; which is what a PersistentHashMap's own fold gives for an associative combinef.
-;; A collection that can't be folded is reduced, as on the JVM.
+;; As on the JVM, a vector is halved until a piece holds n or fewer elements,
+;; and the halves run in the common ForkJoinPool. A large map is folded in
+;; pieces of its entries, each with key and value; a small one is reduced whole,
+;; as is a collection that can't be folded. Unlike on the JVM, the functions see
+;; the dynamic bindings of the caller, whatever thread they run on.
 ;;
 ;; A reducer, a folder and a Cat are CollReduce, as on the JVM, and also
 ;; clojure.lang.IReduce: core reduce, into and transduce drive a reducible
@@ -182,8 +179,19 @@
                   ([ret v] (swap! cnt dec) (if (neg? @cnt) (f1 ret v) ret))
                   ([ret k v] (swap! cnt dec) (if (neg? @cnt) (f1 ret k v) ret))))))))
 
-;; The JVM's foldvec, run in place of forking: halve until a piece holds n or
-;; fewer elements, reduce each piece from (combinef), join the halves with combinef.
+(defn- task ^java.util.concurrent.ForkJoinTask [f]
+  (proxy [java.util.concurrent.RecursiveTask] [] (compute [] (f))))
+
+;; (combinef (left) (right)), with right for whoever has time for it.
+(defn- fork-join [combinef left right]
+  (let [run (fn []
+              (let [other (.fork (task (bound-fn* right)))
+                    mine (left)]
+                (combinef mine (.join other))))]
+    (if (java.util.concurrent.ForkJoinTask/inForkJoinPool)
+      (run)
+      (.invoke (java.util.concurrent.ForkJoinPool/commonPool) (task (bound-fn* run))))))
+
 (defn- foldvec [v n combinef reducef]
   (cond
     (empty? v) (combinef)
@@ -191,8 +199,9 @@
     :else (let [split (quot (count v) 2)
                 v1 (subvec v 0 split)
                 v2 (subvec v split (count v))]
-            (combinef (foldvec v1 n combinef reducef)
-                      (foldvec v2 n combinef reducef)))))
+            (fork-join combinef
+                       #(foldvec v1 n combinef reducef)
+                       #(foldvec v2 n combinef reducef)))))
 
 (extend-protocol CollFold
   nil
@@ -202,9 +211,11 @@
   (coll-fold [coll n combinef reducef]
     ;; a vector is clojure.lang.IPersistentVector's arm on the JVM, a map its own
     ;; fold's; anything else can't fold and is one reduce
-    (if (vector? coll)
-      (foldvec coll n combinef reducef)
-      (reduce reducef (combinef) coll))))
+    (cond
+      (vector? coll) (foldvec coll n combinef reducef)
+      (and (map? coll) (> (count coll) n))
+      (foldvec (vec coll) n combinef (fn [ret e] (reducef ret (key e) (val e))))
+      :else (reduce reducef (combinef) coll))))
 
 (deftype Cat [cnt left right]
   clojure.lang.Counted
@@ -225,8 +236,9 @@
 
   CollFold
   (coll-fold [_ n combinef reducef]
-    (combinef (fold n combinef reducef left)
-              (fold n combinef reducef right))))
+    (fork-join combinef
+               #(fold n combinef reducef left)
+               #(fold n combinef reducef right))))
 
 (defn cat
   "A high-performance combining fn that yields the catenation of the

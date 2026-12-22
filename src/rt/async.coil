@@ -23,7 +23,9 @@
 (defn active [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defstruct Process
   [(out u64) (stack u64) (current u64) (step u64) (arg u64) (request u64)
-   (cps bool) (fiber bool) (waiting bool)])
+   (cps bool) (fiber bool) (waiting bool)
+   ; For clj.inspect: whether it is a go block, and the code of its body.
+   (go bool) (origin u64)])
 (defn process [(raw u64)] (-> (ptr Process)) (p/cast (ptr Process) raw))
 (defn publish! [(x u64) (value u64)] (-> void)
   (when (and (!= 0 value) (= v/FAIL (ports/blocking! x true value false))) (dispatch/error! (v/take-error!)))
@@ -82,7 +84,7 @@
 ; Run the process until it waits. The result is whether it does.
 (defn drive! [(proc (ptr Process))] (-> bool)
   (block :done
-    (when (sched/interrupted?) (complete! proc (th/interrupted!)) (return-from :done false))
+    (when (sched/called-off?) (complete! proc (th/interrupted!)) (return-from :done false))
     (while (not (.waiting proc))
       (let [f (.step proc) a (.arg proc)]
         (set! (.step proc) 0) (set! (.arg proc) 0)
@@ -110,12 +112,13 @@
                 (pause? proc) (set! running false)
                 :else (do)))))
     result))
-(defn spawn! [(f u64) (workload u64) (cps bool) (fiber bool)] (-> u64)
+(defn spawn! [(f u64) (workload u64) (cps bool) (fiber bool) (go bool)] (-> u64)
   (let [raw (gc/allocate (sizeof Process) false) proc (process raw)
         out (ports/chan (v/small 1) 0 0)
         work (bind/parallel (bind/address (fnptr-of run)) "go" raw)]
     (set! (.completion (ports/state out)) (v/two v/BOX 0 0))
     (set! (.out proc) out) (set! (.step proc) f)
+    (set! (.go proc) go) (when (v/is? f v/FN) (set! (.origin proc) (v/a f)))
     (set! (.cps proc) cps) (set! (.fiber proc) fiber)
     (set! (.current proc) (load (reg/current)))
     (set! (.stack proc) (v/make v/BOX 1 (reg/bindings) 0 0 0))
@@ -127,11 +130,11 @@
       (= nm "go-monitor") (monitor! x)
       (= nm "thread") (col/list-of [(v/symbol (dispatch/ns) "thread-spawn")
                          (col/cons (v/symbol "" "fn*") (col/cons (vec/empty) (col/list-of (subslice args 2 n))))])
-      (= nm "thread-spawn") (spawn! x (if (= n 1) (v/kw "mixed") y) false false)
-      (= nm "fiber-spawn") (spawn! x (v/kw "io") false true)
+      (= nm "thread-spawn") (spawn! x (if (= n 1) (v/kw "mixed") y) false false false)
+      (= nm "fiber-spawn") (spawn! x (v/kw "io") false true false)
       (or (= nm "go-spawn") (= nm "__sm-spawn"))
       (let [fiber (= (v/kw "fiber") (dispatch/var (dispatch/ns) "*go-backend*"))]
-        (spawn! x (if fiber (v/kw "io") (v/kw "mixed")) (= nm "__sm-spawn") fiber))
+        (spawn! x (if fiber (v/kw "io") (v/kw "mixed")) (= nm "__sm-spawn") fiber true))
       (or (= nm "__sm-take") (= nm "__sm-take!!")) (park! x false 0 y (= nm "__sm-take!!"))
       (or (= nm "__sm-put") (= nm "__sm-put!!")) (park! x true y z (= nm "__sm-put!!"))
       :else (bind/unimplemented! "Unknown async operation " nm))))
