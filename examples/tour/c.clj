@@ -1,6 +1,6 @@
 ;; C from Clojure, without a wrapper library or a build step.
 ;;
-;; SQLite is part of macOS. These few declarations are all it takes to use it.
+;; SQLite is part of macOS, and of most Linux systems. These few declarations are all it takes to use it.
 ;;
 ;;     bin/spool examples/tour/c.clj
 (ns c

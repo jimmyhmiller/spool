@@ -3,7 +3,7 @@
 Spool is Clojure as a native program. There is no JVM: a compiler written in
 Clojure turns your code into machine code, at the REPL as well as ahead of time,
 on a runtime written in [Coil](https://github.com/jimmyhmiller/coil). It runs on
-Apple Silicon macOS.
+macOS with Apple Silicon and on Linux with x86-64.
 
 ```sh
 make
@@ -13,10 +13,12 @@ bin/spool -m my.app                # run a namespace
 bin/spool build --no-jit -m my.app -o my-app
 ```
 
+Building takes Coil, clang, `make` and, on Linux, the development files of zlib.
+
 ## What you can do with it
 
 **Ship one file.** `spool build` makes an executable that needs nothing else on
-the machine. "Hello, world" takes 7 MB, and starts so fast that Clojure is fit for
+the machine. "Hello, world" takes 7 MB on macOS and 21 MB on Linux, and starts so fast that Clojure is fit for
 command-line tools and git hooks.
 
 **Wait for a hundred thousand things at once.** `go` blocks and the
@@ -37,7 +39,7 @@ One failure cancels the rest, and it is the exception that you see.
 function of a library:
 
 ```clojure
-(ffi/load-library {:darwin "libsqlite3.dylib"})
+(ffi/load-library {:darwin "libsqlite3.dylib" :linux "libsqlite3.so.0"})
 (ffi/defcfn open* "sqlite3_open" [:string :pointer] :int)
 ```
 

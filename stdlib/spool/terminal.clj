@@ -105,12 +105,14 @@
     (c-tcgetattr 0 p)
     (c-cfmakeraw p)
     (ffi/write p :uint64 (bit-or (ffi/read p :uint64 oflag-offset) OPOST ONLCR) oflag-offset)
-    ;; Lines that were typed before this ended in the key Enter, which arrived as
-    ;; a newline. Waiting for the output comes first, so that no more of them
-    ;; arrive between taking them and the change.
-    (c-tcdrain 1)
-    (while (and (ready? 0) (fill! #(if (= 10 %) 13 %))))
-    (c-tcsetattr 0 TCSANOW p))
+    ;; In the old mode the key Enter arrives as a newline, which is another key in
+    ;; the new one. Take those that wait: before the change, as it could drop them,
+    ;; and after it, for one that came just between.
+    (let [waiting! #(while (and (ready? 0) (fill! (fn [b] (if (= 10 b) 13 b)))))]
+      (c-tcdrain 1)
+      (waiting!)
+      (c-tcsetattr 0 TCSANOW p)
+      (waiting!)))
   nil)
 
 (defn cooked! "Return to the settings from before `raw!`." [] (restore!) nil)

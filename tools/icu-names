@@ -1,23 +1,83 @@
 #!/bin/sh
-# On Linux, the functions of ICU have its version in their names, such as
-# ucal_open_74. Make an object with the plain name of each that LIBRARY uses.
+# On Linux, make an object with each function of ICU that LIBRARY uses. The first
+# call of one asks src/host/icu.coil for its address.
 #   tools/icu-names LIBRARY OUTPUT
 set -eu
 cc=${CC:-$(command -v clang || command -v cc)}
-installed=$("$cc" -print-file-name=libicuuc.so)
-if [ ! -e "$installed" ]; then
-  echo "Spool needs the development files of ICU (libicu-dev or libicu-devel)" >&2
-  exit 1
-fi
-version=$(nm -D --defined-only "$installed" | sed -n 's/.* u_errorName\(_[0-9]*\).*/\1/p' | head -1)
+names=$(nm -u "$1" | awk '{ print $NF }' | grep -E '^(u|ucal|ucnv|udat|uloc|unum|uregex)_[a-zA-Z]|^UCNV_' | sort -u)
 {
-  echo .text
-  if [ -n "$version" ]; then
-    nm -u "$1" | awk '{ print $NF }' | grep -E '^(u|ucal|ucnv|udat|uloc|unum|uregex)_[a-zA-Z]|^UCNV_' | sort -u |
-      while read -r name; do
-        printf '.globl %s\n.hidden %s\n.type %s, @function\n%s:\n  jmp *%s%s@GOTPCREL(%%rip)\n' \
-          "$name" "$name" "$name" "$name" "$name" "$version"
-      done
-  fi
-  echo '.section .note.GNU-stack,"",@progbits'
+  echo '.text'
+  for name in $names; do
+    cat <<ASM
+.globl $name
+.hidden $name
+.type $name, @function
+$name:
+  jmp *.Lslot_$name(%rip)
+.Lfirst_$name:
+  lea .Lslot_$name(%rip), %r11
+  lea .Lname_$name(%rip), %r10
+  jmp .Lfind
+.section .data
+.p2align 3
+.Lslot_$name: .quad .Lfirst_$name
+.section .rodata
+.Lname_$name: .asciz "$name"
+.text
+ASM
+  done
+  # Keep the arguments of the call, also those of a variadic one. At the entry
+  # of a function the stack is 8 bytes off a multiple of 16.
+  cat <<'ASM'
+.type .Lfind, @function
+.Lfind:
+  .cfi_startproc
+  push %rbp
+  .cfi_def_cfa_offset 16
+  .cfi_offset %rbp, -16
+  mov %rsp, %rbp
+  .cfi_def_cfa_register %rbp
+  sub $192, %rsp
+  mov %rdi, -8(%rbp)
+  mov %rsi, -16(%rbp)
+  mov %rdx, -24(%rbp)
+  mov %rcx, -32(%rbp)
+  mov %r8, -40(%rbp)
+  mov %r9, -48(%rbp)
+  mov %rax, -56(%rbp)
+  mov %r11, -64(%rbp)
+  movups %xmm0, -80(%rbp)
+  movups %xmm1, -96(%rbp)
+  movups %xmm2, -112(%rbp)
+  movups %xmm3, -128(%rbp)
+  movups %xmm4, -144(%rbp)
+  movups %xmm5, -160(%rbp)
+  movups %xmm6, -176(%rbp)
+  movups %xmm7, -192(%rbp)
+  mov %r10, %rdi
+  call spool_icu_find
+  mov -64(%rbp), %r11
+  mov %rax, (%r11)
+  mov %rax, %r11
+  mov -8(%rbp), %rdi
+  mov -16(%rbp), %rsi
+  mov -24(%rbp), %rdx
+  mov -32(%rbp), %rcx
+  mov -40(%rbp), %r8
+  mov -48(%rbp), %r9
+  mov -56(%rbp), %rax
+  movups -80(%rbp), %xmm0
+  movups -96(%rbp), %xmm1
+  movups -112(%rbp), %xmm2
+  movups -128(%rbp), %xmm3
+  movups -144(%rbp), %xmm4
+  movups -160(%rbp), %xmm5
+  movups -176(%rbp), %xmm6
+  movups -192(%rbp), %xmm7
+  leave
+  .cfi_def_cfa %rsp, 8
+  jmp *%r11
+  .cfi_endproc
+.section .note.GNU-stack,"",@progbits
+ASM
 } | "$cc" -x assembler -c - -o "$2"

@@ -17,7 +17,7 @@ endif
 CC := $(or $(shell command -v clang),$(shell command -v cc))
 native := build/linux-x64.o
 ffi-object := build/linux-x64.o
-libraries := --link-flag $(CURDIR)/build/icu.o -licui18n -licuuc -lz -lm
+libraries := --link-flag $(CURDIR)/build/icu.o -lz -lm
 all build/stage0 build/spool-core build/spool build/corpus: build/icu.o
 endif
 export CC
