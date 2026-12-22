@@ -74,6 +74,26 @@
 (let [r (ev "(range 100)" :nrepl.middleware.print/quota 10)]
   (check ["(0 1 2 3 4"] (all :value r))
   (assert (contains? (statuses r) "nrepl.middleware.print/truncated")))
+;; It ends the printing of what has no end, with every printer, and when it is sent in parts.
+(doseq [printer [nil "cider.nrepl.pprint/pprint" "nrepl.util.print/pr"]]
+  (let [r (ask (cond-> {:op "eval" :session session :code "(range)" :nrepl.middleware.print/quota 50} printer (assoc :nrepl.middleware.print/print printer)))]
+    (check [50] (map count (all :value r)))
+    (assert (contains? (statuses r) "nrepl.middleware.print/truncated"))))
+(let [r (ev "(range)" :nrepl.middleware.print/quota 50 :nrepl.middleware.print/stream? "1" :nrepl.middleware.print/buffer-size 20)]
+  (check 50 (count (apply str (all :value r)))) (assert (< 2 (count (all :value r))))
+  (assert (contains? (statuses r) "nrepl.middleware.print/truncated")))
+(check "(0 1 2 3 4 5 6 7 8 9)" (apply str (all :value (ev "(range 10)" :nrepl.middleware.print/stream? 1 :nrepl.middleware.print/buffer-size 5))))
+;; What editors call the printers, and the options of each.
+(let [code "(array-map :first {:a [1 2 3] :b \"text\"} :second {:a [1 2 3] :b \"text\"})"
+      wide "{:first {:a [1 2 3], :b \"text\"}, :second {:a [1 2 3], :b \"text\"}}"
+      narrow "{:first {:a [1 2 3], :b \"text\"},\n :second {:a [1 2 3], :b \"text\"}}"
+      printed (fn [printer options] (let [r (ev code :nrepl.middleware.print/print (str "cider.nrepl.pprint/" printer) :nrepl.middleware.print/options options)]
+                                      (assert (not (contains? (statuses r) "nrepl.middleware.print/error"))) (first (all :value r))))]
+  (doseq [[printer width] {"pprint" "right-margin" "clojure-pprint" "right-margin" "orchard-pprint" "max-width" "fipp-pprint" "width" "puget-pprint" "width" "zprint-pprint" "width"}]
+    (check wide (printed printer {width 80}))
+    (check narrow (printed printer {width 40})))
+  (check wide (printed "pr" {"width" 40}))
+  (check "{:first {:a #, :b \"text\"}, :second {:a #, :b \"text\"}}" (printed "pprint" {"level" 2 "right-margin" 80})))
 ;; Sessions are apart from each other, and a clone begins with the state of its origin.
 (let [other (:new-session (first (ask {:op "clone" :session session})))
       fresh (:new-session (first (ask {:op "clone"})))]

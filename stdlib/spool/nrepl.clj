@@ -5,7 +5,9 @@
   An op is a function of the message, registered with `defop`. It replies with
   `reply!` as often as it likes, the last time with :done in the status."
   (:require [clojure.main :as main]
+            [clojure.pprint :as pprint]
             [clojure.string :as str]
+            [spool.ide.layout :as layout]
             [spool.nrepl.bencode :as bencode])
   (:import (java.io BufferedInputStream File Reader StringReader Writer)
            (java.net InetAddress ServerSocket Socket)
@@ -157,36 +159,94 @@
 (def ^:private print-ns "nrepl.middleware.print")
 (defn- print-option [msg k] (get msg (keyword print-ns k)))
 
+(defn- number-of [x] (cond (number? x) x (string? x) (parse-long x)))
+(defn- option [options ks] (some #(number-of (get options %)) ks))
+
+(def ^:private spent "Thrown to end the printing of a value that is longer than its quota."
+  (Error. "The quota of the printer is used up"))
+
+(defn- limited-writer
+  "Calls EMIT with the printed text, N characters at a time, and throws SPENT after QUOTA of them."
+  ^Writer [emit n quota]
+  (let [buffer (StringBuilder.)
+        left (volatile! quota)
+        flush! (fn [] (when (pos? (.length buffer)) (let [s (str buffer)] (.setLength buffer 0) (emit s))))
+        put! (fn [^String s]
+               (let [more @left s (if (and more (< more (count s))) (subs s 0 more) s)]
+                 (.append buffer s)
+                 (when more (vreset! left (- more (count s))))
+                 (when (<= n (.length buffer)) (flush!))))
+        write! (fn [^String s]
+                 (let [over? (and @left (< @left (count s)))] (put! s) (when over? (throw spent))))]
+    (proxy [Writer] []
+      (write ([x] (write! (cond (string? x) x (integer? x) (str (char x)) :else (String. ^chars x))))
+        ([x off n] (write! (if (string? x) (subs x off (+ off n)) (String. ^chars x (int off) (int n))))))
+      (append ([x] (write! (str x)) this)
+        ([x start end] (write! (subs (str x) start end)) this))
+      ;; Printers flush whenever they like. What is left goes out at the end.
+      (flush [])
+      (close [] (flush!)))))
+
+(defn- within?
+  "Does printing X take no more than N characters?"
+  [x n]
+  (try (with-open [w (limited-writer (fn [_]) 1024 n)] (print-method x w)) true
+       (catch Error e (if (identical? spent e) false (throw e)))))
+
+(def ^:private most-laid-out "A longer value is written while it is laid out, not after." 200000)
+
+(defn- laid-out
+  "The printer for data: lines as wide as the client wants."
+  [value ^Writer w options]
+  (let [width (or (option options [:right-margin :width :max-width]) 72)]
+    (binding [*print-length* (or (option options [:length :print-length :max-length :seq-limit]) *print-length*)
+              *print-level* (or (option options [:level :print-level :max-depth :print-depth]) *print-level*)
+              *print-meta* (if (contains? options :print-meta) (contains? #{"true" "1" 1 true} (:print-meta options)) *print-meta*)]
+      (if (within? value most-laid-out)
+        (.write w ^String (layout/layout value 0 width))
+        (binding [pprint/*print-right-margin* width] (pprint/pprint value w))))))
+
+(defn- flat [value w options]
+  (binding [*print-meta* (contains? #{"true" "1" 1 true} (:print-meta options))] (print-method value w)))
+
+(def ^:private printers
+  "The names of printers that editors ask for. The libraries which have them on the
+  JVM need not be there."
+  (assoc (into {} (map (fn [n] [(str "cider.nrepl.pprint/" n) laid-out]))
+               ["pprint" "clojure-pprint" "orchard-pprint" "fipp-pprint" "puget-pprint" "zprint-pprint"])
+         "cider.nrepl.pprint/pr" flat "nrepl.util.print/pr" flat))
+
 (defn- printer [msg]
   (when-let [p (print-option msg "print")]
-    (let [sym (symbol p)]
-      (or (some-> (try (requiring-resolve sym) (catch Exception _ nil)) deref)
-          (do (reply! msg {:status ["nrepl.middleware.print/error"]
-                           :nrepl.middleware.print/error (str "Couldn't resolve var " p)})
-              nil)))))
+    (or (printers p)
+        (some-> (try (requiring-resolve (symbol p)) (catch Exception _ nil)) deref)
+        (do (reply! msg {:status ["nrepl.middleware.print/error"]
+                         :nrepl.middleware.print/error (str "Couldn't resolve var " p)})
+            nil))))
 
-(defn- limited
-  "S, cut to the quota of the message, and whether it was cut."
-  [msg s]
-  (let [quota (print-option msg "quota")]
-    (if (and quota (< quota (count s))) [(subs s 0 quota) true] [s false])))
-
-(defn- print-value [msg f value]
-  (let [w (java.io.StringWriter.)
+(defn- print-to
+  "Prints VALUE for the message through EMIT, and says whether its quota was too small."
+  [msg f value n emit]
+  (let [w (limited-writer emit n (option msg [(keyword print-ns "quota")]))
         options (into {} (map (fn [[k v]] [(keyword k) v])) (print-option msg "options"))]
-    (if f (f value w options) (print-method value w))
-    (limited msg (str w))))
+    (try (if f (f value w options) (print-method value w))
+         false
+         (catch Error e (if (identical? spent e) true (throw e)))
+         (finally (.close w)))))
 
 ;; -- evaluation -----------------------------------------------------------------
 
 (defn- print-reply! [msg f value]
-  (let [[s cut] (print-value msg f value)
-        stream? (contains? #{"1" 1 "true"} (print-option msg "stream?"))
-        extra (when cut {:status ["nrepl.middleware.print/truncated"]
-                         :nrepl.middleware.print/truncated-keys ["value"]})]
-    (.flush ^Writer *out*)
-    (reply! msg (merge {:value s :ns (str (ns-name *ns*))} extra))
-    stream?))
+  (if (contains? #{"1" 1 "true"} (print-option msg "stream?"))
+    (let [emit (fn [s] (.flush ^Writer *out*) (reply! msg {:value s}))]
+      (when (print-to msg f value (or (option msg [(keyword print-ns "buffer-size")]) 1024) emit)
+        (reply! msg {:status ["nrepl.middleware.print/truncated"]}))
+      (reply! msg {:ns (str (ns-name *ns*))}))
+    (let [text (StringBuilder.)
+          cut (print-to msg f value 1024 (fn [s] (.append text ^String s)))]
+      (.flush ^Writer *out*)
+      (reply! msg (cond-> {:value (str text) :ns (str (ns-name *ns*))}
+                    cut (assoc :status ["nrepl.middleware.print/truncated"] :nrepl.middleware.print/truncated-keys ["value"]))))))
 
 (defn- send-value! [msg f value]
   (if-let [other (some #(% msg value) (vals @value-replies))]
