@@ -30,14 +30,19 @@
 (import "coil.result" :use *)
 
 (defn loaded [] (-> u64) (refs/read-ref (reg/core "*loaded-libs*")))
-(defn add-loaded! [(sym u64)] (-> void)
+(defn add-loaded! [(sym u64)] (-> void) (change-loaded! sym true))
+(defn drop-loaded! [(sym u64)] (-> void) (change-loaded! sym false))
+(defn change-loaded! [(sym u64) (add bool)] (-> void)
   (let [r (reg/core "*loaded-libs*")]
     (if (= 0 (load (refs/txn)))
         (let [(mut open) true]
           (while open
-            (let [now (refs/current r)]
-              (set! open (not (refs/supersede! r now (col/assoc (v/a now) sym sym)))))))
-        (do (refs/write! r "ref-set" (col/assoc (loaded) sym sym) []) (do)))))
+            (let [now (refs/current r) set (v/a now)]
+              (set! open (not (refs/supersede! r now (if add (col/assoc set sym sym) (col/dissoc set sym))))))))
+        (do (refs/write! r "ref-set" (if add (col/assoc (loaded) sym sym) (col/dissoc (loaded) sym)) []) (do)))))
+;;; What an ns form does last. See the macro.
+(defn ns-loaded :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "ns-loaded!") (do (add-loaded! (load argv)) 0)))
 (defn roots [] (-> (ptr u64)) (coilmod/roots))
 ;;; The root with the sources that belong to this runtime.
 (defn library [] (-> (ptr u64)) (p/alloc-static u64))
@@ -310,7 +315,10 @@
         (return-from :done old))
       (when (member? (load (prov/loading)) sym)
         (return-from :done (v/error! "java.lang.RuntimeException" (v/string (v/join "Cyclic load dependency: " name)))))
-      (let [resource (file-name name) unit (im/unit name) file (if (= 0 unit) (locate (v/string resource)) (v/b unit))]
+      (let [resource (file-name name) own (im/unit name) found (if (= 0 own) (locate (v/string resource)) (v/b own))
+            ; A project's own copy of a library goes before the compiled one.
+            unit (if (or (!= own 0) force (= found v/FAIL) (and (!= found 0) (not (ours? (v/string found))))) own (im/bundled name))
+            file (if (and (= found 0) (!= unit 0)) (v/b unit) found)]
         (when (= file v/FAIL) (return-from :done file))
         (when (= file 0)
           (when (and (!= 0 old) (not force) (> (v/length (v/b old)) 0)) (return-from :done old))
@@ -322,7 +330,7 @@
           (let [val (scoped-unit! lib file unit) ns (space lib)]
             (store! (prov/loading) prior)
             (when (= val v/FAIL)
-              (when (= old 0) (v/add! (load (reg/namespaces)) lib 0))
+              (when (= old 0) (v/add! (load (reg/namespaces)) lib 0) (drop-loaded! sym))
               (return-from :done val))
             (when (and (!= 0 ns) (reg/runtime? name) (not (ours? (v/string file)))) (reg/flags! ns reg/HIDDEN 0))
             (when (= 0 ns) (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " name)))))
@@ -596,6 +604,7 @@
   (cp/init!)
   (later/init!)
   (bind/host! "replace-builtin-ns!" (fnptr-of replace-op))
+  (bind/host! "ns-loaded!" (fnptr-of ns-loaded))
   (bind/host! "installed-source?" (fnptr-of installed-op))
   (bind/host! "source-roots set-source-roots! add-immutable-roots!" (fnptr-of roots-op))
   (store! (prov/loader) (bind/builtin (bind/address (fnptr-of install-provider)) "install-provider" 0))

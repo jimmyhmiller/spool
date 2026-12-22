@@ -1,6 +1,6 @@
 ;; The interactive REPL's line editor: multi-line entry, parinfer smart mode
 ;; keeping the parens balanced, docs for the symbol at the cursor, completion
-;; and history, drawn through the spool.host/term-* seams (host/chez/terminal.ss).
+;; and history, drawn with spool.terminal.
 ;;
 ;; Portions are adapted from clojure-cli.repl,
 ;; https://github.com/clojure/clojure-cli.repl
@@ -25,7 +25,8 @@
   (:require
    [clojure.edn :as edn]
    [clojure.string :as str]
-   [spool.parinfer :as parinfer]))
+   [spool.parinfer :as parinfer]
+   [spool.terminal :as terminal]))
 
 ;; -----------------------------------------------------------------------------
 ;; Lexical context
@@ -691,7 +692,7 @@
   :complete-fn (prefix -> candidate names)."
   ([] (editor {}))
   ([{:keys [history-file doc-fn complete-fn]}]
-   (when (spool.host/term-open?)
+   (when (terminal/interactive?)
      (let [file (or history-file (default-history-file))]
        (atom {:history (load-history file)
               :history-file file
@@ -700,17 +701,13 @@
               :drawn-row 0
               :pending []})))))
 
-(defn- term-width [c] (spool.host/term-char-width c))
+(defn- term-width [c] (terminal/char-width c))
 
-(defn- screen-size [] (let [[rows cols] (spool.host/term-size)] [rows cols]))
+(defn- screen-size [] (terminal/size))
 
 (defn- write-row! [row]
   (doseq [[s style] row]
-    (if (= style :dim)
-      (do (spool.host/term-color! 8 false)
-          (spool.host/term-write! s)
-          (spool.host/term-color! -1 false))
-      (spool.host/term-write! s))))
+    (terminal/write! (if style (terminal/styled (if (= style :dim) :gray style) s) s))))
 
 (defn- draw!
   "Redraw the entry (and anything below it) over what was drawn last."
@@ -722,32 +719,32 @@
         entry-rows (inc (first (:cursor (layout (dissoc st :below) cols term-width))))
         out (subvec out 0 (min (count out) (max entry-rows (dec rows))))
         [cr cc] (:cursor lay)]
-    (spool.host/term-move! :up (:drawn-row @ed))
-    (spool.host/term-cr!)
-    (spool.host/term-clear! :eos)
+    (terminal/move! :up (:drawn-row @ed))
+    (terminal/cr!)
+    (terminal/clear! :eos)
     (dotimes [i (count out)]
-      (when (pos? i) (spool.host/term-cr!) (spool.host/term-lf!))
+      (when (pos? i) (terminal/cr!) (terminal/lf!))
       (write-row! (nth out i)))
-    (spool.host/term-move! :up (- (dec (count out)) cr))
-    (spool.host/term-cr!)
-    (spool.host/term-move! :right cc)
-    (spool.host/term-flush!)
+    (terminal/move! :up (- (dec (count out)) cr))
+    (terminal/cr!)
+    (terminal/move! :right cc)
+    (terminal/flush!)
     (swap! ed assoc :drawn-row cr)))
 
 (defn- write-lines!
   "Write text a line at a time; raw mode does no newline translation."
   [text]
   (doseq [line (str/split-lines text)]
-    (spool.host/term-write! line)
-    (spool.host/term-cr!)
-    (spool.host/term-lf!)))
+    (terminal/write! line)
+    (terminal/cr!)
+    (terminal/lf!)))
 
 (defn- print-above!
   "Write text where the entry was, then redraw the entry under it."
   [ed st text]
-  (spool.host/term-move! :up (:drawn-row @ed))
-  (spool.host/term-cr!)
-  (spool.host/term-clear! :eos)
+  (terminal/move! :up (:drawn-row @ed))
+  (terminal/cr!)
+  (terminal/clear! :eos)
   (write-lines! text)
   (swap! ed assoc :drawn-row 0)
   (draw! ed st))
@@ -756,10 +753,10 @@
   "Draw the entry as submitted and leave the cursor on the line after it."
   [ed st suffix]
   (draw! ed (assoc st :below nil :cursor (count (:text st))))
-  (when suffix (spool.host/term-write! suffix))
-  (spool.host/term-cr!)
-  (spool.host/term-lf!)
-  (spool.host/term-flush!))
+  (when suffix (terminal/write! suffix))
+  (terminal/cr!)
+  (terminal/lf!)
+  (terminal/flush!))
 
 (defn- read-pending-chars
   "The chars already waiting after a key, as a string, or nil when there are
@@ -768,7 +765,7 @@
   []
   (let [sb (StringBuilder.)]
     (loop []
-      (let [c (spool.host/term-read-char false)]
+      (let [c (terminal/read-char false)]
         (when (char? c) (.append sb c) (recur))))
     (when (pos? (.length sb)) (.toString sb))))
 
@@ -778,7 +775,7 @@
   [ed]
   (if-let [k (first (:pending @ed))]
     (do (swap! ed update :pending subvec 1) k)
-    (let [k (decode-key spool.host/term-read-char)
+    (let [k (decode-key terminal/read-char)
           paste-char (if (vector? k)
                        (second k)
                        ({:enter \newline :newline \newline :tab \tab} k))]
@@ -839,10 +836,10 @@
              {:state (edit st :newline)})
     :submit (do (finish! ed st nil) {:done (:text st)})
     :resize {:state st}
-    :clear (do (spool.host/term-clear! :screen) (swap! ed assoc :drawn-row 0) {:state st})
-    :suspend (do (spool.host/term-cooked!)
-                 (spool.host/term-pause!)
-                 (spool.host/term-raw!)
+    :clear (do (terminal/clear! :screen) (swap! ed assoc :drawn-row 0) {:state st})
+    :suspend (do (terminal/cooked!)
+                 (terminal/pause!)
+                 (terminal/raw!)
                  (swap! ed assoc :drawn-row 0)
                  {:state st})
     :cancel {:state (assoc st :below nil :doc-token nil)}
@@ -862,7 +859,7 @@
   ;; whatever spool printed has to reach the terminal before the editor draws
   (flush)
   (binding [*out* *err*] (flush))
-  (spool.host/term-raw!)
+  (terminal/raw!)
   (try
     (swap! ed assoc :drawn-row 0 :pending [])
     (loop [st (assoc (initial-state) :prompt prompt :hist-idx (count (:history @ed)))]
@@ -870,7 +867,7 @@
       (let [{:keys [state done] :as r} (step ed st (read-key ed))]
         (if (contains? r :done)
           (do (when done (remember! ed done)) done)
-          (do (when (::bell state) (spool.host/term-bell!))
+          (do (when (::bell state) (terminal/bell!))
               (recur (dissoc state ::bell))))))
     (finally
-      (spool.host/term-cooked!))))
+      (terminal/cooked!))))

@@ -46,19 +46,26 @@ endif
 build/kernel.data: build/stage0 bootstrap/spool.ir
 	./build/stage0 --emit-kernel build/kernel
 $(kernel): | build/kernel.data ;
-build/spool: $(kernel) build/kernel.data build/libclj.a tools/link-image
+# The program without its tools, which compiles them.
+build/spool-core: $(kernel) build/kernel.data build/libclj.a tools/link-image
 	tools/link-image $@ cli
+tool-sources := $(shell find stdlib compatibility -name '*.clj' -o -name '*.cljc')
+build/tools.names: build/spool-core $(tool-sources)
+	SPOOL_HOME="$(CURDIR)" SPOOL_NO_USER_DEPS=1 ./build/spool-core build -m spool.command --units build/tools
+build/spool: build/tools.names
+	tools/link-image $@ cli "$(abspath build/tools)"
 # clojure.core and the compiler, from core/ and stdlib/, compiled by Spool
 # itself. A macro or a part of the compiler takes effect in the round after it.
-seed: build/spool
-	./build/spool tools/seed.clj build/seed.ir
+seed: build/spool-core
+	./build/spool-core tools/seed.clj build/seed.ir
 	cp build/seed.ir bootstrap/spool.ir
-	$(MAKE) -s build/spool
-	./build/spool tools/seed.clj build/seed.ir
+	$(MAKE) -s build/spool-core
+	./build/spool-core tools/seed.clj build/seed.ir
 	cp build/seed.ir bootstrap/spool.ir
-	$(MAKE) -s build/spool
-	./build/spool tools/seed.clj build/seed.ir
+	$(MAKE) -s build/spool-core
+	./build/spool-core tools/seed.clj build/seed.ir
 	cmp build/seed.ir bootstrap/spool.ir
+	$(MAKE) -s build/spool
 clean:
 	rm -rf build
 

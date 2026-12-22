@@ -8,6 +8,7 @@
 ;;; mapping an entry point compiled against a different runtime.
 (module clj.image)
 (import "clj.compact" :as compact)
+(import "clj.utf" :as utf)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.numeric" :as num)
@@ -237,17 +238,41 @@
 (defn active [] (-> (ptr u64)) (p/alloc-thread-local u64 0))
 (defn recording [] (-> (ptr bool)) (p/alloc-static bool))
 (defn init! [] (-> void)
-  (gc/root! (units)) (gc/root! (active))
+  (gc/root! (units)) (gc/root! (active)) (gc/root! (bundle))
   (store! (units) (v/table)))
 (defn unit [(name String)] (-> u64)
   (if (load (recording)) 0 (v/lookup (load (units)) name)))
 (defn all-units [] (-> u64) (reg/each (load (units))))
 (defn recorded [(name String)] (-> u64) (v/lookup (load (units)) name))
 ;;; The first unit is the program itself. The others are libraries: d says so.
-(defn new-unit! [(name u64) (path u64)] (-> u64)
-  (let [key (v/text (v/string name)) library (v/boolean (> (v/length (load (units))) 0))
+(defn new-unit! [(name u64) (path u64)] (-> u64) (unit-in! (load (units)) name path))
+(defn unit-in! [(table u64) (name u64) (path u64)] (-> u64)
+  (let [key (v/text (v/string name)) library (v/boolean (> (v/length table) 0))
         unit (v/make v/BOX 0 key path (v/buffer 32) library)]
-    (v/add! (load (units)) key unit)))
+    (v/add! table key unit)))
+;;; Libraries of the installation that the command-line program has in compiled
+;;; form, so that its tools start at once. Nothing is read until one of them is
+;;; required. While an executable is built, its libraries come from their
+;;; sources like all others.
+(defstruct Bundle [(data (slice u8)) (code (slice u8)) (names (slice u8))])
+(defn bundled-libraries [] (-> (ptr Bundle)) (p/alloc-static Bundle))
+(defn bundle [] (-> (ptr u64)) (p/alloc-static u64))
+(defn offer! [(data (slice u8)) (code (slice u8)) (names (slice u8))] (-> void)
+  (store! (bundled-libraries) (Bundle :data data :code code :names names)))
+(defn bundled [(name String)] (-> u64)
+  (let [all (load (bundled-libraries))]
+    (if (or (load (recording)) (= 0 (len (.names all)))
+            (not (contains? (cast String (.names all)) (v/string (v/join (v/string (v/join "\n" name)) "\n"))))) 0
+      (do (when (= 0 (load (bundle)))
+            (gc/publish! (bundle) (v/table))
+            (load-units! (.data all) (.code all) (load (bundle))))
+          (v/lookup (load (bundle)) name)))))
+; The names of the units, each between line ends.
+(defn save-names! [(path String)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (push! (mut out) 10)
+    (for [unit (v/view (all-units))] (push-str! (mut out) (v/string (v/a unit))) (push! (mut out) 10))
+    (let [text (v/finish! (mut out))] (save! path (cast (slice u8) (v/string text))))))
 (defn app! [(entry u64) (prefix String) (images u64)] (-> u64)
   (let [(mut w) (create) all (reg/each (load (units)))]
     (set! (.optimized w) images)
@@ -261,13 +286,14 @@
       (for [f (v/view (v/c unit))]
         (function! (mut w) f)))
     (finish! (mut w) prefix)))
-(defn load-app! [(data (slice u8)) (code (slice u8))] (-> u64)
+(defn load-app! [(data (slice u8)) (code (slice u8))] (-> u64) (load-units! data code (load (units))))
+(defn load-units! [(data (slice u8)) (code (slice u8)) (table u64)] (-> u64)
   (let [raw (compact/unpack data) (mut input) (wire/input raw)]
     (unless (= "CLA05" (cast String (wire/take! (mut input) 5))) (panic "incompatible application image, rebuild the program"))
     (wire/native! (mut input) (compact/application) code)
     (let [entry (wire/text! (mut input)) n (wire/size! (mut input))]
       (for [i (range 0 n)]
-        (let [name (wire/text! (mut input)) path (wire/text! (mut input)) unit (new-unit! name path)
+        (let [name (wire/text! (mut input)) path (wire/text! (mut input)) unit (unit-in! table name path)
               count (wire/size! (mut input))]
           (for [j (range 0 count)]
             (v/append! (v/c unit) (wire/value! (mut input))))))

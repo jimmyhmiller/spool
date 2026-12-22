@@ -43,6 +43,14 @@
               message (v/text (cast String (.stderr result)))]
           (process/RunResult::free (alloc/malloc-allocator) result)
           (if ok 0 (v/error! "java.io.IOException" (v/string message))))))))
+; The compiled namespaces alone, for the bundle of the command-line program.
+(defn units! [(entry String) (prefix String)] (-> u64)
+  (let [(mut plan) (zeroed aot/Plan) key (v/text entry)
+        recorded (do (aot/begin! (mut plan) false) (record! key "" (v/string (v/join prefix ".java")) (mut plan) false))
+        images (aot/end! (mut plan) (!= recorded v/FAIL))]
+    (cond (= recorded v/FAIL) recorded
+          (= v/FAIL (im/app! key prefix images)) v/FAIL
+          :else (im/save-names! (v/string (v/join prefix ".names"))))))
 (defn compile! [(entry String) (script String) (name String) (jit bool) (jit-java bool)] (-> u64)
   (let [dir (v/text "/tmp/spool.XXXXXXXX") key (v/text entry)]
     (if (= 0 (p/cast u64 (libc/mkdtemp (cstr dir)))) (v/error! "java.io.IOException" "Cannot create output directory")
@@ -157,13 +165,14 @@
         0))))
 (defn build! [(argv u64)] (-> u64)
   (block :done
-    (let [(mut entry) "" (mut script) "" (mut output) "" (mut jit) true (mut jit-java) false (mut i) 0]
+    (let [(mut entry) "" (mut script) "" (mut output) "" (mut units) "" (mut jit) true (mut jit-java) false (mut i) 0]
       (while (< i (v/length argv))
         (let [arg (v/string (v/item argv i)) next (if (< (+ i 1) (v/length argv)) (v/string (v/item argv (+ i 1))) "")]
           (set! i (+ i 1))
           (cond
             (or (= arg "-m") (= arg "--main")) (do (set! entry next) (set! i (+ i 1)))
             (or (= arg "-o") (= arg "--output")) (do (set! output next) (set! i (+ i 1)))
+            (= arg "--units") (do (set! units next) (set! i (+ i 1)))
             (= arg "--no-jit") (set! jit false)
             (= arg "--jit-java") (set! jit-java true)
             (= arg "--include")
@@ -174,6 +183,7 @@
             (= script "") (set! script arg)
             :else (return-from :done (v/illegal! "Only one source file may be compiled as a script")))))
       (cond (= (= entry "") (= script "")) (v/illegal! "Usage: spool build (-m NS | FILE) [--include NS]... [--no-jit | --jit-java] -o OUTPUT")
+            (!= units "") (if (= entry "") (v/illegal! "--units needs -m NS") (units! entry units))
             (and jit-java (not jit)) (v/illegal! "--jit-java requires the runtime compiler and cannot be combined with --no-jit")
             (and (!= script "") (= output script)) (v/illegal! "Output must differ from the source file")
             (and (= script "") (= output "")) (compile! entry script entry jit jit-java)
