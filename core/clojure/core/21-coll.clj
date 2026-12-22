@@ -32,6 +32,7 @@
   ([keyfn comp coll]
    ;; a collection is never a Comparator (the JVM cast would fail); catching it
    ;; here beats silently "sorting" through coll-as-fn lookups
+   (when (nil? comp) (throw (NullPointerException. "The comparator is nil")))
    (when (coll? comp)
      (throw (new ClassCastException (str (class comp) " cannot be cast to java.util.Comparator"))))
    (spool.host/sort-by keyfn comp coll)))

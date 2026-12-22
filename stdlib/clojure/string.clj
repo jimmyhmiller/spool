@@ -9,184 +9,169 @@
 (ns clojure.string
   (:refer-clojure :exclude [replace reverse]))
 
-(defn blank?
-  [s]
-  (if (nil? s) true
-    (= 0 (count (str-trim s)))))
-
-;; The case fns and the searches take any Object s through its toString, like
-;; the reference ((upper-case :kw) is ":KW", (capitalize 1) is "1").
-;;
-;; A nil s puns, as (get nil k) and (nth nil i) do: a transform answers nil, a
-;; predicate false, a search nil, split nil. The reference throws
-;; NullPointerException there; this is a :permissive divergence
-;; (known-divergences.edn). Only the subject puns: a nil substr, match,
-;; replacement or pattern alongside a real string still throws as it does there.
+;; As in the reference, nil is a NullPointerException, but for blank?. The case
+;; fns and the searches take any Object s through its toString ((upper-case :kw)
+;; is ":KW", (capitalize 1) is "1"), and the others only a CharSequence.
 ;; A string is already its own toString, and it is what essentially every caller
-;; passes. Taking the .toString anyway sent it through the whole method-dispatch
-;; arm chain to reach the String surface — ~550ns on top of a ~40ns
-;; string-upcase, so (upper-case "sel") spent more than 90% of its time deciding
-;; how to dispatch. Every fn in this namespace coerces through here.
+;; passes, so nothing looks up the method for it.
+(defn- not-a [x type]
+  (throw (if (nil? x)
+           (NullPointerException. (str "nil is not a " type))
+           (ClassCastException. (str "class " (.getName (class x)) " cannot be cast to class " type)))))
+
 (defn- to-str [s]
   (cond
     (string? s) s
-    (nil? s) (throw (new NullPointerException "s"))
+    (nil? s) (not-a s "java.lang.Object")
     :else (.toString s)))
-(declare split* index-of*)
+
+(defn- chars [s]
+  (cond
+    (string? s) s
+    (instance? CharSequence s) (.toString s)
+    :else (not-a s "java.lang.CharSequence")))
+
+(defn- string [s]
+  (if (string? s) s (not-a s "java.lang.String")))
+
+(defn blank?
+  [s]
+  (if s (= "" (str-trim (chars s))) true))
+
 (defn capitalize
   [s]
-  (when-not (nil? s)
-    (let [s (to-str s)]
-      (if (< 1 (count s))
-        (str (str-upper (subs s 0 1))
-             (str-lower (subs s 1)))
-        (str-upper s)))))
+  (let [s (to-str s)]
+    (if (< 1 (count s))
+      (str (str-upper (subs s 0 1))
+           (str-lower (subs s 1)))
+      (str-upper s))))
 
 (defn lower-case
   [s]
-  (when-not (nil? s) (str-lower (to-str s))))
+  (str-lower (to-str s)))
 
 (defn upper-case
   [s]
-  (when-not (nil? s) (str-upper (to-str s))))
+  (str-upper (to-str s)))
 
 (defn includes?
   [s substr]
-  (and (not (nil? s)) (not (nil? (str-find substr (to-str s))))))
+  (let [s (to-str s)]
+    (not (nil? (str-find (chars substr) s)))))
 
 (defn join
-  
   ([coll] (str-join coll))
   ([separator coll] (str-join coll separator)))
 
 ;; The reference dispatches on the match's type: a char, a CharSequence or a
-;; Pattern, anything else "Invalid match arg"; a string match casts its
-;; replacement to CharSequence (nil is a NullPointerException, a number a
-;; ClassCastException), a regex match with a nil replacement dies applying it.
-(defn- check-match [match replacement]
-  (cond
-    (nil? match) (throw (IllegalArgumentException. (str "Invalid match arg: " match)))
-    (or (char? match) (string? match))
-    (cond (nil? replacement) (throw (NullPointerException. "replacement"))
-          (not (or (string? replacement) (char? replacement)))
-          (throw (ClassCastException. (str "class " (.getName (class replacement)) " cannot be cast to class java.lang.CharSequence"))))
-    (and (instance? java.util.regex.Pattern match) (nil? replacement)) (throw (NullPointerException. "replacement"))))
-
+;; Pattern, anything else "Invalid match arg". A char goes with a char and a
+;; CharSequence with a CharSequence. What replaces a match of a Pattern is a
+;; string or a function, and only looked at when something matches.
 (defn replace
   [s match replacement]
-  (when-not (nil? s)
-    (check-match match replacement)
-    (str-replace-all match replacement (to-str s))))
+  (let [s (to-str s)]
+    (cond
+      (string? match) (str-replace-all match (chars replacement) s)
+      (char? match) (if (char? replacement)
+                      (str-replace-all match (str replacement) s)
+                      (not-a replacement "java.lang.Character"))
+      (instance? java.util.regex.Pattern match) (str-replace-all match replacement s)
+      (instance? CharSequence match) (str-replace-all (.toString match) (chars replacement) s)
+      :else (throw (IllegalArgumentException. (str "Invalid match arg: " match))))))
 
 (defn replace-first
   [s match replacement]
-  (when-not (nil? s)
-    (check-match match replacement)
-    (str-replace match replacement (to-str s))))
+  (let [s (to-str s)]
+    (cond
+      (string? match) (str-replace match (to-str replacement) s)
+      (char? match) (str-replace match (str replacement) s)
+      (instance? java.util.regex.Pattern match) (str-replace match replacement s)
+      (instance? CharSequence match) (str-replace (.toString match) (to-str replacement) s)
+      :else (throw (IllegalArgumentException. (str "Invalid match arg: " match))))))
 
 (defn reverse
   [s]
-  (when-not (nil? s) (str-reverse-b s)))
+  (str-reverse-b (chars s)))
 
+;; Java Pattern.split semantics: limit > 0 caps the parts (trailing empties
+;; kept); limit < 0 splits fully and keeps trailing empties; limit 0 (the
+;; default) splits fully then drops trailing empty strings — but a no-match
+;; result ([input], the only 1-element case) is returned as-is. The limit is
+;; an int parameter, so every limit goes through RT.intCast first: 0.5 is 0,
+;; and a long past the int range is "integer overflow" whatever its sign.
 (defn split
   ([s re] (split s re 0))
   ([s re limit]
-   (when-not (nil? s) (split* s re limit))))
-
-(defn- split* [s re limit]
-   ;; Java Pattern.split semantics: limit > 0 caps the parts (trailing empties
-   ;; kept); limit < 0 splits fully and keeps trailing empties; limit 0 (the
-   ;; default) splits fully then drops trailing empty strings — but a no-match
-   ;; result ([input], the only 1-element case) is returned as-is. The limit is
-   ;; an int parameter, so every limit goes through RT.intCast first: 0.5 is 0,
-   ;; and a long past the int range is "integer overflow" whatever its sign.
-   (let [limit (int limit)
+   (let [s (chars s)
+         limit (int limit)
+         _ (when-not (instance? java.util.regex.Pattern re) (not-a re "java.util.regex.Pattern"))
          parts (vec (str-split re s (if (pos? limit) limit nil)))]
      (if (and (zero? limit) (> (count parts) 1))
        (loop [v parts] (if (and (seq v) (= "" (peek v))) (recur (pop v)) v))
-       parts)))
+       parts))))
 
 (defn split-lines
   "Split s on \\n or \\r\\n, returning a vector of lines."
   [s]
   ;; through split, not the raw native, for the limit-0 semantics: trailing
   ;; empty strings drop, like the reference (split-lines "a\nb\n") => ["a" "b"].
-  (when-not (nil? s) (split s #"\r?\n")))
+  (split s #"\r?\n"))
 
 (defn starts-with?
   [s substr]
-  (if (nil? s)
-    false
-    (do
-      (when (nil? substr) (throw (new NullPointerException "substr")))
-      (let [s (to-str s)
-            slen (count s) slen2 (count substr)]
-        (and (>= slen slen2)
-             (= (subs s 0 slen2) substr))))))
+  (let [s (to-str s) substr (string substr)
+        slen (count s) slen2 (count substr)]
+    (and (>= slen slen2)
+         (= (subs s 0 slen2) substr))))
 
 (defn ends-with?
   [s substr]
-  (if (nil? s)
-    false
-    (do
-      (when (nil? substr) (throw (new NullPointerException "substr")))
-      (let [s (to-str s)
-            slen (count s) slen2 (count substr)]
-        (and (>= slen slen2)
-             (= (subs s (- slen slen2)) substr))))))
+  (let [s (to-str s) substr (string substr)
+        slen (count s) slen2 (count substr)]
+    (and (>= slen slen2)
+         (= (subs s (- slen slen2)) substr))))
 
 (defn ^String trim
-  
   [s]
-  (when-not (nil? s) (str-trim s)))
+  (str-trim (chars s)))
 
 (defn triml
-  
   [s]
-  (when-not (nil? s) (str-triml s)))
+  (str-triml (chars s)))
 
 (defn trimr
-  
   [s]
-  (when-not (nil? s) (str-trimr s)))
+  (str-trimr (chars s)))
 
 (defn escape
   [s cmap]
-  (cond
-    (nil? s) nil
-    (string? s) (__str-escape-by s cmap)
-    :else (apply str
-            (map (fn [ch]
-                   (if-let [rep (cmap ch)] rep (str ch)))
-                 s))))
+  (__str-escape-by (chars s) cmap))
 
 (defn index-of
   "0-based index of the first occurrence of value in s, or nil."
   ([s value]
-   (when-not (nil? s) (str-find value (to-str s))))
+   (let [s (to-str s)]
+     (str-find (if (char? value) value (string value)) s)))
+  ;; JVM String.indexOf clamps: negative from -> 0, from past the end -> nil.
+  ;; str-find's third argument is the start index, so the tail is scanned in
+  ;; place rather than copied out first.
   ([s value from]
-   (when-not (nil? s) (index-of* s value from))))
-
-(defn- index-of* [s value from]
-   ;; JVM String.indexOf clamps: negative from -> 0, from past the end -> nil.
-   ;; str-find's third argument is the start index, so the tail is scanned in
-   ;; place rather than copied out first.
-   (let [st (to-str s)
-         from (min (max 0 (long from)) (count st))]
-     (str-find value st from)))
+   (let [s (to-str s)
+         from (min (max 0 (unchecked-int from)) (count s))]
+     (str-find (if (char? value) value (string value)) s from))))
 
 (defn last-index-of
   "Return last index of value (string or char) in s, optionally
   searching backward from from-index. Return nil if value not found."
-  ;; String.lastIndexOf: a backward scan (str-last-find, natives-str.ss). The
+  ;; String.lastIndexOf: a backward scan (str-last-find). The
   ;; from arity answers the largest k <= from where the match STARTS (the match
   ;; may extend past from); a negative from is nil, one past the end clamps.
   ([s value]
-   (when-not (nil? s)
-     (let [st (to-str s)]
-       (str-last-find value st (count st)))))
+   (let [s (to-str s)]
+     (str-last-find (if (char? value) value (string value)) s (count s))))
   ([s value from]
-   (when-not (nil? s) (str-last-find value (to-str s) (long from)))))
+   (let [s (to-str s)]
+     (str-last-find (if (char? value) value (string value)) s (unchecked-int from)))))
 
 (defn re-quote-replacement
   "Escape special characters (backslash and dollar) in a regex replacement
@@ -194,12 +179,12 @@
   [replacement]
   ;; str first: the JVM takes any CharSequence-able value — a regex passed as
   ;; the replacement quotes its pattern source (yamlscript's re templates).
-  (when-not (nil? replacement)
+  (let [replacement (to-str replacement)]
     (apply str
       (map (fn [ch]
              (let [c (str ch)]
                (if (or (= c "\\") (= c "$")) (str "\\" c) c)))
-           (seq (str replacement))))))
+           (seq replacement)))))
 
 ;; Ported from clojure.string/trim-newline (CharSequence interop replaced with
 ;; portable count/subs). Removes all trailing \n or \r characters.
@@ -207,7 +192,7 @@
   "Removes all trailing newline \\n or return \\r characters from
   string.  Similar to Perl's chomp."
   [s]
-  (when-not (nil? s)
+  (let [s (chars s)]
     (loop [index (count s)]
       (if (zero? index)
         ""

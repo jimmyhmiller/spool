@@ -576,7 +576,10 @@
 ;; would crash fl+). The :long contract guarantees a fixnum, so the coercion
 ;; is sound (the #3%fl per-site-unsafe proof obligation still holds).
 (defn- dbl-invoke [ds node1 cls argnodes]
-  (let [args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)))
+  (let [f (get node1 :fn)
+        ;; = of two primitive doubles is ==, for which a NaN is not itself
+        node1 (if (and (= "=" (get f :name)) (= 2 (count argnodes))) (assoc node1 :fn (assoc f :name "==")) node1)
+        args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)))
                                        (bigdec-lit? nd) (bigdec-lit->flonum nd)
                                        (= c :long) (assoc nd :fl-coerce true)
                                        (= c :float) (assoc nd :fl-unbox true)
@@ -687,6 +690,17 @@
       (assoc node :args (mapv (dcast-arg (get fnode :name) (count args) tenv) args))
       node)))
 
+;; Every ##NaN of the source is one object, which is equal to itself where = is
+;; called with it as a value. An = in the code compares primitives if one side is
+;; a literal, so that side gets an object of its own here.
+(defn- const-nan? [n]
+  (let [v (get n :val)] (and (= :const (get n :op)) (double? v) (not (== v v)))))
+(defn- fresh-nan [inf] (- inf inf))
+(defn- distinct-nans [nm args]
+  (if (and (= "=" nm) (= 2 (count args)) (or (const-nan? (nth args 0)) (const-nan? (nth args 1))))
+    (mapv (fn [a] (if (const-nan? a) (assoc a :val (fresh-nan ##Inf)) a)) args)
+    args))
+
 (defn- an-invoke
   "Annotate an :invoke with its numeric kind. An arithmetic core op specializes to
   the Chez fl*/fx* op only when every operand is the same kind (:double or :long),
@@ -700,7 +714,7 @@
              (get fnode :name))
         fnode' (nth (an fnode tenv) 1)
         ars (mapv (fn [a] (an a tenv)) (get node :args))
-        argnodes (mapv (fn [r] (nth r 1)) ars)
+        argnodes (distinct-nans nm (mapv (fn [r] (nth r 1)) ars))
         node1 (assoc node :fn fnode' :args argnodes)
         n (count ars)]
     (cond

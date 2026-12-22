@@ -542,6 +542,7 @@
 ;; a later init can reference an earlier destructured name. Splice via [~@..] so the
 ;; binding vector is a tuple form (destructure returns a pvec), not a pvec literal.
 (defmacro let [bindings & body]
+  (when-not (vector? bindings) (throw (IllegalArgumentException. "let requires a vector for its binding")))
   `(let* [~@(destructure bindings)] ~@body))
 
 ;; loop binds destructuring forms like let, but recur must target the loop* vars,
@@ -550,6 +551,7 @@
 ;; let establishes the destructured names so later inits can see them. Plain loops
 ;; (no patterns) pass straight through to loop*.
 (defmacro loop [bindings & body]
+  (when-not (vector? bindings) (throw (IllegalArgumentException. "loop requires a vector for its binding")))
   (let [d (destructure bindings)]
     (if (= d bindings)
       `(loop* ~bindings ~@body)

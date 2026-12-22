@@ -8,11 +8,18 @@
 
 (ns clojure.set)
 
+;; The reference puts the largest set (the last one of those) first, which
+;; decides which of several equal elements stay.
+(defn- bubble-max-key [k coll]
+  (let [max (apply max-key k coll)]
+    (cons max (remove #(identical? max %) coll))))
+
 (defn union
   ([] #{})
   ([s1] s1)
   ([s1 s2] (if (< (count s1) (count s2)) (reduce conj s2 s1) (reduce conj s1 s2)))
-  ([s1 s2 & sets] (reduce union (union s1 s2) sets)))
+  ([s1 s2 & sets] (let [bubbled (bubble-max-key count (conj sets s2 s1))]
+                    (reduce into (first bubbled) (rest bubbled)))))
 
 ;; s without the members keep? rejects, dropped by disj-ing each one out of s
 ;; itself (the reference's idiom: it keeps s's type, comparator and meta, and
@@ -40,7 +47,8 @@
    (if (< (count s2) (count s1))
      (recur s2 s1)
      (keep-members #(contains? s2 %) s1)))
-  ([s1 s2 & sets] (reduce intersection (intersection s1 s2) sets)))
+  ([s1 s2 & sets] (let [bubbled (bubble-max-key #(- (count %)) (conj sets s2 s1))]
+                    (reduce intersection (first bubbled) (rest bubbled)))))
 
 (defn difference
   ([s1] s1)
@@ -58,7 +66,7 @@
          (or (when (>= n2 32)
                (spool.host/try-set-difference s1 s2 drop-member))
              (reduce drop-member s1 s2))))))
-  ([s1 s2 & sets] (reduce difference (difference s1 s2) sets)))
+  ([s1 s2 & sets] (reduce difference s1 (conj sets s2))))
 
 (defn select
   [pred s]

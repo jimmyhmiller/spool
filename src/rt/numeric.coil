@@ -10,7 +10,6 @@
 (import "coil.math" :as math)
 (import "coil.string" :as str :use [StringBuilder format!])
 
-(extern fmod :cc (cc/NativeCc::C) [f64 f64] (-> f64))
 (extern strtod :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
 (defn arithmetic! [(msg String)] (-> u64) (v/error! "java.lang.ArithmeticException" msg))
 (defn overflow! [] (-> u64) (arithmetic! "long overflow"))
@@ -26,6 +25,10 @@
         (v/one v/BIGINT ptr))))
 (defn big [(x u64)] (-> Big)
   (if (v/is? x v/BIGINT) (load (p/cast (ptr Big) (v/a x))) (b/from-i64 (v/number (if (v/flavor? x v/JNUMBER) (number-in x) x)))))
+;;; A java.math.BigInteger is a BigInt with 1 for its length.
+(defn java-integer [(x u64)] (-> u64)
+  (if (or (= x v/FAIL) (and (v/is? x v/BIGINT) (= 1 (v/length x)))) x
+    (let [out (integer (big x) true)] (v/set-length! out 1) out)))
 ;;; What Number.longValue returns for an atomic number or an adder.
 (defn number-in [(x u64)] (-> u64)
   (let [val (cells/number x)] (if (v/is? val v/DOUBLE) (integral (v/as-float val)) val)))
@@ -194,14 +197,14 @@
         :else (v/type-error! "Expected number")))
 (defn exact-op [(op i64) (x u64) (y u64)] (-> u64)
   (let [a (numerator x) b (denominator x) c (numerator y) d (denominator y)
-        ints (and (int? x) (int? y)) force (and ints (or (v/is? x v/BIGINT) (v/is? y v/BIGINT)))]
+        ints (and (int? x) (int? y)) force (or (not ints) (v/is? x v/BIGINT) (v/is? y v/BIGINT))]
     (cond
       (and ints (= op PLUS)) (integer (b/add a c) force)
       (and ints (= op MINUS)) (integer (b/sub a c) force)
       (and ints (= op TIMES)) (integer (b/mul a c) force)
-      (= op PLUS) (ratio (b/add (b/mul a d) (b/mul c b)) (b/mul b d) false)
-      (= op MINUS) (ratio (b/sub (b/mul a d) (b/mul c b)) (b/mul b d) false)
-      (= op TIMES) (ratio (b/mul a c) (b/mul b d) false)
+      (= op PLUS) (ratio (b/add (b/mul a d) (b/mul c b)) (b/mul b d) force)
+      (= op MINUS) (ratio (b/sub (b/mul a d) (b/mul c b)) (b/mul b d) force)
+      (= op TIMES) (ratio (b/mul a c) (b/mul b d) force)
       (b/zero? c) (zero-div!)
       (= op DIVIDE) (ratio (b/mul a d) (b/mul b c) force)
       :else (let [(mut rem) (b/from-i64 0) r (b/mul b c) q (b/quotient (b/mul a d) r (mut rem))]
@@ -212,6 +215,11 @@
   (let [a (real x) b (real y)]
     (cond (= op PLUS) (v/floating (+ a b)) (= op MINUS) (v/floating (- a b))
           (= op TIMES) (v/floating (* a b)) (= op DIVIDE) (v/floating (/ a b))
-          (= b 0.0) (zero-div!) (= op QUOT) (v/floating (math/trunc (/ a b)))
-          :else (let [r (fmod a b)]
-                  (v/floating (if (and (= op MOD) (!= r 0.0) (!= (< r 0.0) (< b 0.0))) (+ r b) r))))))
+          (= b 0.0) (zero-div!)
+          ; The quotient is an integer, which NaN and the infinities are not.
+          :else (let [q (/ a b)]
+                  (if (!= (- q q) 0.0) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
+                    ; Adding zero makes a negative zero positive, as going through a long does.
+                    (let [whole (+ 0.0 (math/trunc q)) r (- a (* whole b))]
+                      (v/floating (cond (= op QUOT) whole
+                                        (and (= op MOD) (!= r 0.0) (!= (> a 0.0) (> b 0.0))) (+ r b) :else r))))))))

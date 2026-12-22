@@ -396,7 +396,10 @@
 (defn abs [x]
   (if (float? x)
     (Math/abs (double x))
-    (if (neg? x) (- 0 x) x)))
+    (cond (not (neg? x)) x
+          ;; Long/MIN_VALUE stays as it is.
+          (int? x) (unchecked-negate x)
+          :else (- x))))
 
 (defn NaN? [x]
   (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))

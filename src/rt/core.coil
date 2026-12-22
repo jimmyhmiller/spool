@@ -226,6 +226,13 @@
 (defn asked-only? [(x u64)] (-> bool)
   (and (v/object? x) (not (v/proxy? x)) (ty/instance? x) (or (!= 0 (v/object-method x "valAt")) (v/implements? x "clojure.lang.ILookup"))
        (not (v/implements? x "clojure.lang.Associative")) (not (v/implements-named? x "java.util.Map"))))
+(defn unsupported! [(op String) (x u64)] (-> u64)
+  (v/illegal! (v/string (v/join (v/string (v/join op " not supported on type: ")) (ty/cls-name (ty/of x))))))
+; What contains? can ask, among the values that did not have the key.
+(defn searchable? [(x u64)] (-> bool)
+  (let [t (v/tag x)]
+    (or (= x 0) (= t v/MAP) (= t v/SET) (vec/vector? x) (= t v/RECORD) (= t v/STR) (= t v/ARRAY) (= t v/TRANSIENT)
+        (and (v/object-tag? t) (not (v/flavor? x v/JLIST))))))
 (defn lookup-fn-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) k (arg xs 1) d (arg xs 2)]
     (cond
@@ -234,12 +241,14 @@
       (= op "map-entry") (vec/entry x k)
       (and (= op "contains?") (or (v/flavor? x v/JSET) (and (or (v/implements? x "clojure.lang.IPersistentSet") (v/implements? x "clojure.lang.ITransientSet")) (!= 0 (v/object-method x "contains"))))) (inv/two (ty/method x "contains") x k)
       (and (= op "contains?") (or (v/is? x v/ARRAY) (v/is? x v/STR)) (not (num/number? k)))
-      (v/illegal! "contains? requires a numeric index")
+      (unsupported! op x)
       (and (= op "contains?") (v/implements? x "clojure.lang.Associative") (!= 0 (v/object-method x "containsKey")))
       (let [r (inv/two (v/object-method x "containsKey") x k)] (if (= r v/FAIL) r (v/boolean (v/truth? r))))
       (and (or (= op "contains?") (= op "find")) (asked-only? x))
-      (v/illegal! (v/string (v/join (v/string (v/join op " not supported on type: ")) (ty/cls-name (ty/of x)))))
-      (= op "contains?") (let [r (col/get-key x k v/ABSENT)] (if (= r v/FAIL) r (v/boolean (!= r v/ABSENT))))
+      (unsupported! op x)
+      (= op "contains?")
+      (let [r (col/get-key x k v/ABSENT)]
+        (cond (= r v/FAIL) r (!= r v/ABSENT) v/TRUE (searchable? x) v/FALSE :else (unsupported! op x)))
       (and (= op "find") (v/implements? x "clojure.lang.Associative") (!= 0 (v/object-method x "entryAt")))
       (inv/two (v/object-method x "entryAt") x k)
       (= op "find")
@@ -252,7 +261,7 @@
 (defn lookup-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (lookup-fn-as (opname self) self n argv))
 (defn without [(x u64) (k u64)] (-> u64)
-  (cond (col/dict? x) (col/dissoc x k)
+  (cond (v/is? x v/MAP) (col/dissoc x k)
         (v/is? x v/RECORD)
         (if (>= (col/field-index (v/a x) k -1) 0)
           (let [m (col/dissoc (col/record-map x) k)]
@@ -260,7 +269,11 @@
           (let [r (v/clone x) ext (if (= 0 (v/b x)) 0 (col/dissoc (v/b x) k))]
             (v/put-b! r (if (or (= 0 ext) (= (v/length ext) 0)) 0 ext)) r))
         (!= 0 (ty/method x "without")) (inv/two (ty/method x "without") x k)
-        :else (v/type-error! "Expected map or set")))
+        :else (err/cast-error! x "clojure.lang.IPersistentMap")))
+(defn disjoin [(x u64) (k u64)] (-> u64)
+  (if (v/is? x v/SET) (col/dissoc x k)
+    (let [m (if (v/implements? x "clojure.lang.IPersistentSet") (v/object-method x "disjoin") 0)]
+      (if (= m 0) (err/cast-error! x "clojure.lang.IPersistentSet") (inv/two m x k)))))
 ;;; The cons of defrecord: conj of one entry, pair or sequence of entries.
 (defn imap-cons :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 2) (conj-one (load argv) (load (index argv 1))) (v/arity! n "clojure.core/imap-cons")))
@@ -308,15 +321,9 @@
       (= op "conj")
       (let [(mut r) (if (= n 0) (vec/empty) x)]
         (for [i (range 1 n)] (unless (= r v/FAIL) (set! r (conj-one r (get xs i))))) r)
-      (and (= op "disj") (> n 1) (v/implements? x "clojure.lang.IPersistentSet") (!= 0 (v/object-method x "disjoin")))
-      (let [(mut r) x]
-        (for [i (range 1 n)]
-          (unless (= r v/FAIL)
-            (let [m (v/object-method r "disjoin")] (set! r (if (= m 0) (v/type-error! "Expected IPersistentSet") (inv/two m r (get xs i)))))))
-        r)
       (or (= op "dissoc") (= op "disj"))
       (cond (= n 0) (v/arity! n op) (or (= x 0) (= n 1)) x
-            :else (let [(mut r) x] (for [i (range 1 n)] (unless (= r v/FAIL) (set! r (without r (get xs i))))) r))
+            :else (let [(mut r) x] (for [i (range 1 n)] (unless (= r v/FAIL) (set! r (if (= op "disj") (disjoin r (get xs i)) (without r (get xs i)))))) r))
       (= op "peek") (peek-direct x n argv)
       (= op "pop") (pop-direct x n argv)
       :else (panic "unknown collection update {}" op))))
@@ -719,7 +726,12 @@
                         (= t v/STR) (v/named kind (v/string x))
                         (or (= t v/SYM) (= t v/KEY)) (v/named kind (v/string x))
                         (= kind v/KEY) 0 (= t v/VAR) (reg/var-symbol x) :else (v/illegal! "no conversion to symbol"))
-          (= 2 n) (if (= kind v/KEY) (v/keyword (v/string x) (v/string y)) (v/symbol (v/string x) (v/string y)))
+          (= 2 n) (cond (and (!= x 0) (!= t v/STR)) (err/cast-error! x "java.lang.String")
+                        (= y 0) (v/error! "java.lang.NullPointerException" "The name is null")
+                        (not (v/is? y v/STR)) (err/cast-error! y "java.lang.String")
+                        (= x 0) (if (= kind v/KEY) (v/keyword "" (v/string y)) (v/symbol "" (v/string y)))
+                        (= kind v/KEY) (v/keyword-in (v/string x) (v/string y))
+                        :else (v/symbol-in (v/string x) (v/string y)))
           :else (v/arity! n op))))
 (defn named-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (named-value-as (opname self) self n argv))

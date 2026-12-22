@@ -438,10 +438,11 @@
   (let [v (text-space (+ (len x) (len y)))]
     (copy-text! v 0 x) (copy-text! v (len x) y) v))
 (defn qualified [(ns String) (name String)] (-> u64)
-  (if (= 0 (len ns)) (text name)
+  (if (= 0 (len ns)) (text name) (slashed ns name)))
+(defn slashed [(ns String) (name String)] (-> u64)
       (let [n (len ns) v (text-space (+ (+ n 1) (len name)))]
         (copy-text! v 0 ns) (store! (index (p/cast (ptr u8) (+ v 16)) n) 47)
-        (copy-text! v (+ n 1) name) v)))
+        (copy-text! v (+ n 1) name) v))
 (defn raw :inline (Always) [(x u64)] (-> (ptr u64)) (p/cast (ptr u64) x))
 (defn at :inline (Always) [(x u64) (i i64)] (-> u64) (load (index (raw x) i)))
 (defn put! :inline (Always) [(x u64) (i i64) (v u64)] (-> void) (gc/write! x) (gc/publish! (index (raw x) i) v))
@@ -879,15 +880,24 @@ ret i64 0") (do))
         space (if (= "" ns) NIL (intern ns))]
     (make t 0 v space nm 0)))
 (defn symbol [(ns String) (name String)] (-> u64) (name-object SYM ns name))
+;;; A symbol whose namespace can be the empty string, which differs from none.
+(defn symbol-in [(ns String) (name String)] (-> u64) (make SYM 0 (slashed ns name) (intern ns) (intern name) 0))
 (defn symbol-from-string [(x u64)] (-> u64)
   (if (simple-name? x) (make SYM 0 x 0 x 0) (named SYM (string x))))
 (defn keyword [(ns String) (name String)] (-> u64)
-  (let [db (load (keywords))
-        id (if (= "" ns) NIL (qualified ns name))
-        old (lookup db (if (= id NIL) name (string id)))]
-    (if (!= old 0) old (locked (fnptr-of keyword-new) ns name))))
+  (if (!= "" ns) (keyword-in ns name)
+    (let [old (lookup (load (keywords)) name)]
+      (if (!= old 0) old (locked (fnptr-of keyword-new) ns name)))))
+;;; The same with a namespace that can be the empty string.
+(defn keyword-in [(ns String) (name String)] (-> u64)
+  (let [old (lookup (load (keywords)) (string (slashed ns name)))]
+    (if (!= old 0) old (locked (fnptr-of keyword-in-new) ns name))))
+(defn keyword-in-new :cc (cc/NativeCc::C) [(ns (ptr String)) (name (ptr String))] (-> u64)
+  (add-keyword! (make KEY 0 (slashed (load ns) (load name)) (intern (load ns)) (intern (load name)) 0)))
 (defn keyword-new :cc (cc/NativeCc::C) [(ns (ptr String)) (name (ptr String))] (-> u64)
-  (let [x (name-object KEY (load ns) (load name)) db (load (keywords)) old (lookup db (string (a x)))]
+  (add-keyword! (name-object KEY (load ns) (load name))))
+(defn add-keyword! [(x u64)] (-> u64)
+  (let [db (load (keywords)) old (lookup db (string (a x)))]
     (if (!= old 0) old (add! db (a x) x))))
 (defn kw [(name String)] (-> u64) (keyword "" name))
 ;;; The symbol of a keyword. As on the JVM, every keyword has just one, which
@@ -897,9 +907,9 @@ ret i64 0") (do))
   (let [s (make SYM 0 (a k) (b k) (c k) 0)] (if (swap-at! k 6 0 s) s (d k))))
 (defn named [(t i64) (s String)] (-> u64)
   (let [n (len s) i (let [(mut k) 0] (while (and (< k n) (!= (get s k) 47)) (set! k (+ k 1))) k)]
-    (if (and (> i 0) (< i n))
-        (if (= t KEY) (keyword (sub s 0 i) (sub s (+ i 1) (len s)))
-                      (symbol (sub s 0 i) (sub s (+ i 1) (len s))))
+    (if (and (< i n) (> n 1))
+        (if (= t KEY) (keyword-in (sub s 0 i) (sub s (+ i 1) (len s)))
+                      (symbol-in (sub s 0 i) (sub s (+ i 1) (len s))))
         (if (= t KEY) (kw s) (symbol "" s)))))
 (defn raise! [(e u64)] (-> u64) (store! (pending) e) FAIL)
 (defn take-error! [] (-> u64) (let [e (load (pending))] (store! (pending) NIL) e))

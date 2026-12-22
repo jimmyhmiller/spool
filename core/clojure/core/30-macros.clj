@@ -34,8 +34,13 @@
 ;; drop a leading docstring and/or attr-map so the dispatch fn isn't mistaken for
 ;; one (migratus's multimethods carry docstrings).
 (defmacro defmulti [name & args]
-  (let [args (if (string? (first args)) (rest args) args)
-        args (if (and (map? (first args)) (not (symbol? (first args)))) (rest args) args)
+  (let [docstring (when (string? (first args)) (first args))
+        args (if docstring (rest args) args)
+        attrs (when (map? (first args)) (first args))
+        args (if attrs (rest args) args)
+        ;; the docstring and the attr-map win over the metadata of the name
+        m (conj (or (meta name) {}) (if docstring (assoc (or attrs {}) :doc docstring) (or attrs {})))
+        name (if (= {} m) name (with-meta name m))
         dispatch (first args)
         opts (rest args)
         ;; qualify with the EXPANSION ns: a defmulti deferred inside a fn (a

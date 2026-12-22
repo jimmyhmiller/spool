@@ -171,6 +171,7 @@
       (v/finish! (mut b)))))
 (defn bad-number! [(s String)] (-> u64)
   (v/error! "java.lang.NumberFormatException" (v/string (v/join "Invalid number: " s))))
+(defn signed? [(s String)] (-> bool) (and (> (len s) 0) (or (= 43 (get s 0)) (= 45 (get s 0)))))
 (defn numeric! [(r (ptr Reader)) (s String)] (-> u64)
   (block :done
     (when (>= (find s 95) 0)
@@ -185,12 +186,12 @@
               (> slash 0)
               (let [a (num/parse-int (sub text 0 (+ slash p)) 10 false)
                     b (num/parse-int (sub raw (+ slash 1) (len raw)) 10 false)]
-                (if (or (= a 0) (= b 0)) 0 (num/ratio (num/big a) (num/big b) false)))
+                (if (or force (= a 0) (= b 0) (signed? (sub raw (+ slash 1) (len raw)))) 0 (num/ratio (num/big a) (num/big b) false)))
               (or (utf/starts? raw "0x") (utf/starts? raw "0X") (> base 0))
               (let [start (if (> base 0) (+ base 1) 2)
                     k (if (> base 0) (num/parse-int (sub raw 0 base) 10 false) (v/small 16))
                     tail (sub raw start (len raw))]
-                (if (not (v/is? k v/LONG)) 0
+                (if (or (not (v/is? k v/LONG)) (signed? tail)) 0
                     (num/parse-int (if neg (v/string (v/join "-" tail)) tail) (v/number k) force)))
               (= last 77) (num/parse-decimal (sub s 0 (- (len s) 1)))
               (or (>= (find text 46) 0) (>= (find text 101) 0) (>= (find text 69) 0))
@@ -314,6 +315,14 @@
       (when (!= 0 more) (v/append! args (v/symbol "" "&")) (v/append! args more))
       (set! (.params r) 0) (set! (.maxarg r) 0)
       (col/list-of [(v/symbol "" "fn*") (vec/from-buffer args) body]))))
+; Whether a list goes on, after what does not count as a form.
+(defn more? [(r (ptr Reader))] (-> bool) (skip! r) (!= (peek r) 41))
+; The next form in a list, or END if there is none.
+(defn part! [(r (ptr Reader))] (-> u64)
+  (let [(mut x) v/ABSENT]
+    (while (= x v/ABSENT)
+      (set! x (cond (not (more? r)) v/END (< (peek r) 0) (fail! r "EOF while reading") :else (read-one! r))))
+    x))
 (defn conditional! [(r (ptr Reader))] (-> u64)
   (block :done
     (let [splice (= 64 (peek r)) mode (col/field-of (.opts r) "read-cond")
@@ -329,25 +338,28 @@
           (let [items (collection! r v/LIST "")]
             (set! (.suppress r) orig)
             (return-from :done (if (= items v/FAIL) v/FAIL (v/two v/CONDITIONAL items (v/boolean splice)))))))
-      (skip! r)
-      (while (!= (peek r) 41)
-        (let [k (required! r)]
-          (when (= k v/FAIL) (return-from :done k))
-          (unless (v/is? k v/KEY) (return-from :done (fail! r "Feature should be a keyword")))
-          (let [ok (and (= result v/ABSENT) (= 0 (v/b k))
-                          (or (included? (load (feature-names)) (v/c k)) (!= 0 (col/get-key features k 0)))) old (.suppress r)]
-            (skip! r)
-            (when (= 41 (peek r)) (return-from :done (fail! r "read-cond requires an even number of forms.")))
-            (set! (.suppress r) (or old (not ok)))
-            (let [form (required! r)]
-              (set! (.suppress r) old)
-              (when (= form v/FAIL) (return-from :done form))
-              (when ok (set! result form)))))
-        (skip! r))
+      ; After the form that was chosen, all others are only skipped.
+      (while (more? r)
+        (let [old (.suppress r) (mut ok) false]
+          (when (= result v/ABSENT)
+            (let [k (part! r)]
+              (cond (= k v/FAIL) (return-from :done k)
+                    (= k v/END) (break)
+                    (not (v/is? k v/KEY))
+                    (return-from :done (fail! r (v/string (v/join "Feature should be a keyword: " (v/string (pr/pr k))))))
+                    (or (= k (v/kw "else")) (= k (v/kw "none")))
+                    (return-from :done (fail! r (v/string (v/join (v/string (v/join "Feature name " (v/string (pr/pr k)))) " is reserved."))))
+                    :else (set! ok (and (= 0 (v/b k)) (or (included? (load (feature-names)) (v/c k)) (!= 0 (col/get-key features k 0))))))))
+          (set! (.suppress r) (or old (not ok)))
+          (let [form (part! r)]
+            (set! (.suppress r) old)
+            (when (= form v/FAIL) (return-from :done form))
+            (when (and ok (= form v/END)) (return-from :done (fail! r "read-cond requires an even number of forms.")))
+            (when ok (set! result form)))))
       (take! r)
       (cond (= result v/ABSENT) result (not splice) result
             (= 0 (.depth r)) (fail! r "Reader conditional splicing not allowed at the top level")
-            (not (col/sequential? result)) (fail! r "Spliced form must be sequential")
+            (not (col/sequential? result)) (fail! r "Spliced form list in read-cond-splicing must implement java.util.List")
             :else (v/one v/INTERNAL result)))))
 (defn tagged! [(r (ptr Reader)) (tag u64) (form u64)] (-> u64)
   (let [s (v/string tag) readers (if (.edn r) (col/field-of (.opts r) "readers") (reg/core "*data-readers*"))
@@ -415,6 +427,13 @@
             (and (!= ns "") (!= 0 (ty/resolve here ns)))
             (bridge/static (ty/resolve here ns) name xs)
             :else (fail! r (v/string (v/join "Can't resolve " (v/string head))))))))))
+; Every ##NaN that is read is the same object, as in Clojure, so that
+; it is equal to itself where nothing takes it for a primitive.
+(defn nan-cell [] (-> (ptr u64)) (p/alloc-static u64))
+(defn not-a-number [] (-> u64)
+  (when (= 0 (load (nan-cell)))
+    (gc/root! (nan-cell)) (gc/publish! (nan-cell) (v/floating (/ 0.0 0.0))))
+  (load (nan-cell)))
 (defn dispatch! [(r (ptr Reader))] (-> u64)
   (let [i (.i r) c (take! r)]
     (cond (< c 0) (fail! r "EOF while reading character")
@@ -423,14 +442,17 @@
                      (cond (= v/FAIL v) v/FAIL
                            (and (!= 0 (.discard r)) (= v/FAIL (inv/one (.discard r) v))) v/FAIL
                            :else v/ABSENT))
+          ; Only a letter begins a tag of EDN.
+          (and (.edn r) (< c 128) (!= c 58) (!= c 35) (!= c 94) (!= c 60) (not (delimiter? c))
+               (not (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))) (bad-char! r "No dispatch macro for: " c)
+          (and (.edn r) (or (= c 34) (= c 40))) (bad-char! r "No dispatch macro for: " c)
           (= c 33) (do (comment! r) v/ABSENT)
           (= c 58) (ns-map! r)
-          (and (.edn r) (or (= c 63) (= c 34) (= c 40) (= c 39) (= c 61))) (bad-char! r "No dispatch macro for: " c)
           (= c 63) (conditional! r)
           (= c 35)
           (let [s (token! r (.i r))]
             (cond (= s "Inf") (v/floating (/ 1.0 0.0)) (= s "-Inf") (v/floating (/ -1.0 0.0))
-                  (= s "NaN") (v/floating (/ 0.0 0.0)) :else (if (= 0 (len s)) (fail! r "EOF while reading") (fail! r (v/string (v/join "Unknown symbolic value: ##" s))))))
+                  (= s "NaN") (not-a-number) :else (if (= 0 (len s)) (fail! r "EOF while reading") (fail! r (v/string (v/join "Unknown symbolic value: ##" s))))))
           (and (not (.edn r)) (= c 34)) (string! r true)
           (and (not (.edn r)) (= c 40)) (anon! r)
           (and (not (.edn r)) (= c 39)) (wrap! r "var")

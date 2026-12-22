@@ -106,5 +106,5 @@
 (let [m {"a" 1 :a 2 "ab" 3 'a 4 "" 5 "ac" 6 [1] 7}]
   (check [1 3 5 6 nil 4] (mapv m [(str \a) (str "a" "b") (str) (str "a" \c) "b" (symbol "a")])))(let [m {'a 1 :a 2 'b/a 3 "a" 4 'c 5}]
   (check [1 3 5 nil nil] (mapv m [(symbol "a") (symbol "b" "a") (symbol nil "c") 'b 'a/b]))
-  (check [[nil "a"] ["b" "a"] [nil "/a"] [nil "/"] ["b" "/"]] (mapv (fn [s] (let [k (keyword s)] [(namespace k) (name k)])) ["a" "b/a" "/a" "/" "b//"])))
+  (check [[nil "a"] ["b" "a"] ["" "a"] [nil "/"] ["b" "/"]] (mapv (fn [s] (let [k (keyword s)] [(namespace k) (name k)])) ["a" "b/a" "/a" "/" "b//"])))
 (println "Members OK")
