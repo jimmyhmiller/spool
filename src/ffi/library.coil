@@ -51,9 +51,49 @@
         (when (and (!= 0 a) (= 0 (col/lookup seen k 0)))
           (set! seen (col/assoc seen k v/TRUE))
           (set! result (vec/conj result (v/a e)))))) result))
+;;; The names in FOLDER that are START and a version, added to FOUND.
+(defn versions! [(folder String) (start String) (found u64)] (-> void)
+  (let [dir (c/opendir (cstr (v/text folder)))]
+    (when (!= 0 (p/cast u64 dir))
+      (let [(mut item) (c/readdir dir)]
+        (while (!= 0 (p/cast u64 item))
+          (let [name (mem/cstring (p/cast u64 (index item c/DIRENT-NAME-OFFSET)) 0) s (v/string name) n (len start)]
+            (when (and (> (len s) n) (utf/starts? s start) (digit? (get s n))
+                       (not (block :seen (for [x (v/view found)] (when (= (v/string x) s) (return-from :seen true))) false)))
+              (v/append! found name)))
+          (set! item (c/readdir dir))))
+      (c/closedir dir) (do))))
+(defn digit? [(b u8)] (-> bool) (and (>= b 48) (<= b 57)))
+;;; Whether version A is newer than B, by their numbers. Of the same version, the
+;;; shorter name is the one that programs ask for.
+(defn newer? [(a String) (b String)] (-> bool)
+  (let [(mut i) 0 (mut j) 0]
+    (block :done
+      (while (and (< i (len a)) (< j (len b)))
+        (if (and (digit? (get a i)) (digit? (get b j)))
+          (let [(mut x) 0 (mut y) 0]
+            (while (and (< i (len a)) (digit? (get a i))) (set! x (p/iadd (p/imul x 10) (cast i64 (- (get a i) 48)))) (set! i (+ i 1)))
+            (while (and (< j (len b)) (digit? (get b j))) (set! y (p/iadd (p/imul y 10) (cast i64 (- (get b j) 48)))) (set! j (+ j 1)))
+            (when (!= x y) (return-from :done (> x y))))
+          (do (when (!= (get a i) (get b j)) (return-from :done (< (get a i) (get b j))))
+              (set! i (+ i 1)) (set! j (+ j 1)))))
+      (< (len a) (len b)))))
 (defn candidates [(name u64)] (-> u64)
-  (let [s (v/string (v/join (v/string name) plat/LIBRARY-SUFFIX))]
-    (vec/from [(v/join "lib" s) (v/text s)])))
+  (let [s (v/string (v/join (v/string name) plat/LIBRARY-SUFFIX)) full (v/join "lib" s) found (v/buffer 4)
+        (mut out) (vec/from [full (v/text s)])]
+    (unless (= plat/LIBRARY-FOLDERS "")
+      (let [start (v/string (v/join (v/string full) ".")) own (c/getenv c"LD_LIBRARY_PATH")]
+        (when (!= 0 (p/cast u64 own))
+          (for [folder (split (v/string (mem/cstring (p/cast u64 own) 0)) ":")] (unless (= folder "") (versions! folder start found))))
+        (for [folder (split plat/LIBRARY-FOLDERS ":")] (versions! folder start found)))
+      ; The newest first.
+      (for [i (range 1 (v/length found))]
+        (let [(mut k) i]
+          (while (and (> k 0) (newer? (v/string (v/item found k)) (v/string (v/item found (- k 1)))))
+            (let [x (v/item found k)] (v/put-item! found k (v/item found (- k 1))) (v/put-item! found (- k 1) x))
+            (set! k (- k 1)))))
+      (for [x (v/view found)] (set! out (vec/conj out x))))
+    out))
 (defn note [(paths u64)] (-> u64)
   (let [b (col/collect paths) (mut msg) (utf/builder) (mut found) false]
     (if (= b v/FAIL) v/FAIL

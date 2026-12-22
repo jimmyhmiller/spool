@@ -16,5 +16,12 @@
       (ffi/with-byte-array-pointer a (fn [ptr size] (sort-bytes ptr size 1 cmp)))
       (assert (= [-2 0 3 3 4] (vec a)))
       (finally (ffi/free-callable cmp))))
-  (println "FFI OK"))
+  ;; Without the files for compiling, only names with a version are there on Linux.
+(let [names (ffi/system-library-candidates "z")]
+  (assert (= 2 (count (remove #(re-find #"\.so\.\d" %) names))))
+  (when (= "Linux" (System/getProperty "os.name"))
+    (assert (some #{"libz.so.1"} names))
+    (assert (= {:path "libz.so.1"} (ffi/load-library (drop 2 names)))))
+  (assert (:path (ffi/load-system-library "z"))))
+(println "FFI OK"))
 (roundtrip)
