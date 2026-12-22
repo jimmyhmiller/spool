@@ -3,6 +3,7 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [spool.ide.format :as formatter]
+            [spool.ide.porting :as porting]
             [spool.ide.runner :as runner]
             [spool.launch :as launch]
             [spool.nrepl :as nrepl]
@@ -87,6 +88,32 @@
         (flush)
         (System/exit (if (or (pos? broken) (and check? (pos? changed))) 1 0))))))
 
+(defn- library-jar
+  "The newest jar of a library, or that of a version, in the local Maven repository."
+  [coordinate]
+  (let [[lib version] (str/split coordinate #"@" 2)
+        [group artifact] (let [[g a] (str/split lib #"/" 2)] [g (or a g)])
+        dir (File. (str (System/getProperty "user.home") "/.m2/repository/" (str/replace group "." "/") "/" artifact))
+        number-parts (fn [^File f] (mapv #(if (re-matches #"\d+" %) (parse-long %) -1) (re-seq #"\d+|[a-zA-Z]+" (.getName f))))
+        padded (fn [f] (vec (take 8 (concat (number-parts f) (repeat 0)))))
+        jar (fn [^File d] (File. d (str artifact "-" (.getName d) ".jar")))
+        found (filter #(.isFile ^File (jar %)) (if version [(File. dir ^String version)] (sort-by padded (.listFiles dir))))]
+    (some-> (last found) jar)))
+
+(defn- check-port [args]
+  (let [all? (some #{"--all"} args) named (remove #{"--all"} args)]
+    (when-let [bad (first (filter #(str/starts-with? % "-") named))] (fail! (str "spool port: unknown option " bad)))
+    (let [reports (doall (mapcat (fn [n]
+                                   (let [f (File. ^String n) source (if (.exists f) f (library-jar n))]
+                                     (when-not source
+                                       (fail! (str "spool port: there is no file, directory or jar " n ", nor such a library in ~/.m2/repository")))
+                                     (when-not (.exists f) (println (str "Reading " source "\n")))
+                                     (porting/check (porting/sources source))))
+                                 (or (seq named) ["."])))]
+      (when (empty? reports) (fail! "spool port: there are no .clj or .cljc files"))
+      (porting/print-report reports all?)
+      (System/exit (if (some #(or (:unreadable %) (some porting/missing? (:problems %))) reports) 1 0)))))
+
 (defn- run-tests [args]
   (loop [[a & more] args o {:aliases [:test] :nss []}]
     (cond
@@ -121,6 +148,7 @@
     "nrepl" {:doc "Start a server for editors: [--port N] [--host ADDRESS]" :run serve}
     "test" {:doc "Run the tests: [NAMESPACE | NAMESPACE/TEST]... [--watch] [--fail-fast] [-A:ALIAS] [--dir DIR]" :run run-tests}
     "fmt" {:doc "Set the white space of source files right: [--check] [FILE | DIR | -]..." :run format-files}
+    "port" {:doc "Find the uses of Java that would not work here: [--all] [DIR | FILE | JAR | GROUP/NAME[@VERSION]]..." :run check-port}
     "help" {:doc "This text" :run help}
     "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
 
