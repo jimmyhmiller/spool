@@ -10,6 +10,7 @@
             [spool.nrepl :as nrepl]
             [spool.nrepl.debugger]
             [spool.nrepl.tools]
+            [spool.profile :as profile]
             [spool.repl])
   (:import (java.io File)))
 
@@ -116,6 +117,36 @@
       (porting/print-report reports all?)
       (System/exit (if (some #(or (:unreadable %) (some porting/missing? (:problems %))) reports) 1 0)))))
 
+(defn- profile-program [args]
+  (let [usage "Usage: spool profile [--flame FILE.html] [--folded FILE] [--limit N] [--waiting] FILE | -m NAMESPACE [ARGUMENT...]"
+        [given args] (loop [given {} [a v & more :as args] args]
+                       (case a
+                         "--waiting" (recur (assoc given :waiting true) (rest args))
+                         ("--flame" "--folded") (do (when-not v (fail! usage)) (recur (assoc given (keyword (subs a 2)) v) more))
+                         "--limit" (recur (assoc given :limit (or (some-> v parse-long) (fail! usage))) more)
+                         [given args]))
+        space (when (= "-m" (first args)) (or (second args) (fail! usage)))
+        file (when-not space (or (first args) (fail! usage)))
+        args (drop (if space 2 1) args)
+        ended (atom false)
+        end! (fn []
+               (when (compare-and-set! ended false true)
+                 (let [found (profile/stop!)]
+                   (when-let [f (:flame given)] (profile/write-flame-graph found f))
+                   (when-let [f (:folded given)] (profile/write-folded found f))
+                   (flush)
+                   (binding [*out* *err*] (println) (profile/report found given)))))]
+    (when (and file (not (.isFile (File. ^String file)))) (fail! (str "spool profile: there is no file " file)))
+    (binding [*command-line-args* (seq args)]
+      (let [main (when space
+                   (require (symbol space))
+                   (or (ns-resolve (symbol space) '-main) (fail! (str "spool profile: " space " has no -main"))))]
+        (profile/start! given)
+        ;; A program may end itself.
+        (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable end!))
+        (try (if main (apply main args) (load-file file))
+             (finally (end!)))))))
+
 (defn- run-tests [args]
   (loop [[a & more] args o {:aliases [:test] :nss []}]
     (cond
@@ -219,6 +250,7 @@
    "fmt" {:doc "Set the white space of source files right: [--check] [FILE | DIR | -]..." :run format-files}
    "port" {:doc "Find the uses of Java that would not work here: [--all] [DIR | FILE | JAR | GROUP/NAME[@VERSION]]..." :run check-port}
    "new" {:doc "Make a project with a program and a test: NAME" :run new-project}
+   "profile" {:doc "Show where a program spends its time: [--flame FILE.html] FILE | -m NAMESPACE [ARGUMENT...]" :run profile-program}
    "doc" {:doc "Explain a function, macro or namespace: NAME..." :run show-doc}
    "help" {:doc "This text" :run help}
    "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
