@@ -12,12 +12,12 @@
         clojure? (and (str/includes? class "$") (#{"invoke" "invokeStatic" "doInvoke" "invokePrim"} method))
         shown (if clojure? (repl/demunge class) (str class "/" method))
         url (symbols/file-url
-              (if clojure?
-                (let [space (symbol (Compiler/demunge (first (str/split class #"\$"))))]
-                  (or (when-let [n (find-ns space)]
-                        (some #(let [f (:file (meta %))] (when (and f (str/ends-with? f (str file))) f)) (vals (ns-interns n))))
-                      file))
-                file))
+             (if clojure?
+               (let [space (symbol (Compiler/demunge (first (str/split class #"\$"))))]
+                 (or (when-let [n (find-ns space)]
+                       (some #(let [f (:file (meta %))] (when (and f (str/ends-with? f (str file))) f)) (vals (ns-interns n))))
+                     file))
+               file))
         [space & fns] (when clojure? (str/split shown #"/" 2))
         repl? (contains? #{nil "NO_SOURCE_FILE" "REPL" "NO_SOURCE_PATH"} file)]
     (cond-> {:class class :method method :file (str file) :line (or line 0)

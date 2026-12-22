@@ -92,9 +92,9 @@
             :else (numbered i shown start (not (set? x))))
       (if more? (line i "  ...") i)
       (if-not paged? i
-        (-> i (section "Page Info")
-            (line (str "  Page size: " page-size ", showing page: " (inc page) " of "
-                       (if n (inc (quot (dec n) page-size)) "?"))))))))
+              (-> i (section "Page Info")
+                  (line (str "  Page size: " page-size ", showing page: " (inc page) " of "
+                             (if n (inc (quot (dec n) page-size)) "?"))))))))
 
 (defn- small [i x]
   (if (and (items? x) (some-> (size-of i x) (<= (:page-size i))))
@@ -114,7 +114,7 @@
 (defn- members [i ^Class c]
   (let [part (fn [i title xs]
                (if (empty? xs) i
-                 (reduce (fn [i x] (-> i (put "  ") (value x nil (str x)) (line))) (section i title) (sort-by str xs))))]
+                   (reduce (fn [i x] (-> i (put "  ") (value x nil (str x)) (line))) (section i title) (sort-by str xs))))]
     (-> i (labeled "Name" (symbol (.getName c)))
         (part "Superclasses and interfaces" (supers c))
         (part "Constructors" (.getConstructors c)) (part "Fields" (.getFields c)) (part "Methods" (.getMethods c)))))
@@ -137,8 +137,8 @@
     (instance? clojure.lang.IDeref x)
     (as-> (labeled i "Class" (class x)) i
       (if (and (instance? clojure.lang.IPending x) (not (realized? x))) (line i "Not realized")
-        (let [v @x]
-          (if (items? v) (contents (section i "Deref") v) (-> (section i "Deref") (put "  ") (value v 'deref nil) (line))))))
+          (let [v @x]
+            (if (items? v) (contents (section i "Deref") v) (-> (section i "Deref") (put "  ") (value v 'deref nil) (line))))))
     :else (-> (labeled i "Class" (class x)) (put "Value: ") (put (text i x)) (line))))
 
 (defn- render [{:keys [subject path] :as i}]

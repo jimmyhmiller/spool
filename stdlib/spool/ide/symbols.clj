@@ -33,24 +33,24 @@
   function that serves several names compares its own name with them."
   (delay
     (into {}
-      (for [part ["rt" "host" "compiler"]
-            ^File f (sort (.listFiles (io/file (System/getProperty "java.home") "src" part)))
-            :when (str/ends-with? (str f) ".coil")
-            :let [lines (with-open [r (io/reader f)] (vec (line-seq r)))
-                  registered (for [line lines :when (str/includes? line "core! \"")
-                                   [_ names function] (re-seq #"core! \"([^\"]+)\" \(fnptr-of ([^\s()]+)\)" line)
-                                   n (str/split names #" ")]
-                               [n function])]
-            :when (seq registered)
-            :let [number (fn [test] (some (fn [[i line]] (when (test line) (inc i))) (map-indexed vector lines)))
-                  begins (into {} (for [function (distinct (map second registered))]
-                                    [function (number #(str/starts-with? % (str "(defn " function " ")))]))
-                  compared (fn [n] (number #(and (str/includes? % (str " \"" n "\")")) (re-find #"\(= (op|name|nm) " %))))
-                  shared (frequencies (map second registered))]
-            [n function] registered
-            :let [line (or (when (< 1 (shared function)) (compared n)) (begins function))]
-            :when line]
-        [n {:file (str (.toURI f)) :line line :column 1}]))))
+          (for [part ["rt" "host" "compiler"]
+                ^File f (sort (.listFiles (io/file (System/getProperty "java.home") "src" part)))
+                :when (str/ends-with? (str f) ".coil")
+                :let [lines (with-open [r (io/reader f)] (vec (line-seq r)))
+                      registered (for [line lines :when (str/includes? line "core! \"")
+                                       [_ names function] (re-seq #"core! \"([^\"]+)\" \(fnptr-of ([^\s()]+)\)" line)
+                                       n (str/split names #" ")]
+                                   [n function])]
+                :when (seq registered)
+                :let [number (fn [test] (some (fn [[i line]] (when (test line) (inc i))) (map-indexed vector lines)))
+                      begins (into {} (for [function (distinct (map second registered))]
+                                        [function (number #(str/starts-with? % (str "(defn " function " ")))]))
+                      compared (fn [n] (number #(and (str/includes? % (str " \"" n "\")")) (re-find #"\(= (op|name|nm) " %))))
+                      shared (frequencies (map second registered))]
+                [n function] registered
+                :let [line (or (when (< 1 (shared function)) (compared n)) (begins function))]
+                :when line]
+            [n {:file (str (.toURI f)) :line line :column 1}]))))
 
 (defn file-url
   "The URL of a source file as metadata names it, or nil if there is none."
@@ -66,7 +66,7 @@
   [v]
   (let [{:keys [file line column ns name]} (meta v)]
     (if (= 'clojure.core (some-> ns ns-name)) (or (get @core-places (str name)) (get @native-places (str name)))
-      (when-let [url (file-url file)] {:file url :line (or line 1) :column (or column 1)}))))
+        (when-let [url (file-url file)] {:file url :line (or line 1) :column (or column 1)}))))
 
 (defn namespace-file
   "The URL of the source of a namespace, or nil."
@@ -252,22 +252,22 @@
               (for [[n v] (ns-publics space) :when (matches? start (str n))] (var-candidate before v))
               (when-let [^Class c (class-named ns (symbol qualifier))]
                 (distinct
-                  (for [m (concat (.getMethods c) (.getFields c))
-                        :when (and (java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Member m))
-                                   (str/starts-with? (.getName ^java.lang.reflect.Member m) start))]
-                    {:candidate (str before (.getName ^java.lang.reflect.Member m))
-                     :type (if (instance? java.lang.reflect.Method m) "static-method" "static-field")})))))
+                 (for [m (concat (.getMethods c) (.getFields c))
+                       :when (and (java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Member m))
+                                  (str/starts-with? (.getName ^java.lang.reflect.Member m) start))]
+                   {:candidate (str before (.getName ^java.lang.reflect.Member m))
+                    :type (if (instance? java.lang.reflect.Method m) "static-method" "static-field")})))))
           :else
           (concat
-            (for [n (when context (locals context)) :when (matches? prefix (str n))] {:candidate (str n) :type "local"})
-            (for [n (keys (clojure.lang.Compiler/specials)) :when (and (nil? (namespace n)) (matches? prefix (str n)))]
-              {:candidate (str n) :type "special-form"})
-            (for [[n x] (ns-map ns) :when (matches? prefix (str n))]
-              (if (var? x) (assoc (var-candidate "" x) :candidate (str n)) {:candidate (str n) :type "class"}))
-            (for [[n _] (ns-aliases ns) :when (matches? prefix (str n))] {:candidate (str n) :type "namespace"})
-            (for [n (map (comp str ns-name) (all-ns)) :when (matches? prefix n)] {:candidate n :type "namespace"})
-            (when (str/includes? prefix ".")
-              (for [n (map str (spool.host/known-classes)) :when (str/starts-with? n prefix)] {:candidate n :type "class"}))))]
+           (for [n (when context (locals context)) :when (matches? prefix (str n))] {:candidate (str n) :type "local"})
+           (for [n (keys (clojure.lang.Compiler/specials)) :when (and (nil? (namespace n)) (matches? prefix (str n)))]
+             {:candidate (str n) :type "special-form"})
+           (for [[n x] (ns-map ns) :when (matches? prefix (str n))]
+             (if (var? x) (assoc (var-candidate "" x) :candidate (str n)) {:candidate (str n) :type "class"}))
+           (for [[n _] (ns-aliases ns) :when (matches? prefix (str n))] {:candidate (str n) :type "namespace"})
+           (for [n (map (comp str ns-name) (all-ns)) :when (matches? prefix n)] {:candidate n :type "namespace"})
+           (when (str/includes? prefix ".")
+             (for [n (map str (spool.host/known-classes)) :when (str/starts-with? n prefix)] {:candidate n :type "class"}))))]
     (->> found
          (reduce (fn [[seen out] c] (if (seen (:candidate c)) [seen out] [(conj seen (:candidate c)) (conj out c)])) [#{} []])
          second

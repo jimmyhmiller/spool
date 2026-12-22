@@ -42,7 +42,7 @@
     (= b 100) (loop [m {}]
                 (let [b (byte! in)]
                   (if (= b 101) m
-                    (let [k (keyword (text! in b))] (recur (assoc m k (value! in (byte! in))))))))
+                      (let [k (keyword (text! in b))] (recur (assoc m k (value! in (byte! in))))))))
     (<= 48 b 57) (text! in b)
     :else (throw (ex-info "Not a bencode value" {:byte b}))))
 

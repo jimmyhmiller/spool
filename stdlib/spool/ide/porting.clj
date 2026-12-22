@@ -39,10 +39,10 @@
 (def ^:private members-of
   "The names of the members of a class, or nil if there is no list of them."
   (memoize
-    (fn [class-name]
-      (let [c (try (Class/forName class-name) (catch Throwable _ nil))
-            names (when c (into #{} (map #(.getName ^java.lang.reflect.Member %)) (concat (.getMethods ^Class c) (.getFields ^Class c))))]
-        (when (seq (remove object-methods names)) names)))))
+   (fn [class-name]
+     (let [c (try (Class/forName class-name) (catch Throwable _ nil))
+           names (when c (into #{} (map #(.getName ^java.lang.reflect.Member %)) (concat (.getMethods ^Class c) (.getFields ^Class c))))]
+       (when (seq (remove object-methods names)) names)))))
 
 (def ^:private clojure-members
   "Methods of the interfaces of Clojure that its values answer to."
@@ -238,12 +238,12 @@
                                      (or (contains? needed package)
                                          (namespace-here? package)))))))]
     (doall
-      (for [[n forms problem] read-all]
-        (if problem {:file n :unreadable problem}
-          (let [uses (check-file forms ours?)]
-            {:file n :namespace (second (ns-form forms)) :uses (count uses)
-             :problems (->> uses (filter :problem) (map #(cond-> % (:class %) (assoc :advice (advice-for (:class %)))))
-                            distinct (sort-by (juxt (comp #(or % 0) :line) :what)) vec)}))))))
+     (for [[n forms problem] read-all]
+       (if problem {:file n :unreadable problem}
+           (let [uses (check-file forms ours?)]
+             {:file n :namespace (second (ns-form forms)) :uses (count uses)
+              :problems (->> uses (filter :problem) (map #(cond-> % (:class %) (assoc :advice (advice-for (:class %)))))
+                             distinct (sort-by (juxt (comp #(or % 0) :line) :what)) vec)}))))))
 
 ;; -- the report -------------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@
             [spool.ide.format :as formatter]
             [spool.ide.porting :as porting]
             [spool.ide.runner :as runner]
+            [spool.ide.symbols :as symbols]
             [spool.launch :as launch]
             [spool.nrepl :as nrepl]
             [spool.nrepl.tools]
@@ -20,12 +21,12 @@
   [command spec args]
   (loop [[a v & more :as args] (seq args) out {}]
     (if-not args out
-      (let [[k parse] (get spec a)]
-        (when-not k (fail! (str "spool " command ": unknown option " a)))
-        (when (nil? v) (fail! (str "spool " command ": " a " needs a value")))
-        (let [x (parse v)]
-          (when (nil? x) (fail! (str "spool " command ": " a " can't be " v)))
-          (recur more (assoc out k x)))))))
+            (let [[k parse] (get spec a)]
+              (when-not k (fail! (str "spool " command ": unknown option " a)))
+              (when (nil? v) (fail! (str "spool " command ": " a " needs a value")))
+              (let [x (parse v)]
+                (when (nil? x) (fail! (str "spool " command ": " a " can't be " v)))
+                (recur more (assoc out k x)))))))
 
 (defn- repl [_] (spool.repl/start) (System/exit 0))
 
@@ -37,7 +38,7 @@
         file (File. ".nrepl-port")]
     (spit file (str port))
     (.addShutdownHook (Runtime/getRuntime)
-      (Thread. (fn [] (when (and (.exists file) (= (str port) (str/trim (slurp file)))) (.delete file)))))
+                      (Thread. (fn [] (when (and (.exists file) (= (str port) (str/trim (slurp file)))) (.delete file)))))
     ;; Editors look for this line.
     (println (str "nREPL server started on port " port " on host " host " - nrepl://" host ":" port))
     (flush)
@@ -76,13 +77,13 @@
                                     :else (fail! (str "spool fmt: there is no " root)))))
                           roots)
             outcomes (doall
-                       (for [^File f files :let [before (slurp f)]]
-                         (try (let [after (formatter/format-string before options)]
-                                (cond (= before after) :same
-                                      check? (do (println "Would change" (str f)) :changed)
-                                      :else (do (spit f after) (println "Formatted" (str f)) :changed)))
-                              (catch clojure.lang.ExceptionInfo e
-                                (binding [*out* *err*] (println (str f ": " (ex-message e)))) :broken))))
+                      (for [^File f files :let [before (slurp f)]]
+                        (try (let [after (formatter/format-string before options)]
+                               (cond (= before after) :same
+                                     check? (do (println "Would change" (str f)) :changed)
+                                     :else (do (spit f after) (println "Formatted" (str f)) :changed)))
+                             (catch clojure.lang.ExceptionInfo e
+                               (binding [*out* *err*] (println (str f ": " (ex-message e)))) :broken))))
             {:keys [changed broken] :or {changed 0 broken 0}} (frequencies outcomes)]
         (println (str (count files) " files, " changed (if check? " to change" " changed") (when (pos? broken) (str ", " broken " could not be read"))))
         (flush)
@@ -125,7 +126,7 @@
         (when dir (spool.host/set-source-roots! (distinct (concat (spool.host/source-roots) dir))))
         (when (empty? all) (fail! (str "spool test: no namespaces in " (str/join ", " dirs))))
         (if watch (runner/watch all options)
-          (let [passed (runner/run all options)] (flush) (shutdown-agents) (System/exit (if passed 0 1)))))
+            (let [passed (runner/run all options)] (flush) (shutdown-agents) (System/exit (if passed 0 1)))))
       (#{"-w" "--watch"} a) (recur more (assoc o :watch true))
       (= "--fail-fast" a) (recur more (assoc o :fail-fast? true))
       (= "--dir" a) (recur (rest more) (update o :dir (fnil conj []) (or (first more) (fail! "spool test: --dir needs a directory"))))
@@ -137,6 +138,73 @@
 
 (declare commands)
 
+(defn- new-files
+  "The files of a new project, by path."
+  [n]
+  (let [path (munge n)]
+    {"deps.edn" "{:paths [\"src\"]\n :deps {}\n :aliases {:test {:extra-paths [\"test\"]}}}\n"
+     ".gitignore" (str ".nrepl-port\n/target/\n")
+     "README.md" (str "# " n "\n\n```sh\nspool -m " n ".core Ada                      # run it\nspool test                                 # run the tests\n"
+                      "spool nrepl                                # start a server for your editor\n"
+                      "mkdir -p target && spool build -m " n ".core -o target/" n "   # make an executable\n```\n")
+     (str "src/" path "/core.clj")
+     (str "(ns " n ".core)\n\n(defn greeting\n  \"What to say to somebody.\"\n  [who]\n  (str \"Hello, \" who \"!\"))\n\n"
+          "(defn -main [& [who]]\n  (println (greeting (or who \"world\"))))\n")
+     (str "test/" path "/core_test.clj")
+     (str "(ns " n ".core-test\n  (:require [clojure.test :refer [deftest is]]\n            [" n ".core :as core]))\n\n"
+          "(deftest greets\n  (is (= \"Hello, Ada!\" (core/greeting \"Ada\"))))\n")}))
+
+(defn- new-project [args]
+  (let [[n & more] args]
+    (when (or (nil? n) (seq more)) (fail! "Usage: spool new NAME"))
+    (when-not (re-matches #"[a-z][a-z0-9]*(-[a-z0-9]+)*" n)
+      (fail! (str "spool new: " n " can't be the name of a project. Use small letters, digits and - between them.")))
+    (when (.exists (File. ^String n)) (fail! (str "spool new: there is already a " n)))
+    (doseq [[path text] (new-files n)]
+      (let [f (File. (str n "/" path))]
+        (.mkdirs (.getParentFile f))
+        (spit f text)))
+    (println (str "Made " n ". Try:\n  cd " n "\n  spool -m " n ".core\n  spool test\n  spool"))))
+
+(defn- print-doc [{:keys [ns name arglists doc kind file line added deprecated]}]
+  (println (str (when ns (str ns "/")) name) (if (contains? #{nil :function :var} kind) "" (str "  " (clojure.core/name kind))))
+  (doseq [a arglists] (println " " (pr-str (cons (symbol (str name)) a))))
+  (when doc (println (str "\n  " (str/triml doc))))
+  (when added (println (str "\n  Since Clojure " added)))
+  (when deprecated (println (str "  Deprecated since " deprecated)))
+  (when file (println (str "\n  " (str/replace file #"^file:" "") (when line (str ":" line))))))
+
+(defn- distance
+  "How many letters to add, drop or change to make one name of another."
+  [a b]
+  (peek (reduce (fn [row x]
+                  (reduce (fn [out [left-up up y]] (conj out (min (inc up) (inc (peek out)) (+ left-up (if (= x y) 0 1)))))
+                          [(inc (first row))] (map vector row (rest row) b)))
+                (vec (range (inc (count b)))) a)))
+
+(defn- similar
+  "The names most like one, best first."
+  [n names]
+  (->> names (map #(vector (distance n (str %)) (str %))) (filter #(<= (first %) (max 2 (quot (count n) 3)))) sort (map second) (take 5)))
+
+(defn- show-doc [args]
+  (when (empty? args) (fail! "Usage: spool doc NAME... with the name of a function, macro or namespace"))
+  (doseq [a args]
+    (let [sym (symbol a)
+          loaded (when-let [n (or (namespace sym) (when (str/includes? a ".") a))]
+                   (try (require (symbol n)) true (catch java.io.FileNotFoundException _ false)))
+          n (when (nil? (namespace sym)) (find-ns sym))
+          known (when-not n (symbols/info 'user sym))]
+      (cond
+        n (do (println (str a (when-let [d (:doc (meta n))] (str "\n\n  " (str/triml d))) "\n"))
+              (doseq [[s v] (sort-by key (ns-publics n)) :let [m (meta v)]]
+                (println (format "  %-28s %s" s (or (some-> (:doc m) str/split-lines first str/trim) (str/join " " (:arglists m)))))))
+        known (print-doc known)
+        :else (let [near (similar (name sym) (keys (ns-publics (or (some-> (namespace sym) symbol find-ns) 'clojure.core))))]
+                (fail! (str "spool doc: there is no " a (when (false? loaded) ", as its namespace could not be found")
+                            (when (seq near) (str ". Perhaps " (str/join ", " near)))))))
+      (println))))
+
 (defn- help [_]
   (println "Usage: spool [COMMAND | FILE | -m NAMESPACE | -e EXPRESSION] [ARGUMENT...]\n\nCommands:")
   (doseq [[n {:keys [doc]}] commands] (println (format "  %-9s %s" n doc)))
@@ -144,15 +212,17 @@
 
 (def ^:private commands
   (array-map
-    "repl" {:doc "Evaluate what is typed (the default)" :run repl}
-    "nrepl" {:doc "Start a server for editors: [--port N] [--host ADDRESS]" :run serve}
-    "test" {:doc "Run the tests: [NAMESPACE | NAMESPACE/TEST]... [--watch] [--fail-fast] [-A:ALIAS] [--dir DIR]" :run run-tests}
-    "fmt" {:doc "Set the white space of source files right: [--check] [FILE | DIR | -]..." :run format-files}
-    "port" {:doc "Find the uses of Java that would not work here: [--all] [DIR | FILE | JAR | GROUP/NAME[@VERSION]]..." :run check-port}
-    "help" {:doc "This text" :run help}
-    "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
+   "repl" {:doc "Evaluate what is typed (the default)" :run repl}
+   "nrepl" {:doc "Start a server for editors: [--port N] [--host ADDRESS]" :run serve}
+   "test" {:doc "Run the tests: [NAMESPACE | NAMESPACE/TEST]... [--watch] [--fail-fast] [-A:ALIAS] [--dir DIR]" :run run-tests}
+   "fmt" {:doc "Set the white space of source files right: [--check] [FILE | DIR | -]..." :run format-files}
+   "port" {:doc "Find the uses of Java that would not work here: [--all] [DIR | FILE | JAR | GROUP/NAME[@VERSION]]..." :run check-port}
+   "new" {:doc "Make a project with a program and a test: NAME" :run new-project}
+   "doc" {:doc "Explain a function, macro or namespace: NAME..." :run show-doc}
+   "help" {:doc "This text" :run help}
+   "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
 
 (defn -main [& [command & args]]
   (if-let [{:keys [run]} (get commands command)]
     (run args)
-    (fail! (str "spool " command " is not implemented yet"))))
+    (fail! (str "spool: there is no command " command))))

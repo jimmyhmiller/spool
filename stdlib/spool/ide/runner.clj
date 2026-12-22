@@ -71,7 +71,7 @@
     (doseq [[_ tests] results [_ rs] tests r rs :when (not= :pass (:type r))] (show-failure r))
     (println (str "\n" var " tests, " test " assertions in " ns " namespaces: "
                   (if (and (zero? (+ fail error)) (empty? broken)) (green "all passed")
-                    (red (str fail " failed, " error " errors" (when (seq broken) (str ", " (count broken) " did not load")))))
+                      (red (str fail " failed, " error " errors" (when (seq broken) (str ", " (count broken) " did not load")))))
                   (gray (str "  " (:ms elapsed-time) " ms"))))
     (and (zero? (+ fail error)) (empty? broken))))
 

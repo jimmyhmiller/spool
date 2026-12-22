@@ -20,13 +20,13 @@
   "Name, or pattern of names, to its rules. [:inner DEPTH] indents by two in the
   form, or in the forms so deep within it; [:block N] does so after N arguments."
   (merge
-    (into {} (for [[n names] block-forms s names] [s [[:block n]]]))
-    (into {} (for [s '[bound-fn def defmacro defmethod defmulti defn defn- defonce deftest fdef fn use-fixtures
-                       ANY DELETE GET HEAD OPTIONS PATCH POST PUT context defroutes rfn]] [s [[:inner 0]]]))
-    '{defprotocol [[:block 1] [:inner 1]] defrecord [[:block 2] [:inner 1]] deftype [[:block 2] [:inner 1]]
-      extend-protocol [[:block 1] [:inner 1]] extend-type [[:block 1] [:inner 1]] letfn [[:block 1] [:inner 2 0]]
-      proxy [[:block 2] [:inner 1]] reify [[:inner 0] [:inner 1]]}
-    {#"^def(?!ault)(?!late)(?!er)" [[:inner 0]] #"^with-" [[:inner 0]]}))
+   (into {} (for [[n names] block-forms s names] [s [[:block n]]]))
+   (into {} (for [s '[bound-fn def defmacro defmethod defmulti defn defn- defonce deftest fdef fn use-fixtures
+                      ANY DELETE GET HEAD OPTIONS PATCH POST PUT context defroutes rfn]] [s [[:inner 0]]]))
+   '{defprotocol [[:block 1] [:inner 1]] defrecord [[:block 2] [:inner 1]] deftype [[:block 2] [:inner 1]]
+     extend-protocol [[:block 1] [:inner 1]] extend-type [[:block 1] [:inner 1]] letfn [[:block 1] [:inner 2 0]]
+     proxy [[:block 2] [:inner 1]] reify [[:inner 0] [:inner 1]]}
+   {#"^def(?!ault)(?!late)(?!er)" [[:inner 0]] #"^with-" [[:inner 0]]}))
 
 (def default-options
   {:indentation? true :insert-missing-whitespace? true :remove-consecutive-blank-lines? true
@@ -158,13 +158,13 @@
 
 (defn- tidy [node options top?]
   (if-not (:children node) node
-    (let [{:keys [tag]} node]
-      (assoc node :children
-             (cond->> (:children node)
-               (and (:remove-surrounding-whitespace? options) (not top?) (not= :namespaced-map tag)) (#(trim % tag))
-               (:remove-consecutive-blank-lines? options) limit-blank-lines
-               (and (:insert-missing-whitespace? options) (not (#{:tagged :conditional :namespaced-map} tag))) separate
-               true (mapv #(tidy % options false)))))))
+          (let [{:keys [tag]} node]
+            (assoc node :children
+                   (cond->> (:children node)
+                     (and (:remove-surrounding-whitespace? options) (not top?) (not= :namespaced-map tag)) (#(trim % tag))
+                     (:remove-consecutive-blank-lines? options) limit-blank-lines
+                     (and (:insert-missing-whitespace? options) (not (#{:tagged :conditional :namespaced-map} tag))) separate
+                     true (mapv #(tidy % options false)))))))
 
 ;; -- indentation --------------------------------------------------------------------
 

@@ -50,9 +50,9 @@
   "Printed data with colors, if the terminal has them."
   [s]
   (if-not @terminal/colors? s
-    (str/replace s token
-      (fn [[all string keyword character number]]
-        (terminal/styled (cond string :green keyword :magenta character :green number :cyan :else :yellow) all)))))
+          (str/replace s token
+                       (fn [[all string keyword character number]]
+                         (terminal/styled (cond string :green keyword :magenta character :green number :cyan :else :yellow) all)))))
 
 (defn- show [x] (colored (layout/layout x 0 (second (terminal/size)))))
 

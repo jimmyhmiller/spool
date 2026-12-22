@@ -16,19 +16,19 @@
         context (when (seq t/*testing-contexts*) (t/testing-contexts-str))
         frame (when (instance? Throwable actual) (first (filter :file-url (:stacktrace (first (errors/causes actual))))))]
     (swap! *report*
-      (fn [r]
-        (let [result (cond-> {:type type :ns ns :var n :index (count (get-in r [:results ns n])) :context (or context [])
-                              :message (if (nil? message) [] (str message))}
-                       (:file m) (assoc :file (:file m))
-                       (:line m) (assoc :line (:line m))
-                       (and (= :fail type)) (assoc :expected (text expected) :actual (text actual)
-                                                   :raw {:expected expected :actual actual})
-                       (= :error type) (assoc :error actual)
-                       (and (= :error type) (not outside?) (some? expected)) (assoc :expected (text expected))
-                       (and (= :error type) (:line frame)) (assoc :line (:line frame))
-                       outside? (assoc :fault "true"))]
-          (-> r (update-in [:summary :test] inc) (update-in [:summary type] inc)
-              (update-in [:results ns n] (fnil conj []) result)))))))
+           (fn [r]
+             (let [result (cond-> {:type type :ns ns :var n :index (count (get-in r [:results ns n])) :context (or context [])
+                                   :message (if (nil? message) [] (str message))}
+                            (:file m) (assoc :file (:file m))
+                            (:line m) (assoc :line (:line m))
+                            (and (= :fail type)) (assoc :expected (text expected) :actual (text actual)
+                                                        :raw {:expected expected :actual actual})
+                            (= :error type) (assoc :error actual)
+                            (and (= :error type) (not outside?) (some? expected)) (assoc :expected (text expected))
+                            (and (= :error type) (:line frame)) (assoc :line (:line frame))
+                            outside? (assoc :fault "true"))]
+               (-> r (update-in [:summary :test] inc) (update-in [:summary type] inc)
+                   (update-in [:results ns n] (fnil conj []) result)))))))
 
 (defn- report [{:keys [type] :as m}]
   (case type

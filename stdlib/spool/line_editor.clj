@@ -428,12 +428,12 @@
   (let [ctx (scan s)]
     (loop [i 0 open () out []]
       (if (= i (count s)) out
-        (let [c (.charAt s i)]
-          (cond (not= :code (nth ctx i)) (recur (inc i) open out)
-                (open->close c) (recur (inc i) (conj open c) out)
-                (not (close->open c)) (recur (inc i) open out)
-                (= (close->open c) (first open)) (recur (inc i) (rest open) out)
-                :else (recur (inc i) open (conj out c))))))))
+          (let [c (.charAt s i)]
+            (cond (not= :code (nth ctx i)) (recur (inc i) open out)
+                  (open->close c) (recur (inc i) (conj open c) out)
+                  (not (close->open c)) (recur (inc i) open out)
+                  (= (close->open c) (first open)) (recur (inc i) (rest open) out)
+                  :else (recur (inc i) open (conj out c))))))))
 
 (defn- drop-replaced-closers
   "A paste that closes a form typed before it takes the place of the closer that

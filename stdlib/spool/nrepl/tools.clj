@@ -47,11 +47,11 @@
 (defn- info-response [{:keys [arglists forms ns] :as info}]
   (when info
     (sendable
-      (cond-> (dissoc info :arglists :forms :inline :inline-arities :kind)
-        ns (assoc :ns (str ns))
-        arglists (assoc :arglists-str (str/join "\n" (map pr-str arglists)))
-        forms (assoc :forms-str (str/join "\n" (map pr-str forms)))
-        (:file info) (assoc :resource (last (str/split (:file info) #"/(?:src|stdlib)/")))))))
+     (cond-> (dissoc info :arglists :forms :inline :inline-arities :kind)
+       ns (assoc :ns (str ns))
+       arglists (assoc :arglists-str (str/join "\n" (map pr-str arglists)))
+       forms (assoc :forms-str (str/join "\n" (map pr-str forms)))
+       (:file info) (assoc :resource (last (str/split (:file info) #"/(?:src|stdlib)/")))))))
 
 (defn- member-request [{:keys [class member] :as msg}]
   (if (and (seq class) (or (seq member) (sym-of msg))) (str class "/" (or (not-empty member) (sym-of msg))) (sym-of msg)))
@@ -94,12 +94,12 @@
   (let [search (or (:search var-query) query)]
     {:apropos-matches
      (sendable (symbols/apropos
-                 (merge (keyed var-query)
-                        {:search (when search (if case-sensitive? search (str "(?i:" search ")")))
-                         :private? (or privates? (:private? var-query))}
-                        (when docs? {:search-property "doc"})
-                        (when-let [x (seq (concat exclude-regexps filter-regexps))] {:ns-query {:exclude-regexps x}}))
-                 (or docs? full-doc?)))}))
+                (merge (keyed var-query)
+                       {:search (when search (if case-sensitive? search (str "(?i:" search ")")))
+                        :private? (or privates? (:private? var-query))}
+                       (when docs? {:search-property "doc"})
+                       (when-let [x (seq (concat exclude-regexps filter-regexps))] {:ns-query {:exclude-regexps x}}))
+                (or docs? full-doc?)))}))
 
 (defop "undef" "Take a name out of a namespace." [{:keys [ns] :as msg}]
   (symbols/undef! ns (sym-of msg)) {:undef (sym-of msg)})
@@ -134,10 +134,10 @@
 
 (defop "macroexpand" "The expansion of a form." [{:keys [code expander ns display-namespaces print-meta] :as msg}]
   (enqueue! msg
-    (fn []
-      (binding [*ns* (symbols/the-namespace (or ns (ns-name *ns*)))]
-        (reply! msg {:expansion (macros/expand (read-string {:read-cond :allow} code) (or expander "macroexpand")
-                                               display-namespaces (= "true" (str print-meta)))})))))
+            (fn []
+              (binding [*ns* (symbols/the-namespace (or ns (ns-name *ns*)))]
+                (reply! msg {:expansion (macros/expand (read-string {:read-cond :allow} code) (or expander "macroexpand")
+                                                       display-namespaces (= "true" (str print-meta)))})))))
 
 ;; -- errors ---------------------------------------------------------------------
 
@@ -156,34 +156,34 @@
 
 (defn- run-tests! [msg vars-of]
   (enqueue! msg
-    (fn []
-      (try
-        (let [r (testing/run (vars-of) {:fail-fast? (= "true" (:fail-fast msg))})]
-          (reset! last-tests (:results r))
-          (reply! msg (sendable (update r :results update-vals (fn [tests] (update-vals tests (fn [rs] (map #(dissoc % :raw) rs))))))))
-        (catch clojure.lang.ExceptionInfo e
-          (if (= :namespace-not-found (:spool.ide/problem (ex-data e)))
-            (reply! msg {:status ["namespace-not-found"]})
-            (throw e)))))))
+            (fn []
+              (try
+                (let [r (testing/run (vars-of) {:fail-fast? (= "true" (:fail-fast msg))})]
+                  (reset! last-tests (:results r))
+                  (reply! msg (sendable (update r :results update-vals (fn [tests] (update-vals tests (fn [rs] (map #(dissoc % :raw) rs))))))))
+                (catch clojure.lang.ExceptionInfo e
+                  (if (= :namespace-not-found (:spool.ide/problem (ex-data e)))
+                    (reply! msg {:status ["namespace-not-found"]})
+                    (throw e)))))))
 
 (defop "test-var-query" "Run the tests that a query describes." [{:keys [var-query] :as msg}]
   (run-tests! msg #(filter (comp :test meta) (symbols/vars (assoc (keyed var-query) :test? true)))))
 (defop "test" "Run the tests of a namespace, or those of them that are named."
   [{:keys [ns tests include exclude var-query] :as msg}]
   (run-tests! msg
-    #(symbols/vars
-       (assoc (or (keyed var-query)
-                  (if ns
-                    (cond-> {:ns-query {:exactly [ns]}} (seq tests) (assoc :exactly (map (fn [t] (str ns "/" t)) tests)))
-                    {:ns-query {:project? true}}))
-              :test? true :include-meta-key include :exclude-meta-key exclude))))
+              #(symbols/vars
+                (assoc (or (keyed var-query)
+                           (if ns
+                             (cond-> {:ns-query {:exactly [ns]}} (seq tests) (assoc :exactly (map (fn [t] (str ns "/" t)) tests)))
+                             {:ns-query {:project? true}}))
+                       :test? true :include-meta-key include :exclude-meta-key exclude))))
 (defop "test-all" "Run the tests of the project." [{:keys [include exclude] :as msg}]
   (run-tests! msg #(symbols/vars {:ns-query {:project? true} :test? true :include-meta-key include :exclude-meta-key exclude})))
 (defop "retest" "Run the tests again that did not pass." [msg]
   (run-tests! msg
-    #(for [[ns tests] @last-tests [t results] tests
-           :when (some (comp #{:fail :error} :type) results)
-           :let [v (ns-resolve ns t)] :when v] v)))
+              #(for [[ns tests] @last-tests [t results] tests
+                     :when (some (comp #{:fail :error} :type) results)
+                     :let [v (ns-resolve ns t)] :when v] v)))
 (defop "test-stacktrace" "The causes of the exception in a test result." [{:keys [ns var index] :as msg}]
   (if-let [e (get-in @last-tests [(symbol ns) (symbol var) index :error])]
     (do (send-causes! msg e) {})
@@ -222,7 +222,7 @@
 
 ;; CIDER 1.x and 2.x color and indent by this message, which follows each evaluation.
 (nrepl/after-evaluation! ::state
-  (fn [msg] (when (and (:session-id msg) (contains? #{nil "CIDER"} (client msg))) (reply! msg (changed-state! msg)))))
+                         (fn [msg] (when (and (:session-id msg) (contains? #{nil "CIDER"} (client msg))) (reply! msg (changed-state! msg)))))
 
 ;; -- layout -----------------------------------------------------------------------
 
@@ -350,17 +350,17 @@
 
 (defn- reload! [msg only]
   (enqueue! msg
-    (fn []
-      (call-named! msg "before" (:before msg))
-      (let [run @reloader
-            {:keys [unloaded loaded failed exception]}
-            (run (cond-> {:throw false :log-fn (fn [& xs] (reply! msg {:progress (str/join " " xs)}))} only (assoc :only only)))]
-        (reply! msg {:reloading (map str loaded) :unloaded (map str unloaded) :loaded (map str loaded)})
-        (if exception
-          (do (swap! (:state (:session msg)) assoc :analyzed exception)
-              (reply! msg (cond-> {:status ["error"] :error (sendable (errors/causes exception))} failed (assoc :error-ns (str failed)))))
-          (do (reply! msg {:status ["ok"]})
-              (call-named! msg "after" (:after msg))))))))
+            (fn []
+              (call-named! msg "before" (:before msg))
+              (let [run @reloader
+                    {:keys [unloaded loaded failed exception]}
+                    (run (cond-> {:throw false :log-fn (fn [& xs] (reply! msg {:progress (str/join " " xs)}))} only (assoc :only only)))]
+                (reply! msg {:reloading (map str loaded) :unloaded (map str unloaded) :loaded (map str loaded)})
+                (if exception
+                  (do (swap! (:state (:session msg)) assoc :analyzed exception)
+                      (reply! msg (cond-> {:status ["error"] :error (sendable (errors/causes exception))} failed (assoc :error-ns (str failed)))))
+                  (do (reply! msg {:status ["ok"]})
+                      (call-named! msg "after" (:after msg))))))))
 (nrepl/defop ["cider/refresh" "refresh" "cider/reload" "cider.clj-reload/reload"]
   "Load the namespaces again whose files changed, and those that use them." [msg]
   (reload! msg (cond (= "true" (str (:all msg))) :all (= "true" (str (:clear msg))) :loaded)))
