@@ -4,7 +4,7 @@
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
 ;; Verbatim from clojure.template (Stuart Sierra) — pure Clojure over
-;; clojure.walk, which jolt ships. Added so honeysql's :clj branch (which
+;; clojure.walk, which spool ships. Added so honeysql's :clj branch (which
 ;; requires clojure.template) loads.
 (ns clojure.template
   "Macros that expand to repeated copies of a template expression."

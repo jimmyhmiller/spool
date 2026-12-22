@@ -1,6 +1,6 @@
-;; clojure.data.json 2.5.2 (github.com/clojure/data.json), bundled with jolt.
+;; clojure.data.json 2.5.2 (github.com/clojure/data.json), bundled with spool.
 ;; Changed for jolt: ->hex-string escapes a character above U+FFFF as its
-;; surrogate pair, since jolt strings index by code point; the default
+;; surrogate pair, since spool strings index by code point; the default
 ;; :date-formatter is nil (ISO_INSTANT when an Instant is written), so loading
 ;; the namespace does not need java.time.
 ;;
@@ -558,7 +558,7 @@
   read."
   ([string]
    (if (string? string)
-     (jolt.host/json-parse-string string false true nil false false true)
+     (spool.host/json-parse-string string false true nil false false true)
      (-read1 (string-pbr string) true nil default-read-options)))
   ([string & {:as options}]
    (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
@@ -570,7 +570,7 @@
        (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
                       (identical? key-fn keyword) true
                       :else key-fn)]
-         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
+         (spool.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))
@@ -585,7 +585,7 @@
 (defn- ->hex-string [^Appendable out cp]
   (let [cpl (long cp)]
     (if (> cpl 0xFFFF)
-      ;; jolt: a string holds code points, so .charAt hands over a character
+      ;; spool: a string holds code points, so .charAt hands over a character
       ;; above U+FFFF whole. JSON escapes one only as its UTF-16 surrogate pair.
       (let [v (- cpl 0x10000)]
         (->hex-string out (+ 0xD800 (bit-shift-right v 10)))
@@ -843,7 +843,7 @@
                             :escape-js-separators true
                             :escape-slash true
                             :sql-date-converter default-sql-date->instant-fn
-                            ;; jolt: nil means ISO_INSTANT, read when an Instant is
+                            ;; spool: nil means ISO_INSTANT, read when an Instant is
                             ;; written, so the namespace loads without java.time
                             :date-formatter nil
                             :key-fn default-write-key-fn
@@ -924,7 +924,7 @@
   "Converts x to a JSON-formatted string. Options are the same as
   write."
   (^String [x]
-   (or (jolt.host/json-generate-string x 263 default-json-writer-guard)
+   (or (spool.host/json-generate-string x 263 default-json-writer-guard)
        (let [sw (StringWriter.)]
          (-write x sw default-write-options)
          (.toString sw))))
@@ -935,7 +935,7 @@
          (let [flags (+ 256 (if (:escape-slash options true) 1 0)
                         (if (:escape-unicode options true) 2 0)
                         (if (:escape-js-separators options true) 4 0))]
-           (jolt.host/json-generate-string x flags default-json-writer-guard)))
+           (spool.host/json-generate-string x flags default-json-writer-guard)))
        (let [sw (StringWriter.)]
          (-write x sw (merge default-write-options options))
          (.toString sw)))))

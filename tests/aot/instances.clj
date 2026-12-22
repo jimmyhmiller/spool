@@ -38,7 +38,7 @@
 (check [NegativeArraySizeException "-1"] (thrown (objects -1)))
 (check IllegalArgumentException (first (thrown (objects :a))))
 ;; The JVM has inlined object-array, so it does not see another definition.
-(when (find-ns 'jolt.host)
+(when (find-ns 'spool.host)
   (check [[:mine 3] 3] [(with-redefs [object-array (fn [n] [:mine n])] (objects 3)) (alength (objects 3))]))
 (let [a (objects 2) b (aclone ^objects a)] (aset ^objects a 0 :x) (check [[:x nil] [nil nil]] [(vec a) (vec b)]))
 ;; Arrays survive a collection with what they hold.

@@ -3,28 +3,28 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-; Jolt Standard Library: clojure.reflect
+; Spool Standard Library: clojure.reflect
 ;
 ; Port of Clojure 1.12's clojure.reflect and its JavaReflector. The reference
 ; splits into reflect.clj (the protocols, type-reflect, reflect) and
 ; reflect/java.clj (flag-descriptors, the member records, JavaReflector); both
 ; are here, and both are the reference implementation apart from the two things
-; jolt has no bytecode for.
+; spool has no bytecode for.
 ;
 ; What differs, and why:
 ;
-; * There is no AsmReflector. It reads .class bytes; jolt has none. The
+; * There is no AsmReflector. It reads .class bytes; spool has none. The
 ;   :reflector option still works for a caller supplying its own.
 ;
-; * The member sets are what jolt's registries KNOW a class declares — a
+; * The member sets are what spool's registries KNOW a class declares — a
 ;   deftype/defrecord's fields, and every method registered against the type by
 ;   whichever protocol or interface declares it — not what the JVM ships. A host
-;   class jolt models by other means (String's methods are a `cond`, not data)
+;   class spool models by other means (String's methods are a `cond`, not data)
 ;   reports no members rather than guessing. :bases and :flags come from the
 ;   class graph and are faithful.
 ;
 ; * typesym uses .getName. The reference routes through ASM's Type to spell
-;   arrays as byte[] rather than [B; jolt's own array class names already read
+;   arrays as byte[] rather than [B; spool's own array class names already read
 ;   that way, so the extra hop has nothing to correct.
 
 (ns clojure.reflect

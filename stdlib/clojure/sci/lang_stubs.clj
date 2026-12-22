@@ -1,4 +1,4 @@
-; Minimal SCI type stubs for Jolt bootstrap
+; Minimal SCI type stubs for Spool bootstrap
 ; Provides the deftype definitions that SCI's Clojure source references
 ; before the full SCI runtime is loaded.
 

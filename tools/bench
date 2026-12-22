@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare native Coil Clojure, optimized Jolt and warmed JVM Clojure.
+"""Compare native Spool, optimized Jolt and warmed JVM Clojure.
 
 Use the workload list, inputs, warmups and timing boundaries in Jolt's
 portable suite. --rounds repeats each benchmark in fresh processes. Logs
 and a results table go in build/bench/. No executable is reused across
-invocations. The cached-thread-pool benchmark runs only on Coil after
+invocations. The cached-thread-pool benchmark runs only on Spool after
 verifying its native thread ceiling, and is excluded from comparisons.
 """
 import argparse
@@ -29,11 +29,11 @@ ROOT = Path(__file__).resolve().parent.parent
 JOLT = Path(os.environ.get("JOLT_ROOT", ROOT.parent / "jolt")).resolve()
 SUITE = JOLT / "bench"
 JVM = ["clojure", "-Sdeps", '{:paths ["."]}']
-RUNTIMES = ("coil", "jolt", "jvm")
+RUNTIMES = ("spool", "jolt", "jvm")
 SILENT = ("byte-arrays", "transients", "keyed-lookup", "hash-eq", "literals", "string-build",
           "string-ops", "string-ops-unhinted", "char-scan", "char-scan-unhinted", "host-io",
           "string-scan", "coll-dispatch", "metadata", "parallel-colls")
-ENV = dict(os.environ, COIL_CLOJURE_HOME=str(ROOT), COIL_CLOJURE_MAX_NATIVE_THREADS="32")
+ENV = dict(os.environ, SPOOL_HOME=str(ROOT), SPOOL_MAX_NATIVE_THREADS="32")
 if "JOLT_CHEZ" not in ENV and shutil.which("chez"):
     ENV["JOLT_CHEZ"] = shutil.which("chez")
 
@@ -99,18 +99,18 @@ def command(args, cwd, log, *, monitor=False, admission=False, **env):
 
 
 def build(name, cwd, out):
-    coil, jolt = cwd / "coil-bin", cwd / "jolt-bin"
-    command([ROOT / "build/clj", "build", "-m", name, "-o", coil],
-            cwd, out / f"{name}-coil-build.log")
+    spool, jolt = cwd / "spool-bin", cwd / "jolt-bin"
+    command([ROOT / "build/spool", "build", "-m", name, "-o", spool],
+            cwd, out / f"{name}-spool-build.log")
     if name == "executors":
-        command([coil, "4"], cwd, out / "executors-admission.log", admission=True,
-                monitor=True, COIL_CLOJURE_MAX_NATIVE_THREADS="1")
-        # The other runtimes don't implement the Coil admission check.
+        command([spool, "4"], cwd, out / "executors-admission.log", admission=True,
+                monitor=True, SPOOL_MAX_NATIVE_THREADS="1")
+        # The other runtimes don't implement Spool's admission check.
         # A sampling monitor by itself cannot bound native thread creation.
-        return {"coil": [coil]}
+        return {"spool": [spool]}
     command([JOLT / "bin/jolt", "build", "-m", name, "-o", jolt, "--direct-link", "--opt"],
             cwd, out / f"{name}-jolt-build.log")
-    return {"coil": [coil], "jolt": [jolt], "jvm": JVM + [f"-J-Djava.io.tmpdir={cwd}", "-M", "-m", name]}
+    return {"spool": [spool], "jolt": [jolt], "jvm": JVM + [f"-J-Djava.io.tmpdir={cwd}", "-M", "-m", name]}
 
 
 def stage(cwd):
@@ -125,7 +125,7 @@ def startup(out):
         cwd = Path(tmp)
         stage(cwd)
         commands = build("hello", cwd, out)
-        env = {**ENV, "TMPDIR": str(cwd), "COIL_CLOJURE_STATS": "0"}
+        env = {**ENV, "TMPDIR": str(cwd), "SPOOL_STATS": "0"}
         cp = subprocess.check_output(JVM + ["-Spath"], cwd=cwd, env=env, text=True, timeout=60).strip()
         commands["jvm"] = ["java", "-cp", cp, "clojure.main", "-m", "hello"]
         results = {key: [] for key in commands}
@@ -168,13 +168,13 @@ def verify(suite, out, names):
             results[key] = dict(rows)
     different = set()
     for name in sorted(expected):
-        coil, jolt, jvm = (results[key][name] for key in RUNTIMES)
-        if coil != jvm or (coil != jolt and name != "hash-eq"):
-            raise ValueError(f"Mismatch on {name}: Coil {coil}, Jolt {jolt}, JVM {jvm}")
-        if coil != jolt:
-            print(f"{name}: Coil and JVM {coil}, Jolt {jolt} (record class symbol differs)", flush=True)
+        spool, jolt, jvm = (results[key][name] for key in RUNTIMES)
+        if spool != jvm or (spool != jolt and name != "hash-eq"):
+            raise ValueError(f"Mismatch on {name}: Spool {spool}, Jolt {jolt}, JVM {jvm}")
+        if spool != jolt:
+            print(f"{name}: Spool and JVM {spool}, Jolt {jolt} (record class symbol differs)", flush=True)
             different.add(name)
-    print(f"Coil matched JVM on {len(names)} independent checks and Jolt on "
+    print(f"Spool matched JVM on {len(names)} independent checks and Jolt on "
           f"{len(names) - len(different)}.", flush=True)
     return different
 
@@ -209,8 +209,8 @@ def measure(name, arg, rounds, out, samples):
             for position, key in enumerate(order[k:] + order[:k], start=1):
                 log = out / f"{name}-{key}-{i + 1}.log"
                 text = command(commands[key] + [arg], cwd, log, monitor=name == "executors",
-                               COIL_CLOJURE_MAX_NATIVE_THREADS="72" if name == "executors" else "32",
-                               COIL_CLOJURE_STATS="1")
+                               SPOOL_MAX_NATIVE_THREADS="72" if name == "executors" else "32",
+                               SPOOL_STATS="1")
                 sample = re.search(r"^mean:\s+(\d+(?:\.\d+)?)\s+ms$", text, re.M)
                 if not sample or not math.isfinite(float(sample[1])):
                     raise ValueError(f"Invalid timing in {log}")
@@ -287,9 +287,9 @@ def main():
                                                           stderr=subprocess.STDOUT, timeout=60).strip()
                              for name, cmd in versions.items()},
                 "sha256": {path: hashlib.sha256((ROOT / "build" / path).read_bytes()).hexdigest()
-                           for path in ["clj", "kernel.data", "kernel.code", "kernel.compact",
+                           for path in ["spool", "kernel.data", "kernel.code", "kernel.compact",
                                         "kernel.host", "kernel.characters", "libclj.a"]}}
-    for label, repo in (("coil_clojure", ROOT), ("jolt", JOLT)):
+    for label, repo in (("spool", ROOT), ("jolt", JOLT)):
         revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True)
         if revision.returncode == 0:
             metadata[label] = revision.stdout.strip()
@@ -301,14 +301,14 @@ def main():
     if args.verify_only:
         return
     if "executors" in names:
-        print("executors runs on bounded Coil only and does not count toward speedups.")
+        print("executors runs on bounded Spool only and does not count toward speedups.")
     rows = {}
     with (out / "results.tsv").open("w") as stream, (out / "samples.tsv").open("w", buffering=1) as raw:
         table = csv.writer(stream, delimiter="\t", lineterminator="\n")
         table.writerow(["benchmark", "arg", *RUNTIMES, "checksums"])
         samples = csv.writer(raw, delimiter="\t", lineterminator="\n")
         samples.writerow(["benchmark", "arg", "round", "position", "runtime", "mean_ms"])
-        print(f"{'milliseconds':24} {'coil':>10} {'jolt':>10} {'jvm':>10}")
+        print(f"{'milliseconds':24} {'spool':>10} {'jolt':>10} {'jvm':>10}")
         for name in names:
             if name == "startup":
                 startup(out)

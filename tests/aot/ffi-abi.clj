@@ -1,4 +1,4 @@
-(require '[jolt.ffi :as ffi])
+(require '[spool.ffi :as ffi])
 (ffi/load-library (System/getenv "COIL_TEST_ABI"))
 
 (ffi/defcfn words "words8" [:long :long :long :long :long :long :long :long] :long)

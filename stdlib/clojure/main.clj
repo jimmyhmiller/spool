@@ -1,4 +1,4 @@
-;; Jolt Standard Library: clojure.main
+;; Spool Standard Library: clojure.main
 ; Part of the image (emit-image.ss), like clojure.repl: edits here need a remint.
 ;   Portions of this file are from Clojure's src/clj/clojure/main.clj,
 ;   Copyright (c) Rich Hickey. All rights reserved.
@@ -11,18 +11,18 @@
 ; repl-read and its reader helpers, repl). Libraries reach for these at runtime —
 ; a REPL :caught hook that rephrases an error is built on ex-triage + ex-str.
 ;
-; What is NOT here: main and the -opt fns behind it. The command line is the jolt
-; CLI's (jolt.main), which owns script/-e/-m/REPL dispatch for this runtime.
+; What is NOT here: main and the -opt fns behind it. The command line is the spool
+; CLI's (spool.main), which owns script/-e/-m/REPL dispatch for this runtime.
 ;
 ; Two departures from the source, both because clojure.spec.alpha is not part of
-; jolt's image — it is a library here, where on the JVM it is Clojure's own
+; spool's image — it is a library here, where on the JVM it is Clojure's own
 ; dependency: with-bindings does not rebind spec's *explain-out* (binding a var
 ; that may not exist cannot compile), and ex-str resolves spec's explain fns
 ; on demand. A triage carrying explain-data means spec produced it, so the
 ; library is loaded by the time ex-str needs it.
 ;
 ; One more: the repl-read family reads CHARACTERS off *in*, which the reference
-; does through java.io.Reader interop. jolt's *in* is a clojure.core/IReader
+; does through java.io.Reader interop. spool's *in* is a clojure.core/IReader
 ; (50-io.clj) rather than a JVM reader, so those reads go through rdr-read /
 ; rdr-unread / rdr-read-line here, which take either kind — a library that binds
 ; *in* to a LineNumberingPushbackReader shim still gets the reference behavior.
@@ -49,7 +49,7 @@
   (clojure.lang.Compiler/demunge fn-name))
 
 ;; The reference stops at a CompilerException whose source is not
-;; "NO_SOURCE_FILE". jolt raises one where Compiler.load does, for what a
+;; "NO_SOURCE_FILE". spool raises one where Compiler.load does, for what a
 ;; load-string / load-file form's run threw; a compile diagnostic is the one
 ;; throwable, never a cause, so otherwise the chain is walked to its end.
 (defn root-cause
@@ -129,26 +129,26 @@
 ;; java.io.StringReader) do, while *in* itself — and with-in-str's binding — is
 ;; a reify over clojure.core/IReader, whose character ops are -read-char and
 ;; -unread-char (50-io.clj). These three seams take either one, so the default
-;; :read hook reads whatever *in* holds. jolt-reader? is also what tells
+;; :read hook reads whatever *in* holds. spool-reader? is also what tells
 ;; renumbering-read and repl's :need-prompt default which reader they have.
-(defn- jolt-reader?
+(defn- spool-reader?
   [s]
   (satisfies? IReader s))
 
 (defn- rdr-read
   "One character as a code point, -1 at end of input — .read's contract."
   [s]
-  (if (jolt-reader? s) (-read-char s) (.read s)))
+  (if (spool-reader? s) (-read-char s) (.read s)))
 
 (defn- rdr-unread
   "Pushes the character just read back, so the next read sees it again."
   [s c]
-  (if (jolt-reader? s) (-unread-char s c) (.unread s c)))
+  (if (spool-reader? s) (-unread-char s c) (.unread s c)))
 
 (defn- rdr-read-line
   "The rest of the current line — the callers here read it to discard it."
   [s]
-  (if (jolt-reader? s) (-read-line s) (.readLine s)))
+  (if (spool-reader? s) (-read-line s) (.readLine s)))
 
 (defn skip-if-eol
   "If the next character on stream s is a newline, skips it, otherwise
@@ -189,10 +189,10 @@
   :clojure.core/eval-file meta are explicitly set on the read value.
 
   A clojure.core/IReader is read directly instead: the re-read is there to reset
-  a LineNumberingPushbackReader's line counter, and a jolt reader keeps none."
+  a LineNumberingPushbackReader's line counter, and a spool reader keeps none."
   {:added "1.10"}
   ([opts reader line-number]
-   (if (jolt-reader? reader)
+   (if (spool-reader? reader)
      (read opts reader)
      (let [pre-line (.getLineNumber ^LineNumberingPushbackReader reader)
            [pre-read s] (read+string opts reader)
@@ -205,7 +205,7 @@
   "Default :read hook for repl. Reads from *in* which must either be an
   instance of LineNumberingPushbackReader or duplicate its behavior of both
   supporting .unread and collapsing all of CR, LF, and CRLF into a single
-  \\newline, or be a clojure.core/IReader — which jolt's own *in* is. repl-read:
+  \\newline, or be a clojure.core/IReader — which spool's own *in* is. repl-read:
     - skips whitespace, then
       - returns request-prompt on start of line, or
       - returns request-exit on end of stream, or
@@ -406,9 +406,9 @@
     (print (err->msg e))
     (flush)))
 
-;; The reference's list names clojure.repl's source and pst, which jolt's
+;; The reference's list names clojure.repl's source and pst, which spool's
 ;; clojure.repl does not carry (image-baked vars have no source text to show),
-;; and clojure.repl.deps, which jolt has no port of. A :refer of a missing var
+;; and clojure.repl.deps, which spool has no port of. A :refer of a missing var
 ;; fails the whole require, so the list is what this runtime can satisfy.
 (def ^{:doc "A sequence of lib specs that are applied to `require`
 by default when a new command-line REPL is started."} repl-requires
@@ -427,7 +427,7 @@ by default when a new command-line REPL is started."} repl-requires
 ;; thread (no class loading here). The catch that files what the :read hook
 ;; raised under :read-source is the reference's, on LispReader$ReaderException:
 ;; a read from a LineNumberingPushbackReader raises one around any error, and so
-;; do jolt's own *in* readers (stdin, with-in-str), which number lines the same
+;; do spool's own *in* readers (stdin, with-in-str), which number lines the same
 ;; way. The phase is the REPL's to add, not the reader's — read-string in a
 ;; program is that program's execution error on both runtimes — so the reader
 ;; stamps none and this seam, like load-string's, is where a read of source
@@ -481,7 +481,7 @@ by default when a new command-line REPL is started."} repl-requires
   (let [{:keys [init need-prompt prompt flush read eval print caught]
          :or {init        #()
               need-prompt (cond
-                            (jolt-reader? *in*) #(-at-line-start? *in*)
+                            (spool-reader? *in*) #(-at-line-start? *in*)
                             (instance? LineNumberingPushbackReader *in*)
                             #(.atLineStart ^LineNumberingPushbackReader *in*)
                             :else #(identity true))
@@ -536,7 +536,7 @@ by default when a new command-line REPL is started."} repl-requires
            (recur)))))))
 
 ;; RT/loadResourceScript and Compiler/loadFile on the JVM; the same two loads
-;; through jolt's own entry points. Both are resolved on demand: this namespace
+;; through spool's own entry points. Both are resolved on demand: this namespace
 ;; is part of the image, clojure.java.io is not, and load-file is the loader's
 ;; (loader.ss), which the mint runs without.
 (defn load-script

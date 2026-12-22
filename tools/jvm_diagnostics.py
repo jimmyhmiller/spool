@@ -1,4 +1,4 @@
-"""Evidence from untimed HotSpot and Coil runs of the measured classes."""
+"""Evidence from untimed HotSpot and Spool runs of the measured classes."""
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -14,8 +14,8 @@ def gc_windows(trace, vm, count):
     windows = []
     active = None
     for line in trace.splitlines():
-        if vm == "coil" and line == "Coil GC tracing enabled":
-            collector = "Coil"
+        if vm == "spool" and line == "Spool GC tracing enabled":
+            collector = "Spool"
         elif vm == "jvm" and line.startswith("Using "):
             collector = line[6:]
         elif line == "Rhino window begin":
@@ -27,9 +27,9 @@ def gc_windows(trace, vm, count):
                 raise ValueError("Unmatched allocation window end")
             windows.append(active)
             active = None
-        elif active is not None and re.match(r"(?:Coil )?GC\(\d+\) Pause ", line):
-            event = re.fullmatch(r"(Coil )?GC\((\d+)\) Pause (.+) (\d+(?:\.\d+)?)(ns|ms)", line)
-            if not event or bool(event[1]) != (vm == "coil"):
+        elif active is not None and re.match(r"(?:Spool )?GC\(\d+\) Pause ", line):
+            event = re.fullmatch(r"(Spool )?GC\((\d+)\) Pause (.+) (\d+(?:\.\d+)?)(ns|ms)", line)
+            if not event or bool(event[1]) != (vm == "spool"):
                 raise ValueError(f"Unrecognized GC pause on {vm}: {line}")
             ns = Decimal(event[4]) * (1_000_000 if event[5] == "ms" else 1)
             active.append(dict(cycle=int(event[2]), reason=event[3], ns=int(ns)))
@@ -142,7 +142,7 @@ def c2_evidence(tty, task, code, target):
                 sites=sites, eliminated=eliminated, runtime_traps=traps)
 
 
-class CoilLog:
+class SpoolLog:
     """Plans can be pending, installed asynchronously or invalidated."""
 
     events = re.compile(r"^JVM (method|plan|end-plan|installed|retired) ([a-f0-9]+)(.*)$", re.M)
@@ -176,12 +176,12 @@ class CoilLog:
             raise ValueError(f"Expected one overload for the diagnostic target {name}")
         key = matches.pop()
         if key not in self.active:
-            raise ValueError(f"No installed Coil compilation of {key}")
+            raise ValueError(f"No installed Spool compilation of {key}")
         return key
 
     def evidence(self, key):
         size, plan = self.active[key]
-        return dict(coil_optimized_bytes=size, compilations=self.counts[key],
+        return dict(spool_optimized_bytes=size, compilations=self.counts[key],
                     **plan_evidence(plan, key[0]))
 
 

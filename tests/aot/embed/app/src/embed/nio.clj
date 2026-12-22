@@ -26,7 +26,7 @@
     (same "dirlib/pixel.png" (str (.relativize (.getPath fs "/" none) file)))
     (same file (.toAbsolutePath (.getPath fs "dirlib/pixel.png" none)))
     (same file (.toRealPath (.getPath fs "dirlib/../dirlib/pixel.png" none) follow))
-    (same "jar:file:jolt-embedded-resources.jar!/dirlib/pixel.png" (str (.toUri file)))
+    (same "jar:file:spool-embedded-resources.jar!/dirlib/pixel.png" (str (.toUri file)))
     (same file (Paths/get (.toUri file)))
     (same file (Paths/get (.toURI (io/resource "dirlib/pixel.png"))))
     (same 'ProviderMismatchException (thrown (.resolve file local)))
@@ -69,7 +69,7 @@
     (Files/delete copy)))
 
 (defn check []
-  (let [uri (URI. "jar:file:jolt-embedded-resources.jar")]
+  (let [uri (URI. "jar:file:spool-embedded-resources.jar")]
     (same 'FileSystemNotFoundException (thrown (FileSystems/getFileSystem uri)))
     (let [fs (FileSystems/newFileSystem uri {})
           file (.getPath fs "/lines.txt" none)]

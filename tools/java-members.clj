@@ -1,6 +1,6 @@
 ;; Writes src/host/java-members.coil, what java.lang.Class answers about the
 ;; classes of Java that this runtime has, from those of a JVM:
-;;   COIL_CLOJURE_HOME=$PWD build/clj -e '(run! println (sort (jolt.host/known-classes)))' > build/known-classes
+;;   SPOOL_HOME=$PWD build/spool -e '(run! println (sort (spool.host/known-classes)))' > build/known-classes
 ;;   clojure -M tools/java-members.clj build/known-classes > src/host/java-members.coil
 ;; A member whose name is nowhere in the sources of this runtime is left out, as
 ;; nothing implements it.

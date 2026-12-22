@@ -1,6 +1,6 @@
 (ns babashka.tasks
   "The API a bb.edn (or deps.edn) `:tasks` body is written against — babashka's
-  task namespace, on jolt.
+  task namespace, on spool.
 
   Every task body runs with these referred, so a task calls them unqualified:
 
@@ -8,16 +8,16 @@
              all   {:depends [build] :task (run 'test)}}}
 
   `shell` is babashka.process/shell — it inherits stdio and throws on a
-  non-zero exit, and the runner turns that throw into jolt's own exit status.
+  non-zero exit, and the runner turns that throw into spool's own exit status.
 
-  `jolt` re-invokes this CLI. `clojure` is the same function under babashka's
+  `spool` re-invokes this CLI. `clojure` is the same function under babashka's
   name for it, so a bb.edn that calls `(clojure \"-M:test\")` runs here — on
-  this host jolt IS the Clojure, and the point of the exercise is not to need a
-  JVM. Write `jolt` in new task maps; it says what it does. Shell out
+  this host spool IS the Clojure, and the point of the exercise is not to need a
+  JVM. Write `spool` in new task maps; it says what it does. Shell out
   explicitly — `(shell \"clojure\" \"-M:test\")` — to reach the real
   Clojure CLI.
 
-  jolt.tasks is the runner; this namespace is only the surface it binds.
+  spool.tasks is the runner; this namespace is only the surface it binds.
 
   babashka.process is resolved on first use rather than required here: a task
   namespace refers these whether or not the task shells out, and loading the
@@ -29,7 +29,7 @@
 (def ^:private p-tokenize (delay (requiring-resolve 'babashka.process/tokenize)))
 
 ;; The task map currently running — {:name sym :doc str :task form …}, exactly
-;; the entry from the :tasks map plus its :name. Bound by jolt.tasks around
+;; the entry from the :tasks map plus its :name. Bound by spool.tasks around
 ;; every body, :enter and :leave included.
 (def ^:dynamic *task* nil)
 
@@ -48,16 +48,16 @@
   [& args]
   (apply @p-shell args))
 
-(defn- jolt-exe
-  "The jolt executable to re-invoke: $JOLT_EXE (bin/jolt exports it), else
-  this binary's own path, else `jolt` on PATH."
+(defn- spool-exe
+  "The spool executable to re-invoke: $SPOOL_EXE (bin/spool exports it), else
+  this binary's own path, else `spool` on PATH."
   []
-  (or (System/getenv "JOLT_EXE") (jolt.host/self-exe) "jolt"))
+  (or (System/getenv "SPOOL_EXE") (spool.host/self-exe) "spool"))
 
-(defn jolt
-  "Run the jolt CLI as a subprocess with these arguments. Same call shape as
+(defn spool
+  "Run the spool CLI as a subprocess with these arguments. Same call shape as
   `shell` (leading options map, first argument tokenized), so
-  `(jolt \"-M:test -m app.test-runner\")` works as written.
+  `(spool \"-M:test -m app.test-runner\")` works as written.
 
   This is where babashka's `clojure` lands — see the namespace docstring."
   {:arglists '([opts? & args])}
@@ -67,18 +67,18 @@
         ;; only tokenizes what it thinks is the command) and the rest verbatim.
         ;; Spread, not passed as one vector: shell takes a vector only when it
         ;; is the sole argument, and would stringify it after an options map.
-        cmd (into [(jolt-exe)]
+        cmd (into [(spool-exe)]
                   (concat (when (seq args) (@p-tokenize (str (first args))))
                           (rest args)))]
     (if opts (apply @p-shell opts cmd) (apply @p-shell cmd))))
 
 (defn clojure
   "babashka.tasks/clojure under its babashka name, so a bb.edn written for `bb`
-  runs unchanged. It runs the jolt CLI, not the JVM Clojure CLI: `jolt` is the
+  runs unchanged. It runs the spool CLI, not the JVM Clojure CLI: `spool` is the
   same function and the spelling to prefer in new task maps."
   {:arglists '([opts? & args])}
   [& args]
-  (apply jolt args))
+  (apply spool args))
 
 (defn run
   "Run another task by name, in this process. Its :depends run first (each at
@@ -87,6 +87,6 @@
     (run 'build)
 
   `opts` is accepted for babashka call-shape compatibility; :parallel is the
-  only key jolt reads, and it applies to the task's :depends."
+  only key spool reads, and it applies to the task's :depends."
   ([task] (run task nil))
-  ([task opts] ((requiring-resolve 'jolt.tasks/run-nested!) task opts)))
+  ([task opts] ((requiring-resolve 'spool.tasks/run-nested!) task opts)))

@@ -1,11 +1,11 @@
 ; The runtime follows a java.util.Locale, which is a class of a library. This
 ; one stands for the class of jolt-lang/time.
 (ns locales
-  (:require [jolt.host :as host])
+  (:require [spool.host :as host])
   (:import (java.text NumberFormat SimpleDateFormat)))
 
 (defn locale [tag] (host/ref-put! (host/tagged-table :locales/locale) :tag tag))
-(defn locale? [x] (and (host/table? x) (= :locales/locale (host/ref-get x :jolt/type))))
+(defn locale? [x] (and (host/table? x) (= :locales/locale (host/ref-get x :spool/type))))
 (__register-class-methods! :locales/locale {"toLanguageTag" (fn [l] (host/ref-get l :tag))})
 (__register-class! locale? (fn [_] "java.util.Locale") (fn [_] ["java.util.Locale" "java.lang.Object"]))
 

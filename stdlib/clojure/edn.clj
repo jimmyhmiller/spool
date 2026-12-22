@@ -1,11 +1,11 @@
-;; clojure.edn — reading EDN data. Delegates to the Jolt reader via
+;; clojure.edn — reading EDN data. Delegates to the Spool reader via
 ;; clojure.core/read-string (which parses, never evaluates — safe for EDN), and
 ;; adds the opts-map arity with :eof plus nil/blank-input handling.
 (ns clojure.edn
   "Reading EDN data."
   (:refer-clojure :exclude [read read-string]))
 
-;; The reader yields set literals as a FORM ({:jolt/type :jolt/set :value [...]})
+;; The reader yields set literals as a FORM ({:spool/type :spool/set :value [...]})
 ;; rather than a constructed set, so build the actual values, recursing into
 ;; maps/vectors/lists. (Lists stay lists — EDN never evaluates them as code.)
 ;; Re-attach the source value's metadata to each rebuilt collection — read-string
@@ -13,7 +13,7 @@
 ;; which a metadata-driven config lib (aero/integrant) relies on.
 ;;
 ;; Most of a document is scalars, and they go first: asking a string or a number
-;; for :jolt/type is a get dispatch apiece, which was an eighth of reading a big
+;; for :spool/type is a get dispatch apiece, which was an eighth of reading a big
 ;; document. A map is rebuilt through a transient, and a collection with no
 ;; metadata keeps none, rather than a with-meta of nil.
 (declare edn->value)
@@ -24,10 +24,10 @@
 (defn- edn->value [opts x]
   (cond
     (or (nil? x) (string? x) (number? x) (keyword? x) (symbol? x) (boolean? x) (char? x)) x
-    ;; Reader FORMS are detected by :jolt/type tag, never by map? — strict map?
+    ;; Reader FORMS are detected by :spool/type tag, never by map? — strict map?
     ;; (correctly) excludes tagged structs, so the old (and (map? x) ...) guard
     ;; would skip them.
-    (= :jolt/set (get x :jolt/type))
+    (= :spool/set (get x :spool/type))
       (let [vs (map (fn [v] (edn->value opts v)) (get x :value))
             st (set vs)]
         ;; duplicate literal elements are invalid edn
@@ -39,7 +39,7 @@
     ;; Tagged elements: a reader from the :readers opt wins, then the built-in
     ;; data readers (#uuid/#inst + registered); an unknown tag falls to the
     ;; :default opt fn (called with tag and value, as in Clojure) or throws.
-    (= :jolt/tagged (get x :jolt/type))
+    (= :spool/tagged (get x :spool/type))
       (let [tag (get x :tag)
             v (edn->value opts (get x :form))
             ;; the reader stores the tag as a :#name keyword; :readers maps are
@@ -76,7 +76,7 @@
   ;; EOF (blank/comment-only/nil input) honors :eof; an opts map WITHOUT :eof
   ;; makes end-of-input an error, like the reference.
   (let [v (__read-form-edn s (fn [form] (edn->value opts form) nil))]
-    (if (= v :jolt/reader-eof)
+    (if (= v :spool/reader-eof)
       (if (contains? opts :eof)
         (get opts :eof)
         (throw (RuntimeException. "EOF while reading")))

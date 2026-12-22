@@ -59,7 +59,7 @@
 ;; <!! and >!! are park ops too, but of their OWN kind: a Thread.interrupt throws
 ;; out of them and not out of <! / >! (async.ss ac-intr-wait!), so they rewrite to
 ;; __sm-take!! / __sm-put!!, whose cheap park carries the interrupt arm
-;; (sm.ss jolt-sm-commit!/intr), and <! / >! keep the arm-less one.
+;; (sm.ss spool-sm-commit!/intr), and <! / >! keep the arm-less one.
 (def ^:private sm-take-var #'clojure.core.async/<!)
 (def ^:private sm-take!!-var #'clojure.core.async/<!!)
 (def ^:private sm-put-var #'clojure.core.async/>!)
@@ -80,26 +80,26 @@
 ;; rest exhaustively is the point: a special form that falls through to sm-cps's
 ;; :else arm is rebuilt as an ordinary application, which evaluates its subforms
 ;; as expressions — a silent miscompile. case* / deftype* / reify* are
-;; unreachable today (jolt's `case` expands to let* + if, `reify` to a
+;; unreachable today (spool's `case` expands to let* + if, `reify` to a
 ;; (make-reified {...} "iface") call), so they are here to make the fallback true
 ;; by construction rather than by accident of how those macros expand.
 ;;
-;; syntax-quote is the one head special-syms does not name and jolt still lowers
-;; as a special form, because jolt's reader leaves a backtick as
+;; syntax-quote is the one head special-syms does not name and spool still lowers
+;; as a special form, because spool's reader leaves a backtick as
 ;; (syntax-quote datum) for the analyzer while the JVM's reader expands it during
-;; read. So the set to complement is jolt's analyzer `handled`, not the portable
+;; read. So the set to complement is spool's analyzer `handled`, not the portable
 ;; special-syms, and dropping the difference cost `(go (list `(<! ch) :done))` its
 ;; meaning: the datum is data, but the :else arm rebuilt it as an application,
 ;; CPS'd the (<! ch) inside it into a real take, and syntax-quoted the resulting
 ;; gensym — so the channel was drained and the value came back (user/a__257 :done).
 ;;
-;; jolt.host/load-time-value is listed QUALIFIED, the only spelling the analyzer
+;; spool.host/load-time-value is listed QUALIFIED, the only spelling the analyzer
 ;; dispatches (a bare load-time-value is a program's own name, and a park in its
-;; arguments must still be rewritten). sm-sf-head leaves a jolt.host head as is.
+;; arguments must still be rewritten). sm-sf-head leaves a spool.host head as is.
 (def ^:private sm-opaque
   '#{quote syntax-quote try catch finally fn* letfn* set! def defmacro throw var
      monitor-enter monitor-exit new . & case* deftype* reify* import*
-     jolt.host/load-time-value})
+     spool.host/load-time-value})
 
 ;; recur inside one of these targets it, not an enclosing loop.
 (def ^:private sm-recur-barrier '#{fn* loop* letfn*})
@@ -396,7 +396,7 @@
           ;; the computation away — (loop [i 0] (if (< i 2) (inc (recur (inc i)))
           ;; (<! ch))) answered the take where the ordinary expansion answers it
           ;; plus two. Only source the JVM rejects (a recur outside tail
-          ;; position) gets here, which is why nothing caught it; jolt accepts
+          ;; position) gets here, which is why nothing caught it; spool accepts
           ;; that source, so the two expansions have to agree on what it means.
           ;; Bail, the same as the collection-literal and opaque arms do for the
           ;; same reason.
@@ -448,7 +448,7 @@
   ;; own &env — so a `go` written inside a scope whose local shares a name with a
   ;; macro does not have that local's call expanded as the macro, and a macro the
   ;; pass expands sees the same locals the analyzer would have shown it.
-  ;; (or env {}) because a top-level go gets nil, and jolt-resolve treats a
+  ;; (or env {}) because a top-level go gets nil, and spool-resolve treats a
   ;; non-map env as "no locals" — the same answer, said once here instead of at
   ;; every use.
   (let [ctx {:env (or env {}) :rec nil}
@@ -582,7 +582,7 @@
   (do-alts* ports opts true))
 
 (defn alts!
-  "Like alts!!. Parking and blocking alts are the same operation in jolt: on a
+  "Like alts!!. Parking and blocking alts are the same operation in spool: on a
   thread-backed go both block, and on a fiber both park. Only alts!! is
   interruptible."
   [ports & {:as opts}]
@@ -701,7 +701,7 @@
 ;;
 ;; What a fiber does NOT get is an OS thread of its own, so a body that blocks
 ;; SOMEWHERE THE RUNTIME DOES NOT KNOW ABOUT pins its carrier for the duration.
-;; Channel ops park, and so do jolt.socket's reads and writes and jolt.process's
+;; Channel ops park, and so do spool.socket's reads and writes and spool.process's
 ;; subprocess pipe reads and writes (R8: an EAGAIN registers with the io-poller
 ;; and parks), and Thread/sleep. A blocking read on a raw fd you opened yourself and
 ;; an FFI call that blocks do not — they hold the carrier's OS thread. Use thread
@@ -769,7 +769,7 @@
 
 (defmacro io-thread
   "Executes body on a FIBER, returning a channel that receives the result then
-  closes. For blocking-shaped I/O: a channel op or a jolt.socket read that would
+  closes. For blocking-shaped I/O: a channel op or a spool.socket read that would
   block parks the fiber and frees its carrier for other work, so thousands of
   these cost thousands of stacks rather than thousands of OS threads. A park works
   anywhere in the body — inside a called function, a try, a loop — because a fiber

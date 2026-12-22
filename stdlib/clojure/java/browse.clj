@@ -17,7 +17,7 @@
 
 ;; Ported from Clojure's own clojure/java/browse.clj. Clojure tries the
 ;; platform's open-url script first and falls back to java.awt.Desktop and then
-;; to a Swing window; jolt has no AWT or Swing, so browse-url is the script path
+;; to a Swing window; spool has no AWT or Swing, so browse-url is the script path
 ;; alone and returns nil instead of opening a window when no script is found.
 ;; Every platform Clojure's own fallbacks cover in practice (macOS /usr/bin/open,
 ;; xdg-open elsewhere) is reached by the script path, so this differs only on a

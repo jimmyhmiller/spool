@@ -1,6 +1,6 @@
-;; These operations are part of Jolt's host contract. Their state lives in
+;; These operations are part of Spool's host contract. Their state lives in
 ;; ordinary compiled Clojure closures. The primitive collection operations
-;; they use are supplied by the Coil runtime.
+;; they use are supplied by the Spool runtime.
 
 
 (defn concat

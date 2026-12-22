@@ -1,4 +1,4 @@
-;; cheshire.core for jolt, implementing the public API of cheshire
+;; cheshire.core for spool, implementing the public API of cheshire
 ;; (github.com/dakrone/cheshire): its names, arities, options and
 ;; pretty-printer defaults, with output checked against cheshire's own.
 ;; Written over clojure.data.json, without Jackson.
@@ -8,7 +8,7 @@
 
 (ns cheshire.core
   "cheshire's public API, for scripts written for babashka, which bundles
-  cheshire. Parsing goes through jolt's built-in clojure.data.json, and
+  cheshire. Parsing goes through spool's built-in clojure.data.json, and
   writing is done here, so the text matches what cheshire (Jackson) writes:
   keyword keys keep their namespace, a ratio is written as a double, NaN and
   the infinities as strings, a java.util.Date with :date-format (UTC), a byte
@@ -87,7 +87,7 @@
                      (fn? key-fn) key-fn
                      (ifn? key-fn) key-fn
                      :else false)
-            v (jolt.host/json-parse-string string kf false nil false false false)]
+            v (spool.host/json-parse-string string kf false nil false false false)]
         (if (and (vector? v) (not strict?))
           (lazy-seq (seq v))
           v)))))
@@ -320,13 +320,13 @@
   create-pretty-printer's result), :escape-non-ascii, :key-fn (applied to
   keyword keys), :date-format (a SimpleDateFormat pattern, written in UTC)."
   ([obj]
-   (or (jolt.host/json-generate-string obj 248 nil)
+   (or (spool.host/json-generate-string obj 248 nil)
        (str (generate-stream obj (StringWriter.) nil))))
   ([obj opts]
    (or (when (or (nil? opts)
                  (and (not (:pretty opts))
                       (not (:key-fn opts))))
-         (jolt.host/json-generate-string obj (if (:escape-non-ascii opts) 250 248) nil))
+         (spool.host/json-generate-string obj (if (:escape-non-ascii opts) 250 248) nil))
        (str (generate-stream obj (StringWriter.) opts)))))
 
 (def ^{:arglists '([string] [string key-fn] [string key-fn array-coerce-fn])}

@@ -1,4 +1,4 @@
-(require '[jolt.scheme :as s])
+(require '[spool.scheme :as s])
 (defn static-check []
   (let [v (s/call "vector" 1 2)]
     (assert (s/call "vector?" v))

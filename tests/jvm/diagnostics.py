@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from jvm_diagnostics import CoilLog, HotSpotLog, counters, gc_windows
+from jvm_diagnostics import SpoolLog, HotSpotLog, counters, gc_windows
 from jvm_samples import DISPATCH, allocation_contexts, resolver, summarize
 
 
@@ -25,13 +25,13 @@ Rhino window end
         self.assertEqual(name, "G1")
         self.assertEqual([event["ns"] for event in w], [82000, 1150000])
         self.assertEqual(empty, [])
-        logged = "Coil GC tracing enabled\nRhino window begin\nCoil GC(7) Pause Young 324000ns\nRhino window end\n"
-        self.assertEqual(gc_windows(logged, "coil", 1),
-                         ("Coil", [[dict(cycle=7, reason="Young", ns=324000)]]))
+        logged = "Spool GC tracing enabled\nRhino window begin\nSpool GC(7) Pause Young 324000ns\nRhino window end\n"
+        self.assertEqual(gc_windows(logged, "spool", 1),
+                         ("Spool", [[dict(cycle=7, reason="Young", ns=324000)]]))
         for bad in (logged.replace("324000ns", "?"), logged.split("\n", 1)[1],
                     logged.split("Rhino window end")[0], logged + "Rhino window end\n"):
             with self.assertRaises(ValueError):
-                gc_windows(bad, "coil", 1)
+                gc_windows(bad, "spool", 1)
 
     def test_exclusive_visits(self):
         report = """    200 Thread_51
@@ -46,12 +46,12 @@ Total number in stack
         trace = (f"JVM method ab 0100 {DISPATCH} ()V\nJVM installed ab 1 1100 256\n"
                  f"optimized {DISPATCH} 256 bytes at 1100\nJVM method ac 1200 helper.read (I)V\n"
                  "direct helper.read 128 bytes at 1200\n")
-        counts = summarize("coil", report, trace, CoilLog(trace))
+        counts = summarize("spool", report, trace, SpoolLog(trace))
         self.assertEqual((counts["total"], counts["dispatch"], counts["unassigned"]), (200, 90, 20))
         self.assertEqual(counts["methods"][1], dict(name="helper.read", descriptor="(I)V", tier="direct", hits=60))
         self.assertEqual(counts["native"], [dict(name="clj.heap.run-cycle!", image="clj", hits=30)])
         with self.assertRaises(ValueError):
-            summarize("coil", report.replace("30 clj.", "91 clj."), trace, CoilLog(trace))
+            summarize("spool", report.replace("30 clj.", "91 clj."), trace, SpoolLog(trace))
 
     def test_overlapping_ranges(self):
         find = resolver([(0, 40, "one", "c2"), (5, 10, "two", "c1"), (40, 80, "three", "c2")])
@@ -105,7 +105,7 @@ primitive call Test.pending in Test.run at bytecode 3
 JVM end-plan ab 3
 guard Test.run 1 calc 5 12 0
 """
-        compiled = CoilLog(trace)
+        compiled = SpoolLog(trace)
         self.assertNotIn(("Test.run", "(I)V"), compiled.active)
         with self.assertRaises(ValueError):
             compiled.unique("Test.run")
@@ -142,7 +142,7 @@ guard Test.run 1 calc 5 12 0
         self.assertEqual(d["copy_budget"]["saved_bytes"], 15)
         self.assertEqual(d["copy_budget"]["added"], 1)
         with self.assertRaises(ValueError):
-            CoilLog(trace.replace("28 of 150", "151 of 150")).evidence(("Test.run", "()V"))
+            SpoolLog(trace.replace("28 of 150", "151 of 150")).evidence(("Test.run", "()V"))
         self.assertEqual(d["copy_lengths"], [dict(first=1, second=2, bci=51)])
         self.assertEqual([{k: v for k, v in s.items() if k != "frames"} for s in d["scalar_objects"]],
                          [dict(type="fixture.Direct", method="Test.run", call=None, bci=14, strategy="fields"),
@@ -154,13 +154,13 @@ guard Test.run 1 calc 5 12 0
         inner = dict(method="B.create", descriptor="(D)V", bci=2)
         leaf = dict(method="java.lang.Double.valueOf", descriptor="(D)Ljava/lang/Double;", bci=0)
         kind = "java.lang.Double"
-        coil = [dict(type=kind, frames=[inner], strategy="deferred")]
+        spool = [dict(type=kind, frames=[inner], strategy="deferred")]
         c2 = [dict(type=kind, frames=[outer, inner, leaf]), dict(type=kind, frames=[inner, leaf]),
               dict(type=kind, frames=[dict(inner, descriptor="(I)V"), leaf]),
               dict(type=kind, frames=[outer, dict(inner, bci=5), leaf])]
-        rows = allocation_contexts(coil, c2)
+        rows = allocation_contexts(spool, c2)
         self.assertEqual(len(rows), 4)
-        common = next(r for r in rows if r["coil"])
+        common = next(r for r in rows if r["spool"])
         self.assertEqual(common["jvm"], [c2[1]])
         self.assertEqual(len(common["related"]), 1)
         self.assertEqual(rows[common["related"][0]]["jvm"], [c2[0]])

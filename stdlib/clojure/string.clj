@@ -3,8 +3,8 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-; Jolt Standard Library: clojure.string
-; String manipulation functions using Jolt core string interop.
+; Spool Standard Library: clojure.string
+; String manipulation functions using Spool core string interop.
 
 (ns clojure.string
   (:refer-clojure :exclude [replace reverse]))

@@ -3,7 +3,7 @@
 ;; run from the repository root with either CLI.
 ;;   deps='{:deps {org.clojure/clojurescript {:mvn/version "1.11.132"}}}'
 ;;   clojure -Srepro -Sdeps "$deps" -M tests/cljs-instant.clj
-;;   build/clj -Sdeps "$deps" tests/cljs-instant.clj
+;;   build/spool -Sdeps "$deps" tests/cljs-instant.clj
 (ns cljs-instant
   (:require [cljs.js-deps]
             [cljs.tagged-literals :as tags]

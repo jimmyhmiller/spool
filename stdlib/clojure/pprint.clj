@@ -968,7 +968,7 @@ exactly equivalent to (pprint *1)."
     arg-navigator))
 
 ;;======================================================================
-;; real-number formatting (~F, ~$) — lifted from the JVM cl_format.clj. jolt is
+;; real-number formatting (~F, ~$) — lifted from the JVM cl_format.clj. spool is
 ;; JVM-like (real chars, ratios), so the JVM mantissa/exponent decomposition via
 ;; (.toString Double) ports directly. convert-ratio collapses to (double x); the
 ;; bigdec subnormal-precision fallback is a documented residual corner.
@@ -1411,7 +1411,7 @@ exactly equivalent to (pprint *1)."
     navigator))
 
 ;;======================================================================
-;; ~( ~) case conversion. The JVM streams through a proxy Writer; jolt accumulates
+;; ~( ~) case conversion. The JVM streams through a proxy Writer; spool accumulates
 ;; into a StringBuilder, so we capture the clause output then apply the transform.
 ;;======================================================================
 

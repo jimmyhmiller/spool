@@ -1,12 +1,12 @@
 (ns shapes.install
   "Provides org.shapes.Point and org.shapes.Side, as an add-on library of Jolt
   provides Java classes."
-  (:require [jolt.host :as host]
+  (:require [spool.host :as host]
             [shapes.util :as u]))
 
 (defn point [x y]
   (-> (host/tagged-table :shapes/point) (host/ref-put! :x x) (host/ref-put! :y y)))
-(defn point? [p] (and (host/table? p) (= :shapes/point (host/ref-get p :jolt/type))))
+(defn point? [p] (and (host/table? p) (= :shapes/point (host/ref-get p :spool/type))))
 (defn- x [p] (host/ref-get p :x))
 (defn- y [p] (host/ref-get p :y))
 
@@ -25,7 +25,7 @@
 (__register-compare! (fn [a b] (and (point? a) (point? b))) (fn [a b] (compare [(x a) (y a)] [(x b) (y b)])))
 
 (def sides (vec (for [n ["LEFT" "RIGHT"]] (host/ref-put! (host/tagged-table :shapes/side) :name n))))
-(defn side? [s] (and (host/table? s) (= :shapes/side (host/ref-get s :jolt/type))))
+(defn side? [s] (and (host/table? s) (= :shapes/side (host/ref-get s :spool/type))))
 (__register-class! side? (fn [_] "org.shapes.Side") (fn [_] ["org.shapes.Side" "java.lang.Enum" "java.lang.Object"]))
 (host/register-enum! "org.shapes.Side" (map (fn [s] [(host/ref-get s :name) s]) sides))
 

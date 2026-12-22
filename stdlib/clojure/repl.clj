@@ -3,7 +3,7 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-; Jolt Standard Library: clojure.repl
+; Spool Standard Library: clojure.repl
 ; Partial port from Clojure 1.12's clojure.repl: the special-form documentation
 ; data (special-doc-map / special-doc) and the metadata-driven interactive fns
 ; (doc, find-doc, apropos, dir) plus demunge, and the stack-trace fns (pst,
@@ -110,7 +110,7 @@ itself (not its value) is returned. The reader macro #'x expands to (var x)."}})
 (defn- namespace-doc [nspace]
   (assoc (meta nspace) :name (ns-name nspace)))
 
-; Verbatim from Clojure minus the trailing spec block (jolt's image carries no
+; Verbatim from Clojure minus the trailing spec block (spool's image carries no
 ; clojure.spec, so there is no fnspec to describe).
 (defn- print-doc [{n :ns
                    nm :name
@@ -152,7 +152,7 @@ itself (not its value) is returned. The reader macro #'x expands to (var x)."}})
                              (re-find (re-matcher re (str (:name m))))))]
                (print-doc m))))
 
-; Verbatim minus the keyword branch (spec lookup — no clojure.spec on jolt).
+; Verbatim minus the keyword branch (spec lookup — no clojure.spec on spool).
 (defmacro doc
   "Prints documentation for a var or special form given its name"
   {:added "1.0"}
@@ -224,7 +224,7 @@ str-or-pattern."
   [n]
   `(println (or (source-fn '~n) (str "Source not found"))))
 
-;; The reference stops at a CompilerException that names a source file; jolt's
+;; The reference stops at a CompilerException that names a source file; spool's
 ;; compile errors carry their position as ex-data instead, so the walk is the
 ;; plain cause chain.
 (defn root-cause

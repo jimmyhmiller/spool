@@ -1,6 +1,6 @@
 ;; A go block that is woken moves to the carrier of the one that woke it.
 ;; Other carriers have to take it from there if that one is busy.
-(require '[clojure.core.async :as a] '[jolt.fibers :as f])
+(require '[clojure.core.async :as a] '[spool.fibers :as f])
 (f/set-carrier-count! 4)
 (defn check [what expected actual]
   (when-not (= expected actual) (throw (ex-info (str what) {:expected expected :actual actual}))))

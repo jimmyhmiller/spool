@@ -9,7 +9,7 @@
 (ns ^{:skip-wiki true} clojure.core.async.impl.dispatch
   "The workload -> Executor mapping core.async.flow runs its processes on.
 
-  Upstream this namespace is also core.async's own go-block dispatcher; on jolt
+  Upstream this namespace is also core.async's own go-block dispatcher; on spool
   the channel runtime is Scheme (host/chez/java/async.ss) and dispatches itself,
   so what remains here is the executor registry flow asks for by workload tag.
 
@@ -17,7 +17,7 @@
   the same carriers:
 
     :io      a fiber. Blocking-shaped I/O that the runtime can see — channel ops,
-             jolt.socket reads, subprocess pipes — PARKS and frees its carrier, so
+             spool.socket reads, subprocess pipes — PARKS and frees its carrier, so
              a flow can hold far more :io processes than there are threads, and
              each costs a stack rather than an OS thread. A flow process's loop is
              mostly channel ops, which is exactly this shape.

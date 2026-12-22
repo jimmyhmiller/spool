@@ -5,7 +5,7 @@ import org.mozilla.javascript.Script;
 import org.mozilla.javascript.Scriptable;
 import org.mozilla.javascript.ScriptableObject;
 
-/** One driver for the Java launchers and standalone Coil applications. */
+/** One driver for the Java launchers and standalone Spool applications. */
 public final class RhinoBench {
     private static Script load(Context cx, String[] args) throws ReflectiveOperationException {
         if (args[0].equals("jsc") && args.length == 7) {

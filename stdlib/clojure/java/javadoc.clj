@@ -13,9 +13,9 @@
   (:require [clojure.java.browse :refer [browse-url]])
   (:import (java.io File)))
 
-;; Ported from Clojure's own clojure/java/javadoc.clj. The only jolt-specific
+;; Ported from Clojure's own clojure/java/javadoc.clj. The only spool-specific
 ;; part is fill-in-module-name: a %s in a javadoc URL is the JDK 9+ module name,
-;; and jolt has no module system, so a URL carrying one is left with the %s
+;; and spool has no module system, so a URL carrying one is left with the %s
 ;; unfilled rather than throwing. The default *core-java-api* below has no %s, so
 ;; this is reached only by a URL the caller supplied through add-remote-javadoc.
 

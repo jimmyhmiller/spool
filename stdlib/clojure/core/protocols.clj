@@ -1,4 +1,4 @@
-;; The reduce/datafy extension points core exposes as protocols. jolt implements
+;; The reduce/datafy extension points core exposes as protocols. spool implements
 ;; reduce natively over its own collections, so these exist for the libraries that
 ;; EXTEND them to their own types (and for the ones that merely :refer a name, as
 ;; instaparse does with IKVReduce) — not as the path core's own reduce takes.

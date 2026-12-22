@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Java startup, warmup and sustained work on Coil and HotSpot."""
+"""Compare Java startup, warmup and sustained work on Spool and HotSpot."""
 import argparse
 import csv
 import hashlib
@@ -17,16 +17,16 @@ from pathlib import Path
 from statistics import median
 
 from rhino_cases import CASES as SCRIPTS, JAR, JAR_HASH
-from jvm_diagnostics import HotSpotLog, CoilLog, counters, gc_windows
+from jvm_diagnostics import HotSpotLog, SpoolLog, counters, gc_windows
 from jvm_samples import compiled_methods, summarize as execution_samples
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "bench/jvm"
 RHINO = ROOT / "bench/rhino"
-COIL = ROOT / "build/clj"
+SPOOL = ROOT / "build/spool"
 RULES = ROOT / "src/jvm/java.rules"
 DEST = ROOT / "build/bench-jvm"
-RUNTIMES = ("coil", "jvm")
+RUNTIMES = ("spool", "jvm")
 KERNELS = {
     "mandelbrot": (600, "Mandelbrot", "600 × 400 points, up to 128 iterations each"),
     "collatz": (200000, "Collatz", "200,000 starting values with 64-bit arithmetic"),
@@ -44,7 +44,7 @@ TOLERANCE, STREAK = 1.10, 3
 INTERPRETED = "org.mozilla.javascript.InterpretedFunction"
 LOOP = "org.mozilla.javascript.Interpreter.interpretLoop"
 ENV = {k: v for k, v in os.environ.items()
-       if not k.startswith(("COIL_CLOJURE_", "JOLT_", "DECLARATIVE_"))
+       if not k.startswith(("SPOOL_", "SPOOL_", "DECLARATIVE_"))
        and k not in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
                      "JDK_JAVAC_OPTIONS")}
 
@@ -71,21 +71,21 @@ def launch(work, java, vm, args, flags, diagnostic=None):
     # selector belongs inside the startup timer. Drain stderr separately so
     # even a large diagnostic trace cannot fill a pipe and stall the child.
     env = ENV.copy()
-    if vm == "coil":
-        command = [COIL, "--java", *flags]
-        env["COIL_CLOJURE_HOME"] = str(ROOT)
+    if vm == "spool":
+        command = [SPOOL, "--java", *flags]
+        env["SPOOL_HOME"] = str(ROOT)
         if diagnostic == "allocation":
-            env["COIL_CLOJURE_TRACE_GC"] = "1"
+            env["SPOOL_TRACE_GC"] = "1"
         elif diagnostic:
-            env["COIL_CLOJURE_TRACE_NATIVE"] = "1"
+            env["SPOOL_TRACE_NATIVE"] = "1"
         if diagnostic == "verify":
-            env["COIL_CLOJURE_EXPLAIN_JAVA_RULES"] = "1"
+            env["SPOOL_EXPLAIN_JAVA_RULES"] = "1"
             # The Java frame tracer forces calls through the dispatcher.
             # Only enable it where we need to correlate OSR entry PCs.
             if "bench.Warm" in args:
-                env["COIL_CLOJURE_TRACE_JAVA"] = "1"
+                env["SPOOL_TRACE_JAVA"] = "1"
             else:
-                env["COIL_CLOJURE_JAVA_GUARDS"] = LOOP
+                env["SPOOL_JAVA_GUARDS"] = LOOP
     else:
         command = [java]
         if diagnostic == "allocation":
@@ -238,7 +238,7 @@ def allocation(work, java, vm, name, case, flags):
 def sample_thread(work, java, vm, name, case, flags):
     _, trace = run_case(work, java, vm, name, case, flags, "sample")
     report, xml = work / "execution.sample", work / "c2.xml"
-    log = CoilLog(trace) if vm == "coil" else HotSpotLog(xml)
+    log = SpoolLog(trace) if vm == "spool" else HotSpotLog(xml)
     counts = execution_samples(vm, report.read_text(), trace, log)
     report.unlink()
     if vm == "jvm":
@@ -248,7 +248,7 @@ def sample_thread(work, java, vm, name, case, flags):
 
 def verify(work, java, name, case, flags):
     _, jit = run_case(work, java, "jvm", name, case, flags, "verify")
-    _, trace = run_case(work, java, "coil", name, case, flags, "verify")
+    _, trace = run_case(work, java, "spool", name, case, flags, "verify")
     rhino = case["kind"] == "rhino"
     target = LOOP if rhino else "bench.Warm." + name
     hotspot = "::".join(target.rsplit(".", 1))
@@ -259,12 +259,12 @@ def verify(work, java, name, case, flags):
     transfers = [int(bci) for _, pc in builds for bci, addr in resumed if pc == addr]
     if 4 not in levels or not builds:
         raise RuntimeError(f"Expected both compilers to optimize {target}, levels {levels}, builds {builds}")
-    compiled = CoilLog(trace)
+    compiled = SpoolLog(trace)
     key = compiled.unique(target)
     c2 = HotSpotLog(work / "c2.xml").evidence(key)
     (work / "c2.xml").unlink()
-    coil = {**compiled.evidence(key), **counters(trace, target)}
-    if coil["compilations"] != len(builds) or coil["coil_optimized_bytes"] != int(builds[-1][0]):
+    spool = {**compiled.evidence(key), **counters(trace, target)}
+    if spool["compilations"] != len(builds) or spool["spool_optimized_bytes"] != int(builds[-1][0]):
         raise ValueError(f"Inconsistent published code map for {target}")
     if rhino:
         if "direct org.mozilla.javascript.Parser.parse " not in trace:
@@ -275,20 +275,20 @@ def verify(work, java, name, case, flags):
              for (owner, desc), (_, plan) in sorted(compiled.active.items())
              for bci in re.findall(r"^expand jvm\.localDouble in " + re.escape(owner) + r" at bytecode (\d+)$",
                                    plan, re.M)]
-    inlined = {s["callee"] for s in coil["sites"] if s["action"] == "inline"}
+    inlined = {s["callee"] for s in spool["sites"] if s["action"] == "inline"}
     if not flags:
         if name == "integrate" and "bench.Warm$Arc.value" not in inlined:
             raise RuntimeError("Missing interface inlining")
         if name in ("Numeric", "Mandelbrot"):
             for callee in ("doGetVar", "doSetVar", "doAdd", "doArithmetic", "doCompare"):
-                counts = [r for r in coil["guards"] if r["bci"] == -1 and r["method"] == callee]
+                counts = [r for r in spool["guards"] if r["bci"] == -1 and r["method"] == callee]
                 if ("org.mozilla.javascript.Interpreter." + callee not in inlined or len(counts) != 1
                         or counts[0]["misses"] * 20 > counts[0]["count"]):
                     raise RuntimeError(f"Expected at least 95% fast path coverage in {name} {callee}: {counts}")
-            if not coil["nested"] or not coil["scalar_doubles"]:
+            if not spool["nested"] or not spool["scalar_doubles"]:
                 raise RuntimeError(f"Missing nested arithmetic or scalar replacement in {name}")
     case["diagnostic"] = dict(target=target, descriptor=key[1], hotspot_levels=levels, transfer_bcis=transfers,
-                              local_doubles=boxes, c2=c2, **coil)
+                              local_doubles=boxes, c2=c2, **spool)
     if rhino:
         case["diagnostic"]["allocation"] = {
             vm: allocation(work, java, vm, name, case, flags) for vm in RUNTIMES}
@@ -297,7 +297,7 @@ def verify(work, java, name, case, flags):
         for vm in RUNTIMES:
             samples[vm], logs[vm] = sample_thread(work, java, vm, name, case, flags)
         case["diagnostic"]["samples"] = samples
-        case["diagnostic"].update(compiled_methods(samples, logs["coil"], logs["jvm"]))
+        case["diagnostic"].update(compiled_methods(samples, logs["spool"], logs["jvm"]))
     print(f"Verified {case['kind']} {name} on both runtimes", flush=True)
 
 
@@ -364,14 +364,14 @@ def inputs(work, rhino, flags):
     paths = sources(rhino)
     if rhino:
         paths.extend(RHINO / "js" / (name + ".js") for name in SCRIPTS)
-    if output(COIL, "--java", "--print-rules") != RULES.read_text().strip():
-        raise RuntimeError("The embedded Java rules do not match src/jvm/java.rules. Rebuild build/clj.")
+    if output(SPOOL, "--java", "--print-rules") != RULES.read_text().strip():
+        raise RuntimeError("The embedded Java rules do not match src/jvm/java.rules. Rebuild build/spool.")
     # Ask the actual rule reader for the resolved import graph. Bundled
     # policies are covered by the executable hash.
-    files = output(COIL, "--java", *flags, "--rule-files").splitlines()
+    files = output(SPOOL, "--java", *flags, "--rule-files").splitlines()
     config = (ROOT / "build/libclj.a.config").read_text().splitlines()
     local = config[2] if len(config) > 2 else ""
-    return {"coil_sha256": sha(COIL), "rules_sha256": sha(RULES),
+    return {"spool_sha256": sha(SPOOL), "rules_sha256": sha(RULES),
             "rule_files": files, "overlay_sha256": {f: sha(Path(f)) for f in files if Path(f).is_absolute()},
             "backend_local": bool(local),
             "backend_revision": local or re.search(r'native-backend = .*sha = "([a-f0-9]+)"',
@@ -403,7 +403,7 @@ def metadata(work, jdk, rhino, flags):
         "platform": platform.platform(), "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
         "java": output(jdk / "java", "-version"), "javac": output(jdk / "javac", "-version"),
         "compiler": "javac --release 21 -g", "rhino": "1.7.15" if rhino else None,
-        "runtime_commands": {"jvm": str(jdk / "java"), "coil": ["build/clj", "--java", *flags]},
+        "runtime_commands": {"jvm": str(jdk / "java"), "spool": ["build/spool", "--java", *flags]},
         "rules": RULES.read_text(), "overlay": flags[-1] if flags else None,
         **inputs(work, rhino, flags),
         "warmup_batches": WARMUP, "measured_batches": SAMPLES, "calls_per_batch": BATCH,
@@ -417,7 +417,7 @@ def metadata(work, jdk, rhino, flags):
                   "than the process's warm time per operation. Work to warm includes the first call. "
                   "Null means no such streak was observed.",
         "statistic": "Median across processes. Java uses the median final batch divided by four. "
-                     "Rhino uses total final-window time divided by total executions. Time ratio is Coil / HotSpot.",
+                     "Rhino uses total final-window time divided by total executions. Time ratio is Spool / HotSpot.",
     }
 
 
@@ -462,7 +462,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--verify-only", action="store_true", help="Check outputs and compilation without measuring")
     cli.add_argument("--rhino", action="store_true", help="Also run Rhino 1.7.15 in interpreter mode")
-    cli.add_argument("--rules", type=Path, help="Apply a Stogir Java rules file to all Coil processes")
+    cli.add_argument("--rules", type=Path, help="Apply a Stogir Java rules file to all Spool processes")
     opts = cli.parse_args()
     flags = ["--rules", str(opts.rules.resolve(strict=True))] if opts.rules else []
     signal.signal(signal.SIGALRM, timeout)

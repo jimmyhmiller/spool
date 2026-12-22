@@ -1,4 +1,4 @@
-(require '[clojure.core.async :as a] '[jolt.fibers :as f])
+(require '[clojure.core.async :as a] '[spool.fibers :as f])
 (f/set-carrier-count! 2)
 
 (defn check-stacks [n]

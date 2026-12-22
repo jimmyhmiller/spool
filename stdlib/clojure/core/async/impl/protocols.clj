@@ -4,7 +4,7 @@
 ;; Upstream's file has the same shape, minus the cycle.
 (ns clojure.core.async.impl.protocols
   (:refer-clojure :exclude [take!])
-  (:require [jolt.host :as host]))
+  (:require [spool.host :as host]))
 
 (defprotocol Handler
   (active? [h])
@@ -87,7 +87,7 @@
 ;; `when`, not the `and` it resembles. The registry reads nil as "not mine, ask
 ;; the next check" and anything non-nil as final, so an `and` — which returns
 ;; false for every name it does not own — would stop the walk and veto the
-;; instance checks registered after this one (jolt.socket, jolt.time and
+;; instance checks registered after this one (spool.socket, spool.time and
 ;; java.time all register checks).
 (clojure.core/__register-instance-check!
  (fn [class-name val]

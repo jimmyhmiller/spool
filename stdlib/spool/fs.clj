@@ -1,0 +1,15 @@
+(ns spool.fs
+  "File-system utilities: paths, files, directories, globbing, copy/move,
+  timestamps, POSIX permissions, and symbolic links. The implementation is the
+  vendored babashka.fs; spool.fs is the public surface and exposes only the
+  operations Spool fully supports on this host.
+
+  Path-valued results are java.nio.file.Path values. See
+  https://github.com/babashka/fs for the API of each function."
+  (:require [babashka.fs]
+            [spool.util :refer [import-vars]])
+  (:refer-clojure :exclude [exists? slurp spit]))
+
+;; The whole surface, zip/unzip/gzip/gunzip included: they run on the runtime's
+;; java.util.zip (host/chez/java/zip-*.ss), which every spool binary carries.
+(import-vars babashka.fs)

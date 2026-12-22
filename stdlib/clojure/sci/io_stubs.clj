@@ -1,8 +1,8 @@
-; Minimal sci.impl.io stub for the Jolt bootstrap.
+; Minimal sci.impl.io stub for the Spool bootstrap.
 ; SCI's real io.cljc needs JVM/CLJS-only features (System/getenv, *print-meta*,
-; thread-local *out* binding). Jolt has native I/O, so we provide just the names
+; thread-local *out* binding). Spool has native I/O, so we provide just the names
 ; that sci.impl.namespaces references when building the clojure.core binding map,
-; backed by Jolt's native equivalents. (Only references symbols Jolt defines.)
+; backed by Spool's native equivalents. (Only references symbols Spool defines.)
 (ns sci.impl.io
   (:refer-clojure :exclude [newline flush pr prn print println pr-str prn-str print-str
                             println-str printf print-simple read-line with-out-str

@@ -1,9 +1,9 @@
 # Native compiler bootstrap
 
-`jolt.ir` is portable Clojure data exported from the checkout of Jolt at
+`spool.ir` is portable Clojure data derived from the checkout of Jolt at
 `6a659de` (upstream `6e73381`). It contains the prelude, macros, analyzer,
 IR definitions, operation registry, and optimization passes in dependency
-order. It excludes Jolt's Scheme code generator. The derived data is covered
+order, with the names of Spool. It excludes Jolt's Scheme code generator. The derived data is covered
 by the original [license](LICENSE) and [notices](NOTICE).
 
 The ordinary build takes this seed as input and needs only Coil and its

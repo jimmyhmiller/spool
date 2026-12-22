@@ -2,11 +2,11 @@
 ;;
 ;; sci.impl.{parser,read,load,macroexpand,resolve,proxy,reify} implement SCI's
 ;; reader, loader, macroexpander and JVM proxy/reify support. On the JVM those
-;; lean on tools.reader, java.io and reflection; Jolt has its own native
+;; lean on tools.reader, java.io and reflection; Spool has its own native
 ;; reader/loader, so rather than load SCI's host implementation we provide just
 ;; the var names that sci.impl.namespaces references when it builds the
 ;; clojure.core binding map. The map is built at load time but these are only
-;; *called* through SCI's own runtime, which Jolt replaces — so no-op
+;; *called* through SCI's own runtime, which Spool replaces — so no-op
 ;; placeholders are sufficient. (They must be non-nil so `:refer` re-interns
 ;; them: interning a nil-valued var drops the binding.)
 

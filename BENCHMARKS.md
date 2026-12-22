@@ -1,6 +1,6 @@
-# Comparing Coil Clojure with Jolt and JVM Clojure
+# Comparing Spool with Jolt and JVM Clojure
 
-Build and measure on Apple Silicon macOS. By default, `make build/clj`
+Build and measure on Apple Silicon macOS. By default, `make build/spool`
 uses Coil's `--release --backend native -O2` for the runtime and its
 built-in JVM compatibility modules. Use a Coil compiler built with
 Stogir's symbol address allocation fix (`4f487fd`). The backend in
@@ -9,8 +9,8 @@ functions. The first build needs access to that revision. The comparison
 also needs a checkout of Jolt, a Chez installation with its kernel
 development files, the Clojure CLI, a JDK and Python 3.
 
-For [Java startup, warmup and sustained execution on Coil and HotSpot](JVM.md#measure-java-startup-and-warmup),
-run `make bench-jvm`. It requires the Coil build, JDK 21 and Python 3.
+For [Java startup, warmup and sustained execution on Spool and HotSpot](JVM.md#measure-java-startup-and-warmup),
+run `make bench-jvm`. It requires the Spool build, JDK 21 and Python 3.
 Use `make bench-jvm ARGS=--rhino` to include the JavaScript interpreter
 from the unmodified Rhino 1.7.15 JAR. The report at
 `build/bench-jvm/index.html` includes separate compiler diagnostics.
@@ -19,7 +19,7 @@ Use `tools/bench-jvm --rhino --rules app.rules` to apply one
 
 ## Thread safety
 
-**Rebuild old Coil Clojure programs that use cached pools or futures before
+**Rebuild old Spool programs that use cached pools or futures before
 running them.** Earlier binaries could create thousands of native threads
 while the first workers waited for the submitting thread to let them run. On this Mac the OS panicked twice during this workload.
 An existing standalone executable embeds its runtime. Installing a new
@@ -27,12 +27,12 @@ compiler or setting an environment variable cannot update it.
 
 The runtime reserves capacity before creating a native thread. The
 default budget is 256, including the main thread, scheduler carriers and
-workers across pools. Set `COIL_CLOJURE_MAX_NATIVE_THREADS` to an integer
+workers across pools. Set `SPOOL_MAX_NATIVE_THREADS` to an integer
 from 1 through 256 to lower the limit. An exhausted budget raises
 `OutOfMemoryError` with the message `native thread limit reached`.
 Virtual threads and the built-in Clojure future and agent pools share
 carriers. Native libraries can create their own threads outside this
-budget. Set `COIL_CLOJURE_STATS=1` to see the peak count of registered
+budget. Set `SPOOL_STATS=1` to see the peak count of registered
 native threads and the configured limit at exit.
 
 Use `tools/bench` for the cached-pool workload. It first tests the
@@ -40,7 +40,7 @@ Use `tools/bench` for the cached-pool workload. It first tests the
 the expected failure. Only then does it run the 60,000-task input with
 a budget of 72, check the result and verify the 64-worker rendezvous
 fits. It also monitors the process independently on macOS. The reference
-runtimes lack this admission check, so `executors` runs only on Coil and
+runtimes lack this admission check, so `executors` runs only on Spool and
 is excluded from all speedups.
 
 Methods of Clojure objects, such as a comparator or the `equals` of a key,
@@ -75,7 +75,7 @@ The hardware budget caps this allowance at 1/128 of physical memory
 bounded to 16–128 MiB. The working set itself is always a lower bound.
 During bootstrap the collector uses the hardware budget.
 
-Set `COIL_CLOJURE_GC_HEADROOM_MB` to an integer from 1 through 4096 to use
+Set `SPOOL_GC_HEADROOM_MB` to an integer from 1 through 4096 to use
 the previous manual policy. It grants at least that much space or the
 size of the live heap, whichever is greater, and can double the requested
 headroom as the working set grows. This is an allocation budget between
@@ -91,11 +91,11 @@ that executable raises `UnsupportedOperationException`. Use `--include`
 to bundle namespaces that the application will require by name.
 
 ```sh
-bin/jolt build -m my.app -o app
-bin/jolt build --no-jit -m my.app --include my.plugin -o app-small
+bin/spool build -m my.app -o app
+bin/spool build --no-jit -m my.app --include my.plugin -o app-small
 ```
 
-Setting `COIL_CLOJURE_NO_JIT=1` at run time is useful for checking whether
+Setting `SPOOL_NO_JIT=1` at run time is useful for checking whether
 a normal application needs dynamic compilation. Only the build option
 removes the compiler from the file.
 
@@ -103,12 +103,12 @@ The linker stores literal streams and groups of precompiled arm64 procedures
 using the macOS compression library. Startup loads the initializers. The
 first call into a group expands the native code into a write-protected
 `MAP_JIT` arena. Both application modes use this loader. For ordinary
-linked text, set `COIL_CLOJURE_PACK=0` when building the application.
-`COIL_CLOJURE_SYMBOLS=1` also retains the function names for debuggers.
+linked text, set `SPOOL_PACK=0` when building the application.
+`SPOOL_SYMBOLS=1` also retains the function names for debuggers.
 The application and kernel image formats changed together. Rebuild the
-compiler with `make build/clj` before rebuilding applications.
+compiler with `make build/spool` before rebuilding applications.
 
-On Darwin arm64, `jolt.ffi` resolves a C symbol once. Eligible fixed
+On Darwin arm64, `spool.ffi` resolves a C symbol once. Eligible fixed
 integer and pointer calls use the function address directly. A native
 ABI adapter handles the other signatures and callbacks without libffi.
 The existing blocking and error capture options still apply. The
@@ -145,7 +145,7 @@ that waits indefinitely for an undelivered promise.
 
 * The harness gets the workload names and arguments from Jolt and copies
   the unmodified sources into private temporary directories. It builds
-  a fresh standalone executable for each of Coil Clojure and Jolt
+  a fresh standalone executable for each of Spool and Jolt
   (`--direct-link --opt`). JVM Clojure runs the same namespace with
   `clojure -Sdeps '{:paths ["."]}' -M -m`.
 * Each process uses the benchmark's warmups, timing boundaries and
@@ -162,11 +162,11 @@ that waits indefinitely for an undelivered promise.
   their full input sizes outside the measurement processes. The GC
   control reports collection timings instead of a computed result.
 * `hash-eq` includes the record class symbol in each hash. Jolt uses
-  `hash-eq.Point`, while Coil and the JVM use `hash_eq.Point`. The checker
+  `hash-eq.Point`, while Spool and the JVM use `hash_eq.Point`. The checker
   verifies the record contributions and compares the remaining totals
   separately. If the raw totals differ the harness also reports speedups
   with that workload excluded.
-* A speedup is the reference time divided by Coil's time. The geometric
+* A speedup is the reference time divided by Spool's time. The geometric
   mean gives each workload equal weight. For the comparison against the
   faster reference on each row, the numerator is the smaller of the two
   reference times. A tie does not count as a win.
@@ -190,7 +190,7 @@ small Ring, Hiccup, HoneySQL and JSON web application under `wrk`, and loading
 HoneySQL from source with each runtime's own compiler.
 
 ```sh
-make build/clj && tools/bench-apps --rounds 3 --warm 15 --secs 5
+make build/spool && tools/bench-apps --rounds 3 --warm 15 --secs 5
 tools/bench-apps --rounds 1 --warm 2 --secs 2 json-read format
 ```
 
@@ -198,36 +198,30 @@ It needs `git`, `wrk`, the Clojure CLI and the Jolt checkout. The results must
 match on every runtime or the row reads `DIFFERS`. The `PATCHES` list in the
 script has the source changes the libraries need, which are the same on every
 runtime. Sockets come from `java.net` on the JVM and from BSD calls through
-`jolt.ffi` on Jolt and Coil, because Coil has no `java.net` sockets.
+`spool.ffi` on Jolt and Spool, because Spool has no `java.net` sockets.
 
 18 December 2026, Apple M2 Max, Clojure 1.11.1 on JDK 21.0.1, Jolt 6a659de.
-Median of three processes, 15 seconds of warmup in each. "Before" is Coil
-Clojure at the start of the same day:
+Median of three processes, 15 seconds of warmup in each.
 
-| Workload | Before | Coil | Jolt | JVM |
-|---|---:|---:|---:|---:|
-| Compile HoneySQL (ms) | 58.9 | 57.9 | 288.3 | 98.9 |
-| HoneySQL queries (ms) | 59.7 | 30.8 | 61.1 | 22.3 |
-| Formatter (ms) | 5,699 | 337 | 460 | 896 |
-| JSON write (ms) | 106.1 | 2.19 | 15.4 | 1.38 |
-| JSON read (ms) | 365.8 | 3.33 | 19.5 | 1.40 |
-| HTTP JSON, 1 connection (req/s) | 875 | 11,114 | 3,588 | 12,555 |
-| HTTP JSON, 8 connections (req/s) | 880 | 53,305 | 15,509 | 43,337 |
-| HTTP HTML, 1 connection (req/s) | 1,529 | 10,953 | 5,039 | 11,507 |
-| HTTP HTML, 8 connections (req/s) | 1,611 | 51,352 | 9,024 | 47,495 |
+| Workload | Spool | Jolt | JVM |
+|---|---:|---:|---:|
+| Compile HoneySQL (ms) | 57.9 | 288.3 | 98.9 |
+| HoneySQL queries (ms) | 30.8 | 61.1 | 22.3 |
+| Formatter (ms) | 337 | 460 | 896 |
+| JSON write (ms) | 2.19 | 15.4 | 1.38 |
+| JSON read (ms) | 3.33 | 19.5 | 1.40 |
+| HTTP JSON, 1 connection (req/s) | 11,114 | 3,588 | 12,555 |
+| HTTP JSON, 8 connections (req/s) | 53,305 | 15,509 | 43,337 |
+| HTTP HTML, 1 connection (req/s) | 10,953 | 5,039 | 11,507 |
+| HTTP HTML, 8 connections (req/s) | 51,352 | 9,024 | 47,495 |
 
 Threads run Clojure code in parallel. With 8 connections the server handles
-about five times as many requests as with one. The HTTP rows for Coil are
+about five times as many requests as with one. The HTTP rows for Spool are
 from a later build than the other rows and from a single server process. The
-JSON rows for Coil are medians of three runs of the latest build, on a machine
+JSON rows for Spool are medians of three runs of the latest build, on a machine
 that was busy with other work.
 
 The compiler turns `transduce`, `into` with a transducer, `mapv`, `filterv`,
 `run!` and `reduce` with a function literal into single loops
 (`src/compiler/folds.coil`, `src/rt/spans.coil`). Over 1,000 items `transduce`
-went from 28.6 to 1.7 microseconds and `into` from 27.5 to 5.4, against 2.3
-and 7.5 on the JVM.
-
-Copying small functions into their callers was tried and dropped. Loops that do
-little but call got about 10% faster, no application did, and the code of
-`clojure.core` grew by 14%.
+takes 1.7 microseconds and `into` 5.4, against 2.3 and 7.5 on the JVM.

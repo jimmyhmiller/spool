@@ -26,7 +26,7 @@
   (same :included @(requiring-resolve 'dirlib.included/here)))
 
 (defn check-reading [url]
-  (same "jar:file:jolt-embedded-resources.jar!/dirlib/pixel.png" (str url))
+  (same "jar:file:spool-embedded-resources.jar!/dirlib/pixel.png" (str url))
   (same "jar" (.getProtocol url))
   (same pixel (bytes-of (io/input-stream url)))
   (same pixel (bytes-of (io/input-stream (str url))))
@@ -41,7 +41,7 @@
     (with-open [in (io/input-stream url)] (io/copy in file))
     (same pixel (bytes-of (io/input-stream file)))
     (io/delete-file file))
-  (same "jar:file:jolt-embedded-resources.jar!/a%20b%25%5b1%5d.txt" (str (io/resource "a b%[1].txt")))
+  (same "jar:file:spool-embedded-resources.jar!/a%20b%25%5b1%5d.txt" (str (io/resource "a b%[1].txt")))
   (same "odd name" (slurp (io/resource "a b%[1].txt")))
   (let [c (.openConnection url)]
     (same "image/png" (.getContentType c))
@@ -49,7 +49,7 @@
     (same 0 (.getLastModified c))
     (same "dirlib/pixel.png" (.getEntryName c))
     (same pixel (bytes-of (.getInputStream c)))
-    (same "jolt-embedded-resources.jar" (.getName (.getJarFile c))))
+    (same "spool-embedded-resources.jar" (.getName (.getJarFile c))))
   (let [a (.openConnection url)
         b (.openConnection url)]
     (.setUseCaches a false)
@@ -61,20 +61,20 @@
       (same nil (.getValue (.getMainAttributes (.getManifest other)) "Changed"))
       (same "original" (.getValue (.getAttributes (.getManifest other) "jarlib.txt") "Sample"))
       (same pixel (bytes-of (.getInputStream b)))))
-  (same :missing (try (.getInputStream (.openConnection (java.net.URL. "jar:file:jolt-embedded-resources.jar!/no"))) 
+  (same :missing (try (.getInputStream (.openConnection (java.net.URL. "jar:file:spool-embedded-resources.jar!/no"))) 
                       (catch java.io.FileNotFoundException _ :missing))))
 
 (defn check-archive []
-  (same "jar:file:jolt-embedded-resources.jar!/dirlib" (str (io/resource "dirlib")))
+  (same "jar:file:spool-embedded-resources.jar!/dirlib" (str (io/resource "dirlib")))
   (same nil (io/resource "dirli"))
   (same nil (io/resource "/shared.txt"))
   (same :null (try (io/resource nil) (catch NullPointerException _ :null)))
-  (same true (jolt.host/embedded-resource? "lines.txt"))
-  (same false (jolt.host/embedded-resource? "dirlib/"))
-  (with-open [jar (JarFile. "jolt-embedded-resources.jar")]
+  (same true (spool.host/embedded-resource? "lines.txt"))
+  (same false (spool.host/embedded-resource? "dirlib/"))
+  (with-open [jar (JarFile. "spool-embedded-resources.jar")]
     (let [names (mapv #(.getName %) (enumeration-seq (.entries jar)))]
       (same names (vec (sort names)))
-      (same (jolt.host/embedded-resource-names) (filterv #(not (.endsWith % "/")) names))
+      (same (spool.host/embedded-resource-names) (filterv #(not (.endsWith % "/")) names))
       (same true (.isDirectory (.getEntry jar "dirlib/")))
       (same "first\nsecond\n" (slurp (.getInputStream jar (.getEntry jar "lines.txt")))))))
 

@@ -1,10 +1,10 @@
 # Write Coil for Clojure
 
-`build/clj` loads a Coil namespace from the same source roots as Clojure. A
+`build/spool` loads a Coil namespace from the same source roots as Clojure. A
 `clj/defn` becomes a Var. A `clj/defclass` is available through `:import`. To
 supply a JVM name to existing Clojure code, use `clj.jvm` from either language.
 
-For compiled Java libraries, see [Run Java classes in Coil Clojure](JVM.md).
+For compiled Java libraries, see [Run Java classes in Spool](JVM.md).
 It covers loading a JAR, calling Java and running the ClojureScript compiler.
 
 ## Run the example
@@ -16,9 +16,9 @@ Java signatures. The example uses JDK 21 for the signature checks.
 ```sh
 make
 cd examples/host
-../../build/clj -m app.main
-../../build/clj build --no-jit -m app.main -o /tmp/coil-host-example
-(cd / && /tmp/coil-host-example)
+../../build/spool -m app.main
+../../build/spool build --no-jit -m app.main -o /tmp/spool-host-example
+(cd / && /tmp/spool-host-example)
 ```
 
 The [example](examples/host/src/app/main.clj) prints the first ten Fibonacci
@@ -184,7 +184,7 @@ A library can advertise a new class from a differently named namespace in
 `deps.edn`. Then a use of the class can load its provider automatically.
 
 ```clojure
-{:paths ["src"] :jolt/provides {compat.point ["java.awt.Point"]}}
+{:paths ["src"] :spool/provides {compat.point ["java.awt.Point"]}}
 ```
 
 Require a module explicitly when extending a class the runtime already
@@ -200,21 +200,21 @@ From `examples/host`, these commands take you from a missing method to the
 implemented example.
 
 ```sh
-clj=../../build/clj
-"$clj" -e '(try (java.util.Objects/checkFromToIndex 1 2 3) (catch Throwable _ nil))'
-"$clj" compat missing java.util.Objects
-"$clj" compat generate java.util.Objects/checkFromToIndex --clj
-"$clj" compat check java.util.Objects --require compat.objects
-"$clj" compat members java.awt.Point --require compat.point
-"$clj" compat check java.awt.Point --require compat.point
-"$clj" compat catalog java.lang.Long/compare
-"$clj" compat generate java.nio.file.Files/readString --arity 1 --coil
+spool=../../build/spool
+"$spool" -e '(try (java.util.Objects/checkFromToIndex 1 2 3) (catch Throwable _ nil))'
+"$spool" compat missing java.util.Objects
+"$spool" compat generate java.util.Objects/checkFromToIndex --clj
+"$spool" compat check java.util.Objects --require compat.objects
+"$spool" compat members java.awt.Point --require compat.point
+"$spool" compat check java.awt.Point --require compat.point
+"$spool" compat catalog java.lang.Long/compare
+"$spool" compat generate java.nio.file.Files/readString --arity 1 --coil
 ```
 
 - `missing` shows the latest CLI run with failed JVM lookups in this
   project. It records kind, class, member and argument count only.
   `(jvm/missing)` reads the current process. Set
-  `COIL_CLOJURE_REPORT_MISSING=0` to disable recording.
+  `SPOOL_REPORT_MISSING=0` to disable recording.
 - `members` lists declarations installed through these APIs. Legacy host
   code also implements JVM methods outside this list.
 - `catalog`, `generate` and `check` use the local JDK's `javap -public -s`.
@@ -228,7 +228,7 @@ clj=../../build/clj
 ## Loading and rebuilding
 
 Within a root, resolution tries `.clj`, `.cljc`, then `.coil`. The module
-declaration must match the namespace. The driver uses `COIL_CLOJURE_COIL`,
+declaration must match the namespace. The driver uses `SPOOL_COIL`,
 then `build/toolchain/bin/coil` when present, then `coil` on `PATH`.
 To check a standalone example from `examples/host`, run
 `COIL_NAMESPACE_ROOTS="../../sdk:src" coil check src/app/math.coil` using
@@ -236,8 +236,8 @@ the same compiler.
 
 The first load builds a native object and a local dynamic library. The
 cache key covers the compiler, SDK, options, search paths and the source
-files Coil resolved, including transitive imports. Set `COIL_CLOJURE_CACHE`
-to override `~/Library/Caches/coil-clojure`.
+files Coil resolved, including transitive imports. Set `SPOOL_CACHE`
+to override `~/Library/Caches/spool`.
 
 Use `(require 'demo.math :reload)` after editing Coil. Existing references
 to a function value keep the old code. Calls through its Var see the new

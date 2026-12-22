@@ -1,7 +1,7 @@
 (ns clj.jvm
   "Declare typed JVM members in Clojure or inspect declarations from either language."
   (:refer-clojure :exclude [defmethod])
-  (:require [jolt.host :as host]))
+  (:require [spool.host :as host]))
 
 (defn members
   "The registered declarations, optionally for a class, symbol or binary name."

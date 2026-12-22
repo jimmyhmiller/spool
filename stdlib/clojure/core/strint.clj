@@ -3,9 +3,9 @@
   written inside it.
 
   The `~{}` / `~()` grammar and the `<<` name are `clojure.core.strint` from
-  core.incubator, which has sat outside Clojure proper since 2010. jolt ships it
+  core.incubator, which has sat outside Clojure proper since 2010. spool ships it
   here under the same namespace so code written against it runs unchanged, and
-  reads the same grammar at the reader level as `#$\"…\"` — see `jolt.reader`.
+  reads the same grammar at the reader level as `#$\"…\"` — see `spool.reader`.
 
       (let [v 30.5]
         (<< \"This trial required ~{v}ml of solution.\"))
@@ -14,7 +14,7 @@
       (let [m {:a [1 2 3]}]
         (<< \"The total for your order is ~(->> m :a (apply +)).\"))
       ;=> \"The total for your order is 6.\""
-  (:require [jolt.host :as host]))
+  (:require [spool.host :as host]))
 
 (defmacro <<
   "Concatenate STRINGS, evaluating the expressions embedded in them.

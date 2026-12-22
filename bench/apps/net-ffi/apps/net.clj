@@ -1,6 +1,6 @@
 ;; Darwin BSD sockets. Blocking calls release the runtime while they wait.
 (ns apps.net
-  (:require [jolt.ffi :as ffi]))
+  (:require [spool.ffi :as ffi]))
 
 (ffi/defcfn c-socket "socket" [:int :int :int] :int)
 (ffi/defcfn c-setsockopt "setsockopt" [:int :int :int :pointer :int] :int)

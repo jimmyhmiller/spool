@@ -1,7 +1,7 @@
 ;; clojure.core.async.lab — experimental features over the channel primitives.
 ;;
-;; multiplex/broadcast are ported as go-loops over jolt's primitives (the JVM
-;; versions reify the impl handler protocol, which jolt does not expose).
+;; multiplex/broadcast are ported as go-loops over spool's primitives (the JVM
+;; versions reify the impl handler protocol, which spool does not expose).
 
 (ns clojure.core.async.lab
   (:require [clojure.core.async :as async]))

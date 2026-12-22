@@ -1,4 +1,4 @@
-(require '[jolt.ffi :as ffi])
+(require '[spool.ffi :as ffi])
 (ffi/defcfn byte-count "strlen" [:string] :size_t)
 (ffi/defcfn sort-bytes "qsort" [:pointer :size_t :size_t :pointer] :void)
 (def point (ffi/layout [:struct [[:x :double] [:y :int32]]]))

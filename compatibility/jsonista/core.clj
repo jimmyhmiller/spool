@@ -1,4 +1,4 @@
-;; jsonista.core for jolt, implementing the public API of jsonista
+;; jsonista.core for spool, implementing the public API of jsonista
 ;; (github.com/metosin/jsonista): its names, arities and object-mapper options,
 ;; with output checked against jsonista 0.3.8 on the JVM. Written over
 ;; clojure.data.json, without Jackson.
@@ -9,8 +9,8 @@
 (ns jsonista.core
   "jsonista's public API, for libraries written against it (muuntaja's JSON
   format is the main one). Real jsonista is a thin layer over Jackson
-  Databind and its own compiled Java classes, neither of which jolt can load.
-  Reading goes through jolt's built-in clojure.data.json, and writing is done
+  Databind and its own compiled Java classes, neither of which spool can load.
+  Reading goes through spool's built-in clojure.data.json, and writing is done
   here, so the text matches what jsonista writes: keyword keys and values keep
   their namespace, a ratio is written as a double, NaN and the infinities as
   strings, a java.util.Date in UTC (:date-format), a java.time value in its ISO
@@ -39,7 +39,7 @@
 
 ;; A mapper is its options. Declaring ObjectMapper makes (instance? ObjectMapper
 ;; m) true for it, under the name jsonista's callers import.
-(deftype JoltObjectMapper [options] ObjectMapper)
+(deftype SpoolObjectMapper [options] ObjectMapper)
 
 (def ^:private java-collection-module-marker ::java-collection-module)
 
@@ -51,7 +51,7 @@
 
 (defn- unsupported [what]
   (throw (UnsupportedOperationException.
-          (str "jsonista.core on jolt has no Jackson: " what " is not supported"))))
+          (str "jsonista.core on spool has no Jackson: " what " is not supported"))))
 
 (defn object-mapper
   "A mapper with options, as jsonista's object-mapper takes them.
@@ -76,14 +76,14 @@
    (let [{:keys [mapper modules factory encoders]} options]
      (when factory (unsupported ":factory"))
      (when (seq encoders) (unsupported ":encoders"))
-     (when (and mapper (not (instance? JoltObjectMapper mapper)))
+     (when (and mapper (not (instance? SpoolObjectMapper mapper)))
        (unsupported (str "a :mapper that is a " (.getName (class mapper)))))
      (doseq [m modules]
        (when-not (= m java-collection-module-marker)
          (unsupported (str "the module " (pr-str m)))))
-     (let [base (if mapper (.-options ^JoltObjectMapper mapper) {})
+     (let [base (if mapper (.-options ^SpoolObjectMapper mapper) {})
            opts (merge base (dissoc options :mapper :modules))]
-       (->JoltObjectMapper
+       (->SpoolObjectMapper
         (cond-> opts
           (or (:java-collections base) (seq modules)) (assoc :java-collections true)))))))
 
@@ -100,8 +100,8 @@
   (object-mapper {:encode-key-fn true, :decode-key-fn true}))
 
 (defn- options-of [mapper]
-  (if (instance? JoltObjectMapper mapper)
-    (.-options ^JoltObjectMapper mapper)
+  (if (instance? SpoolObjectMapper mapper)
+    (.-options ^SpoolObjectMapper mapper)
     (throw (ClassCastException.
             (str (.getName (class mapper)) " cannot be cast to com.fasterxml.jackson.databind.ObjectMapper")))))
 
@@ -179,7 +179,7 @@
                        (fn? dkf) dkf
                        :else false)]
           (try
-            (jolt.host/json-parse-string this kf true nil true true false)
+            (spool.host/json-parse-string this kf true nil true true false)
             (catch IOException e (throw e))
             (catch Exception e (throw (IOException. (ex-message e) e))))))))
 
@@ -250,7 +250,7 @@
     (.format f d)))
 
 ;; java.time values Jackson's JavaTimeModule writes as ISO strings. Matched by
-;; class name, since jolt provides only some of these classes without a
+;; class name, since spool provides only some of these classes without a
 ;; library. A ZonedDateTime is written without its [zone] suffix, as
 ;; ISO_OFFSET_DATE_TIME does.
 (def ^:private java-time-strings
@@ -268,7 +268,7 @@
 
 (defn- unencodable [x]
   (IOException. (str "No serializer found for class " (.getName ^Class (class x))
-                     " (jsonista.core on jolt writes Clojure data, java.util collections,"
+                     " (jsonista.core on spool writes Clojure data, java.util collections,"
                      " Java arrays, dates and java.time values)")))
 
 (defn- write-double [^Writer w d]
@@ -410,7 +410,7 @@
 
   To configure, pass in an ObjectMapper created with [[object-mapper]]."
   ([object]
-   (or (jolt.host/json-generate-string object 120 nil)
+   (or (spool.host/json-generate-string object 120 nil)
        (str (write-to (StringWriter.) object default-object-mapper))))
   ([object mapper]
    (let [opts (options-of mapper)]
@@ -418,7 +418,7 @@
                     (not (:strip-nils opts))
                     (not (:order-by-keys opts))
                     (true? (:encode-key-fn opts true)))
-           (jolt.host/json-generate-string object (if (:escape-non-ascii opts) 122 120) nil))
+           (spool.host/json-generate-string object (if (:escape-non-ascii opts) 122 120) nil))
          (str (write-to (StringWriter.) object mapper))))))
 
 (defn write-value-as-bytes

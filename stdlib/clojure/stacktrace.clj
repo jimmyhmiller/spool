@@ -9,7 +9,7 @@
 (ns clojure.stacktrace
   "Print stack traces oriented towards Clojure, not Java.
 
-  Ported from Clojure's own clojure/stacktrace.clj. jolt compiles tail calls, so
+  Ported from Clojure's own clojure/stacktrace.clj. spool compiles tail calls, so
   a Throwable's stack trace is empty here where the JVM has frames — every fn in
   this namespace still works, and print-stack-trace reports \"[empty stack
   trace]\" rather than a frame list. That is the :trace divergence recorded in

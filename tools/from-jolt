@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Give sources, test cases and compiler seeds from Jolt the names of Spool.
+
+  from-jolt text  <IN >OUT     rename in text
+  from-jolt tree  SRC DST      copy a directory, renaming in files and paths
+  from-jolt seed  IN OUT       rename in a CCIR1 seed written by tools/export.ss
+
+Spool is derived from Jolt (see NOTICE). jolt.* namespaces, :jolt/* keys and
+JOLT_* variables become spool.*, :spool/* and SPOOL_*. URLs, the coordinates
+of the jolt-lang organization and issue numbers still refer to Jolt itself.
+Licenses, notices and statements of modification are copied unchanged.
+"""
+import re
+import shutil
+import sys
+from pathlib import Path
+
+# Notices have to keep the words of their authors.
+LEGAL = re.compile(r"(LICENSE|NOTICE|COPYING)", re.I)
+KEPT = r"""https?://[^\s"')\]}>]*|github\.com/jolt-lang[^\s"')\]}>]*|jolt-lang(?:/[\w.-]+)?|jolt\#\d+|(?:Modified\ in\ \d{4}|Changed)\ for\ [Jj]olt"""
+NAMES = {"jolt": "spool", "Jolt": "Spool", "JOLT": "SPOOL"}
+PATTERN = re.compile(rf"({KEPT})|jolt|Jolt|JOLT")
+
+
+def rename(text):
+    return PATTERN.sub(lambda m: m.group(1) or NAMES[m.group(0)], text)
+
+
+class Seed:
+    """Walk the typed values of a seed. Only new strings change; references
+    to them count strings, so they stay valid when a length changes."""
+
+    def __init__(self, data):
+        self.data, self.at, self.out = data, 0, bytearray()
+
+    def take(self, n):
+        part = self.data[self.at:self.at + n]
+        if len(part) != n:
+            raise ValueError(f"unexpected end of seed at byte {self.at}")
+        self.at += n
+        return part
+
+    def number(self):
+        value = shift = 0
+        while True:
+            byte = self.take(1)[0]
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+            shift += 7
+
+    def write(self, value):
+        while value >= 128:
+            self.out.append(value & 127 | 128)
+            value >>= 7
+        self.out.append(value)
+
+    def copy(self):
+        value = self.number()
+        self.write(value)
+        return value
+
+    def text(self):
+        if self.copy() == 0:
+            new = rename(self.take(self.number()).decode()).encode()
+            self.write(len(new))
+            self.out += new
+
+    def value(self):
+        tag = self.copy()
+        if tag in (0, 1, 2):
+            pass
+        elif tag in (3, 8):
+            self.copy()
+        elif tag == 4:
+            self.out += self.take(8)
+        elif tag in (5, 14, 15):
+            self.text()
+        elif tag in (6, 7):
+            self.text()
+            self.text()
+        elif tag in (9, 10, 11, 12):
+            for _ in range(self.copy() * (2 if tag == 10 else 1)):
+                self.value()
+        elif tag == 13:
+            self.value()
+            self.value()
+        else:
+            raise ValueError(f"unknown tag {tag} before byte {self.at}")
+
+    def convert(self):
+        magic = self.take(5)
+        if magic != b"CCIR1":
+            raise ValueError("not a CCIR1 seed")
+        self.out += magic
+        while (marker := self.copy()) != 0:
+            if marker != 1:
+                raise ValueError(f"unknown marker {marker} before byte {self.at}")
+            self.text()
+            self.text()
+            self.value()
+        if self.at != len(self.data):
+            raise ValueError(f"{len(self.data) - self.at} bytes after the end of the seed")
+        return bytes(self.out)
+
+
+def tree(source, target):
+    for path in sorted(source.rglob("*")):
+        if path.is_dir() or ".git" in path.relative_to(source).parts:
+            continue
+        new = target / rename(str(path.relative_to(source)))
+        new.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, new)
+        if LEGAL.match(path.name):
+            continue
+        try:
+            text = path.read_bytes().decode()
+        except UnicodeDecodeError:
+            continue
+        new.write_bytes(rename(text).encode())
+
+
+def main(args):
+    if args == ["text"]:
+        sys.stdout.buffer.write(rename(sys.stdin.buffer.read().decode()).encode())
+    elif len(args) == 3 and args[0] == "tree":
+        tree(Path(args[1]), Path(args[2]))
+    elif len(args) == 3 and args[0] == "seed":
+        Path(args[2]).write_bytes(Seed(Path(args[1]).read_bytes()).convert())
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

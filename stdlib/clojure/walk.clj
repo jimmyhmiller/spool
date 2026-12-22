@@ -3,7 +3,7 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-; Jolt Standard Library: clojure.walk
+; Spool Standard Library: clojure.walk
 ; Tree walking for Clojure data structures.
 
 (ns clojure.walk)
@@ -15,9 +15,9 @@
     ; as Clojure's IMapEntry branch does: outer sees (map-entry? x) true, and
     ; a walk that tells an entry from a 2-vector (to rewrite the vectors in a
     ; map's values, say) doesn't take the entry for one of them
-    (map-entry? form) (outer (jolt.host/map-entry (inner (key form)) (inner (val form))))
+    (map-entry? form) (outer (spool.host/map-entry (inner (key form)) (inner (val form))))
     ; vectors/maps first so seq? can't swallow them (a vector is not seq? on
-    ; jolt, but keep the concrete branches authoritative). Re-attach the form's
+    ; spool, but keep the concrete branches authoritative). Re-attach the form's
     ; metadata to the rebuilt collection, as Clojure does — a metadata-driven walk
     ; (aero/spec) needs ^:ref and friends to survive the rebuild.
     (vector? form) (outer (with-meta (vec (map inner form)) (meta form)))

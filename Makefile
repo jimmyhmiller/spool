@@ -1,7 +1,7 @@
 .PHONY: all seed clean FORCE
 OPT ?= --backend native -O2
-COIL ?= $(if $(COIL_CLOJURE_COIL),$(COIL_CLOJURE_COIL),$(if $(wildcard build/toolchain/bin/coil),$(abspath build/toolchain/bin/coil),coil))
-all: build/clj
+COIL ?= $(if $(SPOOL_COIL),$(SPOOL_COIL),$(if $(wildcard build/toolchain/bin/coil),$(abspath build/toolchain/bin/coil),coil))
+all: build/spool
 sources := $(shell find src -name '*.coil') src/jvm/java.rules Coil.toml
 build/darwin-arm64.o: src/ffi/darwin-arm64.S
 	@mkdir -p build
@@ -13,7 +13,7 @@ members := $(sort $(wildcard runtime/compat/*.coil))
 # macOS make compares timestamps to the second. Compare the compiler and
 # flags of each successful build directly, including rapid option changes.
 compiler := $(shell command -v "$(COIL)")
-STOGIR ?= $(COIL_CLOJURE_STOGIR)
+STOGIR ?= $(SPOOL_STOGIR)
 build-coil := "$(COIL)"
 ifneq ($(strip $(STOGIR)),)
 backend-id := $(shell tools/stogir-local "$(STOGIR)" --id)
@@ -27,7 +27,7 @@ config = printf '%s\n' "$(compiler)" "$(OPT)" "$(backend-id)"
 changed = $(shell $(config) | cmp -s - $(1).config || echo FORCE)
 build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module $(compiler) $(call changed,build/jvm-members.o)
 	@mkdir -p build
-	COIL_CLOJURE_COIL="$(COIL)" COIL_CLOJURE_OPT="$(OPT)" tools/coil-module --builtins $@ $(members)
+	SPOOL_COIL="$(COIL)" SPOOL_OPT="$(OPT)" tools/coil-module --builtins $@ $(members)
 	@$(config) > $@.config
 objects := build/darwin-arm64.o build/image-arm64.o build/jvm-members.o
 build/libclj.a: $(sources) $(objects) $(compiler) $(call changed,build/libclj.a)
@@ -43,10 +43,10 @@ kernel := build/kernel.code build/kernel.compact build/kernel.host build/kernel.
 ifneq ($(words $(wildcard $(kernel))),$(words $(kernel)))
 .PHONY: build/kernel.data
 endif
-build/kernel.data: build/stage0 bootstrap/jolt.ir
+build/kernel.data: build/stage0 bootstrap/spool.ir
 	./build/stage0 --emit-kernel build/kernel
 $(kernel): | build/kernel.data ;
-build/clj: $(kernel) build/kernel.data build/libclj.a tools/link-image
+build/spool: $(kernel) build/kernel.data build/libclj.a tools/link-image
 	tools/link-image $@ cli
 seed:
 	@mkdir -p build
@@ -64,12 +64,12 @@ corpus: build/corpus
 	JOLT_ROOT="$(JOLT_ROOT)" tools/corpus $(ARGS)
 
 .PHONY: test-aot
-test-aot: build/clj
+test-aot: build/spool
 	tests/aot/run
 
 .PHONY: test-host
-test-host: build/clj
-	COIL_CLOJURE_COIL="$(COIL)" tests/host/run
+test-host: build/spool
+	SPOOL_COIL="$(COIL)" tests/host/run
 
 build/heap-test: src/rt/heap.coil src/rt/scheduler.coil tests/heap.coil build/darwin-arm64.o $(compiler) $(call changed,build/heap-test)
 	$(build-coil) build tests/heap.coil --release $(OPT) --link-flag "$(abspath build/darwin-arm64.o)" -o "$(abspath $@)"
@@ -77,30 +77,30 @@ build/heap-test: src/rt/heap.coil src/rt/scheduler.coil tests/heap.coil build/da
 .PHONY: test-heap test-jvm
 test-heap: build/heap-test
 	./build/heap-test
-test-jvm: build/clj test-heap
+test-jvm: build/spool test-heap
 	tests/jvm/run
 	tests/jvm/adaptive/run
 	python3 tests/jvm/diagnostics.py
 
 .PHONY: bench-jvm
-bench-jvm: build/clj
+bench-jvm: build/spool
 	tools/bench-jvm $(ARGS)
 
 # Only the compiler and its dependencies belong in this executable.
 # Application sources and macro namespaces come from the caller's src/.
-build/cljsc build/cljsc-jit: cljs-entry = coil.cljs
+build/cljsc build/cljsc-jit: cljs-entry = spool.cljs
 build/cljsc build/cljsc-jit: cljs-source = tools/cljs
 build/cljsc build/cljsc-jit: $(shell find tools/cljs -type f)
-build/cljsc-bench-jit: cljs-entry = coil.cljs-bench
+build/cljsc-bench-jit: cljs-entry = spool.cljs-bench
 build/cljsc-bench-jit: cljs-source = tools/cljs-bench
 build/cljsc-bench-jit: $(shell find tools/cljs-bench -type f)
 build/cljsc-jit build/cljsc-bench-jit: java-option = --jit-java
-build/cljsc build/cljsc-jit build/cljsc-bench-jit: build/clj tests/cljs/deps.edn $(shell find stdlib -type f)
+build/cljsc build/cljsc-jit build/cljsc-bench-jit: build/spool tests/cljs/deps.edn $(shell find stdlib -type f)
 	@set -eu; dir=$$(mktemp -d "$(abspath build)/cljsc.XXXXXXXX"); \
 	trap 'rm -rf "$$dir"' EXIT; cp tests/cljs/deps.edn "$$dir"; \
 	cp -R $(cljs-source) "$$dir/src"; cd "$$dir"; \
-	unset CLASSPATH JOLT_PATH JOLT_PWD; \
-	JOLT_NO_USER_DEPS=1 COIL_CLOJURE_HOME="$(CURDIR)" "$(abspath build/clj)" build $(java-option) -m $(cljs-entry) -o "$(abspath $@)"
+	unset CLASSPATH SPOOL_PATH SPOOL_PWD; \
+	SPOOL_NO_USER_DEPS=1 SPOOL_HOME="$(CURDIR)" "$(abspath build/spool)" build $(java-option) -m $(cljs-entry) -o "$(abspath $@)"
 
 .PHONY: test-cljs bench-cljs bench-cljs-warm
 test-cljs: build/cljsc
@@ -111,5 +111,5 @@ bench-cljs-warm: build/cljsc-bench-jit
 	tools/bench-cljs --warm
 
 .PHONY: bench
-bench: build/clj
+bench: build/spool
 	JOLT_ROOT="$(JOLT_ROOT)" tools/bench $(ARGS)

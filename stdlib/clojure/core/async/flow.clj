@@ -14,7 +14,7 @@
 ;; them verbatim is the point: flow tracks upstream rather than being reimplemented
 ;; here, and upstream's own flow_test.clj is part of the gate (test/chez/flow-test.clj).
 ;;
-;; Everything jolt supplies sits underneath, in clojure.core.async.impl.dispatch:
+;; Everything spool supplies sits underneath, in clojure.core.async.impl.dispatch:
 ;; the workload -> Executor mapping flow runs its processes on, where :io is a
 ;; fiber (a process's loop is channel ops, which park), :mixed a thread per task,
 ;; and :compute a pool. Nothing in these four files knows that.

@@ -13,12 +13,12 @@ DISPATCH = PACKAGE + "Interpreter.interpretLoop"
 
 
 def native_ranges(vm, trace, log):
-    if vm == "coil":
+    if vm == "spool":
         for tier, method, size, pc in COIL.findall(trace):
             start = int(pc, 16)
             name, desc = log.at.get(start, (method, ""))
             if name != method:
-                raise ValueError(f"Coil code map mismatch for {name} and {method}")
+                raise ValueError(f"Spool code map mismatch for {name} and {method}")
             yield start, start + int(size), name, tier, desc
     else:
         for entry in log.tty.iter("nmethod"):
@@ -108,15 +108,15 @@ def summarize(vm, report, trace, log):
                          for (method, tier, desc), n in hits.most_common()])
 
 
-def allocation_contexts(coil_sites, c2_sites):
+def allocation_contexts(spool_sites, c2_sites):
     """Compare paths even when only one VM inlined the containing method.
 
-    Double.valueOf is an intrinsic in Coil. HotSpot can instead copy
+    Double.valueOf is an intrinsic in Spool. HotSpot can instead copy
     the JDK factory and eliminate its new. Compare the actual invocation
     offset, keeping the complete C2 record for inspection.
     """
     rows = {}
-    for vm, sites in (("coil", coil_sites), ("jvm", c2_sites)):
+    for vm, sites in (("spool", spool_sites), ("jvm", c2_sites)):
         for site in sites:
             frames = site["frames"]
             if not frames:
@@ -126,7 +126,7 @@ def allocation_contexts(coil_sites, c2_sites):
                     path[-1] == ("java.lang.Double.valueOf", "(D)Ljava/lang/Double;", 0)):
                 path = path[:-1]
             key = site["type"], path
-            row = rows.setdefault(key, dict(type=site["type"], frames=frames[:len(path)], coil=[], jvm=[]))
+            row = rows.setdefault(key, dict(type=site["type"], frames=frames[:len(path)], spool=[], jvm=[]))
             row[vm].append(site)
     keys = sorted(rows)
     for kind, path in keys:
@@ -137,25 +137,25 @@ def allocation_contexts(coil_sites, c2_sites):
                           if kind == other and len(path) != len(candidate)
                           and path[-len(candidate):] == candidate[-len(path):]
                           and any(row[a] and rows[other, candidate][b]
-                                  for a, b in (("coil", "jvm"), ("jvm", "coil")))]
+                                  for a, b in (("spool", "jvm"), ("jvm", "spool")))]
     return [rows[key] for key in keys]
 
 
-def compiled_methods(samples, coil, hotspot):
+def compiled_methods(samples, spool, hotspot):
     """Compare the same overload for helper decisions. Allocation paths
     can also lead through a caller compiled separately by only one VM."""
     hits = {}
-    for vm in ("coil", "jvm"):
+    for vm in ("spool", "jvm"):
         by_method = Counter()
         for row in samples[vm]["methods"]:
             by_method[row["name"], row["descriptor"]] += row["hits"]
         hits[vm] = by_method
     helpers, objects, eliminated = [], [], []
-    for key in sorted(coil.active.keys() | hotspot.active.keys()):
+    for key in sorted(spool.active.keys() | hotspot.active.keys()):
         name, desc = key
         if not name.startswith(PACKAGE):
             continue
-        ours = coil.evidence(key) if key in coil.active else None
+        ours = spool.evidence(key) if key in spool.active else None
         c2 = hotspot.evidence(key) if key in hotspot.active else None
         if ours:
             objects.extend(ours["scalar_objects"])
@@ -168,6 +168,6 @@ def compiled_methods(samples, coil, hotspot):
         # by itself. Keep matching compilations that explain allocations.
         if (any(counts.values()) or ours["scalar_objects"] or ours["fixed_layouts"] or
                 ours["kept_factories"] or c2["eliminated"]):
-            helpers.append(dict(name=name, descriptor=desc, hits=counts, coil=ours, c2=c2))
+            helpers.append(dict(name=name, descriptor=desc, hits=counts, spool=ours, c2=c2))
     helpers.sort(key=lambda h: -sum(n / samples[v]["total"] for v, n in h["hits"].items()))
     return dict(helpers=helpers, allocation_contexts=allocation_contexts(objects, eliminated))

@@ -1,4 +1,4 @@
-# Run Java classes in Coil Clojure
+# Run Java classes in Spool
 
 The CLI links Java libraries from the same classpath as Clojure. The
 `build` command compiles Java methods ahead of time and includes their
@@ -15,7 +15,7 @@ with the native Java launcher from the repository root.
 ```sh
 mkdir -p build/java-example
 javac --release 21 -g -d build/java-example bench/jvm/Warm.java
-bin/jolt --java -cp build/java-example bench.Warm collatz 200000 2 3
+bin/spool --java -cp build/java-example bench.Warm collatz 200000 2 3
 ```
 
 The launcher selects `public static void main(String[])` by descriptor.
@@ -76,16 +76,16 @@ For a deterministic trace of promotion, inlining and guard failure, run
 
 ```sh
 javac --release 21 -g -d build/java-example tests/jvm/adaptive/*.java
-COIL_CLOJURE_TRACE_NATIVE=1 COIL_CLOJURE_TRACE_JAVA=1 \
-  COIL_CLOJURE_OPTIMIZE_AFTER=128 COIL_CLOJURE_JIT_SYNC=1 \
-  bin/jolt --java -cp build/java-example fixture.Adaptive 'hello world' λ
+SPOOL_TRACE_NATIVE=1 SPOOL_TRACE_JAVA=1 \
+  SPOOL_OPTIMIZE_AFTER=128 SPOOL_JIT_SYNC=1 \
+  bin/spool --java -cp build/java-example fixture.Adaptive 'hello world' λ
 ```
 
 `direct` and `optimized` show installed native addresses. `JVM resumed`
 reports the address actually used after a transfer. `inline` and `unroll`
 describe compiler decisions and `deopt` records a failed assumption.
-The default promotion threshold is 2,000. `COIL_CLOJURE_OPTIMIZE_AFTER=0`
-disables promotion. `COIL_CLOJURE_JIT_SYNC=1` waits for the worker at a
+The default promotion threshold is 2,000. `SPOOL_OPTIMIZE_AFTER=0`
+disables promotion. `SPOOL_JIT_SYNC=1` waits for the worker at a
 promotion, which makes one-off changes in receiver type easier to test.
 Compilation normally runs in the background.
 
@@ -114,15 +114,15 @@ rule dispatch-helper match call
   when caller.name == "fixture.Rules.dispatch" and profile.calls >= 32
   => inline-budget(160)
 RULES
-bin/jolt --java --print-rules
-bin/jolt --java --rules build/java-example/app.rules --rule-files
-COIL_CLOJURE_EXPLAIN_JAVA_RULES=1 COIL_CLOJURE_TRACE_NATIVE=1 \
-  bin/jolt --java --rules build/java-example/app.rules -cp build/java-example fixture.Rules
+bin/spool --java --print-rules
+bin/spool --java --rules build/java-example/app.rules --rule-files
+SPOOL_EXPLAIN_JAVA_RULES=1 SPOOL_TRACE_NATIVE=1 \
+  bin/spool --java --rules build/java-example/app.rules -cp build/java-example fixture.Rules
 ```
 
 `--print-rules` prints the embedded source. `--rule-files` lists resolved
 sources, including transitive imports. You can also set
-`COIL_CLOJURE_JAVA_RULES` to a file for an application with the JIT.
+`SPOOL_JAVA_RULES` to a file for an application with the JIT.
 The environment file loads first after the defaults, then repeated
 `--rules` files load in order. `import "common.rules"` resolves relative
 to its source file. The last active match wins for each action.
@@ -175,7 +175,7 @@ compiler activity without running or replacing the timing report.
 To test one custom policy against HotSpot, use
 `tools/bench-jvm --rhino --rules path/to/app.rules` after building.
 The runner clears environment overrides and applies the selected file
-to every Coil process, including startup.
+to every Spool process, including startup.
 
 Open `build/bench-jvm/index.html` to explore the timings. Each successful
 run replaces the comparison. `processes.csv` holds individual launches
@@ -183,13 +183,13 @@ and process summaries. `samples.csv` includes every first execution,
 warmup sample, measured sample, count, input and checked result.
 `result.json` includes the raw observations, paired order, summaries,
 host and JDK information, compiler checks, rule decisions, backend revision,
-and hashes of the Coil executable, rules, JAR, inputs and classes. The report
+and hashes of the Spool executable, rules, JAR, inputs and classes. The report
 runs offline.
 
 ### What the clocks measure
 
 The runner compiles each Java driver once and gives the same class files
-to `build/clj --java` and the JDK's own `bin/java`. Fresh processes alternate
+to `build/spool --java` and the JDK's own `bin/java`. Fresh processes alternate
 which runtime goes first. Compilation uses the defaults unless the runner
 receives an explicit rule file. No
 build tools, tracing, or script compilation by a separate process enter
@@ -235,7 +235,7 @@ Windows finish the last batch and include collections and scheduling.
 Warmup is resolved only to a window boundary.
 
 A separate diagnostic run verifies HotSpot level 4 compilation and
-optimized native code on Coil. It checks actual loop transfers for
+optimized native code on Spool. It checks actual loop transfers for
 the Java kernels and compilation of `Interpreter.interpretLoop` for each
 Rhino input. With the defaults it also requires interface inlining in
 quadrature and inlining of `doGetVar` and `doSetVar` in the Numeric and
@@ -260,7 +260,7 @@ node demo.js native cljs
 This prints `native-cljs λ 42`. The project has two ClojureScript namespaces,
 a Clojure macro, and a dependency on `clojure.string`.
 
-The standalone launcher in `tools/cljs/coil/cljs.clj` computes the default
+The standalone launcher in `tools/cljs/spool/cljs.clj` computes the default
 externs index and Google dependency list when building the compiler. Both
 come from the pinned JARs embedded in the executable. The project is absent
 from that build. The launcher delegates to `cljs.main`, which still reads
@@ -289,9 +289,9 @@ running Node happen outside the timer. See `build/bench-cljs/index.html`
 and `build/bench-cljs/result.json` for the measured pair.
 
 `make bench-cljs-warm` times clean builds in two long-lived processes.
-Both run [the same loop](tools/cljs-bench/coil/cljs_bench.clj) through
+Both run [the same loop](tools/cljs-bench/spool/cljs_bench.clj) through
 `cljs.cli/main` with the standard compiler indexes. Calling `cljs.main/-main`
-would shut down the agent pools after the first build. Coil precompiles
+would shut down the agent pools after the first build. Spool precompiles
 the Clojure code in this runner with `--jit-java` and compiles Java methods
 on demand. Each process warms up for 10 builds, then measures 20 builds
 with a new compiler environment and empty output paths. The timer excludes
@@ -301,12 +301,12 @@ in Node and writes `build/bench-cljs-warm/index.html` and `result.json`.
 ### Profile the compiler build
 
 To sample the process that creates `cljsc`, use Xcode's Time Profiler on
-the same input project as `make build/cljsc`. The build of `clj` finishes
+the same input project as `make build/cljsc`. The build of `spool` finishes
 before recording starts. Keep the output and trace in a fresh directory
 so an existing executable stays usable.
 
 ```sh
-make build/clj
+make build/spool
 (
   set -eu
   root=$PWD
@@ -314,10 +314,10 @@ make build/clj
   cp tests/cljs/deps.edn "$dir/"
   cp -R tools/cljs "$dir/src"
   cd "$dir"
-  unset CLASSPATH JOLT_PATH JOLT_PWD
+  unset CLASSPATH SPOOL_PATH SPOOL_PWD
   xcrun xctrace record --template 'Time Profiler' --output "$dir/cljsc.trace" \
-    --env "COIL_CLOJURE_HOME=$root" --env JOLT_NO_USER_DEPS=1 \
-    --launch -- "$root/build/clj" build -m coil.cljs -o "$dir/cljsc"
+    --env "SPOOL_HOME=$root" --env SPOOL_NO_USER_DEPS=1 \
+    --launch -- "$root/build/spool" build -m spool.cljs -o "$dir/cljsc"
   open "$dir/cljsc.trace"
 )
 ```
@@ -337,7 +337,7 @@ root, run the following with JDK 21 or newer to build the example input.
 ```sh
 mkdir -p build/example-classes
 javac --release 21 -d build/example-classes tests/jvm/*.java
-build/clj -Sdeps '{:paths ["build/example-classes"]}' -e '
+build/spool -Sdeps '{:paths ["build/example-classes"]}' -e '
   (do (import (quote fixture.Example)) nil)
   (println (Example/sum 10))
   (println (.apply (Example. 3) 2))
@@ -353,7 +353,7 @@ branches, stack underflow and an incorrect method return.
 ## Build an executable
 
 Declare Java directories and JARs in `:paths` or use Maven dependencies.
-Run `build/clj build -m your.ns -o app` from the project. The build
+Run `build/spool build -m your.ns -o app` from the project. The build
 compiles concrete methods even in classes referenced only by reflection.
 The executable can run without the original Java classpath. Rebuild it
 after changing a dependency. Add `--no-jit` to omit the compiler for
@@ -400,11 +400,11 @@ the runtime compiler, so the flag conflicts with `--no-jit`.
   pairs split by substring. It keeps a per-thread view of non-ASCII text
   for repeated calls to `charAt`. A GC cycle invalidates these views.
 
-Set `COIL_CLOJURE_TRACE_JAVA=1` to print image counts, linked classes, method
+Set `SPOOL_TRACE_JAVA=1` to print image counts, linked classes, method
 compilations and exceptions, including throws later caught by Java code.
 `JVM AOT link` loads precompiled code. `JVM bytecode link` reads a bundled
 class for on-demand compilation. `JVM compile` generates new code.
-Use `COIL_CLOJURE_REPORT_MISSING=1`
+Use `SPOOL_REPORT_MISSING=1`
 with [the compatibility tools](HOST.md) to investigate a missing platform API.
 
 ## Scope

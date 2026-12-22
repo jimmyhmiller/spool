@@ -101,9 +101,9 @@ Lcallback:
 // array. The stack scan must include the caller's entire frame, including
 // spills and saves of its own caller's registers below that array.
 .p2align 2
-.globl _coil_clj_stack_roots
-.private_extern _coil_clj_stack_roots
-_coil_clj_stack_roots:
+.globl _spool_stack_roots
+.private_extern _spool_stack_roots
+_spool_stack_roots:
     stp x19, x20, [x0]
     stp x21, x22, [x0, #16]
     stp x23, x24, [x0, #32]
@@ -123,9 +123,9 @@ _coil_clj_stack_roots:
 // Both comparisons are unsigned. A word one byte into an object can
 // be the last remaining pointer to it, so do not mask alignment bits.
 .p2align 4
-.globl _coil_clj_skip_blocks
-.private_extern _coil_clj_skip_blocks
-_coil_clj_skip_blocks:
+.globl _spool_skip_blocks
+.private_extern _spool_skip_blocks
+_spool_skip_blocks:
     sub x9, x1, x0
     cmp x9, #64
     b.lo Lscan_done

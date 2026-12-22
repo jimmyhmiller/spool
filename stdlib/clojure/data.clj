@@ -6,7 +6,7 @@
 ;; Ported from clojure.data (Stuart Halloway). As in the reference, partitioning
 ;; and diffing dispatch through the EqualityPartition and Diff protocols, so a
 ;; deftype or defrecord that implements them (datahike's DB does) supplies its
-;; own answer. jolt's collections report java.util.Set/List/Map ancestry and a
+;; own answer. spool's collections report java.util.Set/List/Map ancestry and a
 ;; record reports java.util.Map, so the host-type extensions below cover them.
 (ns clojure.data
   "Non-core data functions."

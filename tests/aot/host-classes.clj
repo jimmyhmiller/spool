@@ -1,7 +1,7 @@
 ; Java classes that a library provides in Clojure. Nothing requires the
 ; namespaces that install them: the first reference to a class does.
 (ns host-classes
-  (:require [jolt.host :as host])
+  (:require [spool.host :as host])
   (:import (org.shapes Point Side)
            (java.time LocalDate Month Instant Duration)))
 

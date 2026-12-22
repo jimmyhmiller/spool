@@ -1,7 +1,7 @@
 ;; A small web application: HTTP/1.1 parsing, Ring params and keyword-params
 ;; middleware, routing, HoneySQL, data.json and Hiccup over an in-memory
 ;; store. apps.net supplies sockets: java.net on the JVM, and BSD sockets
-;; through jolt.ffi on Jolt and Coil.
+;; through spool.ffi on Jolt and Spool.
 (ns apps.http
   (:require [apps.net :as net]
             [published.data.json :as json]

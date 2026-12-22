@@ -3,7 +3,7 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-; Jolt Standard Library: clojure.set
+; Spool Standard Library: clojure.set
 ; Set operations.
 
 (ns clojure.set)
@@ -56,7 +56,7 @@
        ;; the host declines, including when disj is rebound.
        (let [drop-member disj]
          (or (when (>= n2 32)
-               (jolt.host/try-set-difference s1 s2 drop-member))
+               (spool.host/try-set-difference s1 s2 drop-member))
              (reduce drop-member s1 s2))))))
   ([s1 s2 & sets] (reduce difference (difference s1 s2) sets)))
 
