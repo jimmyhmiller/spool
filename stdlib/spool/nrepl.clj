@@ -294,7 +294,8 @@
 
 (defn handle [{:keys [op session] :as msg} send!]
   (let [known (when session (get @sessions session))
-        msg (assoc msg :send! send! :session-id session)]
+        ;; The nil of Emacs Lisp arrives as an empty list, and means that there is nothing.
+        msg (into {:send! send! :session-id session} (remove (fn [[_ v]] (= [] v))) msg)]
     (cond
       (and session (nil? known)) (done! msg {:status ["error" "unknown-session"]})
       (nil? (get @ops op)) (done! msg {:status ["error" "unknown-op"] :op (str op)})

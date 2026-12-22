@@ -27,6 +27,31 @@
                           places (map vector (iterate inc 1) (line-seq r)))))
               {} (when (.isDirectory dir) (sort (filter #(str/ends-with? (str %) ".clj") (.listFiles dir))))))))
 
+(def ^:private native-places
+  "Where the functions of clojure.core are that are written in Coil. Each file
+  registers some of its functions under the names that they have in Clojure. A
+  function that serves several names compares its own name with them."
+  (delay
+    (into {}
+      (for [part ["rt" "host" "compiler"]
+            ^File f (sort (.listFiles (io/file (System/getProperty "java.home") "src" part)))
+            :when (str/ends-with? (str f) ".coil")
+            :let [lines (with-open [r (io/reader f)] (vec (line-seq r)))
+                  registered (for [line lines :when (str/includes? line "core! \"")
+                                   [_ names function] (re-seq #"core! \"([^\"]+)\" \(fnptr-of ([^\s()]+)\)" line)
+                                   n (str/split names #" ")]
+                               [n function])]
+            :when (seq registered)
+            :let [number (fn [test] (some (fn [[i line]] (when (test line) (inc i))) (map-indexed vector lines)))
+                  begins (into {} (for [function (distinct (map second registered))]
+                                    [function (number #(str/starts-with? % (str "(defn " function " ")))]))
+                  compared (fn [n] (number #(and (str/includes? % (str " \"" n "\")")) (re-find #"\(= (op|name|nm) " %))))
+                  shared (frequencies (map second registered))]
+            [n function] registered
+            :let [line (or (when (< 1 (shared function)) (compared n)) (begins function))]
+            :when line]
+        [n {:file (str (.toURI f)) :line line :column 1}]))))
+
 (defn file-url
   "The URL of a source file as metadata names it, or nil if there is none."
   [file]
@@ -40,7 +65,7 @@
   "{:file URL :line :column} of a var, or nil."
   [v]
   (let [{:keys [file line column ns name]} (meta v)]
-    (if (= 'clojure.core (some-> ns ns-name)) (get @core-places (str name))
+    (if (= 'clojure.core (some-> ns ns-name)) (or (get @core-places (str name)) (get @native-places (str name)))
       (when-let [url (file-url file)] {:file url :line (or line 1) :column (or column 1)}))))
 
 (defn namespace-file
