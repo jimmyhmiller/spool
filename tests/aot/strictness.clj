@@ -21,5 +21,24 @@
 (check 'RuntimeException (read-string {:read-cond :allow} "#?(:else 1)"))
 (defmulti documented "What it does" {:added "1"} identity)
 (check ["What it does" "1"] ((juxt :doc :added) (meta #'documented)))
-(check nil (let [local 1] (eval '(let [map 1] (resolve '{map 1} 'map)))))
+(defmacro shadowed? [sym] (nil? (resolve &env sym)))
+(check [true false] (let [map 1] [(shadowed? map) (shadowed? filter)]))
+; The names of core functions that take a fixed number of arguments
+(defmacro message [form] `(try ~form (catch Throwable e# (.getMessage e#))))
+(check ["Wrong number of args (2) passed to: clojure.core/seq" "Wrong number of args (3) passed to: :a"
+        "Wrong number of args (0) passed to: clojure.lang.PersistentVector"]
+       [(message (apply seq [1 2])) (message (apply :a [1 2 3])) (message (apply [1] []))])
+(check [6 "abc" 10] [(apply + 1 [2 3]) (apply str "a" ["b" "c"]) (apply reduce + [[1 2 3 4]])])
+(check [nil :known-keyword] [(find-keyword "no-such-keyword-here") (find-keyword "known-keyword")])
+(check '[IllegalArgumentException IllegalArgumentException]
+       (mapv (fn [form] (try (macroexpand form) (catch Throwable e (symbol (.getSimpleName (class (or (ex-cause e) e)))))))
+             '[(with-open [a]) (dotimes [i 1 j 2] i)]))
+(let [w (java.io.StringWriter.)
+      p (proxy [java.io.Writer] [] (write ([x] (.write w (str x))) ([x off len] (.write w (subs (String. ^chars x) off (+ off len))))) (flush []) (close []))]
+  (binding [*out* p] (pr {:a [1 "b"]}))
+  (check "{:a [1 \"b\"]}" (str w)))
+(defprotocol Named (label [x]))
+(extend-protocol Named String (label [s] s))
+(check ["a" nil] [((find-protocol-method Named :label "a") "a") (find-protocol-method Named :label 1)])
+(check "[1 2]" (with-out-str (binding [clojure.core/pr (fn [x] (print x))] (pr [1 2]))))
 (println "Strictness OK")

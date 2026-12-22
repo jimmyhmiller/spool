@@ -297,6 +297,20 @@
      (prn (str "Elapsed time: " (/ (double (- (current-time-ns) start#)) 1000000.0) " msecs"))
      ret#))
 
+;; Macro-argument validation, the reference implementation verbatim: each
+;; pred/message pair expands to a check that throws IllegalArgumentException
+;; naming the calling macro (via &form) and the requirement. Private on the JVM,
+;; but reachable there as @#'clojure.core/assert-args — the shape typedclojure
+;; and other macro-heavy libraries use, and what this exists to serve.
+(defmacro ^{:private true} assert-args
+  [& pairs]
+  `(do (when-not ~(first pairs)
+         (throw (IllegalArgumentException.
+                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
+     ~(let [more (nnext pairs)]
+        (when more
+          (list* `assert-args more)))))
+
 ;; with-redefs: temporary root rebinding, restored on exit (incl. throw).
 ;; Builds (hash-map (var n1) v1 ...) — a call form, since map-literal forms
 ;; can't carry call forms as keys.
@@ -315,6 +329,9 @@
 ;; write. The frame is scoped like `binding`'s, so leaving the form — by a throw as
 ;; much as by returning — unbinds them again.
 (defmacro with-local-vars [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
   (let [ps (partition 2 bindings)
         binds (reduce (fn [acc p] (conj (conj acc (first p)) `(__local-var))) [] ps)
         pairs (reduce (fn [acc p] (conj (conj acc (first p)) (second p))) [] ps)]
@@ -326,6 +343,9 @@
 ;; Canonical recursive expansion; closing goes through the host seam __close
 ;; (a map-like value's :close fn or a host file — no .close interop here).
 (defmacro with-open [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
   (if (zero? (count bindings))
     `(do ~@body)
     `(let [~(first bindings) ~(second bindings)]
@@ -387,26 +407,13 @@
 (defmacro if-not [test then & [else]]
   `(if (not ~test) ~then ~else))
 
-;; Macro-argument validation, the reference implementation verbatim: each
-;; pred/message pair expands to a check that throws IllegalArgumentException
-;; naming the calling macro (via &form) and the requirement. Private on the JVM,
-;; but reachable there as @#'clojure.core/assert-args — the shape typedclojure
-;; and other macro-heavy libraries use, and what this exists to serve.
-(defmacro ^{:private true} assert-args
-  [& pairs]
-  `(do (when-not ~(first pairs)
-         (throw (IllegalArgumentException.
-                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
-     ~(let [more (nnext pairs)]
-        (when more
-          (list* `assert-args more)))))
-
 ;; Conditional binding macros: the name is bound ONLY in the taken branch (the
 ;; auto-gensym temp# tests the value; the else/empty branch sees the surrounding
 ;; scope). temp# is a single template-local gensym — referenced twice, same symbol.
 (defmacro if-let [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-let requires exactly 2 forms in binding vector")))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if temp# (let [~form temp#] ~then) ~else))))
@@ -414,15 +421,17 @@
 ;; when-let lives in 00-syntax (not here): 20-coll uses it, which loads before this tier.
 
 (defmacro if-some [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-some requires exactly 2 forms in binding vector")))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~then) ~else))))
 
 (defmacro when-some [bindings & body]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "when-some requires exactly 2 forms in binding vector")))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~@body) nil))))
@@ -432,6 +441,9 @@
 
 ;; n goes through long, as the reference's does: (dotimes [i 2.5] …) runs twice.
 (defmacro dotimes [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [i (bindings 0) n (bindings 1)]
     `(let [n# (long ~n)]
        (loop [~i 0]
@@ -443,6 +455,9 @@
 ;; Lazy-safe: take only the head via first (Clojure uses (seq coll), but Spool's
 ;; eager seq would realize an infinite coll like (repeat nil) and hang).
 (defmacro when-first [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [[x xs] bindings]
     `(when-let [xs# (seq ~xs)]
        (let [~x (first xs#)]
@@ -476,6 +491,8 @@
     `(let [~g ~expr ~@(thread-binds g steps)] ~(if (empty? steps) g (last steps)))))
 
 (defmacro cond->> [expr & clauses]
+  (when-not (even? (count clauses))
+    (throw (new AssertionError "Assert failed: (even? (count clauses))")))
   (let [g (fresh-sym)
         steps (map (fn [pair] `(if ~(first pair) (->> ~g ~(second pair)) ~g))
                    (partition 2 clauses))]
@@ -601,6 +618,18 @@
 (defn- method-param-descriptors [argv]
   (apply str (map (fn [p] (method-type-descriptor (:tag (meta p)))) (rest argv))))
 
+;; The parameters of a method of a type may be qualified, as they are when the
+;; form comes from a syntax quote: `(reify P (m [_#] ..) (n [_] ..)). The
+;; reference has no fn form here that would refuse them; ours does.
+(defn- plain-params [spec]
+  (let [argv (nth spec 1)]
+    (if (and (vector? argv) (some (fn [p] (and (symbol? p) (namespace p))) argv))
+      (list* (first spec)
+             (with-meta (mapv (fn [p] (if (and (symbol? p) (namespace p)) (with-meta (symbol (name p)) (meta p)) p)) argv)
+               (meta argv))
+             (drop 2 spec))
+      spec)))
+
 ;; deftype, defrecord and reify merge every method body sharing a NAME into one
 ;; multi-arity fn, which dispatches by argument count alone. Two methods of one
 ;; name, arity and parameter types are one method declared twice, which the JVM
@@ -635,7 +664,7 @@
                                 {:spool.error/kind :analyze/duplicate-method
                                  :spool.error/type :analysis-error}))
                 :else m)))
-          {} specs))
+          {} (map plain-params specs)))
 
 ;; The class file a deftype in the current namespace is written to, as the JVM's
 ;; message names it: the namespace munged into a package path, the type's name as
@@ -934,7 +963,20 @@
 (defmacro defstruct [name & keys]
   `(def ~name (create-struct ~@keys)))
 
+;; clojure.core/validate-fields
+(defn- validate-fields [fields tname]
+  (when-not (vector? fields)
+    (throw (AssertionError. "No fields vector given.")))
+  (let [specials '#{__meta __hash __hasheq __extmap}]
+    (when (some specials fields)
+      (throw (AssertionError. (str "The names in " specials " cannot be used as field names for types or records.")))))
+  (let [non-syms (remove symbol? fields)]
+    (when (seq non-syms)
+      (throw (AssertionError. (str "defrecord and deftype fields must be symbols, " *ns* "." (name tname)
+                                   " had: " (apply str (interpose ", " non-syms))))))))
+
 (defmacro deftype [tname fields & body]
+  (validate-fields fields tname)
   ;; strip ^meta off the type name and fields, so (name …) sees a bare symbol.
   (let [tname (strip-with-meta-form tname)
         fields (map strip-with-meta-form fields)
@@ -967,6 +1009,7 @@
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
+       (spool.host/check-type-name! '~tname)
        (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))))
        (def ~arrow ~tname)
        ~@(inline-impl-registrations tname by-name groups)
@@ -1093,6 +1136,17 @@
   (let [parsed (parse-protocol-head sigs)
         pdoc (first parsed)
         sigs (second parsed)
+        _ (reduce (fn [seen sig]
+                    (let [mname (name (first sig))]
+                      (when (some (fn [a] (and (vector? a) (zero? (count a)))) (rest sig))
+                        (throw (IllegalArgumentException.
+                                (str "Definition of function " mname " in protocol " (name pname) " must take at least one arg."))))
+                      (when (contains? seen mname)
+                        (throw (IllegalArgumentException.
+                                (str "Function " mname " in protocol " (name pname)
+                                     " was redefined. Specify all arities in single definition."))))
+                      (conj seen mname)))
+                  #{} sigs)
         popts (nth parsed 2)
         ;; decided here, from the option's form: a literal nil/false (or no
         ;; option) keeps the plain dispatch path.
@@ -1320,7 +1374,8 @@
 ;; definterface is JVM-only; bind the name to a marker and return the name (not a
 ;; var), matching the JVM where definterface yields the interface Class.
 (defmacro definterface [name-sym & body]
-  `(do (def ~(vary-meta name-sym assoc :spool/interface true) {}) (quote ~name-sym)))
+  `(do (spool.host/check-type-name! '~name-sym)
+       (def ~(vary-meta name-sym assoc :spool/interface true) {}) (quote ~name-sym)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
@@ -1385,6 +1440,7 @@
               order))))
 
 (defmacro defrecord [name-sym fields & body]
+  (validate-fields fields name-sym)
   (let [tn (name name-sym)
         arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))

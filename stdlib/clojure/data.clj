@@ -110,7 +110,7 @@
   (diff-similar [a b]
     (atom-diff a b)))
 
-(defn diff
+(defn ^{:added "1.3"} diff
   "Recursively compares a and b, returning a tuple of
   [things-only-in-a things-only-in-b things-in-both].
   Comparison rules:

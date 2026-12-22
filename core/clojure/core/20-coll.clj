@@ -64,7 +64,7 @@
 ;; Each argument is its own write, and the space between two is an
 ;; (.append *out* \space) — the calls the reference's pr makes, which a Writer
 ;; bound to *out* sees one by one. The newline is an append too.
-(defn pr [& xs]
+(defn ^:dynamic pr [& xs]
   (loop [s (seq xs)]
     (when s
       (__pr-out (first s))
@@ -375,7 +375,7 @@
   ([smap] (map (fn [x] (get smap x x))))
   ([smap coll]
    (if (vector? coll)
-     (mapv (fn [x] (get smap x x)) coll)
+     (with-meta (mapv (fn [x] (get smap x x)) coll) (meta coll))
      (map (fn [x] (get smap x x)) coll))))
 
 (defn bounded-count [n coll]
@@ -463,7 +463,7 @@
 (defn make-hierarchy []
   {:parents {} :descendants {} :ancestors {}})
 
-(def ^:private global-hierarchy (atom (make-hierarchy)))
+(def ^:private global-hierarchy (make-hierarchy))
 
 (defn- hier-assert [ok form]
   (when-not ok (throw (new AssertionError (str "Assert failed: " form)))))
@@ -473,7 +473,7 @@
 (defn- class-tag? [tag] (if (spool.host/class-value? tag) true false))
 
 (defn isa?
-  ([child parent] (isa? (deref global-hierarchy) child parent))
+  ([child parent] (isa? global-hierarchy child parent))
   ([h child parent]
    (let [anc (get h :ancestors)]
     (or (= child parent)
@@ -496,7 +496,7 @@
                  (recur (isa? h (nth child i) (nth parent i)) (inc i)))))))))
 
 (defn parents
-  ([tag] (parents (deref global-hierarchy) tag))
+  ([tag] (parents global-hierarchy tag))
   ([h tag] (not-empty
             (let [tp (get (get h :parents) tag)]
               (if (class-tag? tag)
@@ -504,7 +504,7 @@
                 tp)))))
 
 (defn ancestors
-  ([tag] (ancestors (deref global-hierarchy) tag))
+  ([tag] (ancestors global-hierarchy tag))
   ([h tag] (not-empty
             (let [ta (get (get h :ancestors) tag)]
               (if (class-tag? tag)
@@ -517,7 +517,7 @@
                 ta)))))
 
 (defn descendants
-  ([tag] (descendants (deref global-hierarchy) tag))
+  ([tag] (descendants global-hierarchy tag))
   ([h tag] (if (class-tag? tag)
              (throw (new UnsupportedOperationException "Can't get descendants of classes"))
              (not-empty (get (get h :descendants) tag)))))
@@ -528,7 +528,7 @@
    (hier-assert (or (class-tag? tag)
                     (and (or (keyword? tag) (symbol? tag)) (namespace tag)))
                 "(or (class? tag) (and (instance? clojure.lang.Named tag) (namespace tag)))")
-   (swap! global-hierarchy derive tag parent) nil)
+   (alter-var-root (var global-hierarchy) derive tag parent) nil)
   ([h tag parent]
    (hier-assert (not= tag parent) "(not= tag parent)")
    (hier-assert (or (class-tag? tag) (keyword? tag) (symbol? tag))
@@ -556,7 +556,7 @@
       h))))
 
 (defn underive
-  ([tag parent] (swap! global-hierarchy underive tag parent) nil)
+  ([tag parent] (alter-var-root (var global-hierarchy) underive tag parent) nil)
   ([h tag parent]
    (let [parent-map (get h :parents)
          childs-parents (if (parent-map tag)
@@ -596,7 +596,7 @@
 (defn boolean? [x] (or (identical? true x) (identical? false x)))
 (defn double? [x] (and (number? x) (not (integer? x))))
 (defn float? [x] (double? x))
-(defn infinite? [x] (and (number? x) (or (= x ##Inf) (= x ##-Inf))))
+(defn infinite? [x] (let [x (double x)] (or (== x ##Inf) (== x ##-Inf))))
 
 ;; qualified-/simple- keyword?/symbol? moved above qualified-ident? (forward
 ;; references are analysis errors).

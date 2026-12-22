@@ -8,7 +8,7 @@
 
 (ns clojure.walk)
 
-(defn walk
+(defn ^{:added "1.1"} walk
   [inner outer form]
   (cond
     ; a map entry is also vector?, so it goes first and is rebuilt as an entry,
@@ -41,43 +41,43 @@
     (coll? form) (outer (with-meta (into (empty form) (map inner form)) (meta form)))
     :else (outer form)))
 
-(defn postwalk
+(defn ^{:added "1.1"} postwalk
   [f form]
   (walk (partial postwalk f) f form))
 
-(defn prewalk
+(defn ^{:added "1.1"} prewalk
   [f form]
   (walk (partial prewalk f) identity (f form)))
 
-(defn postwalk-demo
+(defn ^{:added "1.1"} postwalk-demo
   "Demonstrates the behavior of postwalk by printing each form as it is walked."
   [form]
   (postwalk (fn [x] (print "Walked: ") (prn x) x) form))
 
-(defn prewalk-demo
+(defn ^{:added "1.1"} prewalk-demo
   "Demonstrates the behavior of prewalk by printing each form as it is walked."
   [form]
   (prewalk (fn [x] (print "Walked: ") (prn x) x) form))
 
-(defn postwalk-replace
+(defn ^{:added "1.1"} postwalk-replace
   [smap form]
   (postwalk (fn [x] (if (contains? smap x) (get smap x) x)) form))
 
-(defn prewalk-replace
+(defn ^{:added "1.1"} prewalk-replace
   [smap form]
   (prewalk (fn [x] (if (contains? smap x) (get smap x) x)) form))
 
-(defn macroexpand-all
+(defn ^{:added "1.1"} macroexpand-all
   "Recursively performs all possible macroexpansions in form."
   [form]
   (prewalk (fn [x] (if (seq? x) (macroexpand x) x)) form))
 
-(defn keywordize-keys
+(defn ^{:added "1.1"} keywordize-keys
   [m]
   (let [f (fn [[k v]] (if (string? k) [(keyword k) v] [k v]))]
     (postwalk (fn [x] (if (map? x) (into {} (map f x)) x)) m)))
 
-(defn stringify-keys
+(defn ^{:added "1.1"} stringify-keys
   [m]
   (let [f (fn [[k v]] (if (keyword? k) [(name k) v] [k v]))]
     (postwalk (fn [x] (if (map? x) (into {} (map f x)) x)) m)))

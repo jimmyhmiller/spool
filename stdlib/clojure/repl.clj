@@ -39,7 +39,7 @@
             (do (.append sb c) (recur (inc i)))))
         (str sb)))))
 
-(defn demunge
+(defn ^{:added "1.3"} demunge
   "Given a string representation of a fn class,
   as in a stack trace element, returns a readable version."
   [fn-name]

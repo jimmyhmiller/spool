@@ -17,6 +17,7 @@
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.utf" :as utf)
+(import "clj.strings" :as st)
 (import "coil.math" :use [min])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
@@ -377,7 +378,7 @@
           own (if (ty/instance? target) (ty/method target "applyTo") 0)
           ar (cond numeric (v/small 2)
                    (v/is? target v/FN) (v/c (v/b target))
-                   (v/is? target v/BUILTIN) (p/cast u64 (v/length target))
+                   (v/is? target v/BUILTIN) (let [k (p/cast u64 (v/length target))] (if (= 0 (& k 1)) 0 k))
                    :else 0)]
       (cond
         ; A type with an applyTo of its own takes one sequence of all the
@@ -397,8 +398,7 @@
             (store! (index room n) (col/first-of s)) (set! n (+ n 1)) (set! s (col/next-of s)))
           (cond (= s v/FAIL) v/FAIL
                 (or (> end 20) (!= 0 s))
-                (v/error! "clojure.lang.ArityException"
-                    (v/string (v/join "Wrong number of args (> 20) passed to: " (v/string (v/d target)))))
+                (v/arity-of! 21 "" (v/string (st/demunge (v/string (v/d target)))))
                 :else (inv/apply target (slice::new room n))))
         (= 0 ar)
         (let [buf (v/buffer (+ end 4))]
@@ -427,11 +427,11 @@
             (store! (index to n) v/END) (store! (index to (+ n 1)) s) (set! n (+ n 2)))
           (inv/apply target (slice::new to n)))))))
 (defn seq-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (col/seq (arg (slice::new argv n) 0)))
+  (if (one? n) (col/seq (load argv)) (bind/miscounted! self n)))
 (defn first-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (col/first (arg (slice::new argv n) 0)))
+  (if (one? n) (col/first (load argv)) (bind/miscounted! self n)))
 (defn next-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (col/next (arg (slice::new argv n) 0)))
+  (if (one? n) (col/next (load argv)) (bind/miscounted! self n)))
 ; The cell for an item before a sequence, or before nil, which makes a list.
 ; An empty collection has no sequence either, but the cell stays a Cons.
 (defn cell :inline (Always) [(x u64) (tail u64)] (-> u64)
@@ -493,7 +493,7 @@
   (if (= n 3) (assoc-one (load argv) (load (index argv 1)) (load (index argv 2))) (modify self n argv)))
 (defn conj-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 2) (conj-one (load argv) (load (index argv 1))) (modify self n argv)))
-(defn rest-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (col/rest (if (> n 0) (load argv) 0)))
+(defn rest-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (if (one? n) (col/rest (load argv)) (bind/miscounted! self n)))
 (defn vector-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (vec/from (slice::new argv n)))
 (defn lazy-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (v/one v/LAZY (if (> n 0) (load argv) 0)))
 (defn apply-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -735,6 +735,17 @@
           :else (v/arity! n op))))
 (defn named-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (named-value-as (opname self) self n argv))
+(defn known-keyword [(name u64)] (-> u64) (v/lookup (load (v/keywords)) (v/string name)))
+;;; The keyword of a name if there is one already, or nil.
+(defn find-keyword :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
+    (cond (= n 1) (cond (v/is? x v/KEY) x (or (v/is? x v/STR) (v/is? x v/SYM)) (known-keyword x)
+                        (= x 0) 0 :else (v/illegal! "find-keyword expects a string, symbol or keyword"))
+          (= n 2) (cond (not (v/is? y v/STR)) (err/cast-error! y "java.lang.String")
+                        (= x 0) (known-keyword y)
+                        (not (v/is? x v/STR)) (err/cast-error! x "java.lang.String")
+                        :else (known-keyword (v/slashed (v/string x) (v/string y))))
+          :else (v/arity! n "find-keyword"))))
 (defn references-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1) t (v/tag x)]
     (cond
@@ -828,12 +839,12 @@
       (let [m (v/object-method f "invoke")] (if (= m 0) (uncallable! f n) (ty/call f m xs)))
       (or (= t v/KEY) (= t v/SYM))
       (if (or (= n 1) (= n 2)) (if (= n 1) (col/get-key x f 0) (col/get-or x f y))
-          (v/arity! n (if (= t v/KEY) (v/string (v/join ":" (v/string f))) (v/string f))))
+          (v/arity-of! n "" (if (= t v/KEY) (v/string (v/join ":" (v/string f))) (v/string f))))
       (col/dict? f)
       (if (or (= n 1) (and (= n 2) (!= t v/SET))) (col/get-key f x y)
-          (v/arity! n (ty/cls-name (ty/of f))))
+          (v/arity-of! n "" (ty/cls-name (ty/of f))))
       (vec/vector? f)
-      (cond (!= 1 n) (v/arity! n (ty/cls-name (ty/of f)))
+      (cond (!= 1 n) (v/arity-of! n "" (ty/cls-name (ty/of f)))
             (not (num/int? x)) (v/illegal! "Key must be integer")
             :else (let [val (vec/get-or f (num/int-value x) v/ABSENT)]
                     (if (= val v/ABSENT) (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds") val)))
@@ -887,7 +898,7 @@
   (bind/parallel-core! "sequential?" (fnptr-of sequential-op)) (bind/parallel-core! "map-entry?" (fnptr-of entry-op))
   (bind/parallel-core! "coll->cells" (fnptr-of cells-op))
   (install-builders!)
-  (bind/parallel-core! "rest" (fnptr-of rest-op)) (bind/parallel-core! "vector" (fnptr-of vector-op))
+  (bind/parallel-core! "find-keyword" (fnptr-of find-keyword)) (bind/parallel-core! "rest" (fnptr-of rest-op)) (bind/parallel-core! "vector" (fnptr-of vector-op))
   (bind/parallel-core! "make-lazy-seq" (fnptr-of lazy-op)) (bind/parallel-core! "apply" (fnptr-of apply-op))
   (bind/parallel-core! "dissoc" (fnptr-of dissoc-op))
   (bind/parallel-core! "reduce-kv" (fnptr-of reduce-kv-op)) (bind/parallel-core! "reduce" (fnptr-of reduce-op))

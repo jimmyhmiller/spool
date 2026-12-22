@@ -82,14 +82,14 @@
         (throw (RuntimeException. "EOF while reading")))
       (edn->value opts v))))
 
-(defn read-string
+(defn ^{:added "1.5"} read-string
   "Reads one object from the string s. The no-opts arity returns nil at end of
   input; with an opts map, :eof sets the value returned at end of input and its
   absence makes end-of-input an error."
   ([s] (read-edn {:eof nil} s))
   ([opts s] (read-edn opts s)))
 
-(defn read
+(defn ^{:added "1.5"} read
   "Reads one EDN object from reader. Pass :eof to return a value at end of input."
   ([reader] (read {} reader))
   ([opts reader] (__read-edn-stream reader opts)))

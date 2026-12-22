@@ -170,7 +170,7 @@ the kinds of objects to which they can apply."}
 
 (def ^:private default-reflector (JavaReflector. nil))
 
-(defn type-reflect
+(defn ^{:added "1.3"} type-reflect
   "Alpha - subject to change.
    Reflect on a typeref, returning a map with :bases, :flags, and
   :members. In the discussion below, names are always Clojure symbols.
@@ -223,7 +223,7 @@ the kinds of objects to which they can apply."}
                      (map #(select-keys % [:members]) (vals reflections)))))))
       result)))
 
-(defn reflect
+(defn ^{:added "1.3"} reflect
   "Alpha - subject to change.
    Reflect on the type of obj (or obj itself if obj is a class).
    Return value and options are the same as for type-reflect. "

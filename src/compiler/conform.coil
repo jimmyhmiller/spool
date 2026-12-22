@@ -1,0 +1,147 @@
+;;; Checks of the arguments of let, fn, defn and the macros like them, which
+;;; are those that clojure.core.specs.alpha makes in Clojure. When a program
+;;; has loaded clojure.spec.alpha, its specs of macros count as well.
+(module clj.conform)
+(import "clj.value" :as v)
+(import "clj.registry" :as reg)
+(import "clj.collections" :as col)
+(import "clj.vector" :as vec)
+(import "clj.invoke" :as inv)
+(import "clj.print" :as pr)
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+; Each check answers 0, or a box with the value that is wrong and the test
+; that it fails.
+(defn bad [(x u64) (test String)] (-> u64) (v/two v/BOX x (v/intern test)))
+(defn insufficient [] (-> u64) (v/two v/BOX v/ABSENT 0))
+(defn simple? [(x u64)] (-> bool) (and (v/is? x v/SYM) (= 0 (v/b x))))
+(defn map? [(x u64)] (-> bool) (v/is? x v/MAP))
+(defn local-name [(x u64)] (-> u64)
+  (cond (not (simple? x)) (bad x "simple-symbol?") (= (v/string x) "&") (bad x "(not= '& %)") :else 0))
+(defn binding-form [(x u64)] (-> u64)
+  (cond (vec/vector? x) (sequence-form x 0 true) (map? x) (map-form x)
+        (v/is? x v/SYM) (local-name x)
+        :else (bad x "simple-symbol?")))
+; The forms of a vector from the i-th on: some, & with one more, and :as with
+; a name, if that is allowed.
+(defn sequence-form [(x u64) (start i64) (named bool)] (-> u64)
+  (block :done
+    (let [n (col/count x) (mut i) start]
+      (while (and (< i n) (not (marker? (vec/nth x i) "&")) (not (and named (= (vec/nth x i) (v/kw "as")))))
+        (let [r (binding-form (vec/nth x i))] (when (!= r 0) (return-from :done r)))
+        (set! i (+ i 1)))
+      (when (and (< i n) (marker? (vec/nth x i) "&"))
+        (when (= (+ i 1) n) (return-from :done (insufficient)))
+        (let [r (binding-form (vec/nth x (+ i 1)))] (when (!= r 0) (return-from :done r)))
+        (set! i (+ i 2)))
+      (when (and named (< i n) (= (vec/nth x i) (v/kw "as")))
+        (when (= (+ i 1) n) (return-from :done (insufficient)))
+        (let [r (local-name (vec/nth x (+ i 1)))] (when (!= r 0) (return-from :done r)))
+        (set! i (+ i 2)))
+      (if (< i n) (v/two v/BOX (vec/nth x i) 0) 0))))
+(defn marker? [(x u64) (name String)] (-> bool) (and (simple? x) (= (v/string x) name)))
+; All items of a vector are names: KIND is 0 for symbols and keywords, 1 for
+; symbols and 2 for symbols without a namespace.
+(defn names [(x u64) (kind i64)] (-> u64)
+  (block :done
+    (unless (vec/vector? x) (return-from :done (bad x "vector?")))
+    (for [i (range 0 (col/count x))]
+      (let [item (vec/nth x i)]
+        (cond (= kind 2) (unless (simple? item) (return-from :done (bad item "simple-symbol?")))
+              (or (v/is? item v/SYM) (and (= kind 0) (v/is? item v/KEY))) (do)
+              :else (return-from :done (bad item (if (= kind 0) "ident?" "symbol?"))))))
+    0))
+(defn map-form [(x u64)] (-> u64)
+  (block :done
+    (let [items (col/collect x)]
+      (when (= items v/FAIL) (return-from :done v/FAIL))
+      (for [e (v/view items)]
+        (let [k (col/nth e 0 0) y (col/nth e 1 0) key (v/is? k v/KEY) name (if key (v/string (v/c k)) "")
+              r (cond (and key (= 0 (v/b k)))
+                      (cond (= name "as") (local-name y) (= name "keys") (names y 0) (= name "syms") (names y 1)
+                            (= name "strs") (names y 2) (= name "or") (defaults y) :else (bad k "simple-symbol?"))
+                      (and key (or (= name "keys") (= name "syms"))) (names y 2)
+                      :else (binding-form k))]
+          (when (!= r 0) (return-from :done r))))
+      0)))
+(defn defaults [(x u64)] (-> u64)
+  (block :done
+    (unless (map? x) (return-from :done (bad x "map?")))
+    (let [items (col/collect x)]
+      (when (= items v/FAIL) (return-from :done v/FAIL))
+      (for [e (v/view items)] (unless (simple? (col/nth e 0 0)) (return-from :done (bad (col/nth e 0 0) "simple-symbol?")))))
+    0))
+(defn bindings [(xs (slice u64)) (single bool)] (-> u64)
+  (block :done
+    (when (= 0 (len xs)) (return-from :done (insufficient)))
+    (let [x (get xs 0) n (if (vec/vector? x) (col/count x) 0)]
+      (unless (vec/vector? x) (return-from :done (bad x "vector?")))
+      (unless (= 0 (& n 1)) (return-from :done (bad x "even-number-of-forms?")))
+      (when (and single (= n 0)) (return-from :done (insufficient)))
+      (for [i (range 0 (/ n 2))]
+        (let [r (binding-form (vec/nth x (* 2 i)))] (when (!= r 0) (return-from :done r))))
+      (if (and single (> n 2)) (v/two v/BOX (vec/nth x 2) 0) 0))))
+; Parameters and a body, whose rest can be anything.
+(defn arity [(xs (slice u64)) (i i64)] (-> u64)
+  (cond (>= i (len xs)) (insufficient)
+        (not (vec/vector? (get xs i))) (bad (get xs i) "vector?")
+        :else (sequence-form (get xs i) 0 false)))
+(defn arities [(xs (slice u64)) (start i64) (attributes bool)] (-> u64)
+  (block :done
+    (cond (>= start (len xs)) (insufficient)
+          (vec/vector? (get xs start)) (arity xs start)
+          (not (col/seq? (get xs start))) (bad (get xs start) "vector?")
+          :else
+          (do (for [i (range start (len xs))]
+                (let [x (get xs i)]
+                  (unless (and attributes (> i start) (= i (- (len xs) 1)) (map? x))
+                    (unless (or (col/seq? x) (vec/vector? x)) (return-from :done (bad x "coll?")))
+                    (let [items (col/collect x)]
+                      (when (= items v/FAIL) (return-from :done v/FAIL))
+                      (let [r (arity (v/view items) 0)] (when (!= r 0) (return-from :done r)))))))
+              0))))
+(defn definition [(xs (slice u64))] (-> u64)
+  (cond (= 0 (len xs)) (insufficient)
+        (not (simple? (get xs 0))) (bad (get xs 0) "simple-symbol?")
+        :else
+        (let [i (if (and (> (len xs) 1) (v/is? (get xs 1) v/STR)) 2 1) j (if (and (< i (len xs)) (map? (get xs i))) (+ i 1) i)]
+          (arities xs j true))))
+(defn check [(name String) (xs (slice u64))] (-> u64)
+  (cond (= name "let") (bindings xs false)
+        (= name "if-let")
+        (let [r (bindings xs true)]
+          (cond (!= r 0) r (< (len xs) 2) (insufficient) (> (len xs) 3) (v/two v/BOX (get xs 3) 0) :else 0))
+        (= name "when-let") (bindings xs true)
+        (= name "fn") (arities xs (if (and (> (len xs) 0) (simple? (get xs 0))) 1 0) false)
+        (= name "ns") (cond (= 0 (len xs)) (insufficient) (simple? (get xs 0)) 0 :else (bad (get xs 0) "simple-symbol?"))
+        (or (= name "defn") (= name "defn-")) (definition xs)
+        :else 0))
+; The data of the exception only has what no spec is needed to print.
+(defn report! [(name String) (args u64) (problem u64)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (format! (mut out) "Call to clojure.core/{} did not conform to spec." name)
+    (if (= (v/a problem) v/ABSENT) (format! (mut out) "\nInsufficient input")
+      (let [text (pr/pr (v/a problem))]
+        (when (= text v/FAIL) (v/take-error!))
+        (format! (mut out) "\n{} - {}{}" (if (= text v/FAIL) "A value" (v/string text))
+                 (if (= 0 (v/b problem)) "Extra input" "failed: ") (if (= 0 (v/b problem)) "" (v/string (v/b problem))))))
+    (v/raise! (v/make v/ERROR 0 (v/intern "clojure.lang.ExceptionInfo") (v/finish! (mut out))
+                      (col/from-pairs [(v/keyword "clojure.error" "symbol") (v/symbol "clojure.core" name) (v/kw "args") args] false) 0))))
+;;; Check a call of a macro. The answer is FAIL if it does not conform.
+(defn check! [(vr u64) (form u64)] (-> u64)
+  (let [spec (reg/find-var "clojure.spec.alpha" "macroexpand-check")
+        core (and (= "clojure.core" (reg/ns-name (v/b vr))) (checked? (v/string (v/c vr))))]
+    (cond (and (not core) (= spec 0)) 0
+          :else
+          (let [args (col/collect (col/next form))]
+            (if (= args v/FAIL) v/FAIL
+              (let [r (if core (check (v/string (v/c vr)) (v/view args)) 0)]
+                (cond (= r v/FAIL) r
+                      (!= r 0) (report! (v/string (v/c vr)) (col/seq (vec/from-buffer args)) r)
+                      (or (= spec 0) (= v/UNBOUND (reg/value spec))) 0
+                      (= v/FAIL (inv/two (reg/value spec) vr (col/next form))) v/FAIL
+                      :else 0)))))))
+(defn checked? [(name String)] (-> bool)
+  (or (= name "let") (= name "fn") (= name "defn") (= name "defn-") (= name "ns") (= name "if-let") (= name "when-let")))

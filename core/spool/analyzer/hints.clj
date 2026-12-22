@@ -9,7 +9,8 @@
                                record-type? record-ctor-key resolve-global
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
-                               method-instance-overload-entry method-sig-registered?]]
+                               method-instance-overload-entry method-sig-registered?
+                               member-refusal]]
             [spool.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [spool.ir :refer [invoke const coerce-node]]))
 
@@ -231,6 +232,12 @@
 (defn stamp-prim-ret [ctx node env]
   (let [k (case (jvm-type ctx node env) "double" :double "float" :float nil)]
     (if k (assoc node :jvm-prim-ret k) node)))
+;; A use of a member that no class of the JDK can fulfil is an error of the
+;; compiler. KIND is as spool.host/member-refusal takes it.
+(defn refuse-member [cls member n kind head]
+  (when cls
+    (when-let [msg (member-refusal cls member n kind)]
+      (analysis-error-iae :analyze/no-matching-member msg (refusal-symbol head)))))
 ;; HEAD is the call's head form (or "."), named by a refusal.
 (defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
@@ -247,7 +254,8 @@
                         env))
       ;; no overload fits: the Reflector's member when the runtime has one
       ;; (records-interop.ss register-reflect-entry!)
-      (let [rcs (when cls (reflect-arg-classes ctx args env))
+      (let [_ (refuse-member cls (:member f) (count args) "static" head)
+            rcs (when cls (reflect-arg-classes ctx args env))
             entry (when rcs (method-overload-entry cls (:member f) rcs))]
         (invoke (if (string? entry) (assoc f :entry entry) f) args)))))
 ;; The spool.host procedure a resolved instance call goes through instead of the

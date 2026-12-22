@@ -34,11 +34,11 @@
 (defn- string [s]
   (if (string? s) s (not-a s "java.lang.String")))
 
-(defn blank?
+(defn ^{:added "1.2"} blank?
   [s]
   (if s (= "" (str-trim (chars s))) true))
 
-(defn capitalize
+(defn ^{:added "1.2"} capitalize
   [s]
   (let [s (to-str s)]
     (if (< 1 (count s))
@@ -46,20 +46,20 @@
            (str-lower (subs s 1)))
       (str-upper s))))
 
-(defn lower-case
+(defn ^{:added "1.2"} lower-case
   [s]
   (str-lower (to-str s)))
 
-(defn upper-case
+(defn ^{:added "1.2"} upper-case
   [s]
   (str-upper (to-str s)))
 
-(defn includes?
+(defn ^{:added "1.8"} includes?
   [s substr]
   (let [s (to-str s)]
     (not (nil? (str-find (chars substr) s)))))
 
-(defn join
+(defn ^{:added "1.2"} join
   ([coll] (str-join coll))
   ([separator coll] (str-join coll separator)))
 
@@ -67,7 +67,7 @@
 ;; Pattern, anything else "Invalid match arg". A char goes with a char and a
 ;; CharSequence with a CharSequence. What replaces a match of a Pattern is a
 ;; string or a function, and only looked at when something matches.
-(defn replace
+(defn ^{:added "1.2"} replace
   [s match replacement]
   (let [s (to-str s)]
     (cond
@@ -79,7 +79,7 @@
       (instance? CharSequence match) (str-replace-all (.toString match) (chars replacement) s)
       :else (throw (IllegalArgumentException. (str "Invalid match arg: " match))))))
 
-(defn replace-first
+(defn ^{:added "1.2"} replace-first
   [s match replacement]
   (let [s (to-str s)]
     (cond
@@ -89,7 +89,7 @@
       (instance? CharSequence match) (str-replace (.toString match) (to-str replacement) s)
       :else (throw (IllegalArgumentException. (str "Invalid match arg: " match))))))
 
-(defn reverse
+(defn ^{:added "1.2"} reverse
   [s]
   (str-reverse-b (chars s)))
 
@@ -99,7 +99,7 @@
 ;; result ([input], the only 1-element case) is returned as-is. The limit is
 ;; an int parameter, so every limit goes through RT.intCast first: 0.5 is 0,
 ;; and a long past the int range is "integer overflow" whatever its sign.
-(defn split
+(defn ^{:added "1.2"} split
   ([s re] (split s re 0))
   ([s re limit]
    (let [s (chars s)
@@ -110,44 +110,44 @@
        (loop [v parts] (if (and (seq v) (= "" (peek v))) (recur (pop v)) v))
        parts))))
 
-(defn split-lines
+(defn ^{:added "1.2"} split-lines
   "Split s on \\n or \\r\\n, returning a vector of lines."
   [s]
   ;; through split, not the raw native, for the limit-0 semantics: trailing
   ;; empty strings drop, like the reference (split-lines "a\nb\n") => ["a" "b"].
   (split s #"\r?\n"))
 
-(defn starts-with?
+(defn ^{:added "1.8"} starts-with?
   [s substr]
   (let [s (to-str s) substr (string substr)
         slen (count s) slen2 (count substr)]
     (and (>= slen slen2)
          (= (subs s 0 slen2) substr))))
 
-(defn ends-with?
+(defn ^{:added "1.8"} ends-with?
   [s substr]
   (let [s (to-str s) substr (string substr)
         slen (count s) slen2 (count substr)]
     (and (>= slen slen2)
          (= (subs s (- slen slen2)) substr))))
 
-(defn ^String trim
+(defn ^String ^{:added "1.2"} trim
   [s]
   (str-trim (chars s)))
 
-(defn triml
+(defn ^{:added "1.2"} triml
   [s]
   (str-triml (chars s)))
 
-(defn trimr
+(defn ^{:added "1.2"} trimr
   [s]
   (str-trimr (chars s)))
 
-(defn escape
+(defn ^{:added "1.2"} escape
   [s cmap]
   (__str-escape-by (chars s) cmap))
 
-(defn index-of
+(defn ^{:added "1.8"} index-of
   "0-based index of the first occurrence of value in s, or nil."
   ([s value]
    (let [s (to-str s)]
@@ -160,7 +160,7 @@
          from (min (max 0 (unchecked-int from)) (count s))]
      (str-find (if (char? value) value (string value)) s from))))
 
-(defn last-index-of
+(defn ^{:added "1.8"} last-index-of
   "Return last index of value (string or char) in s, optionally
   searching backward from from-index. Return nil if value not found."
   ;; String.lastIndexOf: a backward scan (str-last-find). The
@@ -173,7 +173,7 @@
    (let [s (to-str s)]
      (str-last-find (if (char? value) value (string value)) s (unchecked-int from)))))
 
-(defn re-quote-replacement
+(defn ^{:added "1.5"} re-quote-replacement
   "Escape special characters (backslash and dollar) in a regex replacement
   string so it is used literally rather than interpreted."
   [replacement]
@@ -188,7 +188,7 @@
 
 ;; Ported from clojure.string/trim-newline (CharSequence interop replaced with
 ;; portable count/subs). Removes all trailing \n or \r characters.
-(defn trim-newline
+(defn ^{:added "1.2"} trim-newline
   "Removes all trailing newline \\n or return \\r characters from
   string.  Similar to Perl's chomp."
   [s]

@@ -98,7 +98,9 @@
 (defmacro cond [& clauses]
   (if (empty? clauses)
     nil
-    `(if ~(first clauses) ~(nth clauses 1) (cond ~@(drop 2 clauses)))))
+    (if (nil? (next clauses))
+      (throw (IllegalArgumentException. "cond requires an even number of forms"))
+    `(if ~(first clauses) ~(nth clauses 1) (cond ~@(drop 2 clauses))))))
 
 ;; import is a MACRO like the JVM's: its specs are never evaluated, so
 ;; (import [java.nio.file Paths]) works bare — under strict resolution the
@@ -535,6 +537,18 @@
                        :spool.error/type :analysis-error}))
       (ploop 0 [])))))
 
+;; The reference's assert-args, for the comprehension macros: the binding form
+;; is checked before it is read, and the message names the macro, *ns* and the
+;; form's line exactly as clojure.core's does.
+(defn- comprehension-assert-args [form bindings]
+  (let [where (str " in " *ns* ":" (:line (meta form)))]
+    (when-not (vector? bindings)
+      (throw (new IllegalArgumentException
+                  (str (first form) " requires a vector for its binding" where))))
+    (when-not (even? (count bindings))
+      (throw (new IllegalArgumentException
+                  (str (first form) " requires an even number of forms in binding vector" where))))))
+
 ;; let desugars destructuring patterns to plain bindings (via destructure) so the
 ;; COMPILER sees only plain symbols — analyze-bindings rejects patterns as
 ;; uncompilable, relying on this macro to have expanded them. (The interpreter
@@ -551,7 +565,7 @@
 ;; let establishes the destructured names so later inits can see them. Plain loops
 ;; (no patterns) pass straight through to loop*.
 (defmacro loop [bindings & body]
-  (when-not (vector? bindings) (throw (IllegalArgumentException. "loop requires a vector for its binding")))
+  (comprehension-assert-args &form bindings)
   (let [d (destructure bindings)]
     (if (= d bindings)
       `(loop* ~bindings ~@body)
@@ -802,6 +816,8 @@
 ;; this body runs at expansion time (like `ns` above), so `let` and `loop` from
 ;; earlier in this file are what it has.
 (defmacro cond-> [expr & clauses]
+  (when-not (even? (count clauses))
+    (throw (new AssertionError "Assert failed: (even? (count clauses))")))
   (let [g (fresh-sym)
         steps (loop [cs (seq clauses) acc []]
                 (if cs
@@ -1101,18 +1117,6 @@
                  (map (fn ~(with-meta [bind] {:spool/same-objx true}) ~body) ~gs))))))
       :else
       (for-chunked-step-fn bind body mods giter gxs do-mod))))
-
-;; The reference's assert-args, for the comprehension macros: the binding form
-;; is checked before it is read, and the message names the macro, *ns* and the
-;; form's line exactly as clojure.core's does.
-(defn- comprehension-assert-args [form bindings]
-  (let [where (str " in " *ns* ":" (:line (meta form)))]
-    (when-not (vector? bindings)
-      (throw (new IllegalArgumentException
-                  (str (first form) " requires a vector for its binding" where))))
-    (when-not (even? (count bindings))
-      (throw (new IllegalArgumentException
-                  (str (first form) " requires an even number of forms in binding vector" where))))))
 
 ;; An empty binding vector is not an error of its own here, as in the reference,
 ;; where the one group it destructures binds nil -- (let [nil ...]), which fails

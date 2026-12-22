@@ -174,6 +174,8 @@
 ;; macro's own throw rides (as-analysis-diagnostic).
 ;; SYM is the form's head as the reference's CompilerException names it (its
 ;; :clojure.error/symbol, "compiling String/join at ..."), or nil.
+(defn analysis-error-caused [kind msg cause]
+  (throw (ex-info msg (diagnostic-data kind (current-form-position) nil) cause)))
 (defn analysis-error-iae [kind msg sym]
   (throw (ex-info msg (diagnostic-data kind (current-form-position)
                                        (when sym {:clojure.error/symbol sym}))

@@ -1,6 +1,7 @@
 (module clj.bind)
 (import "clj.registry" :as reg)
 (import "clj.invoke" :as inv)
+(import "clj.heap" :as gc)
 (import "clj.value" :as v)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
@@ -19,10 +20,62 @@
 (defn owned [(entry u64) (name String) (cap u64) (find u64)] (-> u64)
   (v/builtin-wide (address (fnptr-of inv/owned)) (v/intern name) cap entry find))
 (defn finder [(f (fnptr (cc/NativeCc::C) [u64] u64))] (-> u64) (p/cast u64 (p/cast (ptr i8) f)))
+;;; The numbers of arguments that functions of clojure.core take, for those
+;;; whose code does not look at it. A builtin keeps them in its length: the
+;;; bits of the allowed numbers up to 20, and the next one for any above,
+;;; all one place higher: an odd length is the prefix that apply passes to
+;;; a function with a rest parameter.
+(defn arities [] (-> (ptr u64)) (p/alloc-static u64))
+(defn row! [(least i64) (most i64) (names String)] (-> void)
+  (for [name (split names " ")]
+    (v/add! (load (arities)) (v/intern name)
+      (v/small (if (< most 0) (- (<< 1 22) (<< 1 least)) (- (<< 1 (+ most 1)) (<< 1 least)))))))
+(defn arities! [] (-> void)
+  (gc/root! (arities)) (store! (arities) (v/table))
+  (row! 0 0 "all-ns flush get-thread-bindings loaded-libs pop-thread-bindings promise release-pending-sends")
+  (row! 0 0 "shutdown-agents")
+  (row! 0 1 "gensym")
+  (row! 0 2 "conj!")
+  (row! 1 -1 "slurp")
+  (row! 1 -1 "disj!")
+  (row! 1 1 "aclone agent-error agent-errors alength bases clear-agent-errors count create-ns ensure error-handler")
+  (row! 1 1 "error-mode eval extenders find-ns find-var first future-cancel future-cancelled? future-done? future?")
+  (row! 1 1 "get-validator hash in-ns load-file load-reader load-string macroexpand macroexpand-1 meta name")
+  (row! 1 1 "namespace next ns-aliases ns-imports ns-interns ns-map ns-name ns-publics ns-refers object-array peek")
+  (row! 1 1 "persistent! pop pop! push-thread-bindings re-groups re-pattern realized? reduced ref-history-count")
+  (row! 1 1 "remove-ns rest rseq seq the-ns to-array var-get vec volatile!")
+  (row! 1 2 "boolean-array byte-array char-array double-array float-array int-array into-array long-array re-find")
+  (row! 1 2 "ref-max-history ref-min-history resolve short-array")
+  (row! 2 -1 "alter alter-meta! alter-var-root commute restart-agent spit")
+  (row! 2 -1 "dissoc!")
+  (row! 2 -1 "swap-vals! swap!")
+  (row! 2 2 "alias contains? deliver find-protocol-impl iterate ns-unalias ns-unmap re-matches re-seq ref-set")
+  (row! 2 2 "remove-watch reset-meta! reset-vals! reset! set-error-handler! set-error-mode! set-validator! var-set")
+  (row! 2 2 "with-meta")
+  (row! 2 3 "ex-info intern ns-resolve")
+  (row! 3 -1 "aset aset-boolean aset-byte aset-char aset-double aset-float aset-int aset-long aset-short assoc!")
+  (row! 3 3 "add-watch compare-and-set!"))
+(defn arity-mask [(ns String) (name String)] (-> i64)
+  (when (= 0 (load (arities))) (arities!))
+  (let [m (if (= ns "clojure.core") (v/lookup (load (arities)) name) 0)] (if (= m 0) 0 (<< (v/number m) 1))))
+(defn miscounted? :inline (Always) [(self u64) (n i64)] (-> bool)
+  (let [mask (v/length self)] (and (!= mask 0) (= 0 (& mask (<< 2 (if (> n 21) 21 n)))))))
+(defn miscounted! :inline (Never) [(self u64) (n i64)] (-> u64) (v/arity! n (opname self)))
+; The entry of a builtin whose own code relies on the number of arguments.
+(defn counted :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (miscounted? self n) (miscounted! self n) (inv/execute (v/at self 7) self (slice::new argv n))))
+(defn counted-guarded :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (miscounted? self n) (miscounted! self n) (inv/guarded self n argv)))
+; These check it themselves, by miscounted?.
+(defn careful? [(name String)] (-> bool)
+  (or (= name "seq") (= name "first") (= name "next") (= name "rest") (= name "swap!") (= name "reset!")))
 (defn define! [(ns String) (xs String) (entry u64) (free bool)] (-> void)
   (for [name (split xs " ")]
     (when (!= (len name) 0)
-      (let [f (if free (parallel entry name 0) (builtin entry name 0))]
+      (let [mask (arity-mask ns name)
+            f (cond (or (= mask 0) (and free (careful? name))) (if free (parallel entry name 0) (builtin entry name 0))
+                    :else (v/builtin-with (address (if free (fnptr-of counted) (fnptr-of counted-guarded))) (v/intern name) 0 entry))]
+        (v/set-length! f mask)
         (v/put-d! f (v/intern ns))
         (reg/root! ns name f)))))
 (defn install! [(ns String) (xs String) (entry u64)] (-> void) (define! ns xs entry false))
@@ -30,7 +83,10 @@
 ;;; The word after the object keeps the general entry, for inv/entry.
 (defn specialize! [(ns String) (name String) (own (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64)) (one (fnptr (cc/NativeCc::C) [u64 u64] u64))
                    (family (fnptr (cc/NativeCc::C) [u64 i64 (ptr u64)] u64))] (-> void)
-  (let [f (v/builtin-direct (address own) (v/intern name) (address family) (p/cast u64 (p/cast (ptr i8) one)))]
+  (let [mask (arity-mask ns name)
+        f (if (or (= mask 0) (!= 0 (& mask 4))) (v/builtin-direct (address own) (v/intern name) (address family) (p/cast u64 (p/cast (ptr i8) one)))
+              (v/builtin-with (address own) (v/intern name) 0 (address family)))]
+    (v/set-length! f mask)
     (v/put-d! f (v/intern ns))
     (reg/root! ns name f)))
 ;;; Define INSTALLER, which binds each of NAMES in a namespace. Each gets an
@@ -44,7 +100,8 @@
       (let [text (p/code-str name) own (p/datum->syntax installer (format (malloc-allocator) "{}-{}" (p/code-str family) (if (= text "/") "divide" text)))
             one (p/datum->syntax installer (format (malloc-allocator) "{}-{}-one" (p/code-str family) (if (= text "/") "divide" text)))]
         (push! (mut entries)
-          `(defn ~own :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (~body ~name self n argv)))
+          `(defn ~own :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+             (if (miscounted? self n) (miscounted! self n) (~body ~name self n argv))))
         (push! (mut entries)
           `(defn ~one :cc (cc/NativeCc::C) [(self u64) (x u64)] (-> u64) (let [(mut xs) x] (~body ~name self 1 (p/cast (ptr u64) (mut xs))))))
         (push! (mut calls) `(specialize! ~ns ~name (fnptr-of ~own) (fnptr-of ~one) (fnptr-of ~family)))))

@@ -166,13 +166,13 @@
                            offset-hours offset-minutes)))))
 
 (defn- construct-timestamp
-  "Construct a java.sql.Timestamp. On spool it has millisecond resolution, so
-  the fraction is truncated to milliseconds rather than kept to nanoseconds."
+  "Construct a java.sql.Timestamp, which has nanosecond precision."
   [years months days hours minutes seconds nanoseconds
    offset-sign offset-hours offset-minutes]
-  (new java.sql.Timestamp
-       (instant-ms years months days hours minutes seconds (quot nanoseconds 1000000)
-                   offset-sign offset-hours offset-minutes)))
+  (doto (java.sql.Timestamp.
+         (instant-ms years months days hours minutes seconds 0
+                     offset-sign offset-hours offset-minutes))
+    (.setNanos nanoseconds)))
 
 (def read-instant-date
   "To read an instant as a java.util.Date, bind *data-readers* to a map with this

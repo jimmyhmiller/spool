@@ -14,7 +14,7 @@
   (let [max (apply max-key k coll)]
     (cons max (remove #(identical? max %) coll))))
 
-(defn union
+(defn ^{:added "1.0"} union
   ([] #{})
   ([s1] s1)
   ([s1 s2] (if (< (count s1) (count s2)) (reduce conj s2 s1) (reduce conj s1 s2)))
@@ -37,7 +37,7 @@
                   s s)]
     (if (identical? r ::rebuild) (into (empty s) (filter keep?) s) r)))
 
-(defn intersection
+(defn ^{:added "1.0"} intersection
   ([s1] s1)
   ([s1 s2]
    ;; walk the SMALLER side (the reference's swap): probing is O(1) either way,
@@ -50,7 +50,7 @@
   ([s1 s2 & sets] (let [bubbled (bubble-max-key #(- (count %)) (conj sets s2 s1))]
                     (reduce intersection (first bubbled) (rest bubbled)))))
 
-(defn difference
+(defn ^{:added "1.0"} difference
   ([s1] s1)
   ([s1 s2]
    ;; walk the SMALLER side (the reference's branch): disj-ing a big s2 out of a
@@ -68,15 +68,15 @@
              (reduce drop-member s1 s2))))))
   ([s1 s2 & sets] (reduce difference s1 (conj sets s2))))
 
-(defn select
+(defn ^{:added "1.0"} select
   [pred s]
   (keep-members pred s))
 
-(defn project
+(defn ^{:added "1.0"} project
   [xrel ks]
-  (set (map #(select-keys % ks) xrel)))
+  (with-meta (set (map #(select-keys % ks) xrel)) (meta xrel)))
 
-(defn rename-keys
+(defn ^{:added "1.0"} rename-keys
   [map kmap]
   (reduce (fn [m [old new]]
             (if (contains? map old)
@@ -85,21 +85,19 @@
           (apply dissoc map (keys kmap))
           kmap))
 
-(defn map-invert
+(defn ^{:added "1.0"} map-invert
   [m]
   (reduce (fn [acc [k v]] (assoc acc v k)) {} m))
 
-(defn rename
+(defn ^{:added "1.0"} rename
   [xrel kmap]
-  (set (map (fn [m]
-    (reduce (fn [acc [old new]] (if (contains? m old) (assoc acc new (get m old)) acc))
-            (apply dissoc m (keys kmap)) kmap)) xrel)))
+  (with-meta (set (map #(rename-keys % kmap) xrel)) (meta xrel)))
 
-(defn index
+(defn ^{:added "1.0"} index
   [xrel ks]
   (reduce (fn [m x] (let [ik (select-keys x ks)] (assoc m ik (conj (get m ik #{}) x)))) {} xrel))
 
-(defn join
+(defn ^{:added "1.0"} join
   "When passed 2 rels, returns the rel corresponding to the natural join.
   When passed an additional keymap, joins on the corresponding keys."
   ([xrel yrel]
@@ -126,12 +124,12 @@
                    ret)))
              #{} s))))
 
-(defn subset?
+(defn ^{:added "1.2"} subset?
   [set1 set2]
   (and (<= (count set1) (count set2))
        (every? #(contains? set2 %) set1)))
 
-(defn superset?
+(defn ^{:added "1.2"} superset?
   [set1 set2]
   (and (>= (count set1) (count set2))
        (every? #(contains? set1 %) set2)))

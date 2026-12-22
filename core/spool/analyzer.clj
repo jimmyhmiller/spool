@@ -45,14 +45,14 @@
                                resolve-class-hint host-class-name?
                                embed-plan ctx-for-ns]]
             [spool.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
-                                               *macro-run-box* analysis-error
+                                               *macro-run-box* analysis-error analysis-error-caused
                                                resolve-error as-analysis-diagnostic
                                                current-form-position]]
             [spool.analyzer.hints :refer [jvm-boolean-prim? jvm-non-boolean-class hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
-                                         sym-tag-class init-jclass add-jclass
+                                         sym-tag-class tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
+                                         host-call-arg-casts host-call-entry static-invoke refuse-member host-call-target-class stamp-prim-ret
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
@@ -705,6 +705,17 @@
         node))
     (if pos (assoc node :pos pos) node)))
 
+;; The reference's warning for a var that looks dynamic and isn't.
+(defn- warn-if-earmuffed [ns nm m]
+  (when (and (> (count nm) 2) (= \* (first nm)) (= \* (last nm))
+             (not (:dynamic m))
+             (not (:dynamic (meta (spool.host/find-var ns nm)))))
+    (let [p (current-form-position)]
+      (binding [*out* *err*]
+        (println (str "Warning: " nm " not declared dynamic and thus is not dynamically rebindable, "
+                      "but its name suggests otherwise. Please either indicate ^:dynamic " nm
+                      " or change the name. (" (or (:file p) *file*) ":" (:line p) ")"))))))
+
 (defn- analyze-def [ctx items env]
   ;; The reference's arity rule: a docstring may sit between name and value, so
   ;; four elements are allowed only when the third is a string.
@@ -755,6 +766,7 @@
                         base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
+        (warn-if-earmuffed cur nm node-meta)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
         (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
@@ -848,8 +860,9 @@
 ;; *quote-meta*), dropping only the :file spool's reader adds for itself.
 (defn- analyze-quote [ctx items env]
   (when-not (= 2 (count items))
-    (analysis-error :analyze/invalid-arity
-                    (str "Wrong number of args (" (dec (count items)) ") passed to quote")))
+    ;; the cause has the form, as in the reference
+    (let [msg (str "Wrong number of args (" (dec (count items)) ") passed to quote")]
+      (analysis-error-caused :analyze/invalid-arity msg (ex-info msg {:form (apply list items)}))))
   (let [qf (second items)]
     ;; Quoting a live VALUE a macro spliced is the value — (quote 5) is
     ;; 5, and (quote <fn>) is that fn — so it rebuilds the same way an
@@ -1129,8 +1142,9 @@
   ;; so a deftype named like a built-in host class (tools.reader's PushbackReader)
   ;; resolves to the deftype here while an unrelated ns's bare (PushbackReader. …)
   ;; still reaches java.io.PushbackReader.
-  (host-new (or (deftype-ctor-class ctx class) class)
-            (mapv #(analyze ctx % env) args)))
+  (let [own (deftype-ctor-class ctx class)]
+    (when-not own (refuse-member (tag-class ctx class) "" (count args) "new" (str class ".")))
+    (host-new (or own class) (mapv #(analyze ctx % env) args))))
 
 ;; spool.ffi/__ccallable: the foreign-CALLBACK form (via the spool.ffi/foreign-callable
 ;; macro) — the inverse of __cfn. It wraps a spool fn as a C-callable function
@@ -1202,9 +1216,11 @@
       ;; one registry for both, so the decision happens at runtime on what is
       ;; registered. With arguments it is unambiguously a call.
       (and class-target (form-sym? member) (empty? (drop 3 items)))
-        (stamp-prim-ret ctx (invoke (var-ref "spool.host" "static-member")
-                                    [(const class-target) (const (form-sym-name member))])
-                        env)
+        (do
+          (refuse-member (tag-class ctx class-target) (form-sym-name member) 0 "static" ".")
+          (stamp-prim-ret ctx (invoke (var-ref "spool.host" "static-member")
+                                      [(const class-target) (const (form-sym-name member))])
+                          env))
       (and class-target (form-sym? member))
         (static-invoke ctx (host-static class-target (form-sym-name member))
                        (mapv #(analyze ctx % env) (drop 3 items)) env ".")
@@ -1347,7 +1363,8 @@
         ;; `make seeddefs` asserts every var the seed defines survives the load.
         ;;
         ;; static-class-ns draws both lines.
-        (host-static (static-class-ns ctx ns nm) nm)))))
+        (let [cls (static-class-ns ctx ns nm)]
+          (host-static cls nm))))))
 
 (defn- analyze-global-symbol [ctx form nm env]
   (let [r (resolve-global ctx form)]
@@ -1359,6 +1376,7 @@
       ;; a class-name symbol (java.util.Map) self-evaluates to an interned
       ;; Class object via the runtime interner, so (= (class x) java.util.Date),
       ;; identity, and defmethod dispatch keys are all stable.
+      :missing-class (analysis-error-caused :analyze/unresolved-class (:name r) (ClassNotFoundException. ^String (:name r)))
       :class (invoke (var-ref "spool.host" "spool-class-for") [(const (:name r))])
       ;; :unresolved — throw "Unable to resolve symbol", matching JVM
       ;; Clojure, wherever the symbol appears: at the compilation-unit
@@ -1584,8 +1602,9 @@
         ;; var reference, so (s/nope) is "No such var: s/nope" at compile time
         ;; as (s/nope 1) is, not "Unknown class s" when it runs.
         (stamp-prim-ret ctx (invoke (var-ref "spool.host" "static-member")
-                                    [(const (static-class-ns ctx cns n))
-                                     (const n)])
+                                    (let [cls (static-class-ns ctx cns n)]
+                                      (refuse-member (tag-class ctx cls) n 0 "static" head)
+                                      [(const cls) (const n)]))
                         env)
       :else nil)))
 

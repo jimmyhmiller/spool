@@ -56,7 +56,7 @@ collecting its stdout"}
     (stream-to-bytes stream)
     (stream-to-string stream enc)))
 
-(defn sh
+(defn ^{:added "1.2"} sh
   "Passes the given strings to Runtime.exec() to launch a sub-process.
 
   Options are

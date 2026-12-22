@@ -22,16 +22,19 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.print" :as pr)
 (import "coil.string" :use [StringBuilder format!])
+(import "coil.math" :use [min])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 
 (defstruct Reader [(s String) (i i64) (line i64) (col i64) (file u64)
                    (numbered bool) (defer-records bool) (edn bool) (opts u64) (depth i64)
                    (params u64) (maxarg i64) (suppress bool) (discard u64)
-                   (source u64) (chunk (ptr StringBuilder)) (eof bool) (io-error u64)])
+                   (source u64) (chunk (ptr StringBuilder)) (eof bool) (io-error u64)
+                   ; Whether #? needs an option that allows it, as for read.
+                   (strict bool)])
 (defn begin [(s String) (file u64) (numbered bool)] (-> Reader)
   (Reader :s s :i 0 :line 1 :col 1 :file file :numbered numbered :defer-records false :edn false :opts 0
-          :depth 0 :params 0 :maxarg 0 :suppress false :discard 0 :source 0 :chunk (p/cast (ptr StringBuilder) 0) :eof false :io-error 0))
+          :depth 0 :params 0 :maxarg 0 :suppress false :discard 0 :source 0 :chunk (p/cast (ptr StringBuilder) 0) :eof false :io-error 0 :strict false))
 (defn refill! [(r (ptr Reader))] (-> void)
   (let [c (input/read! (.source r))]
     (cond (< c 0)
@@ -90,11 +93,31 @@
 (defn token! [(r (ptr Reader)) (i i64)] (-> String)
   (while (or (not (delimiter? (peek r))) (and (.edn r) (invalid-edn-char? (peek r)))) (take! r))
   (sub (.s r) i (.i r)))
-(defn unicode-escape! [(r (ptr Reader))] (-> i64)
-  (let [i (.i r)]
-    (for [j (range 0 4)] (take! r))
-    (let [n (num/parse-int (sub (.s r) i (.i r)) 16 false)]
-      (if (and (!= 0 n) (= (+ 4 i) (.i r))) (v/number n) -1))))
+(defn invalid-digit! [(r (ptr Reader)) (c i64)] (-> i64)
+  (let [(mut b) (utf/builder)]
+    (push-str! (mut b) "Invalid digit: ") (utf/write! (mut b) c)
+    (v/illegal! (v/string (v/finish! (mut b)))) -1))
+; What ends the digits of an escape: white space and what begins a form.
+(defn boundary? [(r (ptr Reader)) (c i64)] (-> bool)
+  (or (delimiter? c) (and (not (.edn r)) (or (= c 39) (= c 37))) (= c 35)))
+;;; The number of the next digits, of which there are at most N, after the
+;;; first one C. The error is pending if the result is -1.
+(defn escape-digits! [(r (ptr Reader)) (c i64) (base i64) (n i64) (exact bool)] (-> i64)
+  (block :done
+    (let [(mut x) (num/digit (p/cast u8 (min c 127))) (mut i) 1]
+      (when (or (< x 0) (>= x base)) (return-from :done (invalid-digit! r c)))
+      (while (< i n)
+        (let [c (peek r)]
+          (when (boundary? r c) (break))
+          (let [d (num/digit (p/cast u8 (min c 127)))]
+            (when (or (< d 0) (>= d base)) (return-from :done (invalid-digit! r c)))
+            (take! r) (set! x (+ d (* x base))) (set! i (+ i 1)))))
+      (when (and exact (!= i n))
+        (let [(mut b) (utf/builder)]
+          (format! (mut b) "Invalid character length: {}, should be: {}" i n)
+          (v/illegal! (v/string (v/finish! (mut b)))) (return-from :done -1)))
+      x)))
+; Append what an escape stands for. The answer is 1 for half of a pair.
 (defn escaped! [(r (ptr Reader)) (buf (mut StringBuilder))] (-> u64)
   (let [c (take! r)]
     (cond (or (= c 34) (= c 92)) (push! (mut buf) (p/cast u8 c))
@@ -102,37 +125,41 @@
           (= c 116) (push! (mut buf) 9) (= c 98) (push! (mut buf) 8) (= c 102) (push! (mut buf) 12)
           :else (do))
     (cond (= c 117)
-          (let [start (.i r) hi (unicode-escape! r)]
-            (cond (< (- (.i r) start) 4)
-                  (let [(mut b) (utf/builder)] (format! (mut b) "Invalid character length: {}, should be: 4" (- (.i r) start))
-                    (v/illegal! (v/string (v/finish! (mut b)))))
-                  (or (< hi 0) (and (>= hi 56320) (<= hi 57343))) (fail! r "Invalid unicode escape")
-                  (and (>= hi 55296) (< hi 56320))
-                  (let [lo (if (and (= 92 (take! r)) (= 117 (take! r))) (unicode-escape! r) -1)]
-                    (if (and (>= lo 56320) (<= lo 57343))
-                        (do (utf/write! (mut buf) (+ 65536 (+ (<< (- hi 55296) 10) (- lo 56320)))) 0)
-                        (fail! r "Invalid surrogate pair")))
-                  :else (do (utf/write! (mut buf) hi) 0)))
+          (let [d (take! r) first (if (or (< d 0) (> d 127)) -1 (num/digit (p/cast u8 d)))]
+            (if (or (< first 0) (>= first 16)) (if (< d 0) (fail! r "EOF while reading string") (bad-char! r "Invalid unicode escape: \\u" d))
+              (let [code (escape-digits! r d 16 4 true)]
+                (if (< code 0) v/FAIL
+                  (do (utf/write! (mut buf) code) (if (and (>= code 55296) (<= code 57343)) 1 0))))))
           (= c -1) (fail! r "EOF while reading string")
-          (and (>= c 48) (< c 56))
-          (let [(mut n) (- c 48)]
-            (for [i (range 0 2)]
-              (when (and (>= (peek r) 48) (< (peek r) 56)) (set! n (+ (* n 8) (- (take! r) 48)))))
-            (if (> n 255) (fail! r "Octal escape sequence must be in range [0, 377].") (do (utf/write! (mut buf) n) 0)))
+          (and (>= c 48) (< c 58))
+          (let [n (escape-digits! r c 8 3 false)]
+            (cond (< n 0) v/FAIL (> n 255) (fail! r "Octal escape sequence must be in range [0, 377].") :else (do (utf/write! (mut buf) n) 0)))
           (or (= c 34) (= c 92) (= c 110) (= c 114) (= c 116) (= c 98) (= c 102)) 0
           :else (bad-char! r "Unsupported escape character: \\" c))))
 (defn string! [(r (ptr Reader)) (regex bool)] (-> u64)
   (block :end
-    (let [(mut buf) (utf/builder)]
+    (let [(mut buf) (utf/builder) (mut halves) false]
       (while (>= (peek r) 0)
         (let [c (take! r)]
-          (cond (= c 34) (let [s (v/finish! (mut buf))] (return-from :end (if regex (rx/pattern s) s)))
+          (cond (= c 34) (let [s (v/finish! (mut buf))]
+                           (return-from :end (cond regex (rx/pattern s) halves (utf/combine-surrogates s) :else s)))
                 (= c 92)
                 (if regex
                     (do (push! (mut buf) 92) (when (>= (peek r) 0) (push! (mut buf) (p/cast u8 (take! r)))))
-                    (when (= (escaped! r (mut buf)) v/FAIL) (return-from :end v/FAIL)))
+                    (let [x (escaped! r (mut buf))]
+                      (when (= x v/FAIL) (return-from :end v/FAIL))
+                      (when (= x 1) (set! halves true))))
                 :else (push! (mut buf) (p/cast u8 c)))))
       (fail! r (if regex "EOF while reading regex" "EOF while reading string")))))
+;;; The number of all digits after the first character, or -1 with an error.
+(defn literal-digits! [(r (ptr Reader)) (s String) (base i64)] (-> i64)
+  (block :done
+    (let [(mut x) 0]
+      (for [i (range 1 (len s))]
+        (let [d (num/digit (get s i))]
+          (when (or (< d 0) (>= d base)) (return-from :done (invalid-digit! r (p/cast i64 (.value (rune-at s i))))))
+          (set! x (+ d (* x base)))))
+      x)))
 (defn character! [(r (ptr Reader))] (-> u64)
   (let [i (.i r) c (take! r) s (token! r i)]
     (cond (< c 0) (fail! r "EOF while reading character")
@@ -143,10 +170,16 @@
           (= s "space") (v/character 32) (= s "newline") (v/character 10)
           (= s "tab") (v/character 9) (= s "backspace") (v/character 8)
           (= s "return") (v/character 13) (= s "formfeed") (v/character 12)
-          (or (and (= c 117) (= (len s) 5)) (and (= c 111) (<= (len s) 4)))
-          (let [val (num/parse-int (sub s 1 (len s)) (if (= c 117) 16 8) false)]
-            (if (and (!= val 0) (<= (v/number val) (if (= c 111) 255 65535))) (v/character (v/number val))
-                (fail! r "Invalid character literal")))
+          (and (= c 111) (> (len s) 4))
+          (let [(mut b) (utf/builder)] (format! (mut b) "Invalid octal escape sequence length: {}" (- (len s) 1))
+            (fail! r (v/string (v/finish! (mut b)))))
+          (or (= c 117) (= c 111))
+          (let [val (literal-digits! r s (if (= c 117) 16 8))]
+            (cond (< val 0) v/FAIL
+                  (and (= c 111) (> val 255)) (fail! r "Octal escape sequence must be in range [0, 377].")
+                  (and (>= val 55296) (<= val 57343))
+                  (let [(mut b) (utf/builder)] (format! (mut b) "Invalid character constant: \\u{:x}" val) (fail! r (v/string (v/finish! (mut b)))))
+                  :else (v/character val)))
           :else (fail! r (v/string (v/join "Unsupported character: \\" s))))))
 (defn find [(s String) (ch u8)] (-> i64)
   (block :done
@@ -219,20 +252,28 @@
                 :else (inv/two method resolver (v/symbol "" s)))))))
 (defn invalid! [(r (ptr Reader)) (s String)] (-> u64)
   (fail! r (v/string (v/join "Invalid token: " s))))
-(defn valid-name? [(s String)] (-> bool)
+(defn valid-name? [(s String) (array bool)] (-> bool)
   (block :done
     (when (or (= (len s) 0) (utf/ends? s ":")) (return-from :done false))
     (let [(mut slash) -1]
       (for [i (range 0 (len s))]
         (let [c (get s i)]
+          ; After a namespace a digit can only stand for the dimensions of
+          ; an array class.
+          (when (and (= 47 c) (< (+ i 1) (len s)) (>= (get s (+ i 1)) 48) (<= (get s (+ i 1)) 57)
+                     (not (and array (= (+ i 2) (len s)) (!= 48 (get s (+ i 1)))))) (return-from :done false))
           (when (and (= 58 c) (< (+ i 1) (len s)) (= 58 (get s (+ i 1)))) (return-from :done false))
           (when (= 47 c) (set! slash i))))
       (or (= s "/") (< slash 0)
           (and (> slash 0) (!= (get s (- slash 1)) 58)
              (or (< slash (- (len s) 1)) (and (= 47 (get s (- slash 1))) (or (= 1 slash) (!= 58 (get s (- slash 2)))))))))))
+; Whether a token is a symbol, and not a number, keyword or one of nil, true and false.
+(defn valid-symbol? [(s String)] (-> bool)
+  (let [c (get s 0) d (if (and (> (len s) 1) (or (= c 43) (= c 45))) (get s 1) c)]
+    (and (valid-name? s false) (not (and (>= d 48) (<= d 57))) (!= c 58) (!= s "nil") (!= s "true") (!= s "false"))))
 (defn keyword! [(r (ptr Reader)) (s String)] (-> u64)
   (let [auto (utf/starts? s "::") name (sub s (if auto 2 1) (len s)) slash (find name 47)]
-    (cond (or (not (valid-name? name)) (utf/starts? name ":") (and auto (.edn r))) (invalid! r s)
+    (cond (or (not (valid-name? name false)) (utf/starts? name ":") (and auto (.edn r))) (invalid! r s)
           (not auto) (v/named v/KEY name)
           :else (let [ns (resolve-auto (if (> slash 0) (sub name 0 slash) ""))]
                   (cond (= v/FAIL ns) ns (= ns 0) (invalid! r s)
@@ -248,12 +289,11 @@
           (>= invalid 0) (bad-char! r (if (= (p/cast i64 c) invalid) "Invalid leading character: " "Invalid constituent character: ") invalid)
           (= c 58) (keyword! r s)
           (and (= c 37) (!= 0 (.params r))) (argument! r s)
-          (not (valid-name? s)) (invalid! r s)
+          (not (valid-name? s (not (.edn r)))) (invalid! r s)
           :else (v/named v/SYM s))))
 (defn located [(r (ptr Reader)) (x u64) (line i64) (column i64)] (-> u64)
   (if (not (.numbered r)) x
-    (let [md (col/from-pairs [(v/kw "line") (v/small line) (v/kw "column") (v/small column)] false)]
-      (v/with-meta x (if (= (.file r) 0) md (col/field! md "file" (.file r)))))))
+    (v/with-meta x (col/from-pairs [(v/kw "line") (v/small line) (v/kw "column") (v/small column)] false))))
 (defn add-ns [(space String) (x u64)] (-> u64)
   (if (or (= space "") (not (or (v/is? x v/KEY) (v/is? x v/SYM)))) x
     (let [ns (v/string (v/b x)) nm (v/string (v/c x))]
@@ -299,9 +339,10 @@
       (cond (= x v/FAIL) v/FAIL
             (or (v/is? x v/SYM) (col/sequential? x) (col/dict? x)
                 (v/is? x v/RECORD) (v/is? x v/RECORD-FORM))
-            (let [attrs (form/merge (v/meta x) md)]
-              (v/with-meta x (if (and (.numbered r) (v/is? x v/LIST))
-                               (col/field! (col/field! attrs "line" (v/small line)) "column" (v/small col)) attrs)))
+            ; An explicit line or column stays.
+            (let [placed (if (and (.numbered r) (v/is? x v/LIST))
+                           (form/merge (col/field! (col/field! (col/map-new) "line" (v/small line)) "column" (v/small col)) md) md)]
+              (v/with-meta x (form/merge (v/meta x) placed)))
             :else (fail! r "Metadata can only be applied to IMetas")))))
 (defn anon! [(r (ptr Reader))] (-> u64)
   (block :done
@@ -331,6 +372,7 @@
       (when (= -1 (peek r)) (return-from :done (fail! r "EOF while reading character")))
       (when splice (take! r))
       (skip! r)
+      (when (and (.strict r) (!= mode (v/kw "allow")) (not keep)) (return-from :done (fail! r "Conditional read not allowed")))
       (when (or (.edn r) (!= (take! r) 40)) (return-from :done (fail! r "Reader conditional body must be a list")))
       (when keep
         (let [orig (.suppress r)]
@@ -358,8 +400,8 @@
             (when ok (set! result form)))))
       (take! r)
       (cond (= result v/ABSENT) result (not splice) result
-            (= 0 (.depth r)) (fail! r "Reader conditional splicing not allowed at the top level")
             (not (col/sequential? result)) (fail! r "Spliced form list in read-cond-splicing must implement java.util.List")
+            (= 0 (.depth r)) (fail! r "Reader conditional splicing not allowed at the top level.")
             :else (v/one v/INTERNAL result)))))
 (defn tagged! [(r (ptr Reader)) (tag u64) (form u64)] (-> u64)
   (let [s (v/string tag) readers (if (.edn r) (col/field-of (.opts r) "readers") (reg/core "*data-readers*"))
@@ -388,20 +430,27 @@
                   (ty/create cl (v/view (col/collect form)))
                   (and (!= cl 0) (= 1 (v/length cl)) (v/is? form v/MAP))
                   (ty/from-map cl form)
+                  (and (!= cl 0) (not (.edn r)) (= 0 (v/b tag)) (>= (find s 46) 0) (vec/vector? form))
+                  (if (v/truth? (reg/core "*read-eval*")) (bridge/construct cl (v/view (col/collect form)))
+                      (fail! r "Record construction syntax can only be used when *read-eval* == true"))
                   :else (fail! r (v/string (v/join "No reader function for tag " s))))))))
 (defn ns-map! [(r (ptr Reader))] (-> u64)
   (let [auto (= (peek r) 58)]
     (when auto (take! r))
-    (let [name (token! r (.i r)) alias (if auto (resolve-auto name) 0)
-          space (if auto (v/string alias) name)]
+    (let [blank (or (blank? (peek r)) (= (peek r) 123))
+          sym (if (or blank (and auto (.edn r))) 0 (required! r))
+          valid (and (v/is? sym v/SYM) (= 0 (v/b sym)))
+          name (if valid (v/string sym) "")
+          alias (if (and auto (or blank valid) (not (.edn r))) (resolve-auto name) 0)]
       (skip! r)
-      (cond (= v/FAIL alias) v/FAIL
-            (and auto (.edn r)) (fail! r "Namespaced map must specify a namespace")
-            (and auto (= 0 alias) (= (len name) 0)) (v/error! "java.lang.NullPointerException" "currentNS returned nil")
+      (cond (or (= v/FAIL sym) (= v/FAIL alias)) v/FAIL
+            (or (and auto (.edn r)) (and blank (or (not auto) (!= (peek r) 123)))) (fail! r "Namespaced map must specify a namespace")
+            (not (or blank valid)) (let [s (pr/string sym)] (if (= s v/FAIL) s (fail! r (v/string (v/join "Namespaced map must specify a valid namespace: " (v/string s))))))
+            (and auto (= 0 alias) blank) (v/error! "java.lang.NullPointerException" "currentNS returned nil")
             (and auto (= 0 alias)) (fail! r (v/string (v/join "Unknown auto-resolved namespace alias: " name)))
             (= (peek r) -1) (fail! r "EOF while reading")
-            (or (= space "") (!= (take! r) 123)) (fail! r "Invalid namespaced map")
-            :else (collection! r v/MAP space)))))
+            (!= (take! r) 123) (fail! r "Namespaced map must specify a map")
+            :else (collection! r v/MAP (if auto (v/string alias) name))))))
 ; EvalReader passes its operands as already-read values. In particular
 ; symbols inside a map or a find-ns form must not become variable reads.
 ; This path also serves a sealed image with runtime compilation disabled.
@@ -452,7 +501,8 @@
           (= c 35)
           (let [s (token! r (.i r))]
             (cond (= s "Inf") (v/floating (/ 1.0 0.0)) (= s "-Inf") (v/floating (/ -1.0 0.0))
-                  (= s "NaN") (not-a-number) :else (if (= 0 (len s)) (fail! r "EOF while reading") (fail! r (v/string (v/join "Unknown symbolic value: ##" s))))))
+                  (= s "NaN") (not-a-number) :else (if (= 0 (len s)) (fail! r "EOF while reading")
+                                                (fail! r (v/string (v/join (if (valid-symbol? s) "Unknown symbolic value: ##" "Invalid token: ##") s))))))
           (and (not (.edn r)) (= c 34)) (string! r true)
           (and (not (.edn r)) (= c 40)) (anon! r)
           (and (not (.edn r)) (= c 39)) (wrap! r "var")
@@ -493,7 +543,7 @@
 (defn read-string [(src u64) (opts u64) (edn bool)] (-> u64)
   (if (not (v/is? src v/STR)) (v/type-error! "Expected source string")
       (let [(mut r) (begin (v/string src) 0 false)]
-        (set! (.opts r) opts) (set! (.edn r) edn)
+        (set! (.opts r) opts) (set! (.edn r) edn) (set! (.strict r) true)
         (set! (.suppress r) (and (not edn) (v/truth? (reg/core "*suppress-read*"))))
         (let [v (one! (mut r))]
           (cond (!= v v/END) v (= 0 opts) 0
@@ -514,7 +564,7 @@
       (set! (.source r) x) (set! (.chunk r) (p/cast (ptr StringBuilder) (mut chunk)))
       (set! (.line r) (.line s)) (set! (.col r) (.col s))
       (set! (.suppress r) (and (not edn) (v/truth? (reg/core "*suppress-read*"))))
-      (set! (.opts r) opts) (set! (.edn r) edn)
+      (set! (.opts r) opts) (set! (.edn r) edn) (set! (.strict r) true)
       (let [form (one! (mut r))]
         (when (!= (.io-error r) 0) (return-from :done (v/raise! (.io-error r))))
         ;; One ASCII delimiter at most can be beyond the end of a form.

@@ -226,11 +226,8 @@
      (assoc m k (apply update-in (get m k) ks f a b c args))
      (assoc m k (apply f (get m k) a b c args)))))
 
-;; spool keywords have no intern table (any keyword "exists"), so find-keyword
-;; always finds — babashka makes the same call.
-(defn find-keyword
-  ([nm] (keyword nm))
-  ([ns nm] (keyword ns nm)))
+;; Native: it looks in the table of keywords.
+(declare find-keyword)
 
 ;; Canonical comp — here rather than a host primitive so each stage is invoked with
 ;; spool call semantics: (comp seq :content) works because the keyword stage

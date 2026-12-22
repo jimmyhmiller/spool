@@ -15,6 +15,7 @@
 (import "clj.java-members" :as data)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
 
 ; A class of Java and not a function, a type or an interface of a program.
 (defn java? [(s String)] (-> bool)
@@ -61,4 +62,35 @@
     (Member :kind (get s 0) :modifiers mods :name (sub s (+ a 1) b) :type (sub s (+ b 1) c) :params (vec/from-buffer params))))
 (defn init! [] (-> void)
   (gc/root! (index))
+  (install-refusals!)
   (bind/host! "known-classes" (fnptr-of known-op)))
+;;; Why the compiler refuses a call of a static method or a constructor of a
+;;; class of Java with N arguments, or nil. The table has what this runtime
+;;; implements itself, so that a class or a method that is not in it is left
+;;; to the call, which knows whether somebody else provides it. KIND is new or
+;;; static.
+(defn refusal-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 4) (v/arity! n "member-refusal")
+    (let [cls (v/string (load argv)) name (v/string (load (p/index argv 1))) count (v/number (load (p/index argv 2)))
+          new (= "new" (v/string (load (p/index argv 3)))) (mut b) (utf/builder)]
+      (cond (or (= "" (line cls)) (!= 0 (prov/static-cell cls name)) (and new (!= 0 (prov/constructor cls)))) 0
+            ; Every enum has these, with one argument more in java.lang.Enum.
+            (or (= name "values") (= name "valueOf")) 0
+            (!= 1 (matches cls name (if new 75 9) count)) 0
+            new (do (format! (mut b) "No matching ctor found for class {}" cls) (v/finish! (mut b)))
+            :else (do (format! (mut b) "No matching method {} found taking {} args for class {}" name count cls)
+                      (v/finish! (mut b)))))))
+; 0 if a class has no such member, 1 if it has none with that many parameters
+; and 2 otherwise. WHAT is K for constructors, 9 for static members, of which
+; a field fits any number, and 1 for the others.
+(defn matches [(cls String) (name String) (what i64) (count i64)] (-> i64)
+  (block :done
+    (let [text (line cls) (mut found) 0]
+      (when (= text "") (return-from :done 0))
+      (for [s (split text "|")]
+        (let [m (parse s) k (p/cast i64 (.kind m)) static (!= 0 (& 8 (.modifiers m)))]
+          (when (and (if (= what 75) (= k 75) (and (!= k 75) (= static (= what 9)))) (or (= what 75) (= name (.name m))))
+            (when (or (= k 70) (= count (v/length (.params m)))) (return-from :done 2))
+            (set! found 1))))
+      found)))
+(defn install-refusals! [] (-> void) (bind/parallel-host! "member-refusal" (fnptr-of refusal-op)))

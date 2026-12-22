@@ -318,7 +318,7 @@
   is what makes EOF throw. :features is a set of keywords added to the
   platform's (:spool, :clj) when choosing a #? branch, and :read-cond :preserve
   reads each #? and #?@ as a reader-conditional instead of resolving it. A #?
-  read with no :read-cond resolves, where the JVM refuses it. :readers is
+  read with no :read-cond is an error. :readers is
   accepted and ignored. The 4-arity's recursive? flag is the JVM reader's own
   bookkeeping."
   ([] (read *in*))
@@ -625,10 +625,41 @@
 ;; There is no context classloader to bind: the body runs as it is.
 (defmacro with-loading-context [& body]
   `((fn loading# [] ~@body)))
-(defn resultset-seq [rs] (throw (UnsupportedOperationException. "resultset-seq: not supported in Spool")))
-(defn find-protocol-impl [protocol x] (throw (UnsupportedOperationException. "find-protocol-impl: not supported in Spool")))
+(defn resultset-seq
+  "Creates and returns a lazy sequence of structmaps corresponding to
+  the rows in the java.sql.ResultSet rs"
+  {:added "1.0"}
+  [^java.sql.ResultSet rs]
+    (let [rsmeta (. rs (getMetaData))
+          idxs (range 1 (inc (. rsmeta (getColumnCount))))
+          keys (map (comp keyword #(.toLowerCase ^String %))
+                    (map (fn [i] (. rsmeta (getColumnLabel i))) idxs))
+          check-keys
+                (or (apply distinct? keys)
+                    (throw (Exception. "ResultSet must have unique column labels")))
+          row-struct (apply create-struct keys)
+          row-values (fn [] (map (fn [^Integer i] (. rs (getObject i))) idxs))
+          rows (fn thisfn []
+                 (when (. rs (next))
+                   (cons (apply struct row-struct (row-values)) (lazy-seq (thisfn)))))]
+      (rows)))
+;; Native, in src/rt/types.coil.
+(declare find-protocol-impl)
+(defn find-protocol-method [protocol methodk x]
+  (get (find-protocol-impl protocol x) methodk))
+;; The functions of a protocol keep no cache that would have to be made anew.
+(defn -reset-methods [protocol] nil)
 (defn -cache-protocol-fn [pf x c interf] (throw (UnsupportedOperationException. "-cache-protocol-fn: not supported in Spool")))
-(defn method-sig [meth] (throw (UnsupportedOperationException. "method-sig: not supported in Spool")))
+(defn method-sig [^java.lang.reflect.Method meth]
+  [(. meth (getName)) (seq (. meth (getParameterTypes))) (. meth getReturnType)])
+(defn mix-collection-hash
+  {:added "1.6"}
+  ^long [^long hash-basis ^long count] (clojure.lang.Murmur3/mixCollHash hash-basis count))
+(defn compile
+  {:added "1.0"}
+  [lib]
+  (throw (UnsupportedOperationException.
+          (str "compile: Spool writes no class files. To make an executable of " lib " use: spool build -m " lib " -o OUTPUT"))))
 (defn add-classpath
   {:deprecated "1.1"}
   [url]
@@ -797,3 +828,32 @@
 (defmethod print-dup java.util.Calendar [o w] (print-method o w))
 (defmethod print-dup java.sql.Timestamp [o w] (print-method o w))
 (defmethod print-dup java.util.UUID [o w] (print-method o w))
+
+(def ^{:private true} print-initialized true)
+
+(defn ^java.io.PrintWriter PrintWriter-on
+  "implements java.io.PrintWriter given flush-fn, which will be called
+  when .flush() is called, with a string built up since the last call to .flush().
+  if not nil, close-fn will be called with no arguments when .close is called.
+  autoflush? determines if the PrintWriter will autoflush, false by default."
+  {:added "1.10"}
+  ([flush-fn close-fn]
+   (PrintWriter-on flush-fn close-fn false))
+  ([flush-fn close-fn autoflush?]
+   (let [sb (StringBuilder.)]
+    (-> (proxy [java.io.Writer] []
+          (flush []
+                 (when (pos? (.length sb))
+                   (flush-fn (.toString sb)))
+                 (.setLength sb 0))
+          (close []
+                 (.flush ^java.io.Writer this)
+                 (when close-fn (close-fn))
+                 nil)
+          (write [str-cbuf off len]
+                 (when (pos? len)
+                   (if (instance? String str-cbuf)
+                     (.append sb ^String str-cbuf ^int off ^int len)
+                     (.append sb ^chars str-cbuf ^int off ^int len)))))
+        java.io.BufferedWriter.
+        (java.io.PrintWriter. ^boolean autoflush?)))))

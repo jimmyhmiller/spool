@@ -10,7 +10,7 @@
   "Functional hierarchical zipper, with navigation, editing, and enumeration."
   (:refer-clojure :exclude (replace remove next)))
 
-(defn zipper
+(defn ^{:added "1.0"} zipper
   "Creates a new zipper structure. branch? is a fn that, given a node, returns
   true if it can have children. children returns a seq of a branch node's
   children. make-node, given an existing node and a seq of children, returns a
@@ -19,17 +19,17 @@
   (with-meta [root nil]
     {:zip/branch? branch? :zip/children children :zip/make-node make-node}))
 
-(defn seq-zip
+(defn ^{:added "1.0"} seq-zip
   "Returns a zipper for nested sequences, given a root sequence"
   [root]
   (zipper seq? identity (fn [node children] (with-meta children (meta node))) root))
 
-(defn vector-zip
+(defn ^{:added "1.0"} vector-zip
   "Returns a zipper for nested vectors, given a root vector"
   [root]
   (zipper vector? seq (fn [node children] (with-meta (vec children) (meta node))) root))
 
-(defn xml-zip
+(defn ^{:added "1.0"} xml-zip
   "Returns a zipper for xml elements (as from clojure.xml/parse), given a root
   element"
   [root]
@@ -39,25 +39,25 @@
             (assoc node :content (and children (apply vector children))))
           root))
 
-(defn node "Returns the node at loc" [loc] (nth loc 0))
+(defn ^{:added "1.0"} node "Returns the node at loc" [loc] (nth loc 0))
 
-(defn branch? "Returns true if the node at loc is a branch"
+(defn ^{:added "1.0"} branch? "Returns true if the node at loc is a branch"
   [loc] ((:zip/branch? (meta loc)) (node loc)))
 
-(defn children "Returns a seq of the children of node at loc, which must be a branch"
+(defn ^{:added "1.0"} children "Returns a seq of the children of node at loc, which must be a branch"
   [loc]
   (if (branch? loc)
     ((:zip/children (meta loc)) (node loc))
     (throw (Exception. "called children on a leaf node"))))
 
-(defn make-node "Returns a new branch node, given an existing node and new children."
+(defn ^{:added "1.0"} make-node "Returns a new branch node, given an existing node and new children."
   [loc node children] ((:zip/make-node (meta loc)) node children))
 
-(defn path "Returns a seq of nodes leading to this loc" [loc] (:pnodes (nth loc 1)))
-(defn lefts "Returns a seq of the left siblings of this loc" [loc] (seq (:l (nth loc 1))))
-(defn rights "Returns a seq of the right siblings of this loc" [loc] (:r (nth loc 1)))
+(defn ^{:added "1.0"} path "Returns a seq of nodes leading to this loc" [loc] (:pnodes (nth loc 1)))
+(defn ^{:added "1.0"} lefts "Returns a seq of the left siblings of this loc" [loc] (seq (:l (nth loc 1))))
+(defn ^{:added "1.0"} rights "Returns a seq of the right siblings of this loc" [loc] (:r (nth loc 1)))
 
-(defn down "Returns the loc of the leftmost child of the node at this loc, or nil"
+(defn ^{:added "1.0"} down "Returns the loc of the leftmost child of the node at this loc, or nil"
   [loc]
   (when (branch? loc)
     (let [[node path] loc
@@ -69,7 +69,7 @@
                        :r cnext}]
           (meta loc))))))
 
-(defn up "Returns the loc of the parent of the node at this loc, or nil if at the top"
+(defn ^{:added "1.0"} up "Returns the loc of the parent of the node at this loc, or nil if at the top"
   [loc]
   (let [[node {l :l, ppath :ppath, pnodes :pnodes, r :r, changed? :changed?, :as path}] loc]
     (when pnodes
@@ -80,71 +80,71 @@
                      [pnode ppath])
           (meta loc))))))
 
-(defn root "Zips all the way up and returns the root node, reflecting any changes."
+(defn ^{:added "1.0"} root "Zips all the way up and returns the root node, reflecting any changes."
   [loc]
   (if (= :end (nth loc 1))
     (node loc)
     (let [p (up loc)]
       (if p (recur p) (node loc)))))
 
-(defn right "Returns the loc of the right sibling of the node at this loc, or nil"
+(defn ^{:added "1.0"} right "Returns the loc of the right sibling of the node at this loc, or nil"
   [loc]
   (let [[node {l :l, [r & rnext :as rs] :r, :as path}] loc]
     (when (and path rs)
       (with-meta [r (assoc path :l (conj l node) :r rnext)] (meta loc)))))
 
-(defn rightmost "Returns the loc of the rightmost sibling of the node at this loc, or self"
+(defn ^{:added "1.0"} rightmost "Returns the loc of the rightmost sibling of the node at this loc, or self"
   [loc]
   (let [[node {l :l r :r :as path}] loc]
     (if (and path r)
       (with-meta [(last r) (assoc path :l (apply conj l node (butlast r)) :r nil)] (meta loc))
       loc)))
 
-(defn left "Returns the loc of the left sibling of the node at this loc, or nil"
+(defn ^{:added "1.0"} left "Returns the loc of the left sibling of the node at this loc, or nil"
   [loc]
   (let [[node {l :l r :r :as path}] loc]
     (when (and path (seq l))
       (with-meta [(peek l) (assoc path :l (pop l) :r (cons node r))] (meta loc)))))
 
-(defn leftmost "Returns the loc of the leftmost sibling of the node at this loc, or self"
+(defn ^{:added "1.0"} leftmost "Returns the loc of the leftmost sibling of the node at this loc, or self"
   [loc]
   (let [[node {l :l r :r :as path}] loc]
     (if (and path (seq l))
       (with-meta [(first l) (assoc path :l [] :r (concat (rest l) [node] r))] (meta loc))
       loc)))
 
-(defn insert-left "Inserts the item as the left sibling of the node at this loc, without moving"
+(defn ^{:added "1.0"} insert-left "Inserts the item as the left sibling of the node at this loc, without moving"
   [loc item]
   (let [[node {l :l :as path}] loc]
     (if (nil? path)
       (throw (Exception. "Insert at top"))
       (with-meta [node (assoc path :l (conj l item) :changed? true)] (meta loc)))))
 
-(defn insert-right "Inserts the item as the right sibling of the node at this loc, without moving"
+(defn ^{:added "1.0"} insert-right "Inserts the item as the right sibling of the node at this loc, without moving"
   [loc item]
   (let [[node {r :r :as path}] loc]
     (if (nil? path)
       (throw (Exception. "Insert at top"))
       (with-meta [node (assoc path :r (cons item r) :changed? true)] (meta loc)))))
 
-(defn replace "Replaces the node at this loc, without moving"
+(defn ^{:added "1.0"} replace "Replaces the node at this loc, without moving"
   [loc node]
   (let [[_ path] loc]
     (with-meta [node (assoc path :changed? true)] (meta loc))))
 
-(defn edit "Replaces the node at this loc with the value of (f node args)"
+(defn ^{:added "1.0"} edit "Replaces the node at this loc with the value of (f node args)"
   [loc f & args]
   (replace loc (apply f (node loc) args)))
 
-(defn insert-child "Inserts the item as the leftmost child of the node at this loc, without moving"
+(defn ^{:added "1.0"} insert-child "Inserts the item as the leftmost child of the node at this loc, without moving"
   [loc item]
   (replace loc (make-node loc (node loc) (cons item (children loc)))))
 
-(defn append-child "Inserts the item as the rightmost child of the node at this loc, without moving"
+(defn ^{:added "1.0"} append-child "Inserts the item as the rightmost child of the node at this loc, without moving"
   [loc item]
   (replace loc (make-node loc (node loc) (concat (children loc) [item]))))
 
-(defn next
+(defn ^{:added "1.0"} next
   "Moves to the next loc in the hierarchy, depth-first. At the end, returns a
   distinguished loc detectable via end?; if already at the end, stays there."
   [loc]
@@ -158,7 +158,7 @@
          (or (right (up p)) (recur (up p)))
          [(node p) :end])))))
 
-(defn prev
+(defn ^{:added "1.0"} prev
   "Moves to the previous loc in the hierarchy, depth-first. At the root, returns nil."
   [loc]
   (if-let [lloc (left loc)]
@@ -168,10 +168,10 @@
         loc))
     (up loc)))
 
-(defn end? "Returns true if loc represents the end of a depth-first walk"
+(defn ^{:added "1.0"} end? "Returns true if loc represents the end of a depth-first walk"
   [loc] (= :end (nth loc 1)))
 
-(defn remove
+(defn ^{:added "1.0"} remove
   "Removes the node at loc, returning the loc that would have preceded it in a
   depth-first walk."
   [loc]

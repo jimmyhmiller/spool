@@ -11,8 +11,8 @@
 ; repl-read and its reader helpers, repl). Libraries reach for these at runtime —
 ; a REPL :caught hook that rephrases an error is built on ex-triage + ex-str.
 ;
-; What is NOT here: main and the -opt fns behind it. The command line is the spool
-; CLI's (spool.main), which owns script/-e/-m/REPL dispatch for this runtime.
+; main and the -opt fns behind it are Clojure's own. The command line of spool does
+; not go through them.
 ;
 ; Two departures from the source, both because clojure.spec.alpha is not part of
 ; spool's image — it is a library here, where on the JVM it is Clojure's own
@@ -550,6 +550,115 @@ by default when a new command-line REPL is started."} repl-requires
         (throw (java.io.FileNotFoundException. (str "Could not locate Clojure resource on classpath: " p)))))
     ((requiring-resolve 'clojure.core/load-file) path)))
 
+(declare main)
+
+(defn- init-opt
+  "Load a script"
+  [path]
+  (load-script path))
+
+(defn- eval-opt
+  "Evals expressions in str, prints each non-nil result using prn"
+  [str]
+  (let [eof (Object.)
+        reader (LineNumberingPushbackReader. (java.io.StringReader. str))]
+      (loop [input (with-read-known (read reader false eof))]
+        (when-not (= input eof)
+          (let [value (eval input)]
+            (when-not (nil? value)
+              (prn value))
+            (recur (with-read-known (read reader false eof))))))))
+
+(defn- init-dispatch
+  "Returns the handler associated with an init opt"
+  [opt]
+  ({"-i"     init-opt
+    "--init" init-opt
+    "-e"     eval-opt
+    "--eval" eval-opt} opt))
+
+(defn- initialize
+  "Common initialize routine for repl, script, and null opts"
+  [args inits]
+  (in-ns 'user)
+  (set! *command-line-args* args)
+  (doseq [[opt arg] inits]
+    ((init-dispatch opt) arg)))
+
+(defn- main-opt
+  "Call the -main function from a namespace with string arguments from
+  the command line."
+  [[_ main-ns & args] inits]
+  (with-bindings
+    (initialize args inits)
+    (apply (ns-resolve (doto (symbol main-ns) require) '-main) args)))
+
+(defn- repl-opt
+  "Start a repl with args and inits. Print greeting if no eval options were
+  present"
+  [[_ & args] inits]
+  (when-not (some #(= eval-opt (init-dispatch (first %))) inits)
+    (println "Clojure" (clojure-version)))
+  (repl :init (fn []
+                (initialize args inits)
+                (apply require repl-requires)))
+  (prn)
+  (System/exit 0))
+
+(defn- script-opt
+  "Run a script from a file, resource, or standard in with args and inits"
+  [[path & args] inits]
+  (with-bindings
+    (initialize args inits)
+    (if (= path "-")
+      (load-reader *in*)
+      (load-script path))))
+
+(defn- null-opt
+  "No repl or script opt present, just bind args and run inits"
+  [args inits]
+  (with-bindings
+    (initialize args inits)))
+
+(defn- help-opt
+  "Print help text for main"
+  [_ _]
+  (println (:doc (meta (var main)))))
+
+(defn- main-dispatch
+  "Returns the handler associated with a main option"
+  [opt]
+  (or
+   ({"-r"     repl-opt
+     "--repl" repl-opt
+     "-m"     main-opt
+     "--main" main-opt
+     nil      null-opt
+     "-h"     help-opt
+     "--help" help-opt
+     "-?"     help-opt} opt)
+   script-opt))
+
+(defn- legacy-repl
+  "Called by the clojure.lang.Repl.main stub to run a repl with args
+  specified the old way"
+  [args]
+  (println "WARNING: clojure.lang.Repl is deprecated.
+Instead, use clojure.main like this:
+java -cp clojure.jar clojure.main -i init.clj -r args...")
+  (let [[inits [sep & args]] (split-with (complement #{"--"}) args)]
+    (repl-opt (concat ["-r"] args) (map vector (repeat "-i") inits))))
+
+(defn- legacy-script
+  "Called by the clojure.lang.Script.main stub to run a script with args
+  specified the old way"
+  [args]
+  (println "WARNING: clojure.lang.Script is deprecated.
+Instead, use clojure.main like this:
+java -cp clojure.jar clojure.main -i init.clj script.clj args...")
+  (let [[inits [sep & args]] (split-with (complement #{"--"}) args)]
+    (null-opt args (map vector (repeat "-i") inits))))
+
 (defn report-error
   "Create and output an exception report for a Throwable to target.
 
@@ -581,3 +690,63 @@ by default when a new command-line REPL is started."} repl-requires
         (if err-path
           (println (str message (System/lineSeparator) "Full report at:" (System/lineSeparator) err-path))
           (println (str report-str (System/lineSeparator) message)))))))
+
+(defn main
+  "Usage: java -cp clojure.jar clojure.main [init-opt*] [main-opt] [arg*]
+
+  With no options or args, runs an interactive Read-Eval-Print Loop
+
+  init options:
+    -i, --init path     Load a file or resource
+    -e, --eval string   Evaluate expressions in string; print non-nil values
+    --report target     Report uncaught exception to \"file\" (default), \"stderr\",
+                        or \"none\", overrides System property clojure.main.report
+
+  main options:
+    -m, --main ns-name  Call the -main function from a namespace with args
+    -r, --repl          Run a repl
+    path                Run a script from a file or resource
+    -                   Run a script from standard input
+    -h, -?, --help      Print this help message and exit
+
+  operation:
+
+    - Establishes thread-local bindings for commonly set!-able vars
+    - Enters the user namespace
+    - Binds *command-line-args* to a seq of strings containing command line
+      args that appear after any main option
+    - Runs all init options in order
+    - Calls a -main function or runs a repl or script if requested
+
+  The init options may be repeated and mixed freely, but must appear before
+  any main option. The appearance of any eval option before running a repl
+  suppresses the usual repl greeting message: \"Clojure ~(clojure-version)\".
+
+  Paths may be absolute or relative in the filesystem or relative to
+  classpath. Classpath-relative paths have prefix of @ or @/"
+  [& args]
+  (try
+   (if args
+     (loop [[opt arg & more :as args] args, inits [], flags nil]
+       (cond
+         ;; flag
+         (contains? #{"--report"} opt)
+         (recur more inits (merge flags {(subs opt 2) arg}))
+
+         ;; init opt
+         (init-dispatch opt)
+         (recur more (conj inits [opt arg]) flags)
+
+         :main-opt
+         (try
+           ((main-dispatch opt) args inits)
+           (catch Throwable t
+             (report-error t :target (get flags "report" (System/getProperty "clojure.main.report" "file")))
+             (System/exit 1)))))
+     (try
+       (repl-opt nil nil)
+       (catch Throwable t
+         (report-error t :target "file")
+         (System/exit 1))))
+   (finally
+     (flush))))

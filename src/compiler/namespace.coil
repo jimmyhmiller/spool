@@ -1,6 +1,7 @@
 ;;; The namespace registry is shared by the reader, macro expander, compiler
 ;;; and loader. Aliases point to namespace objects, refers to actual Vars.
 (module clj.namespace)
+(import "clj.strings" :as st)
 (import "jvm.bridge" :as bytecode)
 (import "clj.declarations" :as decl)
 (import "clj.coil-modules" :as coilmod)
@@ -390,9 +391,18 @@
               (refer! ns opts false) 0))))))
 (defn requiring [(xs (slice u64)) (use bool)] (-> u64)
   (block :done
-    (let [(mut reload) false]
+    (let [(mut reload) false (mut specs) 0 (mut unknown) (utf/builder)]
       (for [x xs]
-        (when (or (= x (v/kw "reload")) (= x (v/kw "reload-all"))) (set! reload true)))
+        (when (or (= x (v/kw "reload")) (= x (v/kw "reload-all"))) (set! reload true))
+        (cond (not (v/is? x v/KEY)) (set! specs (+ 1 specs))
+              (not (block :known
+                     (for [k ["as" "reload" "reload-all" "require" "use" "verbose" "as-alias"]] (when (= x (v/kw k)) (return-from :known true)))
+                     false))
+              (format! (mut unknown) "{}:{}" (if (= 0 (len unknown)) "" ",") (v/string x))
+              :else (do)))
+      (when (> (len unknown) 0)
+        (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "Unsupported option(s) supplied: " (as-str unknown))))))
+      (when (= specs 0) (return-from :done (v/error! "java.lang.Exception" "Nothing specified to load")))
       (for [x xs]
         (unless (v/is? x v/KEY)
           (when (= v/FAIL (require-spec! "" x use reload)) (return-from :done v/FAIL))))
@@ -528,6 +538,15 @@
 (defn requiring-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (if (= n 1) (load argv) 0) found (if (and (v/is? x v/SYM) (!= 0 (v/b x))) (resolve (load (reg/current)) x) 0)]
     (if (and (!= found 0) (!= found v/FAIL) (not (awaited? found))) found (inv/locked (fnptr-of op) self n argv))))
+;;; A new type can't have the simple name of another class that its namespace
+;;; refers to, as in import.
+(defn type-name-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [sym (load argv) here (load (reg/current)) own (v/lookup (v/d here) (v/string sym))
+        old (cond (= own v/ABSENT) 0 (!= own 0) own :else (col/get-key (load (auto-imports)) (v/symbol "" (v/string sym)) 0))]
+    (if (or (not (v/is? old v/CLASS)) (= (ty/cls-name old) (v/string (ty/local-name (v/string (st/munge (reg/ns-name here))) (v/string sym))))) 0
+      (let [(mut b) (utf/builder)]
+        (format! (mut b) "{} already refers to: class {} in namespace: {}" (v/string sym) (ty/cls-name old) (reg/ns-name here))
+        (v/error! "java.lang.IllegalStateException" (as-str b))))))
 (defn unquote-arg [(x u64)] (-> u64)
   (if (and (col/seq? x) (= "quote" (v/string (col/first x)))) (col/nth x 1 0) x))
 ;;; (definline name doc? attr-map? [params] template). The body of the function
@@ -598,6 +617,7 @@
   (cp/init!)
   (later/init!)
   (bind/host! "replace-builtin-ns!" (fnptr-of replace-op))
+  (bind/host! "check-type-name!" (fnptr-of type-name-op))
   (bind/host! "installed-source?" (fnptr-of installed-op))
   (bind/host! "source-roots set-source-roots! add-immutable-roots!" (fnptr-of roots-op))
   (store! (prov/loader) (bind/builtin (bind/address (fnptr-of install-provider)) "install-provider" 0))
@@ -609,6 +629,8 @@
   (prov/core! "spool.java.modules" "java.lang.module.ModuleFinder java.lang.module.ModuleReference java.lang.module.ModuleReader java.lang.module.ModuleDescriptor")
   (prov/core! "spool.java.javadoc" "javax.swing.text.html.HTML$Tag javax.swing.text.html.HTMLEditorKit$Parser javax.swing.text.html.HTMLEditorKit$ParserCallback javax.swing.text.html.parser.ParserDelegator javax.lang.model.AnnotatedConstruct javax.lang.model.element.Element javax.lang.model.element.ElementKind javax.lang.model.element.ExecutableElement javax.lang.model.element.TypeElement javax.lang.model.element.VariableElement javax.tools.ToolProvider jdk.javadoc.doclet.Doclet jdk.javadoc.doclet.DocletEnvironment")
   (prov/core! "spool.java.text" "java.text.MessageFormat")
+  (prov/core! "spool.java.swing-models" "javax.swing.tree.TreeModel javax.swing.table.TableModel javax.swing.table.AbstractTableModel")
+  (prov/core! "spool.java.sax" "org.xml.sax.SAXException org.xml.sax.SAXParseException org.xml.sax.SAXNotRecognizedException org.xml.sax.ContentHandler org.xml.sax.Attributes org.xml.sax.XMLReader javax.xml.parsers.SAXParser javax.xml.parsers.SAXParserFactory")
   (prov/core! "spool.java.time-format" "java.time.format.DateTimeFormatter java.time.format.DateTimeFormatterBuilder")
   (prov/core! "spool.java.time-offset" "java.time.ZoneOffset java.time.OffsetDateTime")
   (prov/core! "spool.java.locale" "java.util.Locale")

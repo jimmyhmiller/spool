@@ -2,6 +2,8 @@
 ;;; and the program see the very same Vars, namespace aliases and form objects.
 (module clj.forms)
 (import "clj.calendar" :as cal)
+(import "clj.conform" :as conform)
+(import "clj.diagnostics" :as diag)
 (import "clj.static-fields" :as fields)
 
 (import "clj.value" :as v)
@@ -100,6 +102,15 @@
                 (v/put! (v/a items) i (col/cons (col/first item) (col/cons (v/with-meta name (merge (v/meta name) own)) (col/next (col/next item)))))
                 (return-from :done (v/with-meta (col/list-of (v/view items)) (v/meta result))))))
           result)))))
+;;; A macro gets two arguments more than its call has. An error about their
+;;; number does not count them. The answer is whether it was one.
+(defn without-extras! [(vr u64)] (-> bool)
+  (let [e (load (v/pending)) n (if (v/is? e v/ERROR) (- (>> (v/length e) v/ARGUMENTS) 3) -1)]
+    (if (and (>= n 0) (= "clojure.lang.ArityException" (v/string (v/a e))))
+        (let [full (v/join (v/string (v/join (reg/ns-name (v/b vr)) "/")) (v/string (v/c vr)))]
+          (if (utf/ends? (v/string (v/b e)) (v/string (v/join "passed to: " (v/string full))))
+              (do (v/take-error!) (v/arity-of! n "" (v/string full)) true) false))
+        false)))
 (defn step [(here String) (form u64) (env u64) (public bool)] (-> u64)
   (block :done
     (unless (col/seq? form) (return-from :done form))
@@ -117,13 +128,16 @@
       (when (and (!= 0 (& (v/length vr) reg/PRIVATE)) (!= here (reg/ns-name (v/b vr))))
         (let [id (v/join "var: #'" (v/string (v/d vr)))]
           (return-from :done (v/error! "java.lang.IllegalStateException" (v/string (v/join (v/string id) " is not public"))))))
+      (when (= v/FAIL (conform/check! vr form)) (return-from :done (if public (diag/expansion! form (position form)) v/FAIL)))
       (let [args (v/buffer 8) md (v/meta form)
             arg (if (= 0 (col/field-of md "file")) form (v/with-meta form (col/dissoc md (v/kw "file"))))]
         (v/append! args arg)
         (v/append! args (if (= 0 env) (col/map-new) env))
         (when (= v/FAIL (col/append-all! args (col/next form))) (return-from :done v/FAIL))
         (let [expansion (inv/apply (reg/read-var vr) (v/view args)) pos (position form)
-              result (if (= expansion v/FAIL) expansion (with-factory-meta vr form (with-instance-meta vr md expansion)))]
+              result (if (= expansion v/FAIL)
+                         (if (or (without-extras! vr) (not public)) v/FAIL (diag/expansion! form pos))
+                         (with-factory-meta vr form (with-instance-meta vr md expansion)))]
           (if (and (not public) (!= pos 0) (col/seq? result) (= 0 (position result)))
               (v/with-meta result (merge pos (v/meta result))) result))))))
 (defn expand-one [(here String) (form u64) (env u64)] (-> u64) (step here form env false))
@@ -170,6 +184,17 @@
 (defn constant? [(vr u64)] (-> bool)
   (let [m (v/meta vr)]
     (and (!= 0 m) (v/truth? (col/field-of m "const")) (!= v/UNBOUND (reg/value vr)))))
+; The classes of java.lang are known: those that every namespace imports, and
+; these. An error for others is one that the compiler can report.
+(defn unheard? [(name String)] (-> bool)
+  (let [short (ty/bare name)]
+    (and (utf/starts? name "java.lang.") (= (len name) (+ 10 (len short)))
+         (block :none
+           (for [s ["AutoCloseable" "BootstrapMethodError" "ClassValue" "FunctionalInterface" "IllegalCallerException"
+                    "LayerInstantiationException" "MatchException" "Module" "ModuleLayer" "ProcessHandle" "Record"
+                    "ReflectiveOperationException" "SafeVarargs" "ScopedValue" "StackWalker" "StringTemplate" "WrongThreadException"]]
+             (when (= s short) (return-from :none false)))
+           true))))
 (defn resolve-global [(here String) (sym u64)] (-> u64)
   (let [found (reg/resolve here sym) vr (if (ty/class-cell? found) (v/a found) found)
         nm (v/c sym) name (v/string nm)]
@@ -181,7 +206,7 @@
         (return-hint vr (if (and (!= s here) (!= 0 (& (v/length vr) reg/PRIVATE))) (col/field! m "private" v/TRUE) m)))
       (or (v/is? vr v/CLASS) (class-name? name))
       (let [cls (if (v/is? vr v/CLASS) vr (ty/resolve here name))]
-        (col/from-pairs [(v/kw "kind") (v/kw "class") (v/kw "name") (if (= cls 0) nm (v/a cls))] false))
+        (col/from-pairs [(v/kw "kind") (v/kw (if (and (= cls 0) (unheard? name)) "missing-class" "class")) (v/kw "name") (if (= cls 0) nm (v/a cls))] false))
       :else (col/from-pairs [(v/kw "kind") (v/kw "unresolved") (v/kw "name") nm] false))))
 (defn names [(here String)] (-> u64)
   (let [buf (v/buffer 1024)]
