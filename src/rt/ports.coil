@@ -332,7 +332,7 @@
               done (.result r) :else v/ABSENT)))))
 ;;; Waiting for a request that has been submitted.
 (defn urged? [(r (ptr Request))] (-> bool)
-  (or (sched/interrupted?) (and (.interruptible r) (th/interrupted? (th/self)))))
+  (or (sched/called-off?) (and (.interruptible r) (th/interrupted? (th/self)))))
 (defn give-up! [(r (ptr Request))] (-> u64)
   (detach! r) (when (.interruptible r) (th/check-interrupt!) (do)) (th/interrupted!))
 (defn idle? [(r (ptr Request)) (stubborn bool)] (-> bool)
@@ -349,6 +349,8 @@
         :else (do (sched/arm!) (when (or (idle? r stubborn) (not (sched/disarm!))) (sched/pause! sched/DIRECT)))))
 (defn watch! [(r (ptr Request))] (-> void)
   (when (!= 0 (.fiber r)) (fib/register-wait! (.fiber r) (p/cast u64 r) (fnptr-of cancel))))
+;;; ABSENT if the wait was withdrawn for no reason that still holds, so that
+;;; the operation has to be submitted again.
 (defn await! [(r (ptr Request))] (-> u64)
   (block :done
     ; A fiber that cannot pause only waits for what is already under way.
@@ -360,7 +362,7 @@
           (when (not (finished? r))
             (when (cancel! r)
               (when (!= 0 (.fiber r)) (fib/end-wait! (.fiber r)))
-              (return-from :done (give-up! r)))
+              (return-from :done (if (urged? r) (give-up! r) (do (detach! r) v/ABSENT))))
             (set! stubborn true)))))
     (when (!= 0 (.fiber r)) (fib/end-wait! (.fiber r)))
     (detach! r)
@@ -372,9 +374,19 @@
   (if (not (channel? x))
     (if write (inv/two (dispatch/var (dispatch/ns) "__custom-put!!") x value)
               (inv/one (dispatch/var (dispatch/ns) "__custom-take!!") x))
-    (let [r (waiting false interruptible) result (submit! x r write value true)]
-      (if (= v/ABSENT result) (await! r) result))))
+    (let [(mut out) v/ABSENT]
+      (while (= out v/ABSENT)
+        (set! out
+          (if (sched/called-off?) (th/interrupted!)
+            (let [r (waiting false interruptible) result (submit! x r write value true)]
+              (if (= v/ABSENT result) (await! r) result)))))
+      out)))
 (defn alts! [(ports u64) (priority bool) (interruptible bool) (otherwise bool)] (-> u64)
+  (let [(mut out) v/ABSENT]
+    (while (= out v/ABSENT)
+      (set! out (if (sched/called-off?) (th/interrupted!) (choose! ports priority interruptible otherwise))))
+    out))
+(defn choose! [(ports u64) (priority bool) (interruptible bool) (otherwise bool)] (-> u64)
   (block :done
     (let [ops (col/collect ports) r (waiting true interruptible)]
       (when (= ops v/FAIL) (return-from :done v/FAIL))
