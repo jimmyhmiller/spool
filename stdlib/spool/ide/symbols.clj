@@ -286,7 +286,7 @@
     (->> (all-ns) (map (comp str ns-name)) (remove inlined?)
          (remove (fn [n] (some #(re-find % n) patterns))) sort)))
 
-(defn- project-file? [url]
+(defn project-file? "Does a file: URL name a file of the project?" [url]
   (and url (str/starts-with? url "file:")
        (let [path (subs url 5) own (str (System/getProperty "user.dir") "/")]
          (and (str/starts-with? path own)
