@@ -2,6 +2,7 @@
   "The commands of the spool program that are written in Clojure."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
+            [spool.ide.format :as formatter]
             [spool.ide.runner :as runner]
             [spool.launch :as launch]
             [spool.nrepl :as nrepl]
@@ -54,6 +55,38 @@
           ["test"])
         (fail! "spool test: there is no directory test, and no alias adds paths. Name one with --dir."))))
 
+(defn- format-files [args]
+  (let [check? (some #{"--check"} args)
+        named (remove #{"--check"} args)
+        _ (when-let [bad (first (filter #(str/starts-with? % "-") (remove #{"-"} named)))] (fail! (str "spool fmt: unknown option " bad)))
+        options (try (formatter/project-options ".") (catch Exception e (fail! (str "spool fmt: " (ex-message e)))))]
+    (if (= ["-"] named)
+      (do (print (try (formatter/format-string (slurp *in*) options)
+                      (catch Exception e (fail! (str "spool fmt: " (ex-message e))))))
+          (flush))
+      (let [deps (when (.exists (File. "deps.edn")) (edn/read-string (slurp "deps.edn")))
+            roots (or (seq named)
+                      (filter #(.exists (File. ^String %))
+                              (distinct (concat (or (:paths deps) ["src"]) (mapcat :extra-paths (vals (:aliases deps))) ["test" "deps.edn"]))))
+            files (mapcat (fn [root]
+                            (let [f (File. ^String root)]
+                              (cond (.isFile f) [f]
+                                    (.isDirectory f) (sort (filter #(and (.isFile ^File %) (re-find #"\.(clj[cs]?|edn|bb)$" (str %))) (file-seq f)))
+                                    :else (fail! (str "spool fmt: there is no " root)))))
+                          roots)
+            outcomes (doall
+                       (for [^File f files :let [before (slurp f)]]
+                         (try (let [after (formatter/format-string before options)]
+                                (cond (= before after) :same
+                                      check? (do (println "Would change" (str f)) :changed)
+                                      :else (do (spit f after) (println "Formatted" (str f)) :changed)))
+                              (catch clojure.lang.ExceptionInfo e
+                                (binding [*out* *err*] (println (str f ": " (ex-message e)))) :broken))))
+            {:keys [changed broken] :or {changed 0 broken 0}} (frequencies outcomes)]
+        (println (str (count files) " files, " changed (if check? " to change" " changed") (when (pos? broken) (str ", " broken " could not be read"))))
+        (flush)
+        (System/exit (if (or (pos? broken) (and check? (pos? changed))) 1 0))))))
+
 (defn- run-tests [args]
   (loop [[a & more] args o {:aliases [:test] :nss []}]
     (cond
@@ -87,6 +120,7 @@
     "repl" {:doc "Evaluate what is typed (the default)" :run repl}
     "nrepl" {:doc "Start a server for editors: [--port N] [--host ADDRESS]" :run serve}
     "test" {:doc "Run the tests: [NAMESPACE | NAMESPACE/TEST]... [--watch] [--fail-fast] [-A:ALIAS] [--dir DIR]" :run run-tests}
+    "fmt" {:doc "Set the white space of source files right: [--check] [FILE | DIR | -]..." :run format-files}
     "help" {:doc "This text" :run help}
     "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
 

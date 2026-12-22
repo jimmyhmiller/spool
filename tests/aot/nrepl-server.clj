@@ -111,6 +111,9 @@
 (check "java.lang.ArithmeticException" (:class (tool "test-stacktrace" :var "worse" :index 0)))
 (ev "(/ 1 0)")
 (check ["Divide by zero"] (all :message (ask {:op "analyze-last-stacktrace" :session session})))
+(check "(defn f [x]\n  (let [y 1]\n    y))" (:formatted-code (tool "format-code" :code "(defn f [x]\n(let [y 1]\n  y)  )")))
+(check "(custom a\n  b)" (:formatted-code (tool "format-code" :code "(custom a\nb)" :options {:indents {:custom [["inner" 0]]}})))
+(check "{:a 1}\n#thing [1]" (:formatted-edn (tool "format-edn" :edn "{:a    1} #thing [1]")))
 ;; The inspector.
 (defn inspected [r] (read-string (:value r)))
 (defn shown [r] (apply str (map #(cond (string? %) % (= :newline (first %)) "\n" :else (second %)) (inspected r))))

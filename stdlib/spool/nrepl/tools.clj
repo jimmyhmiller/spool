@@ -1,11 +1,14 @@
 (ns spool.nrepl.tools
   "The ops that editors use beside evaluation, under the names of cider-nrepl.
   What they do is in spool.ide, for all who want it without nREPL."
-  (:require [clojure.repl]
+  (:require [clojure.edn]
+            [clojure.repl]
             [clojure.string :as str]
             [clojure.walk :as walk]
             [spool.ide.errors :as errors]
+            [spool.ide.format :as formatter]
             [spool.ide.inspect :as inspect]
+            [spool.ide.layout :as layout]
             [spool.ide.macros :as macros]
             [spool.ide.symbols :as symbols]
             [spool.ide.testing :as testing]
@@ -220,6 +223,24 @@
 ;; CIDER 1.x and 2.x color and indent by this message, which follows each evaluation.
 (nrepl/after-evaluation! ::state
   (fn [msg] (when (and (:session-id msg) (contains? #{nil "CIDER"} (client msg))) (reply! msg (changed-state! msg)))))
+
+;; -- layout -----------------------------------------------------------------------
+
+(defop "format-code" "Set the white space of code right." [{:keys [code options]}]
+  (let [rules (update-vals (update-keys (:indents options) #(symbol (subs (str %) 1)))
+                           #(mapv (fn [[type & more]] (into [(keyword type)] more)) %))
+        aliases (update-keys (:alias-map options) name)]
+    {:formatted-code
+     (formatter/format-string code (-> (or (formatter/project-options ".") {})
+                                       (update :extra-indents merge rules)
+                                       (update :alias-map merge aliases)))}))
+
+(defop "format-edn" "Lay out data." [{:keys [edn options right-margin]}]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. edn)) width (or right-margin (:right-margin options) 72)]
+    {:formatted-edn
+     (str/join "\n" (for [x (take-while #(not= ::end %)
+                                        (repeatedly #(clojure.edn/read {:eof ::end :default tagged-literal} r)))]
+                      (layout/layout x 0 width)))}))
 
 ;; -- the inspector ----------------------------------------------------------------
 
