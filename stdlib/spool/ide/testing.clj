@@ -21,7 +21,8 @@
                               :message (if (nil? message) [] (str message))}
                        (:file m) (assoc :file (:file m))
                        (:line m) (assoc :line (:line m))
-                       (and (= :fail type)) (assoc :expected (text expected) :actual (text actual))
+                       (and (= :fail type)) (assoc :expected (text expected) :actual (text actual)
+                                                   :raw {:expected expected :actual actual})
                        (= :error type) (assoc :error actual)
                        (and (= :error type) (not outside?) (some? expected)) (assoc :expected (text expected))
                        (and (= :error type) (:line frame)) (assoc :line (:line frame))

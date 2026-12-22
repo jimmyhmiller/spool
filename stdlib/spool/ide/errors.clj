@@ -5,7 +5,7 @@
             [spool.ide.symbols :as symbols]))
 
 (def ^:private tooling
-  #"^(spool\.(nrepl|ide|command|host)|nrepl\.|cider\.|clojure\.main/repl|clojure\.core/(eval|apply|with-bindings)|clojure\.lang\.|java\.lang\.Thread|java\.util\.concurrent)")
+  #"^(spool\.(nrepl|ide|command|host)|nrepl\.|cider\.|clojure\.main/repl|clojure\.test[$/]|clojure\.core/(eval|apply|with-bindings)|clojure\.lang\.|java\.lang\.Thread|java\.util\.concurrent)")
 
 (defn- frame [[class method file line]]
   (let [class (str class) method (str method)

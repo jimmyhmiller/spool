@@ -157,7 +157,7 @@
       (try
         (let [r (testing/run (vars-of) {:fail-fast? (= "true" (:fail-fast msg))})]
           (reset! last-tests (:results r))
-          (reply! msg (sendable r)))
+          (reply! msg (sendable (update r :results update-vals (fn [tests] (update-vals tests (fn [rs] (map #(dissoc % :raw) rs))))))))
         (catch clojure.lang.ExceptionInfo e
           (if (= :namespace-not-found (:spool.ide/problem (ex-data e)))
             (reply! msg {:status ["namespace-not-found"]})

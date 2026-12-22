@@ -1,6 +1,9 @@
 (ns spool.command
   "The commands of the spool program that are written in Clojure."
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
+            [spool.ide.runner :as runner]
+            [spool.launch :as launch]
             [spool.nrepl :as nrepl]
             [spool.nrepl.tools]
             [spool.repl])
@@ -38,6 +41,40 @@
     (flush)
     @(promise)))
 
+(defn- test-paths
+  "The directories of a project with its tests: what the aliases add, or test."
+  [aliases]
+  (let [deps (when (.exists (File. "deps.edn")) (edn/read-string (slurp "deps.edn")))
+        known (filter #(get-in deps [:aliases %]) aliases)
+        added (mapcat #(get-in deps [:aliases % :extra-paths]) known)]
+    (when (seq known) (launch/-main (apply str "-A" (map str known)) "test"))
+    (or (seq (filter #(.isDirectory (File. ^String %)) added))
+        (when (.isDirectory (File. "test"))
+          (spool.host/set-source-roots! (distinct (concat (spool.host/source-roots) ["test"])))
+          ["test"])
+        (fail! "spool test: there is no directory test, and no alias adds paths. Name one with --dir."))))
+
+(defn- run-tests [args]
+  (loop [[a & more] args o {:aliases [:test] :nss []}]
+    (cond
+      (nil? a)
+      (let [{:keys [aliases nss dir watch var]} o
+            dirs (or dir (test-paths aliases))
+            all (if (seq nss) nss (runner/namespaces-in dirs))
+            options (assoc (select-keys o [:fail-fast?]) :select (when var #(= var (subs (str %) 2))))]
+        (when dir (spool.host/set-source-roots! (distinct (concat (spool.host/source-roots) dir))))
+        (when (empty? all) (fail! (str "spool test: no namespaces in " (str/join ", " dirs))))
+        (if watch (runner/watch all options)
+          (let [passed (runner/run all options)] (flush) (shutdown-agents) (System/exit (if passed 0 1)))))
+      (#{"-w" "--watch"} a) (recur more (assoc o :watch true))
+      (= "--fail-fast" a) (recur more (assoc o :fail-fast? true))
+      (= "--dir" a) (recur (rest more) (update o :dir (fnil conj []) (or (first more) (fail! "spool test: --dir needs a directory"))))
+      (str/starts-with? a "-A:") (recur more (assoc o :aliases (map keyword (str/split (subs a 3) #":"))))
+      (str/starts-with? a "-") (fail! (str "spool test: unknown option " a))
+      ;; a namespace, or one test of it
+      (str/includes? a "/") (recur more (-> o (assoc :var a) (update :nss conj (symbol (first (str/split a #"/"))))))
+      :else (recur more (update o :nss conj (symbol a))))))
+
 (declare commands)
 
 (defn- help [_]
@@ -49,6 +86,7 @@
   (array-map
     "repl" {:doc "Evaluate what is typed (the default)" :run repl}
     "nrepl" {:doc "Start a server for editors: [--port N] [--host ADDRESS]" :run serve}
+    "test" {:doc "Run the tests: [NAMESPACE | NAMESPACE/TEST]... [--watch] [--fail-fast] [-A:ALIAS] [--dir DIR]" :run run-tests}
     "help" {:doc "This text" :run help}
     "version" {:doc "The version of the Clojure language" :run (fn [_] (println "Spool, Clojure" (clojure-version)))}))
 
