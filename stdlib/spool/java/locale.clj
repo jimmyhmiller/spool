@@ -8,14 +8,15 @@
 
 (defn- required [x name]
   (or x (throw (NullPointerException. name))))
+(defn- text [x name] (cast String (required x name)))
 
 (defn- locale
   ([language] (locale language ""))
   ([language country] (locale language country ""))
   ([language country variant]
-   (let [lang (str/lower-case (required language "language"))
-         region (str/upper-case (required country "country"))
-         variant (required variant "variant")]
+   (let [lang (str/lower-case (text language "language"))
+         region (str/upper-case (text country "country"))
+         variant (text variant "variant")]
      (impl/value :spool.time/locale {:lang lang :country region :variant variant}))))
 
 (defn- parts [l] (mapv #(impl/field l %) [:lang :country :variant]))

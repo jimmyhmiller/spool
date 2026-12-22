@@ -3,6 +3,7 @@
 (module clj.types)
 (import "jvm.bridge" :as bytecode)
 (import "clj.strings" :as strings)
+(import "clj.throwable" :as err)
 (import "clj.utf" :as utf)
 (import "coil.string" :use [format!])
 (import "clj.numeric" :as num)
@@ -323,18 +324,38 @@
         (v/append! basis (if (= 0 md) nm (v/with-meta nm md)))
         (when (!= 0 ms) (set! ms (col/next-of ms))))
       (when (> n 8) (set! index (col/assoc index (vec/nth ks i) (v/small i))))
-      (when (= (v/string (col/nth tags i 0)) "double")
+      (when (primitive-tag? (v/string (col/nth tags i 0)))
         (set! conversions tags)
         (when (< i 64) (set! mask (| mask (<< (: 1 u64) (cast u64 i)))))))
     ; This is an internal vector. Keep the layout on a private copy,
     ; including for the shared, empty vector.
     (v/with-meta ks (v/make v/BOX (p/cast i64 mask) index conversions 0 (vec/from-buffer basis)))))
-(defn to-double :inline (Always) [(x u64)] (-> u64)
-  (cond (v/small? x) (v/floating (cast f64 (v/number x)))
-        (or (= x 0) (v/is? x v/DOUBLE) (not (num/number? x))) x
-        :else (v/floating (num/real x))))
-(defn typed-value [(tags u64) (i i64) (x u64)] (-> u64)
-  (if (and (!= tags 0) (= "double" (v/string (col/nth tags i 0)))) (to-double x) x))
+;;; The hints that make a field one of Java's primitive types.
+(defn primitive-tag? [(s String)] (-> bool)
+  (and (<= (len s) 7) (!= s "void") (primitive? s)))
+;;; The value that a field with this hint gets for X, as when the constructor
+;;; of a class with primitive fields is called: a number is converted, and
+;;; nothing else than a number, a boolean or a character will do.
+(defn typed-value :inline (Never) [(tags u64) (i i64) (x u64)] (-> u64)
+  (let [tag (if (= tags 0) "" (v/string (col/nth tags i 0)))]
+    (cond (= tag "long") (if (v/small? x) x (primitive-value tag x))
+          (= tag "double") (cond (v/is? x v/DOUBLE) x (v/small? x) (v/floating (cast f64 (v/number x))) :else (primitive-value tag x))
+          (primitive-tag? tag) (primitive-value tag x)
+          :else x)))
+(defn primitive-value [(tag String) (x u64)] (-> u64)
+  (let [class (cond (= tag "boolean") "java.lang.Boolean" (= tag "char") "java.lang.Character" :else "java.lang.Number")]
+    (cond (= x 0)
+          (let [(mut out) (utf/builder)]
+            (format! (mut out) "Cannot invoke \"{}.{}Value()\" because \"x\" is null" class tag)
+            (v/error! "java.lang.NullPointerException" (v/string (v/finish! (mut out)))))
+          (= tag "boolean") (if (v/is? x v/BOOL) x (err/cast-error! x class))
+          (= tag "char") (if (v/is? x v/CHAR) x (err/cast-error! x class))
+          (not (num/number? x)) (err/cast-error! x class)
+          :else (inv/one (reg/core tag) x))))
+;;; The value for field I of a class with this layout. MASK has a bit for each
+;;; field that needs one, of the first 64.
+(defn field-value :inline (Always) [(info u64) (mask u64) (i i64) (x u64)] (-> u64)
+  (if (= 0 (& mask (<< (: 1 u64) (cast u64 i)))) x (typed-value (v/b info) i x)))
 (defn member-index [(cl u64) (key u64) (hint i64)] (-> i64)
   (block :found
     (let [i (col/field-index cl key hint) ks (v/d cl) name (v/string key)]
@@ -356,7 +377,7 @@
                       (or (v/is? x v/RECORD) (not (v/truth? (col/nth (col/field-of (v/meta cl) "mutable") i 0))))
                       (v/illegal! (v/string (v/join "Cannot set immutable field: " name)))
                       :else (let [z (typed-value (col/field-of (v/meta cl) "field-tags") i val)]
-                              (v/put! (v/d x) i z) z)))))
+                              (if (= z v/FAIL) z (do (v/put! (v/d x) i z) z)))))))
 (defn create [(cl u64) (xs (slice u64))] (-> u64)
   (let [ks (v/d cl) n (v/length ks)]
     (cond
@@ -364,22 +385,59 @@
       (= 1 (v/length cl))
       (let [info (v/meta ks) tags (v/b info) mask (p/cast u64 (v/length info))]
         (if (<= n 2)
-            (let [a (arg xs 0) b (arg xs 1)]
-              (v/make v/RECORD n cl 0 (if (= 0 (& mask 1)) a (to-double a))
-                                      (if (= 0 (& mask 2)) b (to-double b))))
-            (let [r (v/wide-record n cl 0 0 (p/cast u64 (data xs))) (mut todo) mask]
+            (let [a (field-value info mask 0 (arg xs 0)) b (if (= a v/FAIL) a (field-value info mask 1 (arg xs 1)))]
+              (if (= b v/FAIL) b (v/make v/RECORD n cl 0 a b)))
+            (let [r (v/wide-record n cl 0 0 (p/cast u64 (data xs))) (mut todo) mask (mut ok) true]
               ; Only visit fields whose layout requires a conversion.
               (while (!= 0 todo)
-                (let [i (cast i64 (p/ctz todo)) x (get xs i)]
-                  (unless (v/is? x v/DOUBLE) (v/put! (v/c r) i (to-double x)))
-                  (set! todo (& todo (- todo 1)))))
-              (when (and (> n 64) (!= tags 0))
-                (for [i (range 64 n)] (v/put! (v/c r) i (typed-value tags i (get xs i)))))
-              r)))
+                (let [i (cast i64 (p/ctz todo)) x (get xs i) z (typed-value tags i x)]
+                  (cond (= z v/FAIL) (do (set! ok false) (set! todo 0))
+                        :else (do (when (!= z x) (v/put! (v/c r) i z)) (set! todo (& todo (- todo 1)))))))
+              (when (and ok (> n 64) (!= tags 0))
+                (for [i (range 64 n)]
+                  (let [z (typed-value tags i (get xs i))]
+                    (when (= z v/FAIL) (set! ok false) (break))
+                    (v/put! (v/c r) i z))))
+              (if ok r v/FAIL))))
       :else
-      (let [tags (v/b (v/meta ks)) vals (v/slots n)]
-        (for [i (range 0 n)] (v/put! vals i (typed-value tags i (get xs i))))
-        (v/typed-object n cl (!= 0 tags) vals)))))
+      (let [info (v/meta ks) tags (v/b info) mask (p/cast u64 (v/length info)) vals (v/slots n) (mut ok) true]
+        (for [i (range 0 n)]
+          (let [z (cond (= tags 0) (get xs i) (< i 64) (field-value info mask i (get xs i)) :else (typed-value tags i (get xs i)))]
+            (when (= z v/FAIL) (set! ok false) (break))
+            (v/put! vals i z)))
+        (if ok (v/typed-object n cl (!= 0 tags) vals) v/FAIL)))))
+;;; What the reader makes of #name[...]: it does not convert a number to
+;;; another type, and a primitive field takes nothing else.
+(defn read-literal [(cl u64) (xs (slice u64))] (-> u64)
+  (block :done
+    (let [n (v/length (v/d cl)) tags (v/b (v/meta (v/d cl)))]
+      (unless (or (= n (len xs)) (and (= 1 (v/length cl)) (= (+ n 2) (len xs))))
+        (return-from :done (literal-count! (cls-name cl) (len xs))))
+      (when (!= tags 0)
+        (for [i (range 0 n)]
+          (let [tag (v/string (col/nth tags i 0)) x (get xs i)
+                fits (cond (not (primitive-tag? tag)) true (= tag "boolean") (v/is? x v/BOOL) (= tag "char") (v/is? x v/CHAR)
+                           (= tag "double") (v/is? x v/DOUBLE) (= tag "float") (v/is? x v/FLOAT) :else (v/is? x v/LONG))]
+            (unless fits
+              (let [(mut out) (utf/builder)]
+                (format! (mut out) "Unexpected param type, expected: {}, given: {}" tag (cls-name (of x)))
+                (return-from :done (v/illegal! (v/string (v/finish! (mut out))))))))))
+      (construct cl xs))))
+(defn literal-count! [(name String) (n i64)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (format! (mut out) "Unexpected number of constructor arguments to class {}: got {}" name n)
+    (v/error! "java.lang.RuntimeException" (v/string (v/finish! (mut out))))))
+;;; The same for #name{...}.
+(defn read-map [(cl u64) (m u64)] (-> u64)
+  (block :done
+    (let [ps (col/pairs m)]
+      (for [i (range 0 (v/length m))]
+        (let [k (v/at ps (* 2 i))]
+          (unless (v/is? k v/KEY)
+            (let [(mut out) (utf/builder)]
+              (format! (mut out) "Unreadable defrecord form: key must be of type clojure.lang.Keyword, got {}" (v/string (inv/one (reg/core "str") k)))
+              (return-from :done (v/error! "java.lang.RuntimeException" (v/string (v/finish! (mut out))))))))))
+    (from-map cl m)))
 ;;; Records use 1. A declared class has a typed constructor in its own
 ;;; method table, which creates instances via create without recursing.
 (const DECLARED 2)
@@ -388,13 +446,10 @@
     (if (= (v/length target) DECLARED) (construct target (slice::new args n))
     (let [keys (v/d target)]
       (if (and (<= n 3) (= 1 (v/length target)) (= n (v/length keys)))
-        (let [mask (v/length (v/meta keys))
-              a (if (> n 0) (load args) 0) b (if (> n 1) (load (index args 1)) 0)
-              x (if (= 0 (& mask 1)) a (to-double a)) y (if (= 0 (& mask 2)) b (to-double b))]
-          (if (<= n 2) (v/make v/RECORD n target 0 x y)
-            (let [c (load (index args 2)) z (if (= 0 (& mask 4)) c (to-double c))
-                  fields [x y z]]
-              (v/wide-record 3 target 0 0 (p/cast u64 (data fields))))))
+        (let [info (v/meta keys) mask (p/cast u64 (v/length info))]
+          (cond (!= mask 0) (create target (slice::new args n))
+                (<= n 2) (v/make v/RECORD n target 0 (if (> n 0) (load args) 0) (if (> n 1) (load (index args 1)) 0))
+                :else (v/wide-record 3 target 0 0 (p/cast u64 args))))
         (create target (slice::new args n)))))
     (inv/invoke target n args)))
 (defn construct [(cl u64) (xs (slice u64))] (-> u64)
@@ -404,7 +459,8 @@
   (let [n (v/length (v/d cl))]
     (if (and (= (v/length cl) 1) (= (+ 2 n) (len xs)))
       (let [r (create cl (subslice xs 0 n)) ext (get xs (+ n 1))]
-        (cond (and (!= 0 ext) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
+        (cond (= r v/FAIL) r
+              (and (!= 0 ext) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
               :else (do (when (and (!= 0 ext) (> (v/length ext) 0)) (v/put-b! r ext))
                         (v/set-meta! r (get xs n)))))
       (create cl xs)))))
@@ -497,8 +553,7 @@
 ; include the object.
 (defn declared? [(pn String) (nm String) (n i64)] (-> bool)
   (block :found
-    (let [full (v/named v/SYM pn) vr (if (= 0 (v/b full)) 0 (reg/find-var (v/string (v/b full)) (v/string (v/c full))))
-          value (if (= vr 0) 0 (v/a vr)) sigs (if (v/is? value v/MAP) (col/field-of value "sigs") 0)
+    (let [value (protocol-value (v/named v/SYM pn)) sigs (if (= value 0) 0 (col/field-of value "sigs"))
           sig (if (v/is? sigs v/MAP) (col/get-key sigs (v/kw nm) 0) 0)
           (mut s) (if (v/is? sig v/MAP) (col/seq (col/field-of sig "arglists")) 0)]
       (while (and (!= s 0) (!= s v/FAIL))
@@ -525,9 +580,17 @@
                   (let [full (v/named v/SYM (v/string pn)) (mut params) (utf/builder)]
                     (for [j (range 0 given)] (push-str! (mut params) (if (= j 0) "java.lang.Object" ", java.lang.Object")))
                     (return-from :done
-                      (col/lacks! x (v/string (strings/munge nm)) (v/string (v/finish! (mut params)))
+                      (col/lacks! x "java.lang.Object" (v/string (strings/munge nm)) (v/string (v/finish! (mut params)))
                         (v/string (strings/munge (v/string (local-name (v/string (v/b full)) (v/string (v/c full))))))))))))))))
       (v/arity-of! n "" (v/string (strings/demunge (v/string (v/d f)))))))
+;;; The value of the Var of a protocol, or nil.
+(defn protocol-value [(full u64)] (-> u64)
+  (let [vr (if (= 0 (v/b full)) 0 (reg/find-var (v/string (v/b full)) (v/string (v/c full)))) value (if (= vr 0) 0 (v/a vr))]
+    (if (v/is? value v/MAP) value 0)))
+;;; Whether a protocol has been defined again without this method.
+(defn removed? [(full u64) (nm String)] (-> bool)
+  (let [value (protocol-value full) all (if (= value 0) 0 (col/field-of value "method-map"))]
+    (and (v/is? all v/MAP) (= v/ABSENT (col/get-key all (v/kw nm) v/ABSENT)))))
 (defn dispatch [(pn String) (nm String) (obj u64) (metakey u64)] (-> u64)
   (let [cl (of obj) named (and (!= cl 0) (!= 0 (v/lookup (v/c cl) pn))) impl (if named (method obj nm) 0)
         meta (if (= metakey 0) 0 (col/get-key (v/meta obj) metakey 0))]
@@ -536,8 +599,12 @@
           ; JVM neither metadata nor an extension stands in for a method.
           (and named (!= 0 (v/d cl)))
           (let [(mut out) (utf/builder) full (v/named v/SYM pn) pn (v/string (strings/munge (v/string (local-name (v/string (v/b full)) (v/string (v/c full))))))]
-            (format! (mut out) "Receiver class {} does not define or inherit an implementation of the method '{}' of interface {}." (cls-name cl) nm pn)
-            (v/error! "java.lang.AbstractMethodError" (v/string (v/finish! (mut out)))))
+            (cond (removed? full nm)
+                  (do (format! (mut out) "No method of interface: {} found for function: {} of protocol: {} (The protocol method may have been defined before and removed.)" pn nm (v/string (v/c full)))
+                      (v/illegal! (v/string (v/finish! (mut out)))))
+                  :else
+                  (do (format! (mut out) "Receiver class {} does not define or inherit an implementation of the method '{}' of interface {}." (cls-name cl) nm pn)
+                      (v/error! "java.lang.AbstractMethodError" (v/string (v/finish! (mut out)))))))
           (!= 0 meta) meta
           :else (let [f (v/lookup (lookup-extension (protocol pn) cl) nm)]
                   (if (!= 0 f) f
@@ -670,6 +737,26 @@
     (when (= name "clojure.lang.IPersistentVector")
       (v/add! supers (v/intern "clojure.lang.Sequential") v/TRUE)))
   (changed!))
+;;; The interface of a protocol, with the protocol's name in the binary name
+;;; of its namespace. A type that names the protocol implements it.
+(defn interfaces [] (-> (ptr u64)) (p/alloc-static u64))
+(defn protocol-class! [(pn String)] (-> u64)
+  (let [took (sched/take!) full (v/named v/SYM pn)
+        cl (named (v/string (strings/munge (v/string (local-name (v/string (v/b full)) (v/string (v/c full)))))))]
+    (when (= 0 (v/lookup (load (interfaces)) (cls-name cl)))
+      (v/add! (load (interfaces)) (v/a cl) full)
+      (v/add! (load (flags)) (v/a cl) (v/small 1537)) (changed!))
+    (sched/drop! took) cl))
+;;; The full name of the protocol that has this interface, or nil.
+(defn interface-protocol [(name String)] (-> u64) (v/lookup (load (interfaces)) name))
+;;; Whether a class of the program names the protocol in its definition.
+(defn direct-implementer? [(key u64) (pn String)] (-> bool)
+  (let [cl (v/lookup (load (classes)) (v/string key))]
+    (and (!= cl 0) (!= 0 (v/d cl)) (!= 0 (v/lookup (v/c cl) pn)))))
+(defn already-implements! [(key u64) (pn String)] (-> u64)
+  (let [(mut out) (utf/builder)]
+    (format! (mut out) "class {} already directly implements interface {} for protocol:#'{}" (v/string key) (cls-name (protocol-class! pn)) pn)
+    (v/illegal! (v/string (v/finish! (mut out))))))
 ;;; An interface of the program: the same class after another definition. It is
 ;;; known by the spelling of its namespace and by its binary name.
 (defn define-interface! [(name String)] (-> u64)
@@ -940,6 +1027,8 @@
       (= name "make-protocol")
       (let [m (col/assoc (col/map-new) (v/keyword "spool" "type") (v/keyword "spool" "protocol"))
             m1 (col/field! (col/field! m "name" (v/symbol "" s)) "methods" y)
+            face (protocol-class! s)
+            m1 (col/field! (col/field! m1 "on" (v/symbol "" (cls-name face))) "on-interface" face)
             m2 (col/field! (col/field! m1 "sigs" z) "method-map" (arg xs 4))]
         (if (= w 0) m2 (col/field! m2 "doc" w)))
       (= name "protocol-fresh-def!")
@@ -953,7 +1042,13 @@
             (v/add! (load (method-vars)) key (v/two v/BOX x mn))))
         0)
       (= name "register-protocol-fn!")
-      (let [m (v/lookup (load (method-vars)) (v/string (v/qualified s t)))]
+      (let [m (v/lookup (load (method-vars)) (v/string (v/qualified s t))) vr (reg/find-var s t)]
+        ; The Var has the metadata that Clojure gives it: no place in a file,
+        ; and always a tag, which is a symbol.
+        (when (and (!= vr 0) (!= vr v/UNBOUND) (v/is? (v/meta vr) v/MAP))
+          (let [(mut md) (v/meta vr)]
+            (for [k ["file" "line" "column" "end-line" "end-column"]] (set! md (col/dissoc md (v/kw k))))
+            (v/set-meta! vr (col/assoc md (v/kw "tag") w)) (do)))
         (when (!= m 0) (v/put-c! m z)) 0)
       (or (= name "register-inline-method") (= name "register-inline-protocol!"))
       (let [cl (local s)]
@@ -961,9 +1056,18 @@
           (do (add-interface! cl y)
               (when (= name "register-inline-method") (v/add! (v/b cl) z w)) (changed!) 0)))
       (= name "register-method")
-      (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key))
-            table (if (= impl 0) (v/add! ext key (v/table)) impl)]
-        (v/add! table z w) (changed!) 0)
+      (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key))]
+        (if (direct-implementer? key t) (already-implements! key t)
+          (let [table (if (= impl 0) (v/add! ext key (v/table)) impl)]
+            (v/add! table z w) (changed!) 0)))
+      ; An extension replaces the one before it: these are all its methods.
+      (= name "register-extension!")
+      (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key)) table (v/table)]
+        (if (direct-implementer? key t) (already-implements! key t)
+          (do (for [i (range 0 (col/count z))]
+                (let [nm (col/nth z i 0) f (if (= impl 0) 0 (v/lookup impl (v/string nm)))]
+                  (when (!= f 0) (v/add! table (v/intern (v/string nm)) f) (do))))
+              (v/add! ext key table) (changed!) 0)))
       (= name "protocol-resolve-meta") (dispatch s t w z)
       (or (= name "protocol-dispatch1") (= name "protocol-dispatch2") (= name "protocol-dispatch3"))
       (inv/apply (dispatch s t z 0) (subslice xs 2 n))
@@ -981,6 +1085,7 @@
               (let [k (v/item rows (* 2 i))]
                 (when (!= 0 k) (set! m (col/assoc m (v/kw (v/string k)) (v/item rows (+ 1 (* 2 i))))))))
             m)))
+      (= name "protocol-interface") (interface-protocol (if (v/is? x v/CLASS) (cls-name x) s))
       (= name "extenders")
       (let [ext (v/rows-of (v/a (protocol (v/string (col/field-of x "name"))))) buf (v/buffer 4)]
         (for [i (range 0 (v/rows ext))]
@@ -999,7 +1104,7 @@
   (gc/root! (checks)) (store! (checks) (v/buffer 2)) (gc/root! (tests)) (gc/root! (named-classes))
   (gc/root! (kinds)) (store! (kinds) (v/slots KINDS)) (store! (tests) (v/slots TESTS)) (store! (named-classes) (v/slots 256))
   (gc/root! (varied)) (store! (varied) (v/table))
-  (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
+  (gc/root! (interfaces)) (store! (interfaces) (v/table)) (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
   (store! (classes) (v/table)) (store! (tab/untyped) (v/make v/CLASS 0 (v/intern "java.lang.Object") (v/table) (v/table) 0)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
   (install-classes! "java.lang" "Object Class Long Short Double Byte Integer Boolean Float Character Void String StringBuilder StringBuffer CharSequence Number Comparable Iterable Runnable Thread Math System Runtime Throwable Error AssertionError Exception RuntimeException NullPointerException IndexOutOfBoundsException ArrayIndexOutOfBoundsException StringIndexOutOfBoundsException UnsupportedOperationException IllegalArgumentException ClassCastException IllegalStateException ArithmeticException NumberFormatException ClassNotFoundException StackOverflowError" true)
   (install-classes! "java.math" "BigDecimal BigInteger" true)
@@ -1008,7 +1113,7 @@
   (install-classes! "java.util.regex" "Pattern Matcher" false)
   (install-classes! "java.sql" "Timestamp" false)
   (install-classes! "clojure.lang" "LispReader LispReader$ReaderException EdnReader EdnReader$ReaderException Compiler$CompilerException PersistentQueue Var$Unbound Var$TBox IFn ISeq IPersistentVector IPersistentMap IPersistentSet ILookup IReduceInit IReduce IDeref IObj IMeta IRecord Named Seqable Atom Var Keyword Symbol Namespace BigInt Ratio Delay LazySeq ExceptionInfo ArityException RT Util Compiler PersistentList PersistentVector PersistentArrayMap PersistentHashMap PersistentHashSet Cons MapEntry Murmur3" false)
-  (bind/core! "__register-instance-check! __define-interface make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-protocol-fn! register-method register-inline-method register-inline-protocol!" (fnptr-of op))
+  (bind/core! "__register-instance-check! __define-interface make-deftype-ctor register-record-type! make-protocol protocol-fresh-def! register-protocol-methods! register-extension! register-protocol-fn! register-method register-inline-method register-inline-protocol!" (fnptr-of op))
   (bind/parallel-core! "__deftype-slot __deftype-mutable-slot __deftype-slot-set! __catch-broad? protocol-dispatch1 protocol-dispatch2 protocol-dispatch3 protocol-dispatch protocol-resolve-meta extenders find-protocol-impl" (fnptr-of op))
   (bind/parallel-core! "satisfies?" (fnptr-of extends-op)) (bind/parallel-core! "class" (fnptr-of class-op)) (bind/parallel-core! "type" (fnptr-of type-op))
   (bind/parallel-core! "instance-check" (fnptr-of instance-op))
@@ -1021,7 +1126,7 @@
   (link/install! link/DISPATCH-META (fnptr-of meta-method))
   (link/install! link/INSTANCE-SITE (fnptr-of instance-site))
   (bind/host! "register-class-supers! reify-site-shape" (fnptr-of op))
-  (bind/parallel-host! "jrec-method? callable-host? deftype-value-tag record-value-tag deftype-ctor-class type-satisfies? class-object? class-value? retired-class?" (fnptr-of op)))
+  (bind/parallel-host! "jrec-method? protocol-interface callable-host? deftype-value-tag record-value-tag deftype-ctor-class type-satisfies? class-object? class-value? retired-class?" (fnptr-of op)))
 (defn class-cell? [(vr u64)] (-> bool)
   (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)
        (let [name (v/string (v/c vr)) full (cls-name (v/a vr))]

@@ -740,6 +740,7 @@
       ;; (def name) with no init (declare): intern + reserve the cell so a forward
       ;; reference resolves; the back end keys on :no-init.
       (let [nm (form-sym-name name-sym) cur (compile-ns ctx)]
+        (spool.host/defining! cur nm)
         (host-intern! ctx cur nm)
         ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
         ;; its root is set (the backend emits set-var-meta! beside declare-var!).
@@ -765,6 +766,10 @@
                           (if c (assoc base0 :tag c) base0))
                         base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
+        ;; the name of a type has been checked by its own rules
+        (when-not (or (:spool/interface node-meta)
+                      (and (form-list? val-form) (= 'clojure.core/make-deftype-ctor (first val-form))))
+          (spool.host/defining! cur nm))
         (host-intern! ctx cur nm)
         (warn-if-earmuffed cur nm node-meta)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
@@ -1035,6 +1040,7 @@
                     (or attr {})
                     (or trail {}))
         meta-expr (def-meta-expr ctx base env)]
+    (spool.host/defining! cur nm)
     (host-intern! ctx cur nm)
     ;; :meta stays beside :meta-expr, as on a :def node: stamp-def-pos rebuilds
     ;; the :meta-expr from :meta merged with the form's position.

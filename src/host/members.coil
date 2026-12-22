@@ -9,6 +9,7 @@
 (import "clj.providers" :as prov)
 (import "clj.natives" :as nat)
 (import "clj.vector" :as vec)
+(import "clj.numeric" :as num)
 (import "clj.utf" :as utf)
 (import "clj.scheduler" :as sched)
 (import "clj.bind" :as bind)
@@ -52,6 +53,43 @@
       (gc/publish! (index) all) (sched/drop! took)))
   (let [x (v/lookup (load (index)) cl)]
     (if (= x 0) "" (sub (data/table) (v/length x) (+ (v/length x) (v/number (v/a x)))))))
+;;; The methods that an instance of an interface has, with those of the
+;;; interfaces that it extends, as name/n for n parameters. One that has a
+;;; body in the interface ends with a question mark. Nothing for a class or an
+;;; interface that the table lacks.
+(defn interface-methods [(cl String)] (-> String)
+  (block :found
+    (for [part (split (line cl) "|")]
+      (when (and (!= part "") (= 73 (get part 0)))
+        (return-from :found (.name (parse part)))))
+    ""))
+(defn abstract? [(cl String) (name String) (n i64)] (-> bool)
+  (block :found
+    (for [part (split (interface-methods cl) " ")]
+      (let [m (len name)]
+        (when (and (> (len part) (+ m 1)) (= name (sub part 0 m)) (= 47 (get part m)) (= (v/string (num/radix-text (v/small n) 10)) (sub part (+ m 1) (len part))))
+          (return-from :found true))))
+    false))
+(defn declaration [(cl String) (name String) (n i64)] (-> u64)
+  (block :found
+    (for [part (split (line cl) "|")]
+      (when (and (!= part "") (= 77 (get part 0)))
+        (let [m (parse part)]
+          (when (and (= name (.name m)) (= n (v/length (.params m)))) (return-from :found (v/two v/BOX (v/intern (.type m)) (.params m)))))))
+    0))
+(defn return-type [(cl String) (name String) (n i64)] (-> String)
+  (let [d (declaration cl name n)] (if (= d 0) "java.lang.Object" (v/string (v/a d)))))
+(defn parameters [(cl String) (name String) (n i64)] (-> String)
+  (let [d (declaration cl name n) (mut out) (utf/builder)]
+    (for [i (range 0 n)]
+      (when (> i 0) (push-str! (mut out) ", "))
+      (push-str! (mut out) (if (= d 0) "java.lang.Object" (v/string (vec/nth (v/b d) i)))))
+    (v/string (v/finish! (mut out)))))
+(defn interface-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 1) (v/arity! n "interface-methods")
+    (let [all (interface-methods (v/string (load argv))) out (v/buffer 16)]
+      (for [s (split all " ")] (v/append! out (v/text (if (utf/ends? s "?") (sub s 0 (- (len s) 1)) s))) (do))
+      (if (= all "") 0 (vec/from-buffer out)))))
 ;;; A member as it stands in the table.
 (defstruct Member [(kind u8) (modifiers i64) (name String) (type String) (params u64)])
 (defn parse [(s String)] (-> Member)
@@ -93,4 +131,4 @@
             (when (or (= k 70) (= count (v/length (.params m)))) (return-from :done 2))
             (set! found 1))))
       found)))
-(defn install-refusals! [] (-> void) (bind/parallel-host! "member-refusal" (fnptr-of refusal-op)))
+(defn install-refusals! [] (-> void) (bind/parallel-host! "interface-methods" (fnptr-of interface-op)) (bind/parallel-host! "member-refusal" (fnptr-of refusal-op)))

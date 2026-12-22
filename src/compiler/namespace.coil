@@ -24,21 +24,28 @@
 (import "clj.utf" :as utf)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
-(import "coil.string" :use [format!])
+(import "coil.string" :use [StringBuilder format!])
 (import "coil.slice" :use [subslice])
 (import "coil.fs" :as fs)
 (import "coil.os" :as os)
 (import "coil.result" :use *)
 
 (defn loaded [] (-> u64) (refs/read-ref (reg/core "*loaded-libs*")))
-(defn add-loaded! [(sym u64)] (-> void)
+(defn add-loaded! [(sym u64)] (-> void) (mark-loaded! sym true))
+; A library that failed is loaded again by the next require, though its ns
+; form has marked it.
+(defn forget-loaded! [(sym u64)] (-> void) (mark-loaded! sym false))
+(defn marked [(libs u64) (sym u64) (on bool)] (-> u64) (if on (col/assoc libs sym sym) (col/dissoc libs sym)))
+(defn mark-loaded! [(sym u64) (on bool)] (-> void)
   (let [r (reg/core "*loaded-libs*")]
     (if (= 0 (load (refs/txn)))
         (let [(mut open) true]
           (while open
             (let [now (refs/current r)]
-              (set! open (not (refs/supersede! r now (col/assoc (v/a now) sym sym)))))))
-        (do (refs/write! r "ref-set" (col/assoc (loaded) sym sym) []) (do)))))
+              (set! open (not (refs/supersede! r now (marked (v/a now) sym on)))))))
+        (do (refs/write! r "ref-set" (marked (loaded) sym on) []) (do)))))
+(defn lib-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (do (add-loaded! (load argv)) 0) (v/arity! n "lib-loaded!")))
 (defn roots [] (-> (ptr u64)) (coilmod/roots))
 ;;; The root with the sources that belong to this runtime.
 (defn library [] (-> (ptr u64)) (p/alloc-static u64))
@@ -197,9 +204,10 @@
               (unless (or (= kind "ns-imports") (and (= kind "ns-publics") (!= 0 (& (v/length vr) (| reg/PRIVATE reg/HIDDEN)))))
                 (set! out (col/assoc out (v/c vr) vr))))))
       out)))
-(defn alias! [(alias u64) (ns u64)] (-> u64)
+(defn alias! [(alias u64) (ns u64)] (-> u64) (alias-in! (load (reg/current)) alias ns))
+(defn alias-in! [(space u64) (alias u64) (ns u64)] (-> u64)
   (if (= ns v/FAIL) ns
-      (let [tab (v/c (load (reg/current))) prev (v/lookup tab (v/string alias))]
+      (let [tab (v/c space) prev (v/lookup tab (v/string alias))]
         (if (and (!= prev 0) (!= prev ns))
           (v/error! "java.lang.IllegalStateException" (v/string (v/join "Alias already exists: " (v/string alias))))
           (do (v/add! tab alias ns) 0)))))
@@ -231,6 +239,81 @@
                                (= 0 (col/get-key ren k 0))))]
             (v/put-item! policy (+ (* 2 i) 1) (v/boolean admit))))))
     (v/set-meta! table policy)))
+;;; What a name means in a namespace that has no definition of its own for it:
+;;; a Var of another namespace, a class, or 0.
+(defn referred [(space u64) (name String)] (-> u64)
+  (let [here (reg/ns-name space) ref (v/lookup (v/d space) name)]
+    (cond (= ref v/ABSENT) 0 (!= ref 0) ref
+          :else (let [vr (if (= here "clojure.core") 0 (reg/resolve-name here "" name))]
+                  (cond (= vr 0) (col/get-key (load (auto-imports)) (v/symbol "" name) 0)
+                        (or (ty/class-cell? vr) (!= 0 (& (v/length vr) (| reg/PRIVATE reg/HIDDEN)))) 0
+                        :else vr)))))
+(defn own-var [(space u64) (name String)] (-> u64)
+  (let [vr (v/lookup (v/b space) name)] (if (or (= vr 0) (ty/class-cell? vr)) 0 vr)))
+(defn warn! [(text (mut StringBuilder))] (-> u64)
+  (let [w (reg/core "*err*")]
+    (utf/push-str! text "\n")
+    (if (= v/FAIL (pr/append! w (v/finish! text))) v/FAIL (pr/flush! w))))
+(defn shown [(x u64)] (-> String)
+  (if (v/is? x v/CLASS) (v/string (v/join "class " (ty/cls-name x))) (v/string (v/join "#'" (v/string (v/d x))))))
+;;; As in Clojure, giving a name another meaning than the one it is referred
+;;; to is reported, and allowed.
+(defn replacing! [(space u64) (name String) (new String)] (-> u64)
+  (let [old (referred space name)]
+    (if (or (= old 0) (= new (shown old))) 0
+      (let [(mut b) (utf/builder)]
+        (format! (mut b) "WARNING: {} already refers to: {} in namespace: {}, being replaced by: {}" name (shown old) (reg/ns-name space) new)
+        (warn! (mut b))))))
+;;; Before a definition in a namespace.
+(defn defining! [(space u64) (name String)] (-> u64)
+  (if (!= 0 (v/lookup (v/b space) name)) 0
+    (replacing! space name (v/string (v/join "#'" (v/string (v/qualified (reg/ns-name space) name)))))))
+(defn defining-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 2) (defining! (reg/ensure-ns (v/string (load argv))) (v/string (v/at (p/cast u64 argv) 1))) (v/arity! n "defining!")))
+;;; A definition of the namespace itself stays. Returns whether the name can
+;;; be referred to the Var.
+(defn refer-var! [(space u64) (key u64) (vr u64)] (-> u64)
+  (let [name (v/string key) own (own-var space name)]
+    (cond (= own vr) 0
+          (!= own 0)
+          (if (= "clojure.core" (reg/ns-name (v/b vr))) 0
+            (let [(mut b) (utf/builder)]
+              (format! (mut b) "REJECTED: attempt to replace interned var {} with {} in {}, you must ns-unmap first" (shown own) (shown vr) (reg/ns-name space))
+              (warn! (mut b))))
+          (= v/FAIL (replacing! space name (shown vr))) v/FAIL
+          :else (do (v/add! (v/d space) key vr) 0))))
+;;; The methods of a clojure.lang.Namespace.
+(defn simple [(sym u64)] (-> u64)
+  (cond (= 0 sym) (v/error! "java.lang.NullPointerException" "Symbol is nil")
+        (not (v/is? sym v/SYM)) (v/type-error! "Expected symbol")
+        (!= 0 (v/b sym)) (v/illegal! "Can't intern namespace-qualified symbol") :else sym))
+(defn member [(ns u64) (nm String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) x (arg args 0) y (arg args 1)
+          checked (or (= nm "unmap") (= nm "intern") (= nm "refer") (= nm "addAlias"))]
+      (when (and checked (>= n 1) (= v/FAIL (simple x))) (return-from :done v/FAIL))
+      (cond
+        (and (= n 0) (= nm "getMappings")) (ns-map ns "ns-map")
+        (and (= n 0) (= nm "getAliases")) (ns-map ns "ns-aliases")
+        (and (= n 1) (not (v/is? x v/SYM)) (or (= nm "getMapping") (= nm "lookupAlias") (= nm "removeAlias")))
+        (if (= x 0) 0 (v/type-error! "Expected symbol"))
+        (and (= n 1) (= nm "getMapping"))
+        (let [own (v/lookup (v/b ns) (v/string x))]
+          (cond (ty/class-cell? own) (v/a own) (!= own 0) own :else (referred ns (v/string x))))
+        (and (= n 1) (= nm "lookupAlias")) (v/lookup (v/c ns) (v/string x))
+        (and (= n 1) (= nm "removeAlias")) (do (v/add! (v/c ns) (v/intern (v/string x)) 0) 0)
+        (and (= n 1) (= nm "unmap")) (inv/two (reg/core "ns-unmap") ns x)
+        (and (= n 1) (= nm "intern")) (inv/two (reg/core "intern") ns x)
+        (and (= n 2) (= nm "refer"))
+        (if (v/is? y v/VAR) (refer-var! ns (v/intern (v/string x)) y) (v/error! "java.lang.ClassCastException" "Expected a Var"))
+        (and (= n 2) (= nm "addAlias"))
+        (if (v/is? y v/NS) (alias-in! ns (v/intern (v/string x)) y) (v/error! "java.lang.NullPointerException" "Expecting Symbol + Namespace"))
+        (and (= nm "importClass") (or (= n 1) (= n 2)))
+        (let [cl (if (= n 1) x y)]
+          (if (not (v/is? cl v/CLASS)) (v/error! "java.lang.ClassCastException" "Expected a class")
+            (let [short (if (= n 1) (v/intern (ty/bare (ty/cls-name cl))) (simple x))]
+              (if (= short v/FAIL) short (do (v/add! (v/d ns) (v/intern (v/string short)) cl) cl)))))
+        :else v/ABSENT))))
 (defn refer! [(ns u64) (opts u64) (core bool)] (-> u64)
   (block :done
     (when (or (= v/FAIL ns) (= v/FAIL opts)) (return-from :done v/FAIL))
@@ -241,7 +324,7 @@
         (let [(mut s) (col/seq only)]
           (while (!= 0 s)
             (when (= v/FAIL s) (return-from :done s))
-            (let [nm (v/string (col/first-of s)) vr (v/lookup (v/b ns) nm)]
+            (let [nm (v/string (col/first-of s)) vr (own-var ns nm)]
               (when (and (not (member? excluded (col/first-of s)))
                          (or (= 0 vr) (!= 0 (& (v/length vr) reg/PRIVATE))))
                 (let [msg (if (= 0 vr) (v/join nm " does not exist")
@@ -259,13 +342,11 @@
       (unless (and core (= ren 0))
         (for [vr (v/view (reg/each (v/b ns)))]
           (let [k (v/c vr) name (v/string k) alias (col/get-key ren k 0)
-                skip (or (!= 0 (& (v/length vr) reg/PRIVATE))
+                skip (or (!= 0 (& (v/length vr) (| reg/PRIVATE reg/HIDDEN))) (ty/class-cell? vr)
                          (and (!= only 0) (not (member? only k))) (member? excluded k))]
             (unless skip
-              (let [key (if (= alias 0) k alias) old (v/lookup table (v/string key))]
-                (when (and (v/is? old v/VAR) (!= old vr) (!= "clojure.core" (reg/ns-name (v/b old))))
-                  (return-from :done (v/error! "java.lang.IllegalStateException" (v/string (v/join name " already refers to a different Var")))))
-                (unless (and core (= alias 0)) (v/add! table key vr))))))) 0)))
+              (unless (and core (= alias 0))
+                (when (= v/FAIL (refer-var! to (v/intern (v/string (if (= alias 0) k alias))) vr)) (return-from :done v/FAIL))))))) 0)))
 (defn scoped-load! [(path u64) (shown u64)] (-> u64)
   (let [ns (reg/find-var "clojure.core" "*ns*")]
     (reg/push-frame! (col/assoc (col/map-new) ns (load (reg/current))))
@@ -318,12 +399,13 @@
           (return-from :done (v/error! "java.io.FileNotFoundException" (v/string (v/join "Could not locate " (v/string (v/join (v/string resource) ".clj on classpath")))))))
         (when (and (= 0 unit) (later/any?) (= v/FAIL (later/open-for! (v/string file) sym)))
           (return-from :done v/FAIL))
-        (let [prior (load (prov/loading))]
+        (let [prior (load (prov/loading)) known (col/get-key (loaded) sym 0)]
           (store! (prov/loading) (col/cons sym prior))
           (let [val (scoped-unit! lib file unit) ns (space lib)]
             (store! (prov/loading) prior)
             (when (= val v/FAIL)
               (when (= old 0) (v/add! (load (reg/namespaces)) lib 0))
+              (when (or (= old 0) (= known 0)) (forget-loaded! sym))
               (return-from :done val))
             (when (and (!= 0 ns) (reg/runtime? name) (not (ours? (v/string file)))) (reg/flags! ns reg/HIDDEN 0))
             (when (= 0 ns) (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " name)))))
@@ -413,10 +495,12 @@
   (let [part (v/string (v/c sym)) prefix (v/b sym)]
     (if (and (= 1 (len part)) (>= (get part 0) 49) (<= (get part 0) 57))
         (let [f (reg/value (reg/find-var "spool.analyzer.interop" "array-class-name"))
-              cls (inv/three f (v/intern here) prefix (v/small (- (p/cast i64 (get part 0)) 48)))]
+              cls (if (and (contains? (v/string prefix) ".") (= 0 (class-of here (v/string prefix)))) 0
+                    (inv/three f (v/intern here) prefix (v/small (- (p/cast i64 (get part 0)) 48))))]
           (cond (= cls v/FAIL) cls
                 (= 0 cls) (v/error! "java.lang.ClassNotFoundException"
-                           (v/string (v/join "Unable to resolve component classname: " (v/string prefix))))
+                           (if (contains? (v/string prefix) ".") (v/string prefix)
+                                              (v/string (v/join "Unable to resolve component classname: " (v/string prefix)))))
                 :else (ty/named (v/string cls))))
         0)))
 ;;; A Coil module is the package of its exported classes. Importing a
@@ -516,6 +600,7 @@
       (let [ns (need-space x)]
         (cond (= ns v/FAIL) ns
               (or (not (v/is? y v/SYM)) (!= 0 (v/b y))) (v/illegal! "Can't intern namespace-qualified symbol")
+              (= v/FAIL (defining! ns (v/string y))) v/FAIL
               :else (let [vr (reg/declare! (reg/ns-name ns) (v/string y))]
                       (when (!= 0 (v/meta y)) (v/set-meta! vr (forms/merge (v/meta vr) (v/meta y))))
                       (if (and (>= n 3) (= v/FAIL (reg/set-root! vr z))) v/FAIL vr))))
@@ -542,7 +627,8 @@
 ;;; refers to, as in import.
 (defn type-name-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [sym (load argv) here (load (reg/current)) own (v/lookup (v/d here) (v/string sym))
-        old (cond (= own v/ABSENT) 0 (!= own 0) own :else (col/get-key (load (auto-imports)) (v/symbol "" (v/string sym)) 0))]
+        ; A Var without a value is what the definition itself has left here.
+        old (cond (= own v/ABSENT) 0 (and (!= own 0) (not (and (v/is? own v/VAR) (= v/UNBOUND (reg/value own))))) own :else (col/get-key (load (auto-imports)) (v/symbol "" (v/string sym)) 0))]
     (if (or (not (v/is? old v/CLASS)) (= (ty/cls-name old) (v/string (ty/local-name (v/string (st/munge (reg/ns-name here))) (v/string sym))))) 0
       (let [(mut b) (utf/builder)]
         (format! (mut b) "{} already refers to: class {} in namespace: {}" (v/string sym) (ty/cls-name old) (reg/ns-name here))
@@ -579,6 +665,7 @@
   (if (not (and (v/is? name v/SYM) (= 0 (v/b name)))) (v/illegal! "definterface expects a simple name")
     (let [old (v/meta name) meta (col/assoc (if (= 0 old) (col/map-new) old) (v/keyword "spool" "interface") v/TRUE)]
       (col/list-of [(v/symbol "" "do")
+                    (col/list-of [(v/symbol "spool.host" "check-type-name!") (col/list-of [(v/symbol "" "quote") name])])
                     (col/list-of [(v/symbol "" "def") (v/with-meta name meta)
                                   (col/list-of [(v/symbol "clojure.core" "__define-interface") (v/c name)])])
                     name]))))
@@ -618,6 +705,8 @@
   (later/init!)
   (bind/host! "replace-builtin-ns!" (fnptr-of replace-op))
   (bind/host! "check-type-name!" (fnptr-of type-name-op))
+  (bind/host! "lib-loaded!" (fnptr-of lib-op))
+  (bind/host! "defining!" (fnptr-of defining-op))
   (bind/host! "installed-source?" (fnptr-of installed-op))
   (bind/host! "source-roots set-source-roots! add-immutable-roots!" (fnptr-of roots-op))
   (store! (prov/loader) (bind/builtin (bind/address (fnptr-of install-provider)) "install-provider" 0))

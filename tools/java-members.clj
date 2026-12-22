@@ -3,7 +3,9 @@
 ;;   SPOOL_HOME=$PWD build/spool -e '(run! println (sort (spool.host/known-classes)))' > build/known-classes
 ;;   clojure -M tools/java-members.clj build/known-classes > src/host/java-members.coil
 ;; A member whose name is nowhere in the sources of this runtime is left out, as
-;; nothing implements it.
+;; nothing implements it. An interface also has an entry I with all its methods,
+;; as name/count, or name/count? for one with a body. The interfaces of Clojure
+;; have nothing else.
 (require '[clojure.string :as str] '[clojure.java.io :as io])
 (import '(java.lang.reflect Modifier))
 (let [implemented (into #{} (for [dir ["src" "stdlib"] f (file-seq (io/file dir))
@@ -18,9 +20,16 @@
                     :let [c (try (Class/forName n false (ClassLoader/getSystemClassLoader)) (catch Throwable _))]
                     :when (and c (public? c) (re-find #"^javax?\." n))]
                 c)
+      interface (fn [c]
+                  (when (.isInterface c)
+                    [(str "I;0;"
+                          (str/join " " (sort (distinct (for [m (.getMethods c) :let [mods (.getModifiers m)] :when (not (Modifier/isStatic mods))]
+                                                          (str (.getName m) "/" (.getParameterCount m) (when-not (Modifier/isAbstract mods) "?"))))))
+                          ";;")]))
       line (fn [c]
              (str/join "|"
                (concat [(.getName c)]
+                       (interface c)
                        (for [k (sort-by names (.getDeclaredConstructors c)) :when (and (public? k) (not (Modifier/isAbstract (.getModifiers c))))]
                          (str "K;" (.getModifiers k) ";;;" (names k)))
                        (for [f (sort-by #(.getName %) (.getDeclaredFields c)) :when (and (public? f) (implemented? f))]
@@ -35,4 +44,10 @@
   (println "(defn table [] (-> String)")
   (print "\"")
   (doseq [c classes :let [l (line c)] :when (str/includes? l "|")] (println l))
+  (with-open [jar (java.util.jar.JarFile. (io/file (.getLocation (.getCodeSource (.getProtectionDomain clojure.lang.RT)))))]
+    (doseq [entry (sort (map #(.getName %) (enumeration-seq (.entries jar))))
+            :when (re-matches #"clojure/lang/[^/]+\.class" entry)
+            :let [c (Class/forName (str/replace (subs entry 0 (- (count entry) 6)) "/" ".") false (ClassLoader/getSystemClassLoader))]
+            :when (and (public? c) (.isInterface c) (seq (.getMethods c)))]
+      (println (str/join "|" (cons (.getName c) (interface c))))))
   (println "\")"))

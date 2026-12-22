@@ -51,15 +51,11 @@
   (fn* empty? [coll]
     (if (nil? coll)
       true
-      (if (vector? coll)
+      (if (counted? coll)
         (zero? (count coll))
-        (if (map? coll)
+        (if (string? coll)
           (zero? (count coll))
-          (if (set? coll)
-            (zero? (count coll))
-            (if (string? coll)
-              (zero? (count coll))
-              (nil? (seq coll)))))))))
+          (nil? (seq coll)))))))
 
 ;; Canonical: the seq of entries/elements, projected. (keys {}) is nil; sorted
 ;; maps iterate in comparator order ((seq sm) is the value's own :seq op).
@@ -235,7 +231,9 @@
         set-meta (if ns-meta
                    (list `(reset-meta! (create-ns (quote ~nm)) ~ns-meta))
                    ())]
-    `(do (in-ns (quote ~nm)) ~@set-meta ~@default ~@calls)))
+    `(do (in-ns (quote ~nm)) ~@set-meta ~@default ~@calls
+         ;; a namespace made by the form alone needs no file when it is required
+         (spool.host/lib-loaded! (quote ~(with-meta nm nil))))))
 
 ;; letfn is a macro over the letfn* special form, matching Clojure: each
 ;; (name [params] body*) spec becomes a name + a (fn name [params] body*) binding.

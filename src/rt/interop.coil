@@ -72,6 +72,7 @@
 (import "clj.java-io" :as jio)
 (import "clj.loaders" :as loaders)
 (import "clj.members" :as members)
+(import "clj.seq" :as sequences)
 (import "clj.packages" :as packages)
 (import "clj.files" :as files)
 (import "clj.archive-files" :as archive)
@@ -550,7 +551,13 @@
            (or (= cl "PersistentTreeSet") (= cl "PersistentHashSet")
                (= cl "PersistentTreeMap") (= cl "PersistentHashMap")))
       (inv/two (reg/core "into") (empty-field cl) x)
-      (and (= cl "Util") (or (= member "equals") (= member "equiv"))) (v/boolean (col/equal? x y))
+      (and (= cl "Util") (= member "equals")) (v/boolean (col/java-equal? x y))
+      (and (= cl "Util") (= member "equiv")) (v/boolean (col/equal? x y))
+      (and (= member "create") (or (= cl "Range") (= cl "LongRange"))) (sequences/create-range (= cl "Range") xs)
+      (and (= member "create") (= cl "Tuple"))
+      (if (> (len xs) 6) (v/arity! (len xs) "create") (vec/from xs))
+      (and (= cl "ArrayIter") (or (= member "create") (= member "createFromObject")))
+      (if (or (= x 0) (v/is? x v/ARRAY)) (obj/seq-iterator x) (v/illegal! "Argument is not an array"))
       (and (= cl "Util") (= member "compare")) (nums/compare x y)
       (and (= cl "Util") (= member "isInteger")) (v/boolean (num/int? x))
       (and (= cl "Util") (= member "hash")) (hc/value x)
@@ -675,7 +682,8 @@
                          (= t v/MULTI) (multi/member x nm args)
                          (= 0 m) (persist/member x nm args) :else v/ABSENT)
         ref-result (if (and (= 0 m) (or (refs/iref? x) (= t v/DELAY) (= t v/REDUCED) (= t v/VOLATILE)))
-                       (refs/method x nm args) v/ABSENT)]
+                       (refs/method x nm args) v/ABSENT)
+        map-result (if (and (= 0 m) (or (= t v/MAP) (= t v/RECORD))) (map-member x nm args) v/ABSENT)]
     (cond
       (= 0 x) (v/error! "java.lang.NullPointerException" "Cannot invoke method on nil")
       (!= 0 m)
@@ -695,8 +703,7 @@
       (!= v/ABSENT var-result) var-result
       (!= v/ABSENT ref-result) ref-result
       (and (= nm "equals") (or (= t v/RECORD) (v/is? y v/RECORD)))
-      (v/boolean (col/equal? (if (= t v/RECORD) (col/record-map x) x)
-                             (if (v/is? y v/RECORD) (col/record-map y) y)))
+      (v/boolean (if (and (= t v/RECORD) (v/is? y v/RECORD)) (col/java-equal? (col/record-map x) (col/record-map y)) (col/java-equal? x y)))
       (and (or (= t v/MAP) (= t v/RECORD)) (or (= nm "valAt") (= nm "get")))
       (col/get-key x y (arg args 1))
       (and (or (= t v/MAP) (= t v/RECORD)) (= nm "containsKey"))
@@ -746,14 +753,24 @@
           (let [i (jl/find b y (= nm "lastIndexOf"))]
             (if (= nm "contains") (v/boolean (>= i 0)) (v/small i)))))
       (and (or (col/dict? x) (col/sequential? x)) (= nm "equiv")) (v/boolean (col/equal? x y))
-      (and (or (col/dict? x) (col/sequential? x)) (= nm "cons")) (inv/two (reg/core "conj") x y)
+      (and (or (col/dict? x) (= t v/RECORD) (col/sequential? x)) (= nm "cons")) (inv/two (reg/core "conj") x y)
       (and (col/sequential? x) (or (= nm "nth") (= nm "get")))
       (if (= (len args) 2) (inv/three (reg/core "nth") x y (arg args 1)) (inv/two (reg/core "nth") x y))
       (and (col/sequential? x) (= nm "first")) (col/first-of (col/seq x))
       (and (col/sequential? x) (= nm "next")) (col/next-of (col/seq x))
       (and (col/dict? x) (= nm "get")) (col/get-key x y 0)
-      (and (= t v/MAP) (or (= nm "entrySet") (= nm "keySet") (= nm "values")))
-      (member (maps/map-of x) nm args)
+      (and (or (= t v/MAP) (= t v/RECORD)) (= 0 (len args)) (= nm "values"))
+      (let [s (inv/one (reg/core "vals") x)] (if (= s 0) (col/empty-list) s))
+      (and (or (= t v/MAP) (= t v/RECORD)) (= 0 (len args)) (or (= nm "entrySet") (= nm "keySet")))
+      (inv/one (reg/core "set") (if (= nm "keySet") (inv/one (reg/core "keys") x) x))
+      (!= v/ABSENT map-result) map-result
+      (and (col/sequential? x) (not (v/object-tag? t)) (= nm "listIterator") (<= (len args) 1))
+      (let [i (if (= y 0) (v/small 0) (nums/index-cast y))]
+        (cond (= i v/FAIL) i
+              (or (< (v/number i) 0) (> (v/number i) (col/count x))) (v/error! "java.lang.IndexOutOfBoundsException" (v/string (pr/string i)))
+              :else (jl/cow-iterator (col/collect x) (v/number i))))
+      (and (= t v/SEQ) (= nm "index") (= 0 (len args)) (ty/isa? (ty/of x) "clojure.lang.IndexedSeq"))
+      (if (= (ty/cls-name (ty/of x)) "clojure.lang.APersistentVector$RSeq") (v/small (- (- (v/length (v/a x)) 1) (p/cast i64 (v/b x)))) (v/small (p/cast i64 (v/b x))))
       (and (= t v/ENTRY) (or (= nm "getKey") (= nm "key"))) (vec/nth x 0)
       (and (= t v/ENTRY) (or (= nm "getValue") (= nm "val"))) (vec/nth x 1)
       (and (= nm "spliterator") (col/seqable? x)) (sp/collection x)
@@ -777,7 +794,7 @@
       (= nm "hasheq") (inv/one (reg/core "hash") x)
       (= nm "withMeta") (inv/two (reg/core "with-meta") x y)
       (= nm "meta") (v/meta x)
-      (= nm "equals") (v/boolean (col/equal? x y))
+      (= nm "equals") (v/boolean (col/java-equal? x y))
       (and (= nm "hashCode") (col/endless? x))
       (v/error! "java.lang.UnsupportedOperationException" "Cannot hash an infinite sequence")
       (= nm "hashCode") (hc/value x)
@@ -791,6 +808,9 @@
             (!= 0 (v/b y)) 0
             :else (let [var (v/lookup (v/b x) (v/string (v/c y)))]
                     (if (and (v/is? var v/VAR) (= x (v/b var))) var 0)))
+      (= t v/NS)
+      (let [r (ns/member x nm args)]
+        (cond (!= r v/ABSENT) r (= nm "hashCode") (hc/value x) :else (js/bad-call! x nm (len args))))
       (and (= t v/CLASS) (= nm "getName")) (v/a x)
       (!= 0 (ext/extension x nm)) (ty/call x (ext/extension x nm) args)
       (and (v/proxy? x) (!= 0 (v/base x))) (member (v/base x) nm args)
@@ -800,19 +820,58 @@
       (js/bad-call! x (v/string (strings/munge (sub nm 1 (len nm)))) 0)
       (and (or (v/flavor? x v/JMAP) (and (ty/instance? x) (!= 0 (v/d (v/class-of x)))))
            (!= (len args) 0) (or (utf/starts? nm "-") (= 0 (v/lookup (v/b (v/class-of x)) nm))))
-      (js/bad-call! x (v/string (strings/munge nm)) (len args))
-      (= t v/MAP)
+      (undefined-method! x (v/string (strings/munge nm)) (len args))
+      (and (= t v/MAP) (= 0 (v/c x)))
       (let [field (utf/starts? nm "-") name (if field (sub nm 1 (len nm)) nm)
             value (col/get-key x (v/kw name) v/ABSENT)]
         (cond (= value v/ABSENT) (js/bad-call! x name (len args))
               ; A function in a map is a method of it, any other value a field.
               (or field (not (prov/method? value))) value
               :else (ty/call x value args)))
-      (or (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x (v/string (strings/munge nm)) (len args))
+      (or (= t v/MAP) (= t v/STR) (= t v/STRING-BUILDER)) (js/bad-call! x (v/string (strings/munge nm)) (len args))
       (and (io/stream? x) (= io/TRANSFORM (v/length x))) (js/bad-call! x nm (len args))
       :else (let [class (ty/cls-name (ty/of x))]
               (decl/observe! "method" class nm (len args))
               (bind/unimplemented! "Unknown instance member " (v/string (ty/local-name class nm)))))))
+;;; The error for a method that an object of the program does not have: an
+;;; interface of its class can declare it.
+(defn undefined-method! [(x u64) (nm String) (n i64)] (-> u64)
+  (block :done
+    (let [faces (v/rows-of (v/c (v/class-of x)))]
+      (for [i (range 0 (v/rows faces))]
+        (let [face (v/item faces (* 2 i))]
+          (when (and (!= face 0) (members/abstract? (v/string face) nm n))
+            (return-from :done (col/lacks! x (members/return-type (v/string face) nm n) nm (members/parameters (v/string face) nm n) (v/string face)))))))
+    (js/bad-call! x nm n)))
+;;; What java.util.Map and the maps of Clojure have beyond the methods that the
+;;; collections share, or ABSENT. A persistent map refuses every change.
+(defn map-member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) m (if (v/is? x v/RECORD) (col/record-map x) x) sorted (and (v/is? x v/MAP) (!= 0 (v/c x)))]
+      (cond
+        (or (and (= n 2) (or (= nm "put") (= nm "putIfAbsent") (= nm "replace") (= nm "compute") (= nm "computeIfAbsent") (= nm "computeIfPresent")))
+            (and (= n 3) (or (= nm "replace") (= nm "merge"))) (and (= n 0) (= nm "clear"))
+            (and (= n 1) (or (= nm "putAll") (= nm "replaceAll"))) (and (or (= n 1) (= n 2)) (= nm "remove")))
+        (if (and (v/is? x v/MAP) (= 0 (v/c x)) (prov/method? (col/get-key x (v/kw nm) v/ABSENT))) v/ABSENT
+          (v/raise! (v/two v/ERROR (v/intern "java.lang.UnsupportedOperationException") 0)))
+        (and (= n 1) (= nm "containsValue"))
+        (let [ps (col/pairs m)]
+          (for [i (range 0 (v/length m))]
+            (when (col/java-equal? (get args 0) (v/at ps (+ 1 (* 2 i)))) (return-from :done v/TRUE)))
+          v/FALSE)
+        (and (= n 2) (= nm "getOrDefault")) (col/get-key x (get args 0) (get args 1))
+        (and (= n 1) (= nm "forEach"))
+        (let [ps (col/pairs m)]
+          (when (= 0 (get args 0)) (return-from :done (jl/npe!)))
+          (for [i (range 0 (v/length m))]
+            (when (= v/FAIL (obj/invoke (get args 0) "accept" [(v/at ps (* 2 i)) (v/at ps (+ 1 (* 2 i)))])) (return-from :done v/FAIL)))
+          0)
+        (and (= n 0) (v/is? x v/MAP) (or (and sorted (= nm "keys")) (and (not sorted) (= nm "keyIterator"))))
+        (obj/seq-iterator (inv/one (reg/core "keys") x))
+        (and (= n 0) (v/is? x v/MAP) (or (and sorted (= nm "vals")) (and (not sorted) (= nm "valIterator"))))
+        (obj/seq-iterator (inv/one (reg/core "vals") x))
+        (and (= n 0) sorted (= nm "reverseIterator")) (obj/seq-iterator (inv/one (reg/core "rseq") x))
+        :else v/ABSENT))))
 ; The compiler already knows the method name. Carry just that
 ; constant at instance call sites, bypassing reflective IR unpacking.
 (defn invoke-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)

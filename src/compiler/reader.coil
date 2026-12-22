@@ -16,6 +16,8 @@
 (import "clj.registry" :as reg)
 (import "clj.invoke" :as inv)
 (import "clj.types" :as ty)
+(import "clj.members" :as members)
+(import "clj.namespace" :as ns)
 (import "clj.forms" :as form)
 (import "clj.syntax" :as sq)
 (import "clj.regex" :as rx)
@@ -406,13 +408,17 @@
 (defn tagged! [(r (ptr Reader)) (tag u64) (form u64)] (-> u64)
   (let [s (v/string tag) readers (if (.edn r) (col/field-of (.opts r) "readers") (reg/core "*data-readers*"))
         f (col/get-key readers tag 0)
-        default (if (.edn r) (col/field-of (.opts r) "default") (reg/core "*default-data-reader-fn*"))]
+        default (if (.edn r) (col/field-of (.opts r) "default") (reg/core "*default-data-reader-fn*"))
+        ; A name with a dot is that of a class, for which there are no readers.
+        class (and (not (.edn r)) (= 0 (v/b tag)) (>= (find s 46) 0))]
     (cond (= form v/FAIL) v/FAIL
           (.suppress r) (v/two v/TAGGED tag form)
           (and (.edn r) (!= 0 (.discard r)))
           (col/from-pairs [(v/keyword "spool" "type") (v/keyword "spool" "tagged")
                            (v/kw "tag") (v/keyword "" (v/string (v/join "#" s))) (v/kw "form") form] false)
-          (!= f 0) (inv/one f form)
+          (and class (not (v/truth? (reg/core "*read-eval*"))))
+          (fail! r "Record construction syntax can only be used when *read-eval* == true")
+          (and (!= f 0) (not class)) (inv/one f form)
           (= s "uuid") (uuid/from-string form)
           (= s "bigdec") (let [d (num/parse-decimal (v/string form))]
                              (if (= 0 d) (fail! r "Invalid big decimal literal") d))
@@ -421,19 +427,31 @@
           ; Preserve the data (including quoted lists) until the class exists.
           (and (.defer-records r) (not (.edn r)) (or (v/is? form v/MAP) (vec/vector? form))
                (= 0 (v/b tag)) (< (len (ty/bare s)) (len s)) (form/class-name? s)
-               (= default 0) (= 0 (ty/resolve (reg/active) s)))
+               (= 0 (ty/resolve (reg/active) s)))
           (v/two v/RECORD-FORM (v/a tag) form)
+          class (constructed! r s form)
           (!= default 0) (inv/two default tag form)
           :else
           (let [cl (ty/resolve (reg/active) s)]
             (cond (and (!= cl 0) (!= 0 (v/d cl)) (vec/vector? form))
-                  (ty/create cl (v/view (col/collect form)))
+                  (ty/read-literal cl (v/view (col/collect form)))
                   (and (!= cl 0) (= 1 (v/length cl)) (v/is? form v/MAP))
-                  (ty/from-map cl form)
-                  (and (!= cl 0) (not (.edn r)) (= 0 (v/b tag)) (>= (find s 46) 0) (vec/vector? form))
-                  (if (v/truth? (reg/core "*read-eval*")) (bridge/construct cl (v/view (col/collect form)))
-                      (fail! r "Record construction syntax can only be used when *read-eval* == true"))
+                  (ty/read-map cl form)
                   :else (fail! r (v/string (v/join "No reader function for tag " s))))))))
+;;; An object from #name[arguments] or #name{fields}. The elements are data and
+;;; are not evaluated.
+(defn constructed! [(r (ptr Reader)) (name String) (form u64)] (-> u64)
+  (let [cl (ns/class-of (reg/active) name)]
+    (cond (= cl v/FAIL) cl
+          (= cl 0) (v/error! "java.lang.ClassNotFoundException" name)
+          (vec/vector? form)
+          (cond (!= 0 (v/d cl)) (ty/read-literal cl (v/view (col/collect form)))
+                (= 1 (members/matches name "" 75 (v/length form))) (ty/literal-count! name (v/length form))
+                :else (bridge/construct cl (v/view (col/collect form))))
+          (not (v/is? form v/MAP))
+          (fail! r (v/string (v/join (v/string (v/join "Unreadable constructor form starting with \"#" name)) "\"")))
+          (= 1 (v/length cl)) (ty/read-map cl form)
+          :else (fail! r (v/string (v/join (v/string (v/join "No matching method create found taking 1 args for class " name)) ""))))))
 (defn ns-map! [(r (ptr Reader))] (-> u64)
   (let [auto (= (peek r) 58)]
     (when auto (take! r))

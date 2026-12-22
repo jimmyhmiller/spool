@@ -920,23 +920,32 @@
         (when (and (!= 0 (v/b key)) (= (v/string key) "spool/deftype"))
           (return-from :found (v/a (v/a x)))))
       (if (= 0 (v/b x)) d (lookup (v/b x) key d)))))
+;;; What field I of the record keeps for a value, if its type is primitive.
+(defn typed-field :inline (Always) [(x u64) (i i64) (val u64)] (-> u64)
+  (let [tags (v/b (v/meta (v/d (v/a x))))] (if (or (= tags 0) (< i 0)) val (ty/typed-value tags i val))))
 (defn record-assoc [(x u64) (k u64) (val u64)] (-> u64)
-  (let [i (field-index (v/a x) k -1) n (v/length x) r (if (> n 2) (v/wide-record n (v/a x) (v/b x) (v/meta x) (v/c x)) (v/clone x))]
-    (cond (< i 0) (v/put-b! r (assoc (if (= 0 (v/b x)) (map-new) (v/b x)) k val))
+  (block :done
+  (let [i (field-index (v/a x) k -1) n (v/length x) r (if (> n 2) (v/wide-record n (v/a x) (v/b x) (v/meta x) (v/c x)) (v/clone x))
+        val (typed-field x i val)]
+    (cond (= val v/FAIL) (return-from :done val)
+          (< i 0) (v/put-b! r (assoc (if (= 0 (v/b x)) (map-new) (v/b x)) k val))
           (> n 2) (v/put! (v/c r) i val)
           (= i 0) (v/put-c! r val)
           :else (v/put-d! r val))
-    r))
+    r)))
 ;;; A record with several keys and their values, copied once.
 (defn record-assoc-pairs [(x u64) (xs (slice u64))] (-> u64)
+  (block :done
   (let [r (record-assoc x (get xs 0) (get xs 1)) n (v/length x)]
+    (when (= r v/FAIL) (return-from :done r))
     (for [j (range 1 (/ (len xs) 2))]
-      (let [k (get xs (* 2 j)) val (get xs (+ 1 (* 2 j))) i (field-index (v/a x) k -1)]
-        (cond (< i 0) (v/put-b! r (assoc (if (= 0 (v/b r)) (map-new) (v/b r)) k val))
+      (let [k (get xs (* 2 j)) i (field-index (v/a x) k -1) val (typed-field x i (get xs (+ 1 (* 2 j))))]
+        (cond (= val v/FAIL) (return-from :done val)
+              (< i 0) (v/put-b! r (assoc (if (= 0 (v/b r)) (map-new) (v/b r)) k val))
               (> n 2) (v/put! (v/c r) i val)
               (= i 0) (v/put-c! r val)
               :else (v/put-d! r val))))
-    r))
+    r)))
 (defn record-map [(x u64)] (-> u64)
   (let [n (v/length x) keys (v/d (v/a x)) ext (v/b x) extra (if (= ext 0) 0 (v/length ext))
         tail (if (> extra 0) (pairs ext) 0)
@@ -952,6 +961,34 @@
     (for [i (range 0 (v/length x))]
       (unless (equal? (record-at x i) (record-at y i)) (return-from :done false)))
     (equal? (v/b x) (v/b y))))
+;;; Equality as .equals has it: numbers are the same only within one class, and
+;;; NaN is itself. Sets look their elements up, so that they are as with =.
+(defn java-equal? [(x u64) (y u64)] (-> bool)
+  (block :done
+    (cond
+      (= x y) true
+      (or (num/number? x) (num/number? y))
+      (cond (not (and (num/number? x) (num/number? y) (= (ty/of x) (ty/of y)))) false
+            (or (v/is? x v/DOUBLE) (v/is? x v/FLOAT))
+            (let [a (v/as-float x) b (v/as-float y)] (or (and (!= a a) (!= b b)) (= (v/a x) (v/a y))))
+            (v/is? x v/DECIMAL) (and (= (v/length x) (v/length y)) (equal? (v/a x) (v/a y)))
+            :else (equal? x y))
+      (v/too-deep?) false
+      (and (sequential? x) (sequential? y))
+      (do (when (and (known-length? x) (known-length? y) (!= (v/length x) (v/length y))) (return-from :done false))
+          (let [(mut a) (seq x) (mut b) (seq y)]
+            (while (and (!= a 0) (!= b 0))
+              (when (or (= a v/FAIL) (= b v/FAIL)) (return-from :done false))
+              (unless (java-equal? (first-of a) (first-of b)) (return-from :done false))
+              (set! a (next-of a)) (set! b (next-of b)))
+            (= a b)))
+      (and (or (v/is? x v/MAP) (v/is? x v/RECORD)) (or (v/is? y v/MAP) (v/is? y v/RECORD)))
+      (let [m (if (v/is? x v/RECORD) (record-map x) x) other (if (v/is? y v/RECORD) (record-map y) y) ps (pairs m)]
+        (when (or (!= (v/length m) (v/length other)) (not (equal? m other))) (return-from :done false))
+        (for [i (range 0 (v/length m))]
+          (unless (java-equal? (v/at ps (+ 1 (* 2 i))) (lookup other (v/at ps (* 2 i)) v/ABSENT)) (return-from :done false)))
+        true)
+      :else (equal? x y))))
 ;;; An instance of a class of the program with no methods of its own and
 ;;; nothing of the runtime in it.
 (defn plain? :inline (Always) [(x u64)] (-> bool)
@@ -995,11 +1032,11 @@
       (when (> i 0) (push-str! (mut b) ", "))
       (push-str! (mut b) (cond (and (= i 0) (= name "nth")) "int" (and (= i 0) (or (= name "reduce") (= name "kvreduce"))) "clojure.lang.IFn"
                                (= i 20) "java.lang.Object[]" :else "java.lang.Object")))
-    (lacks! x name (v/string (v/finish! (mut b))) (interface-of name n))))
-(defn lacks! [(x u64) (name String) (params String) (iface String)] (-> u64)
+    (lacks! x "java.lang.Object" name (v/string (v/finish! (mut b))) (interface-of name n))))
+(defn lacks! [(x u64) (type String) (name String) (params String) (iface String)] (-> u64)
   (let [(mut b) (utf/builder)]
-    (format! (mut b) "Receiver class {} does not define or inherit an implementation of the resolved method 'abstract java.lang.Object {}({})' of interface {}."
-      (v/string (v/a (v/class-of x))) name params iface)
+    (format! (mut b) "Receiver class {} does not define or inherit an implementation of the resolved method 'abstract {} {}({})' of interface {}."
+      (v/string (v/a (v/class-of x))) type name params iface)
     (v/error! "java.lang.AbstractMethodError" (v/string (v/finish! (mut b))))))
 (defn get-other :inline (Never) [(x u64) (key u64) (d u64)] (-> u64)
   (cond

@@ -630,6 +630,34 @@
              (drop 2 spec))
       spec)))
 
+;; The methods that a type or a reify defines have to be ones of its interfaces
+;; and protocols, or of Object, with as many parameters. The methods of an
+;; interface are known for those of Java, of Clojure and of protocols. Beside
+;; any other head, a method may be one of it.
+(defn- declared-methods [head]
+  (let [r (try (resolve head) (catch Throwable _ nil))
+        proto (when (and (var? r) (bound? r)) @r)]
+    (cond
+      (= :spool/protocol (:spool/type proto))
+      (when (every? :arglists (vals (:sigs proto)))
+        (for [sig (vals (:sigs proto)) args (:arglists sig)]
+          (str (munge (name (:name sig))) "/" (dec (count args)))))
+      (= r Object) []
+      (class? r) (if-let [p (spool.host/protocol-interface r)]
+                   (when (and (namespace p) (resolve p)) (declared-methods p))
+                   (spool.host/interface-methods (.getName r))))))
+
+(defn- check-methods [groups]
+  (let [declared (map (comp declared-methods first) groups)]
+    (when (and (seq groups) (every? some? declared))
+      (let [known (reduce into #{"equals/1" "hashCode/0" "toString/0" "finalize/0" "clone/0"} declared)]
+        (doseq [[_ & specs] groups
+                spec specs
+                :let [args (second spec)]
+                :when (vector? args)]
+          (when-not (contains? known (str (munge (name (first spec))) "/" (dec (count args))))
+            (throw (IllegalArgumentException. (str "Can't define method not in interfaces: " (name (first spec)))))))))))
+
 ;; deftype, defrecord and reify merge every method body sharing a NAME into one
 ;; multi-arity fn, which dispatches by argument count alone. Two methods of one
 ;; name, arity and parameter types are one method declared twice, which the JVM
@@ -997,6 +1025,7 @@
                          (loop [i 0 fs (seq fields)]
                            (when fs (if (= (first fs) s) [i nf] (recur (inc i) (next fs)))))))
         groups (impl-groups (drop-type-opts body))
+        _ (check-methods groups)
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
         ;; fn, so a name appearing in two interfaces with different arities
         ;; (data.priority-map's seq is in Seqable [this] AND Sorted [this asc])
@@ -1035,9 +1064,11 @@
 ;;               exist while make-protocol runs. SCI reads this one (sci.core,
 ;;               sci.impl.deftype).
 ;;
-;; :on / :on-interface / :method-builders are the JVM's generated-interface keys
-;; and are deliberately absent here: spool generates no interface, dispatching on
-;; the receiver's type tag instead. Every leading keyword OPTION lands on the
+;; :on / :on-interface name the protocol's interface, as a symbol and as a class:
+;; a type that names the protocol implements it, and (resolve 'my_ns.P) is that
+;; class. make-protocol adds them. :impls and :method-builders are absent, as
+;; nothing here generates code from the protocol's value and extend files its
+;; functions with the runtime. Every leading keyword OPTION lands on the
 ;; value as the reference's parse puts it there (:extend-via-metadata true is
 ;; (:extend-via-metadata P) => true), and :extend-via-metadata is also honored:
 ;; the method shims then resolve through protocol-resolve-meta, which consults
@@ -1045,9 +1076,10 @@
 ;; (protocols.ss). See unit.edn's defprotocol-value suite and spool-2j3.
 ;;
 ;; Each method is a thin dispatch fn over protocol-dispatch, def'd with the var
-;; metadata the reference gives it — :arglists, :doc, :protocol (the protocol's
-;; own var) and the name's ^hint as :tag — so (doc a-method) prints a signature
-;; and tooling can tell a protocol method from a plain fn. See the method
+;; metadata the reference gives it, and no other — :arglists, :doc, :protocol (the
+;; protocol's own var) and the name's ^hint as :tag, nil if it has none — so
+;; (doc a-method) prints a signature and tooling can tell a protocol method from a
+;; plain fn. It has no :file or :line; those are the protocol's. See the method
 ;; emission below.
 ;; Clojure's defprotocol takes an optional docstring and leading keyword
 ;; options (:extend-via-metadata true, honeysql uses it) before the method
@@ -1062,17 +1094,28 @@
       (keyword? (first s)) (recur d (assoc o (first s) (second s)) (rest (rest s)))
       :else [d s o])))
 
+;; The hint of a method: the full name of a class of java.lang or an import.
+(defn- protocol-tag [mname]
+  (let [tag (:tag (meta mname))
+        c (when (and (symbol? tag) (nil? (namespace tag)) (not (some #{\.} (name tag)))
+                     (not (contains? '#{int long float double char short byte boolean void
+                                        ints longs floats doubles chars shorts bytes booleans objects} tag)))
+            (resolve tag))]
+    (if (class? c) (symbol (.getName c)) tag)))
+
 ;; The value's :sigs map, keyed by method keyword (see the comment above).
 (defn- protocol-sigs-map [sigs]
   (reduce (fn [m sig]
             (let [mname (first sig)
                   args (rest sig)
+                  arglists (seq (filter vector? args))
                   doc (when (string? (last args)) (last args))]
               (assoc m (keyword (name mname))
-                     {:tag (:tag (meta mname))
-                      :name (with-meta mname nil)
-                      :arglists (apply list (filter vector? args))
-                      :doc doc})))
+                     (assoc (dissoc (meta mname) :line :column :end-line :end-column :file)
+                            :tag (protocol-tag mname)
+                            :name (with-meta mname {:doc doc :arglists arglists})
+                            :arglists arglists
+                            :doc doc))))
           {} sigs))
 
 ;; one fn clause per declared arity. The protocol/method NAMES pass as
@@ -1109,10 +1152,9 @@
         ;; The values are QUOTED forms: def evaluates the symbol's
         ;; metadata map, and the arglists' `this` is a symbol, not a
         ;; reference. :tag is NOT set here — it is the method name's
-        ;; own ^hint, which def already reads and resolves to a Class,
-        ;; the value both hosts put on (defn ^String f ..). The
-        ;; reference's defprotocol keeps a resolved SYMBOL instead;
-        ;; that one difference is a documented divergence.
+        ;; own ^hint, which def already reads and resolves to a Class.
+        ;; register-protocol-fn! puts the resolved symbol there, which
+        ;; is what the reference's defprotocol keeps.
         mmeta (assoc (meta mnm)
                      :doc mdoc
                      :arglists (list 'quote (when (seq arglists)
@@ -1183,7 +1225,8 @@
        ~@(map (fn [sig] (protocol-method-def pname pkey via-meta? sig)) sigs)
        ;; each method's protocol fn as made here, which a protocol call site
        ;; compares the var's value against (protocols.ss protocol-fn-of)
-       ~@(map (fn [sig] `(register-protocol-fn! ~(str *ns*) ~(name (first sig)) ~(symbol (str *ns*) (name (first sig))))) sigs)
+       ~@(map (fn [sig] `(register-protocol-fn! ~(str *ns*) ~(name (first sig)) ~(symbol (str *ns*) (name (first sig)))
+                                                '~(protocol-tag (first sig)))) sigs)
        ;; the protocol's name, which is what defprotocol answers on the JVM
        (quote ~pname))))
 
@@ -1240,10 +1283,13 @@
     (loop [s (seq proto+mmaps)]
       (when s
         (let [proto (first s)
-              mmap (second s)
-              pname (name (get proto :name))]
-          (doseq [[k f] mmap]
-            (register-method tname pname (name k) f)))
+              mmap (second s)]
+          (when-not (and (map? proto) (= :spool/protocol (get proto :spool/type)))
+            (throw (IllegalArgumentException. (str proto " is not a protocol"))))
+          (let [pname (name (get proto :name))]
+            (doseq [[k f] mmap]
+              (register-method tname pname (name k) f))
+            (register-extension! tname pname (mapv name (keys mmap)))))
         (recur (nnext s))))))
 
 (defmacro extend-type [tsym & body]
@@ -1261,16 +1307,17 @@
         tn (gensym "tname")
         tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
         emit (fn []
-               (loop [items (seq body) proto nil forms []]
-                 (if (empty? items)
-                   forms
-                   (let [x (first items)]
-                     (if (symbol? x)
-                       (recur (rest items) (extend-protocol-key x) forms)
-                       (recur (rest items) proto
-                              (conj forms
+               ;; the methods of one protocol, then what makes them its whole
+               ;; extension, in the place of an earlier one
+               (mapcat (fn [group]
+                         (let [proto (extend-protocol-key (first group))]
+                           (concat
+                             (map (fn [x]
                                     `(register-method ~tref ~proto ~(name (first x))
-                                                      (fn ~(nth x 1) ~@(drop 2 x))))))))))]
+                                                      (fn ~(nth x 1) ~@(drop 2 x))))
+                                  (rest group))
+                             [`(register-extension! ~tref ~proto ~(mapv (comp name first) (rest group)))])))
+                       (impl-groups body)))]
     (if literal?
       `(do ~@(emit))
       `(let [~tn (type->name ~tsym)] ~@(emit) nil))))
@@ -1426,6 +1473,7 @@
   (let [cls (reify-class-name &form)
         ;; methods before any protocol name sit under a nil head
         groups (impl-groups (if (or (empty? forms) (symbol? (first forms))) forms (cons nil forms)))
+        _ (check-methods groups)
         protos (remove nil? (map first groups))
         specs (mapcat rest groups)
         methods (merge-method-specs cls specs)
@@ -1482,6 +1530,7 @@
                           mbody (underscore-rebind (nth spec 1) raw mbody)]
                       (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
         groups (impl-groups (drop-type-opts body))
+        _ (check-methods groups)
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).
         by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv mk-clause specs)))
