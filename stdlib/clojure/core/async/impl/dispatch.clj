@@ -6,59 +6,83 @@
 ;;   the terms of this license.
 ;;   You must not remove this notice, or any other, from this software.
 
-(ns ^{:skip-wiki true} clojure.core.async.impl.dispatch
-  "The workload -> Executor mapping core.async.flow runs its processes on.
+(ns ^{:skip-wiki true}
+  clojure.core.async.impl.dispatch
+  "Which Executor does work of which kind:
 
-  Upstream this namespace is also core.async's own go-block dispatcher; on spool
-  the channel runtime is Scheme (host/chez/java/async.ss) and dispatches itself,
-  so what remains here is the executor registry flow asks for by workload tag.
+    :io       a fiber for each task. What blocks where the runtime can see it,
+              as channel operations, sockets, pipes and sleeping do, parks and
+              lets go of its carrier.
+    :mixed    a cached pool of threads. A task may block anywhere.
+    :compute  another cached pool of threads.
 
-  The three tags mean what they mean for clojure.core.async/thread-call, and get
-  the same carriers:
+  The function that the system property clojure.core.async.executor-factory
+  names is asked once for each of them, and an Executor it returns is used
+  instead."
+  (:import [java.util.concurrent Executor ThreadFactory]))
 
-    :io      a fiber. Blocking-shaped I/O that the runtime can see — channel ops,
-             spool.socket reads, subprocess pipes — PARKS and frees its carrier, so
-             a flow can hold far more :io processes than there are threads, and
-             each costs a stack rather than an OS thread. A flow process's loop is
-             mostly channel ops, which is exactly this shape.
-    :mixed   a real thread. A :mixed step may block somewhere the runtime
-             cannot see (a raw fd, a blocking FFI call), and that pins a fiber's
-             carrier; a thread is the escape. It is core.async's own :mixed pool,
-             the one go blocks, thread bodies and callbacks run on: cached and
-             unbounded like upstream's, so a long-lived flow process holds one
-             thread and none is stranded behind a worker count.
-    :compute a cached pool of its own (async-compute-N), as upstream's. Unlike
-             the other two this runs one SHORT task per message (flow futurizes a
-             :compute step per call and waits on it), so thread reuse is the
-             whole point.
+(defn counted-thread-factory
+  "Create a ThreadFactory that maintains a counter for naming Threads.
+     name-format specifies thread names - use %d to include counter
+     daemon is a flag for whether threads are daemons or not
+     opts is an options map:
+       init-fn - function to run when thread is created"
+  ([name-format daemon]
+   (counted-thread-factory name-format daemon nil))
+  ([name-format daemon {:keys [init-fn]}]
+   (let [counter (atom 0)]
+     (reify
+       ThreadFactory
+       (newThread [_this runnable]
+         (let [body (if init-fn
+                      (fn [] (init-fn) (.run ^Runnable runnable))
+                      runnable)
+               t (Thread. ^Runnable body)]
+           (doto t
+             (.setName (format name-format (swap! counter inc)))
+             (.setDaemon daemon))))))))
 
-  The clojure.core.async.executor-factory system property is honored as
-  upstream honors it: the fn it names is asked once per workload, and an
-  Executor it answers replaces the default (host/chez/java/async-dispatch.ss)."
-  (:require [clojure.core.async :as async])
-  (:import [java.util.concurrent Executor]))
+(defn in-dispatch-thread?
+  "Returns true if the current thread is used for go block dispatch. There are
+  no such threads here: a go block has a fiber, and may block."
+  []
+  false)
 
-;; Fire-and-forget onto a fiber. clojure.core.async/fiber-execute is the lean
-;; spawn behind this: no result channel, because Executor/execute returns void
-;; and there would be nobody to hand one to.
+(defn check-blocking-in-dispatch
+  "If the current thread is being used for go block dispatch, throw an exception"
+  []
+  nil)
+
+(defn ex-handler
+  "conveys given Exception to current thread's default uncaught handler. returns nil"
+  [ex]
+  (-> (Thread/currentThread)
+      .getUncaughtExceptionHandler
+      (.uncaughtException (Thread/currentThread) ex))
+  nil)
+
+(def virtual-threads-available? true)
+
+;; No result channel, since execute returns nothing and nobody would get it.
 (def ^:private io-executor
   (reify Executor
-    (execute [_ r] (async/fiber-execute r))))
+    (execute [_ r] (clojure.core.async/fiber-execute r))))
 
 (defn- pool-executor [workload]
   (reify Executor
-    (execute [_ r] (async/__exec r workload))))
+    (execute [_ r] (clojure.core.async/__exec r workload))))
 
 (def ^:private mixed-executor (pool-executor :mixed))
 (def ^:private compute-executor (pool-executor :compute))
 
 (defn executor-for
-  "Given a workload tag, returns the Executor for it: the one
-  clojure.core.async.executor-factory names, else the default. The tags are
-  :io, :compute and :mixed; :core-async-dispatch gets what :mixed gets unless
-  the factory answers for it, as upstream. Throws on any other tag."
+  "Given a workload tag, returns an Executor instance, always the same one. By
+  default, core.async will defer to a user factory (if provided via sys prop) or
+  use a specialized Executor instance for each tag :io, :compute, and :mixed.
+  When given the tag :core-async-dispatch it will default to the executor for
+  :mixed."
   ^Executor [workload]
-  (or (async/__factory-executor workload)
+  (or (clojure.core.async/__factory-executor workload)
       (case workload
         :io io-executor
         :core-async-dispatch (executor-for :mixed)
@@ -66,10 +90,17 @@
         :compute compute-executor
         (throw (IllegalArgumentException.
                 (str "Invalid workload " (pr-str workload)
-                     " — expected :io, :compute or :mixed"))))))
+                     ", expected :io, :compute or :mixed"))))))
 
 (defn exec
   "Runs Runnable r on the executor for the given workload tag."
-  [r workload]
+  [^Runnable r workload]
   (.execute (executor-for workload) r)
   nil)
+
+(defn run
+  "Runs Runnable r on current thread when :on-caller? meta true, else in a thread pool thread."
+  [^Runnable r]
+  (if (-> r meta :on-caller?)
+    (try (.run r) (catch Throwable t (ex-handler t)))
+    (exec r :core-async-dispatch)))

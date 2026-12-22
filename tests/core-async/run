@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""run [NAME...]: run core.async's own tests on Spool.
+
+The tests are from upstream's repository, those of flow from the branch it
+lives on, cloned into build/core-async once. They run unchanged but for two:
+the state machine tests expand a compiler that Spool does not have, so each of
+their bodies is a go block instead, and io-thread-tests expects <! to fail in
+io-thread, where it parks here. ROUNDS repeats everything."""
+import os, pathlib, re, subprocess, sys
+own = pathlib.Path(__file__).resolve().parent
+top = own.parent.parent
+here = top/'build/core-async'; here.mkdir(parents=True, exist_ok=True)
+URL = 'https://github.com/clojure/core.async'
+MAIN = '8e6e382d9eefaa3054bfa3834d4e6dbc413cbe2b'; FLOW = '42dbd518c378562cc1eb7cb979ee111074d4b23b'
+repo = here/'upstream'
+if not repo.exists():
+    subprocess.run(['git', 'clone', '-q', URL, str(repo)], check=True)
+def source(sha, path): return subprocess.run(['git', '-C', str(repo), 'show', f'{sha}:src/test/clojure/clojure/core/{path}'], check=True, stdout=subprocess.PIPE, text=True).stdout
+def replace(text, old, new):
+    if text.count(old) != 1: sys.exit(f'The upstream test has changed: {old!r}')
+    return text.replace(old, new)
+def state_machine(text):
+    start, end = text.index('(ns '), text.index('(deftest test-try-catch-finally')
+    text = text[:start] + (own/'runner.clj').read_text() + text[end:]
+    cut = text.index(';; The park/park-run/park-runner api')
+    return text[:cut]
+def parking(text): return replace(text, '(is (= :yes (<!! c1)))', '(is (= :no (<!! c1)))')
+FILES = {'pipeline_test': None, 'async_test': parking, 'async/exceptions_test': None, 'async/buffers_test': None, 'async/concurrent_test': None,
+         'async/timers_test': None, 'async/lab_test': None, 'async/ioc_macros_test': state_machine, 'async/flow_test': None}
+bad = 0; total = 0
+for _ in range(int(os.environ.get('ROUNDS', '1'))):
+    for name, edit in FILES.items():
+        ns = 'clojure.core.' + name.replace('/', '.').replace('_', '-')
+        if len(sys.argv) > 1 and not any(a in ns for a in sys.argv[1:]): continue
+        target = here/'src/clojure/core'/(name + '.clj'); target.parent.mkdir(parents=True, exist_ok=True)
+        text = source(FLOW if 'flow' in name else MAIN, name + '.clj')
+        target.write_text(edit(text) if edit else text)
+        program = f"(do (require 'clojure.test '{ns}) (let [r (clojure.test/run-tests '{ns})] (println :RESULT (:pass r) (+ (:fail r) (:error r))) (System/exit 0)))"
+        try:
+            p = subprocess.run([str(top/'build/spool'), '-e', program], cwd=here/'src', env={**os.environ, 'SPOOL_HOME': str(top), 'SPOOL_PATH': '.'}, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            text, code = p.stdout.decode('utf8', 'replace'), p.returncode
+        except subprocess.TimeoutExpired as e: text, code = (e.stdout or b'').decode('utf8', 'replace'), 'timeout'
+        found = re.search(r'^:RESULT (\d+) (\d+)$', text, re.M)
+        if found and code == 0 and found[2] == '0': total += int(found[1]); print(f'{ns}: {found[1]} pass')
+        else: bad += 1; print(text[-4000:]); print(f'{ns}: FAILED ({code})')
+print(f'{total} assertions pass, {bad} namespaces failed')
+sys.exit(1 if bad else 0)

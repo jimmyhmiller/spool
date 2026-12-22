@@ -34,9 +34,13 @@
 (const DROP 1)
 (const SLIDE 2)
 (const PROMISE 3)
+; A buffer that Clojure code implements, with the protocols.
+(const FOREIGN 4)
 (const LIMIT 1024)
 (defstruct Channel
-  [(buffer u64) (puts u64) (takes u64) (xf u64) (handler u64) (completion u64) (owed u64) (closed bool) (pumping bool)])
+  [(buffer u64) (puts u64) (takes u64) (xf u64) (handler u64) (completion u64) (owed u64) (closed bool) (pumping bool)
+   ; A reducing function has had enough: puts that wait are lost, but succeed.
+   (full bool) (over bool)])
 (defstruct Request
   [(state i64) (registrations u64) (fiber u64) (callback u64) (handler u64) (result u64) (error u64)
    (inline bool) (alt bool) (interruptible bool)])
@@ -53,31 +57,63 @@
   (and (v/object? x) (= "clojure.core.async.impl.channels.ManyToManyChannel" (ty/cls-name (v/class-of x)))))
 (defn buffer? [(x u64)] (-> bool)
   (and (v/object? x) (utf/starts? (ty/cls-name (v/class-of x)) "clojure.core.async.impl.buffers.")))
-(defn items [(s (ptr Channel))] (-> u64) (v/a (v/d (.buffer s))))
-(defn kind [(s (ptr Channel))] (-> i64) (v/length (v/d (.buffer s))))
-(defn capacity [(s (ptr Channel))] (-> i64) (v/number (v/b (v/d (.buffer s)))))
-(defn stored [(s (ptr Channel))] (-> i64) (v/length (items s)))
-(defn room? [(s (ptr Channel))] (-> bool)
-  (or (!= FIXED (kind s)) (< (stored s) (capacity s)) (and (!= 0 (.xf s)) (= 0 (capacity s)))))
+;;; A buffer object b has a box with its queue, or with what the program
+;;; supplies. Its length is the kind.
+(defn items [(b u64)] (-> u64) (v/a (v/d b)))
+(defn kind [(b u64)] (-> i64) (v/length (v/d b)))
+(defn capacity [(b u64)] (-> i64) (v/number (v/b (v/d b))))
+(defn port-var [(nm String)] (-> u64) (dispatch/var "clojure.core.async.impl.protocols" nm))
+;;; Ask a foreign buffer. An error of its own concerns no particular
+;;; operation, so it is reported, and the answer is nil.
+(defn answer [(r u64)] (-> u64)
+  (if (= r v/FAIL) (do (dispatch/error! (v/take-error!)) 0) r))
+(defn ask [(b u64) (nm String)] (-> u64) (answer (inv/one (port-var nm) (v/b (v/d b)))))
+(defn stored [(b u64)] (-> i64)
+  (if (= FOREIGN (kind b))
+    (let [n (answer (inv/one (reg/core "count") (v/b (v/d b))))] (if (v/is? n v/LONG) (v/number n) 0))
+    (v/length (items b))))
+(defn full? [(b u64)] (-> bool)
+  (let [k (kind b)]
+    (cond (= k FIXED) (>= (stored b) (capacity b)) (= k FOREIGN) (v/truth? (ask b "full?")) :else false)))
+(defn direct? [(s (ptr Channel))] (-> bool) (and (= FIXED (kind (.buffer s))) (= 0 (capacity (.buffer s)))))
 (defn buffer-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (v/small (v/length (v/a (v/d (load argv))))))
+  (v/small (stored (load argv))))
 (defn buffer [(k i64) (size i64)] (-> u64)
   (let [name (cond (= k FIXED) "FixedBuffer" (= k DROP) "DroppingBuffer" (= k SLIDE) "SlidingBuffer" :else "PromiseBuffer")]
     (obj/parallel (v/string (v/join "clojure.core.async.impl.buffers." name))
       (v/make v/BOX k (w/queue) (v/small size) 0 0) "size count" (bind/address (fnptr-of buffer-op)))))
-(defn put-buffer! [(s (ptr Channel)) (value u64)] (-> void)
-  (let [q (items s) k (kind s)]
-    (when (and (= k SLIDE) (>= (stored s) (capacity s)) (> (stored s) 0)) (w/remove! q (v/a q)))
-    (unless (or (and (= k DROP) (>= (stored s) (capacity s)))
-                (and (= k PROMISE) (> (stored s) 0)))
-      (v/put-a! (w/add! q value) 0))))
-(defn take-buffer! [(s (ptr Channel))] (-> u64)
-  (let [q (items s) node (v/a q)]
-    (unless (= PROMISE (kind s)) (w/remove! q node))
-    (v/d node)))
+(defn foreign [(x u64)] (-> u64)
+  (obj/parallel "clojure.core.async.impl.buffers.ForeignBuffer" (v/make v/BOX FOREIGN 0 x 0 0)
+    "size count" (bind/address (fnptr-of buffer-op))))
+(defn put-buffer! [(b u64) (value u64)] (-> void)
+  (let [q (items b) k (kind b)]
+    (if (= k FOREIGN) (do (answer (inv/two (port-var "add!") (v/b (v/d b)) value)) (do))
+      (do
+        (when (and (= k SLIDE) (>= (stored b) (capacity b)) (> (stored b) 0)) (w/remove! q (v/a q)))
+        (unless (or (and (= k DROP) (>= (stored b) (capacity b)))
+                    (and (= k PROMISE) (> (stored b) 0)))
+          (v/put-a! (w/add! q value) 0))))))
+(defn take-buffer! [(b u64)] (-> u64)
+  (if (= FOREIGN (kind b)) (ask b "remove!")
+    (let [q (items b) node (v/a q)]
+      (unless (= PROMISE (kind b)) (w/remove! q node))
+      (v/d node))))
+;;; The buffer protocol for a buffer of ours that a program uses by itself.
+(defn use-buffer! [(nm String) (b u64) (value u64)] (-> u64)
+  (block :done
+    (unless (buffer? b) (return-from :done (v/type-error! "Expected a buffer")))
+    (mon/enter! b)
+    (let [r (cond (= nm "__buffer-full?") (v/boolean (full? b))
+                  (= nm "__buffer-capacity") (v/b (v/d b))
+                  (= nm "__buffer-add!") (do (put-buffer! b value) b)
+                  ; Taking from a promise buffer that is closed yields nil.
+                  (= nm "__buffer-close!") (do (when (and (= PROMISE (kind b)) (= 0 (stored b))) (put-buffer! b 0)) 0)
+                  (= 0 (stored b)) (if (= PROMISE (kind b)) 0 (v/error! "java.util.NoSuchElementException" "The buffer is empty"))
+                  :else (take-buffer! b))]
+      (mon/exit! b) r)))
 (defn add-rf :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (cond (= n 0) (v/c self) (= n 1) (load argv)
-        (= n 2) (do (put-buffer! (state (v/c self)) (load (index argv 1))) (load argv))
+        (= n 2) (do (put-buffer! (.buffer (state (v/c self))) (load (index argv 1))) (load argv))
         :else (v/arity! n "channel reducing function")))
 (defn transform! [(x u64) (value u64) (complete bool)] (-> u64)
   (let [s (state x) xf (.xf s)]
@@ -85,15 +121,21 @@
     (let [r (if complete (inv/one xf x) (inv/two xf x value))]
       (cond (and (= r v/FAIL) (!= 0 (.handler s)))
             (let [v (inv/one (.handler s) (v/take-error!))]
-              (cond (= v v/FAIL) v/FAIL (= v 0) 0 :else (do (put-buffer! s v) 0)))
-            (= r v/FAIL) r
-            (v/is? r v/REDUCED) (do (set! (.closed s) true) 0)
+              (cond (= v v/FAIL) v/FAIL (= v 0) 0 :else (do (put-buffer! (.buffer s) v) 0)))
+            ; Without a handler it concerns the thread, not the one who puts.
+            (= r v/FAIL) (do (dispatch/error! (v/take-error!)) 0)
+            (v/is? r v/REDUCED) (do (set! (.closed s) true) (set! (.full s) true) 0)
             :else 0))))
+(defn refuse! [(why String)] (-> u64) (v/error! "java.lang.AssertionError" why))
+(defn fixed [(size i64)] (-> u64)
+  (if (> size 0) (buffer FIXED size) (refuse! "Assert failed: fixed buffers must have size > 0\n(pos? n)")))
 (defn chan [(buf u64) (xf u64) (handler u64)] (-> u64)
   (let [raw (gc/allocate (sizeof Channel) false) s (p/cast (ptr Channel) raw)
-        b (cond (buffer? buf) buf (= buf 0) (buffer FIXED 0)
-                (v/is? buf v/LONG) (buffer FIXED (if (> (v/number buf) 0) (v/number buf) 0))
-                :else (v/illegal! "Expected buffer or size"))
+        b (cond (and (= buf 0) (!= xf 0)) (refuse! "Assert failed: buffer must be supplied when transducer is\nbuf-or-n")
+                (buffer? buf) buf (= buf 0) (buffer FIXED 0)
+                (v/is? buf v/LONG) (fixed (v/number buf))
+                (= v/FAIL (inv/one (port-var "full?") buf)) v/FAIL
+                :else (foreign buf))
         x (obj/parallel "clojure.core.async.impl.channels.ManyToManyChannel" raw "close closed" (bind/address (fnptr-of chan-op)))]
     (set! (.buffer s) b) (set! (.puts s) (w/queue)) (set! (.takes s) (w/queue)) (set! (.handler s) handler)
     (when (and (!= b v/FAIL) (!= 0 xf))
@@ -129,7 +171,7 @@
         (let [b (.buffer (state (v/c link)))]
           (mon/enter! b) (remove! node) (mon/exit! b) (do)))
       (set! (.registrations r) (v/b link)))))
-(defn port-var [(nm String)] (-> u64) (dispatch/var "clojure.core.async.impl.protocols" nm))
+
 ;;; A foreign handler has failed. This concerns the thread that is sending
 ;;; the request. If that waits already, the error is merely reported.
 (defn fault! [(r (ptr Request)) (mine u64)] (-> void)
@@ -187,6 +229,8 @@
             (v/append! (.owed s) (p/cast u64 r)) (do))
           (!= 0 fiber) (fib/wake! fiber)
           :else (sched/signal! (p/cast u64 r)))))
+(defn on-caller? [(f u64)] (-> bool)
+  (let [m (v/meta f)] (and (!= m 0) (v/truth? (col/lookup m (v/kw "on-caller?") 0)))))
 ;;; Run callbacks in commitment order. A user executor or callback can
 ;;; immediately re-enter this channel, so take the batch before unlocking.
 (defn unlock! [(s (ptr Channel))] (-> void)
@@ -196,7 +240,7 @@
     (when (!= owed 0)
       (for [raw (v/view owed)]
         (let [r (p/cast (ptr Request) raw) cb (.callback r) value (.result r)]
-          (when (= v/FAIL (if (.inline r) (inv/one cb value) (dispatch/callback! cb value)))
+          (when (= v/FAIL (if (or (.inline r) (and (!= 0 (.handler r)) (on-caller? cb))) (inv/one cb value) (dispatch/callback! cb value)))
             (dispatch/error! (v/take-error!))))))))
 (defn compatible? [(p u64) (t u64)] (-> bool)
   (let [a (req p) b (req t)]
@@ -223,22 +267,27 @@
     (unless (.pumping s)
       (set! (.pumping s) true)
       (while true
-        (let [p (v/a (.puts s)) t (v/a (.takes s))]
+        (let [b (.buffer s) p (v/a (.puts s)) t (v/a (.takes s))]
           (cond
-            (and (!= 0 t) (> (stored s) 0))
-            (let [take (req t)] (when (claim! t mine) (finish! take x (take-buffer! s) mine)))
-            (and (!= 0 p) (room? s))
+            (and (!= 0 t) (> (stored b) 0))
+            (let [take (req t)] (when (claim! t mine) (finish! take x (take-buffer! b) mine)))
+            (and (!= 0 p) (or (.full s) (not (full? b))))
             (let [put (req p) value (v/d p)]
               (when (claim! p mine)
-                (if (= 0 (.xf s)) (put-buffer! s value)
-                  (when (= v/FAIL (transform! x value false)) (fault! put mine)))
+                (cond (.full s) (do)
+                      (= 0 (.xf s)) (put-buffer! b value)
+                      (= v/FAIL (transform! x value false)) (fault! put mine)
+                      :else (do))
                 (finish! put x v/TRUE mine)))
-            (and (!= 0 p) (!= 0 t) (= 0 (capacity s)) (match! x s mine)) (do)
+            (and (!= 0 p) (!= 0 t) (direct? s) (match! x s mine)) (do)
             (and (.closed s) (= 0 p) (!= 0 (.xf s)))
             (when (= v/FAIL (transform! x 0 true)) (dispatch/error! (v/take-error!)))
             (and (.closed s) (!= 0 t))
             (let [take (req t)] (when (claim! t mine) (finish! take x 0 mine)))
             :else (break))))
+      (when (and (.closed s) (not (.over s)))
+        (set! (.over s) true)
+        (when (= FOREIGN (kind (.buffer s))) (ask (.buffer s) "close-buf!") (do)))
       (set! (.pumping s) false))))
 (defn close! [(x u64)] (-> u64)
   (let [s (state x)]
@@ -292,7 +341,10 @@
 ;;; does not count, since it can be open again without any wakeup.
 (defn under-way? [(r (ptr Request))] (-> bool) (= CLAIMED (atomic/read (status r))))
 (defn rest! [(r (ptr Request)) (stubborn bool)] (-> void)
-  (cond (= 0 (.fiber r)) (th/await-when! (p/cast u64 r) sched/FOREVER (idle? r stubborn))
+  (cond (= 0 (.fiber r))
+        (do (set! (.request (sched/current)) (p/cast u64 r))
+            (th/await-when! (p/cast u64 r) sched/FOREVER (idle? r stubborn))
+            (set! (.request (sched/current)) 0))
         (sched/pinned?) (sched/relax!)
         :else (do (sched/arm!) (when (or (idle? r stubborn) (not (sched/disarm!))) (sched/pause! sched/DIRECT)))))
 (defn watch! [(r (ptr Request))] (-> void)
@@ -348,7 +400,7 @@
     (let [x (arg xs 0) i (if write 2 1) f (arg xs i)]
       (when (and (not raw) (not (channel? x)))
         (return-from :done (inv/apply (dispatch/var (dispatch/ns) (if write "__custom-put!" "__custom-take!")) xs)))
-      (let [on-caller (if raw (and (not handler) (v/truth? (col/lookup (v/meta f) (v/kw "on-caller?") 0)))
+      (let [on-caller (if raw (and (not handler) (on-caller? f))
                          (or (<= (len xs) (+ 1 i)) (v/truth? (arg xs (+ 1 i)))))
             park (if handler (inv/one (port-var "blockable?") f) v/TRUE)
             r (if handler (request 0 f false) (request f 0 false))]
@@ -360,6 +412,17 @@
                 raw (v/one v/REDUCED result)
                 (and (!= f 0) (= v/FAIL (if on-caller (inv/one f result) (dispatch/callback! f result)))) v/FAIL
                 write result :else 0))))))
+(defn waiting-in [(q u64)] (-> u64)
+  (let [(mut n) 0 (mut node) (v/a q)]
+    (while (!= 0 node) (when (= OPEN (atomic/read (status (req node)))) (set! n (+ n 1))) (set! node (v/c node)))
+    (v/small n)))
+;;; How many puts and takes wait, whether it is closed, and the buffer.
+(defn inspect [(x u64)] (-> u64)
+  (let [s (state x) b (.buffer s)]
+    (mon/enter! b)
+    (let [puts (waiting-in (.puts s)) takes (waiting-in (.takes s)) closed (v/boolean (.closed s))]
+      (mon/exit! b)
+      (vec/from [puts takes closed (cond (direct? s) 0 (= FOREIGN (kind b)) (v/b (v/d b)) :else b)]))))
 (defn timed-close :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (close! (v/c self)))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -370,11 +433,13 @@
       (= nm "chan?") (v/boolean (channel? x))
       (= nm "close!") (if (channel? x) (close! x) (inv/one (port-var "close!") x))
       (= nm "__promise-buffer") (buffer PROMISE 1)
-      (= nm "unblocking-buffer?") (v/boolean (and (buffer? x) (!= FIXED (v/length (v/d x)))))
+      (= nm "__unblocking-buffer?") (v/boolean (and (buffer? x) (!= FIXED (v/length (v/d x)))))
       (or (= nm "buffer") (= nm "dropping-buffer") (= nm "sliding-buffer"))
       (let [size (ub/integer x false)]
-        (if (= v/FAIL size) size
-          (buffer (cond (= nm "buffer") FIXED (= nm "dropping-buffer") DROP :else SLIDE) (v/number size))))
+        (cond (= v/FAIL size) size
+          (= nm "buffer") (fixed (v/number size))
+          :else
+          (buffer (cond (= nm "dropping-buffer") DROP :else SLIDE) (v/number size))))
       (or (= nm "<!") (= nm "<!!")) (blocking! x false 0 (= nm "<!!"))
       (or (= nm ">!") (= nm ">!!")) (blocking! x true y (= nm ">!!"))
       (= nm "timeout")
@@ -382,13 +447,17 @@
         (if (or (= v/FAIL ms) (= v/FAIL (dispatch/later! (sched/ms (v/number ms))
                                          (bind/parallel (bind/address (fnptr-of timed-close)) "timeout" c))))
             v/FAIL c))
+      (= nm "__buffer?") (v/boolean (buffer? x))
+      (utf/starts? nm "__buffer-") (use-buffer! nm x y)
+      (= nm "__inspect") (if (channel? x) (inspect x) 0)
       (= nm "__do-alts") (alts! x (v/truth? y) (v/truth? z) (v/truth? (arg xs 3)))
       (or (= nm "offer!") (= nm "__offer!") (= nm "__poll!"))
-      (let [write (!= nm "__poll!") result (submit! x (request 0 0 false) write y false)]
-        (cond (!= result v/ABSENT) result write 0 :else (v/keyword (dispatch/ns) "none")))
+      (let [write (!= nm "__poll!")]
+        (if (not (channel? x)) (if write (inv/two (dispatch/var (dispatch/ns) "__custom-offer!") x y) (inv/one (dispatch/var (dispatch/ns) "__custom-poll!") x))
+          (let [result (submit! x (request 0 0 false) write y false)] (if (= result v/ABSENT) 0 result))))
       (or (= nm "put!") (= nm "take!")) (callback! xs (= nm "put!") false false)
       (or (= nm "__port-put-handler!") (= nm "__port-take-handler!")) (callback! xs (= nm "__port-put-handler!") true true)
       (or (= nm "__port-put!") (= nm "__port-take!")) (callback! xs (= nm "__port-put!") true false)
       :else (bind/unimplemented! "Unknown channel operation " nm))))
 (defn init! [] (-> void)
-  (bind/define! (dispatch/ns) "chan promise-chan chan? buffer dropping-buffer sliding-buffer __promise-buffer unblocking-buffer? close! <! <!! >! >!! timeout __port-put! __port-take! __port-put-handler! __port-take-handler! put! take! offer! __poll! __offer! __do-alts" (bind/address (fnptr-of op)) true))
+  (bind/define! (dispatch/ns) "chan promise-chan chan? buffer dropping-buffer sliding-buffer __promise-buffer __unblocking-buffer? close! <! <!! >! >!! timeout __port-put! __port-take! __port-put-handler! __port-take-handler! put! take! offer! __poll! __offer! __do-alts __inspect __buffer-full? __buffer-capacity __buffer-add! __buffer-remove! __buffer-close! __buffer?" (bind/address (fnptr-of op)) true))

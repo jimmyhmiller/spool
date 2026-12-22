@@ -75,6 +75,11 @@ corpus: build/corpus
 test-aot: build/spool
 	tests/aot/run
 
+# core.async's own tests, from a clone of its repository.
+.PHONY: test-core-async
+test-core-async: build/spool
+	tests/core-async/run
+
 .PHONY: test-host
 test-host: build/spool
 	SPOOL_COIL="$(COIL)" tests/host/run
