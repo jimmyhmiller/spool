@@ -7,6 +7,7 @@
 (ffi/defcfn ^:private c-isatty "isatty" [:int] :int)
 (ffi/defcfn ^:private c-tcgetattr "tcgetattr" [:int :pointer] :int)
 (ffi/defcfn ^:private c-tcsetattr "tcsetattr" [:int :int :pointer] :int)
+(ffi/defcfn ^:private c-tcdrain "tcdrain" [:int] :int :blocking)
 (ffi/defcfn ^:private c-cfmakeraw "cfmakeraw" [:pointer] :void)
 (ffi/defcfn ^:private c-ioctl "ioctl" [:int :ulong :varargs :pointer] :int)
 (ffi/defcfn ^:private c-poll "poll" [:pointer :uint :int] :int :blocking)
@@ -17,6 +18,7 @@
 (def ^:private oflag-offset 8)
 (def ^:private OPOST 1)
 (def ^:private ONLCR 2)
+(def ^:private TCSANOW 0)
 (def ^:private TCSADRAIN 1)
 (def ^:private TIOCGWINSZ 0x40087468)
 (def ^:private POLLIN 1)
@@ -43,26 +45,6 @@
 (defn- restore! []
   (when-let [p @saved] (c-tcsetattr 0 TCSADRAIN p)))
 
-(defn raw!
-  "Deliver keys as they are typed, without echo. Output still turns a newline
-  into a new line. The old settings come back when the process ends, too."
-  []
-  (when-not @saved
-    (let [p (ffi/alloc termios-size)]
-      (c-tcgetattr 0 p)
-      (reset! saved p)
-      (.addShutdownHook (Runtime/getRuntime) (Thread. restore!))))
-  (ffi/with-alloc [p termios-size]
-    (c-tcgetattr 0 p)
-    (c-cfmakeraw p)
-    (ffi/write p :uint64 (bit-or (ffi/read p :uint64 oflag-offset) OPOST ONLCR) oflag-offset)
-    (c-tcsetattr 0 TCSADRAIN p))
-  nil)
-
-(defn cooked! "Return to the settings from before `raw!`." [] (restore!) nil)
-
-(defn pause! "Stop the process as ^Z does, until the shell continues it." [] (c-raise SIGTSTP) nil)
-
 ;; -- input ----------------------------------------------------------------------
 
 (def ^:private pending (atom []))
@@ -72,10 +54,10 @@
     (ffi/write p :int 0 0) (ffi/write p :short POLLIN 4) (ffi/write p :short 0 6)
     (pos? (c-poll p 1 (int ms)))))
 
-(defn- fill! []
+(defn- fill! [key-of]
   (ffi/with-alloc [buf 4096]
     (let [n (c-read 0 buf 4096)]
-      (when (pos? n) (swap! pending into (ffi/read-array buf n)))
+      (when (pos? n) (swap! pending into (map key-of) (ffi/read-array buf n)))
       (pos? n))))
 
 (defn- sequence-length [b]
@@ -104,10 +86,35 @@
       (if-let [s (take-text!)]
         (do (when (< 1 (count s)) (reset! halves (nth s 1))) (nth s 0))
         (cond
-          (ready? (if block? 250 0)) (if (fill!) (recur shown) nil)
+          (ready? (if block? 250 0)) (if (fill! identity) (recur shown) nil)
           (not block?) false
           (not= shown (size)) :resize
           :else (recur shown))))))
+
+(defn raw!
+  "Deliver keys as they are typed, without echo. Output still turns a newline
+  into a new line. The old settings come back when the process ends, too."
+  []
+  (when-not @saved
+    (let [p (ffi/alloc termios-size)]
+      (c-tcgetattr 0 p)
+      (reset! saved p)
+      (.addShutdownHook (Runtime/getRuntime) (Thread. restore!))))
+  (ffi/with-alloc [p termios-size]
+    (c-tcgetattr 0 p)
+    (c-cfmakeraw p)
+    (ffi/write p :uint64 (bit-or (ffi/read p :uint64 oflag-offset) OPOST ONLCR) oflag-offset)
+    ;; Lines that were typed before this ended in the key Enter, which arrived as
+    ;; a newline. Waiting for the output comes first, so that no more of them
+    ;; arrive between taking them and the change.
+    (c-tcdrain 1)
+    (while (and (ready? 0) (fill! #(if (= 10 %) 13 %))))
+    (c-tcsetattr 0 TCSANOW p))
+  nil)
+
+(defn cooked! "Return to the settings from before `raw!`." [] (restore!) nil)
+
+(defn pause! "Stop the process as ^Z does, until the shell continues it." [] (c-raise SIGTSTP) nil)
 
 ;; -- output ---------------------------------------------------------------------
 

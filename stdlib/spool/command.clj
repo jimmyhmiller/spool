@@ -1,9 +1,9 @@
 (ns spool.command
   "The commands of the spool program that are written in Clojure."
-  (:require [clojure.main]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [spool.nrepl :as nrepl]
-            [spool.nrepl.tools])
+            [spool.nrepl.tools]
+            [spool.repl])
   (:import (java.io File)))
 
 (defn- fail! [message]
@@ -22,7 +22,7 @@
           (when (nil? x) (fail! (str "spool " command ": " a " can't be " v)))
           (recur more (assoc out k x)))))))
 
-(defn- repl [_] (clojure.main/repl) (System/exit 0))
+(defn- repl [_] (spool.repl/start) (System/exit 0))
 
 (defn- serve [args]
   (let [port-of #(let [n (parse-long %)] (when (and n (<= 0 n 65535)) n))

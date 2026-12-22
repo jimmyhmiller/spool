@@ -422,14 +422,36 @@
               new)
             ::change)))
 
+(defn- unmatched-closers
+  "The closers in s for forms that s does not open."
+  [^String s]
+  (let [ctx (scan s)]
+    (loop [i 0 open () out []]
+      (if (= i (count s)) out
+        (let [c (.charAt s i)]
+          (cond (not= :code (nth ctx i)) (recur (inc i) open out)
+                (open->close c) (recur (inc i) (conj open c) out)
+                (not (close->open c)) (recur (inc i) open out)
+                (= (close->open c) (first open)) (recur (inc i) (rest open) out)
+                :else (recur (inc i) open (conj out c))))))))
+
+(defn- drop-replaced-closers
+  "A paste that closes a form typed before it takes the place of the closer that
+  the editor had put behind the cursor."
+  [{:keys [^String text cursor] :as st} pasted]
+  (let [n (count (take-while true? (map = (unmatched-closers pasted) (subs text cursor))))]
+    (cond-> st (pos? n) (assoc :text (str (subs text 0 cursor) (subs text (+ cursor n)))))))
+
 (defn edit
   "Apply one editing command to state and let parinfer reconcile it."
   [st cmd]
   (let [old (dissoc st ::change ::edge ::bell)
-        new (command old cmd)]
+        paste? (and (vector? cmd) (= :paste (first cmd)))
+        new (cond-> (command old cmd)
+              (and paste? (not (in-string? (scan (:text old)) (:cursor old)))) (drop-replaced-closers (second cmd)))]
     (if (and (= (:text old) (:text new)) (= (:cursor old) (:cursor new)))
       new
-      (reconcile old new (and (vector? cmd) (= :paste (first cmd)))))))
+      (reconcile old new paste?))))
 
 (defn submit?
   "Does Enter submit? Only a complete entry (no form or string left open) with
