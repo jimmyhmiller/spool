@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""run RUNTIME SUITE [NAME...]: run the tests of Clojure itself.
+
+RUNTIME is spool or jvm. SUITE is "suite", the tests of clojure.core that all
+dialects share (jank-lang/clojure-test-suite), or "clojure", the tests in
+Clojure's own repository. Both are cloned into build/conformance once. The
+namespaces run in batches; whatever a crash or a hang takes along runs again
+alone. WORKERS, BATCH and LIMIT (seconds for a batch) change the defaults.
+Exits with 1 if a namespace fails that is not in known-failures.txt."""
+import subprocess, sys, os, re, pathlib, shutil, time
+from concurrent.futures import ThreadPoolExecutor
+rt, which, only = sys.argv[1], sys.argv[2], sys.argv[3:]
+own = pathlib.Path(__file__).resolve().parent
+top = own.parent.parent
+here = top/'build/conformance'; here.mkdir(parents=True, exist_ok=True)
+SOURCES = {'suite': ('https://github.com/jank-lang/clojure-test-suite', 'fe53015230bebc5b3fa76fabd6fd4c2118a072f6'),
+           'clojure': ('https://github.com/clojure/clojure', 'd4bb93f0d1ab2004f89c6ead1b32449fd7ed1a6d')}
+for name, (url, sha) in SOURCES.items():
+    if not (here/name).exists():
+        for args in (['init', '-q', name], ['-C', name, 'fetch', '-q', '--depth', '1', url, sha], ['-C', name, 'checkout', '-q', 'FETCH_HEAD']):
+            subprocess.run(['git', *args], cwd=here, check=True)
+for f in ('deps.edn', 'many.clj'): shutil.copy(own/f, here/f)
+if rt == 'jvm' and not (here/'jvm.cp').exists():
+    (here/'jvm.cp').write_text(subprocess.run(['clojure', '-Spath'], cwd=here, check=True, stdout=subprocess.PIPE, text=True).stdout)
+root = here/('suite/test' if which == 'suite' else 'clojure/test')
+sub = root/('clojure' if which == 'suite' else 'clojure/test_clojure')
+files = [f for f in sorted(sub.rglob('*.clj*') if which=='suite' else sub.glob('*.clj*')) if f.suffix in ('.clj','.cljc')]
+names = [str(f.relative_to(root).with_suffix('')).replace('/', '.').replace('_','-') for f in files]
+names = [n for n in names if not n.endswith(('portability','number-range')) and (not only or any(o in n for o in only))]
+out = here/'out'/rt/which; out.mkdir(parents=True, exist_ok=True)
+cmd = [str(top/'build/spool'), 'many.clj'] if rt == 'spool' else ['java','-XX:TieredStopAtLevel=1','-XX:+UseSerialGC','-cp',(here/'jvm.cp').read_text().strip(),'clojure.main','many.clj']
+workers = int(os.environ.get('WORKERS', '4')); limit = int(os.environ.get('LIMIT', '25'))
+def launch(ns, limit):
+    try:
+        p = subprocess.run(cmd+ns, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit)
+        text, code = p.stdout.decode('utf8','replace'), str(p.returncode)
+    except subprocess.TimeoutExpired as e: text, code = (e.stdout or b'').decode('utf8','replace'), 'TIMEOUT'
+    found = {}
+    for n, body, kind, rest in re.findall(r'^BEGIN (\S+)\n(.*?)^END \1 (RESULT|LOADFAIL) (.*?)$', text, re.M|re.S):
+        found[n] = (n, (kind, rest)); (out/(n+'.log')).write_text(body)
+    return found, text, code
+def batch(ns):
+    found, _, _ = launch(ns, limit)
+    rows = []
+    for n in ns:                      # whatever a crash or a hang took along runs again alone
+        if n not in found:
+            f, text, code = launch([n], limit)
+            if n in f: found[n] = f[n]
+            else: (out/(n+'.log')).write_text(text); found[n] = (n, ('CRASH', code))
+        rows.append(found[n])
+    return rows
+size = int(os.environ.get('BATCH', '24'))
+batches = [names[i::max(1,-(-len(names)//size))] for i in range(max(1,-(-len(names)//size)))]
+start = time.time()
+with ThreadPoolExecutor(workers) as ex: rows = sorted(r for b in ex.map(batch, batches) for r in b)
+tot = [0,0,0]; bad = []
+for n,(k,v) in rows:
+    if k == 'RESULT':
+        r = [int(x) for x in v.split()]; tot = [a+b for a,b in zip(tot,r)]
+        if r[1] or r[2]: bad.append(f'{n}: {r[0]} pass {r[1]} fail {r[2]} error')
+    else: bad.append(f'{n}: {k} {v[:230]}')
+s = f'{rt} {which}: {len(rows)} namespaces, {tot[0]} pass {tot[1]} fail {tot[2]} error, {len(bad)} not clean, {time.time()-start:.0f}s\n' + '\n'.join(bad)
+(out.parent/(which+'.txt')).write_text(s+'\n'); print(s)
+known = {l.split()[0] for l in (own/'known-failures.txt').read_text().splitlines() if l.strip() and l[0] != '#'}
+new = [b for b in bad if b.split(':')[0] not in known]
+if rt == 'spool' and new: print(f'{len(new)} not known:', *new, sep='\n'); sys.exit(1)

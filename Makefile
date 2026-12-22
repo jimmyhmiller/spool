@@ -48,9 +48,17 @@ build/kernel.data: build/stage0 bootstrap/spool.ir
 $(kernel): | build/kernel.data ;
 build/spool: $(kernel) build/kernel.data build/libclj.a tools/link-image
 	tools/link-image $@ cli
-seed:
-	@mkdir -p build
-	tools/export-seed
+# clojure.core and the compiler, from core/ and stdlib/, compiled by Spool
+# itself. A macro or a part of the compiler takes effect in the round after it.
+seed: build/spool
+	./build/spool tools/seed.clj build/seed.ir
+	cp build/seed.ir bootstrap/spool.ir
+	$(MAKE) -s build/spool
+	./build/spool tools/seed.clj build/seed.ir
+	cp build/seed.ir bootstrap/spool.ir
+	$(MAKE) -s build/spool
+	./build/spool tools/seed.clj build/seed.ir
+	cmp build/seed.ir bootstrap/spool.ir
 clean:
 	rm -rf build
 
@@ -113,3 +121,9 @@ bench-cljs-warm: build/cljsc-bench-jit
 .PHONY: bench
 bench: build/spool
 	JOLT_ROOT="$(JOLT_ROOT)" tools/bench $(ARGS)
+
+# The tests of Clojure itself, on Spool. See tests/conformance/run.
+.PHONY: conformance
+conformance: build/spool
+	tests/conformance/run spool suite
+	tests/conformance/run spool clojure
