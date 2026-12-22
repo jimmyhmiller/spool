@@ -5,9 +5,11 @@
             [clojure.string :as str]
             [clojure.walk :as walk]
             [spool.ide.errors :as errors]
+            [spool.ide.inspect :as inspect]
             [spool.ide.macros :as macros]
             [spool.ide.symbols :as symbols]
             [spool.ide.testing :as testing]
+            [spool.ide.trace :as trace]
             [spool.nrepl :as nrepl :refer [done! enqueue! reply!]]))
 
 (defn sendable
@@ -218,3 +220,129 @@
 ;; CIDER 1.x and 2.x color and indent by this message, which follows each evaluation.
 (nrepl/after-evaluation! ::state
   (fn [msg] (when (and (:session-id msg) (contains? #{nil "CIDER"} (client msg))) (reply! msg (changed-state! msg)))))
+
+;; -- the inspector ----------------------------------------------------------------
+
+(defn- inspector-options [msg]
+  (into {} (for [[k v] (select-keys msg [:page-size :max-atom-length :max-coll-size :max-value-length :max-nested-depth
+                                         :pretty-print :sort-maps])]
+             [k (if (#{:pretty-print :sort-maps} k) (= "true" (str v)) v)])))
+(defn- inspected [i] {:value (pr-str (seq (:rendered i))) :path (pr-str (seq (:path i)))})
+(defn- step! [{:keys [session]} f & args]
+  (inspected (:inspector (swap! (:state session) update :inspector #(apply f (or % (inspect/start nil)) args)))))
+(defn- inspect! [msg x] (step! msg (fn [_] (inspect/start x (inspector-options msg)))))
+
+(swap! nrepl/value-replies assoc ::inspect (fn [msg value] (when (:inspect msg) (inspect! msg value))))
+
+(defop "inspect-push" "Go into the part with an index." [{:keys [idx] :as msg}] (step! msg inspect/down idx))
+(defop "inspect-pop" "Go back." [msg] (step! msg inspect/up))
+(defop "inspect-next-page" "" [msg] (step! msg inspect/next-page))
+(defop "inspect-prev-page" "" [msg] (step! msg inspect/previous-page))
+(defop "inspect-next-sibling" "" [msg] (step! msg inspect/sibling 1))
+(defop "inspect-previous-sibling" "" [msg] (step! msg inspect/sibling -1))
+(defop "inspect-toggle-view-mode" "Show as a table, or not." [msg] (step! msg inspect/toggle-view))
+(defop "inspect-toggle-pretty-print" "" [msg] (step! msg #(inspect/refresh % {:pretty-print (not (:pretty-print %))})))
+(defop "inspect-clear" "" [msg] (inspect! msg nil))
+(nrepl/defop ["cider/inspect-refresh" "inspect-refresh" "inspect-set-page-size" "inspect-set-max-atom-length"
+              "inspect-set-max-coll-size" "inspect-set-max-nested-depth"]
+  "Show with other limits." [msg] (step! msg inspect/refresh (inspector-options msg)))
+(defop "inspect-def-current-value" "Give the value a name." [{:keys [ns var-name] :as msg}]
+  (step! msg (fn [i] (intern (symbols/the-namespace ns) (symbol var-name) (:subject i)) i)))
+(defop "inspect-tap-current-value" "" [msg] (step! msg (fn [i] (tap> (:subject i)) i)))
+(defop "inspect-tap-indexed" "" [{:keys [idx] :as msg}] (step! msg (fn [i] (tap> (:value (get (:index i) idx))) i)))
+(defop "inspect-last-exception" "Inspect a cause of the exception that was last shown." [{:keys [index ex-data] :as msg}]
+  (let [causes (take-while some? (iterate #(some-> ^Throwable % .getCause) (:analyzed @(:state (:session msg)))))
+        c (nth causes (or index 0) nil)
+        x (if (= "true" (str ex-data)) (clojure.core/ex-data c) c)]
+    (if x (inspect! msg x) {:status ["no-error"]})))
+
+;; -- subscriptions ------------------------------------------------------------------
+;; The request stays open for what comes, and is done when it is unsubscribed.
+
+(defonce ^:private subscribers (atom {}))
+(defn- subscribe! [kind msg key]
+  (let [id (str (random-uuid))] (swap! subscribers assoc-in [kind id] msg) (reply! msg {key id}) id))
+(defn- unsubscribe! [kind id]
+  (when-let [msg (get-in @subscribers [kind id])] (swap! subscribers update kind dissoc id) (done! msg)))
+(defn- publish! [kind response] (doseq [msg (vals (get @subscribers kind))] (reply! msg response)))
+
+(defonce ^:private tapped (atom {:next 0 :values {}}))
+(defn- on-tap [x]
+  (let [n (dec (:next (swap! tapped (fn [{:keys [next values]}]
+                                      {:next (inc next) :values (dissoc (assoc values next x) (- next 100))}))))
+        s (binding [*print-length* 8 *print-level* 4] (try (pr-str x) (catch Exception _ (str "#<" (class x) ">"))))]
+    (publish! :tap {:status ["cider/tap-value"]
+                    :cider/tap-value (cond-> {:idx n :summary (if (< 200 (count s)) (str (subs s 0 200) " …") s)
+                                              :type (if (nil? x) "nil" (.getName (class x)))}
+                                       (counted? x) (assoc :count (count x)))})))
+(nrepl/defop "cider/tap-subscribe" "Be told of each value given to tap>." [msg]
+  (add-tap on-tap) (subscribe! :tap msg :cider/tap-subscribe) nil)
+(nrepl/defop "cider/tap-unsubscribe" "" [msg]
+  (unsubscribe! :tap (or (:cider/tap-subscription msg) (:subscription msg)))
+  (when (empty? (:tap @subscribers)) (remove-tap on-tap) (swap! tapped assoc :values {}))
+  {})
+(nrepl/defop "cider/tap-inspect" "Inspect a value that was tapped." [{:keys [idx] :as msg}]
+  (let [vs (:values @tapped)] (if (contains? vs idx) (inspect! msg (get vs idx)) {:status ["no-tap-value"]})))
+
+(defn- traced-reply [v] {:var-name (str v) :var-status (if (trace/traced? v) "traced" "untraced")})
+(defop "toggle-trace-var" "Show the calls of a function, or stop." [{:keys [ns] :as msg}]
+  (let [v (ns-resolve (symbols/the-namespace ns) (symbol (sym-of msg)))]
+    (cond (not (var? v)) {:status ["toggle-trace-error"] :var-status "not-found"}
+          (trace/traced? v) (do (trace/untrace! v) (traced-reply v))
+          (trace/traceable? v) (do (trace/trace! v) (traced-reply v))
+          :else {:var-name (str v) :var-status "not-traceable"})))
+(defop "toggle-trace-ns" "Show the calls of all functions of a namespace, or stop." [{:keys [ns]}]
+  (if-let [n (find-ns (symbol ns))]
+    (let [vs (filter trace/traceable? (vals (ns-interns n)))]
+      (cond (some trace/traced? vs) (do (run! trace/untrace! vs) {:ns-status "untraced"})
+            (seq vs) (do (run! trace/trace! vs) {:ns-status "traced"})
+            :else {:ns-status "not-traceable"}))
+    {:ns-status "not-found"}))
+(nrepl/defop "cider/list-traced" "" [_]
+  {:traced-vars (map str (trace/traced-vars)) :traced-nses (distinct (map #(str (:ns (meta %))) (trace/traced-vars)))})
+(nrepl/defop "cider/untrace-all" "" [_] (let [vs (vec (trace/traced-vars))] (run! trace/untrace! vs) {:untraced-count (count vs)}))
+(nrepl/defop "cider/trace-subscribe" "Be told of calls, instead of having them printed." [msg]
+  (subscribe! :trace msg :cider/trace-subscribe)
+  (swap! trace/listeners assoc ::nrepl #(publish! :trace {:status ["cider/trace-event"] :cider/trace-event (sendable %)}))
+  nil)
+(nrepl/defop "cider/trace-unsubscribe" "" [msg]
+  (unsubscribe! :trace (or (:cider/trace-subscription msg) (:subscription msg)))
+  (when (empty? (:trace @subscribers)) (swap! trace/listeners dissoc ::nrepl))
+  {})
+
+;; -- reloading ----------------------------------------------------------------------
+
+(defn- call-named! [msg k n]
+  (when n
+    (reply! msg {:status [(str "invoking-" k)] (keyword k) n})
+    (let [v (requiring-resolve (symbol n))]
+      (when v (v))
+      (reply! msg {:status [(if v (str "invoked-" k) "invoked-not-resolved")] (keyword k) n}))))
+
+(def ^:private started (System/currentTimeMillis))
+(def ^:private reloader
+  ;; It takes note of changes from when it is loaded, which is at the first
+  ;; reload. What was edited since the server started has changed as well.
+  (delay (let [run (requiring-resolve 'spool.reload/reload)]
+           (swap! @(resolve 'spool.reload/*state) update :since #(min (or % started) started))
+           run)))
+
+(defn- reload! [msg only]
+  (enqueue! msg
+    (fn []
+      (call-named! msg "before" (:before msg))
+      (let [run @reloader
+            {:keys [unloaded loaded failed exception]}
+            (run (cond-> {:throw false :log-fn (fn [& xs] (reply! msg {:progress (str/join " " xs)}))} only (assoc :only only)))]
+        (reply! msg {:reloading (map str loaded) :unloaded (map str unloaded) :loaded (map str loaded)})
+        (if exception
+          (do (swap! (:state (:session msg)) assoc :analyzed exception)
+              (reply! msg (cond-> {:status ["error"] :error (sendable (errors/causes exception))} failed (assoc :error-ns (str failed)))))
+          (do (reply! msg {:status ["ok"]})
+              (call-named! msg "after" (:after msg))))))))
+(nrepl/defop ["cider/refresh" "refresh" "cider/reload" "cider.clj-reload/reload"]
+  "Load the namespaces again whose files changed, and those that use them." [msg]
+  (reload! msg (cond (= "true" (str (:all msg))) :all (= "true" (str (:clear msg))) :loaded)))
+(nrepl/defop ["cider/refresh-all" "refresh-all" "cider.clj-reload/reload-all"] "Load all namespaces of the project." [msg] (reload! msg :all))
+(nrepl/defop ["cider/refresh-clear" "refresh-clear" "cider.clj-reload/reload-clear"]
+  "Nothing is remembered between reloads that would need clearing." [_] {})

@@ -111,6 +111,38 @@
 (check "java.lang.ArithmeticException" (:class (tool "test-stacktrace" :var "worse" :index 0)))
 (ev "(/ 1 0)")
 (check ["Divide by zero"] (all :message (ask {:op "analyze-last-stacktrace" :session session})))
+;; The inspector.
+(defn inspected [r] (read-string (:value r)))
+(defn shown [r] (apply str (map #(cond (string? %) % (= :newline (first %)) "\n" :else (second %)) (inspected r))))
+(let [r (first (ev "{:a {:b (range 100)}}" :inspect "true"))]
+  (assert (.contains (shown r) ":a = {:b (0 1 2 3 4 ...)}") (shown r))
+  (let [index (fn [r text] (some #(when (and (seq? %) (= text (second %))) (nth % 2)) (inspected r)))
+        r (tool "inspect-push" :idx (index r "{:b (0 1 2 3 4 ...)}"))
+        r (tool "inspect-push" :idx (index r "(0 1 2 3 4 ...)"))]
+    (check "(:a :b)" (:path r))
+    (assert (.contains (shown r) "showing page: 1 of 4") (shown r))
+    (assert (.contains (shown (tool "inspect-next-page")) " 32. 32"))
+    (check "(:a :b (nth 33))" (:path (tool "inspect-push" :idx (index (tool "cider/inspect-refresh") "33")))))
+  (assert (.contains (shown (tool "inspect-next-sibling")) "Value: 34"))
+  (assert (.contains (shown (tool "inspect-pop")) "showing page: 2 of 4")))
+(assert (.contains (shown (first (ev "[{:x 1 :y 2} {:x 3}]" :inspect "true"))) "●normal table"))
+(assert (.contains (shown (tool "inspect-toggle-view-mode")) "| # | :x |  :y |"))
+(doseq [code ["nil" "\"text\"" "(atom {:a 1})" "#'str" "*ns*" "String" "(ex-info \"no\" {:a 1})" "(int-array 3)" "#{1 2}" "(iterate inc 1)" "(promise)" "1/2" "(java.util.ArrayList. [1 2])"]]
+  (assert (seq (inspected (first (ev code :inspect "true")))) code))
+;; Tracing.
+(check "traced" (:var-status (tool "toggle-trace-var" :sym "shout")))
+(check "(tools-demo/shout \"a\")\n└─→ \"a!\"\n" (text :out (ev "(tools-demo/shout \"a\")")))
+(check "untraced" (:var-status (tool "toggle-trace-var" :sym "shout")))
+(check "" (text :out (ev "(tools-demo/shout \"a\")")))
+;; Taps come on the request that subscribed.
+(let [id (send! {:op "cider/tap-subscribe" :session session})
+      subscription (:cider/tap-subscribe (next-for id))]
+  (ev "(tap> {:tapped 1})")
+  (let [{:keys [idx summary]} (:cider/tap-value (next-for id))]
+    (check "{:tapped 1}" summary)
+    (assert (.contains (shown (tool "cider/tap-inspect" :idx idx)) ":tapped = 1")))
+  (tool "cider/tap-unsubscribe" :subscription subscription)
+  (await-status id "done"))
 (tool "undef" :sym "shout")
 (assert (not (some #{"shout"} (candidates "sho"))))
 ((:stop server))

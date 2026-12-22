@@ -33,6 +33,8 @@
      (doseq [n# ~(if (string? names) [names] names)] (swap! ops assoc n# op#))))
 
 (defonce ^{:doc "Name to a function of the message, for more in the :aux of `describe`."} aux (atom {}))
+(defonce ^{:doc "Functions of a message and a value. The first that returns a map has it sent instead of the printed value."}
+  value-replies (atom {}))
 (defonce ^:private afterwards (atom {}))
 (defn after-evaluation!
   "Have F called with each message that evaluated something, once it is done."
@@ -173,7 +175,7 @@
 
 ;; -- evaluation -----------------------------------------------------------------
 
-(defn- send-value! [msg f value]
+(defn- print-reply! [msg f value]
   (let [[s cut] (print-value msg f value)
         stream? (contains? #{"1" 1 "true"} (print-option msg "stream?"))
         extra (when cut {:status ["nrepl.middleware.print/truncated"]
@@ -181,6 +183,11 @@
     (.flush ^Writer *out*)
     (reply! msg (merge {:value s :ns (str (ns-name *ns*))} extra))
     stream?))
+
+(defn- send-value! [msg f value]
+  (if-let [other (some #(% msg value) (vals @value-replies))]
+    (do (.flush ^Writer *out*) (reply! msg other))
+    (print-reply! msg f value)))
 
 (defn- report! [msg ^Throwable e]
   (set! *e e)
