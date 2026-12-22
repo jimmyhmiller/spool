@@ -2,7 +2,8 @@
   "The commands of the spool program that are written in Clojure."
   (:require [clojure.main]
             [clojure.string :as str]
-            [spool.nrepl :as nrepl])
+            [spool.nrepl :as nrepl]
+            [spool.nrepl.tools])
   (:import (java.io File)))
 
 (defn- fail! [message]

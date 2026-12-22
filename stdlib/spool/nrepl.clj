@@ -32,6 +32,13 @@
   `(let [op# {:doc ~doc :run (fn [~msg] ~@body)}]
      (doseq [n# ~(if (string? names) [names] names)] (swap! ops assoc n# op#))))
 
+(defonce ^{:doc "Name to a function of the message, for more in the :aux of `describe`."} aux (atom {}))
+(defonce ^:private afterwards (atom {}))
+(defn after-evaluation!
+  "Have F called with each message that evaluated something, once it is done."
+  [k f]
+  (swap! afterwards assoc k f))
+
 ;; -- sessions -------------------------------------------------------------------
 
 (defn- writer [channel current]
@@ -130,6 +137,7 @@
                             (reset! bindings (get-thread-bindings)))))
                    (reset! replied true)
                    (done! msg)
+                   (doseq [f (vals @afterwards)] (f msg))
                    (catch ThreadDeath e
                      (when-not @replied (done! msg {:status ["interrupted"]}))
                      (throw e))
@@ -259,6 +267,9 @@
 (defop "clone" "Make a session, with the state of the message's own." [{:keys [session-id session] :as msg}]
   (let [made (new-session (when session-id session))]
     (swap! sessions assoc (:id made) made)
+    (reset! (:state made)
+      (cond-> (if session-id (dissoc @(:state session) :project) {})
+        (:client-name msg) (assoc :client (:client-name msg))))
     {:new-session (:id made)}))
 
 (defop "close" "End the session." [{:keys [session]}]
@@ -272,12 +283,12 @@
   (let [[major minor incremental] (map parse-long (re-seq #"\d+" s))]
     {:major (or major 0) :minor (or minor 0) :incremental (or incremental 0) :version-string s}))
 
-(defop "describe" "What this server is, and the ops that it has." [{:keys [verbose?]}]
+(defop "describe" "What this server is, and the ops that it has." [{:keys [verbose?] :as msg}]
   {:ops (into {} (map (fn [[n {:keys [doc]}]] [n (if verbose? {:doc doc} {})])) @ops)
    :versions {:clojure (assoc *clojure-version* :version-string (clojure-version))
               :nrepl (version-map "1.7.0")
               :java (version-map (System/getProperty "java.version"))}
-   :aux {:current-ns "user"}})
+   :aux (into {:current-ns "user"} (map (fn [[k f]] [k (f msg)])) @aux)})
 
 ;; -- connections ----------------------------------------------------------------
 
