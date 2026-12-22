@@ -131,30 +131,39 @@ cells
 moving-fibers
 callable-types
 unsupported
+overflow
+tooling
+compiling
+shutdown
+shared-refs
+shared-maps
+shared-agents
+shared-futures
+shared-channels
+shared-io
+shared-host
 EOF
+# The same programs built in other ways.
+xargs -P 6 -L 1 env <<EOF
 "$compiler" build --no-jit script.clj -o "$dir/fixed"
 SPOOL_PACK=0 "$compiler" build script.clj -o "$dir/unpacked"
 SPOOL_SYMBOLS=1 "$compiler" build script.clj -o "$dir/symbols"
+"$compiler" build --no-jit iso-instant.clj -o "$dir/iso-instant"
+DECLARATIVE_THREADS=1 "$compiler" build --no-jit batches.clj -o "$dir/batches-1"
+DECLARATIVE_THREADS=4 "$compiler" build --no-jit batches.clj -o "$dir/batches-4"
+"$compiler" build ffi-abi.clj --no-jit -o "$dir/ffi-fixed"
+"$compiler" build --no-jit eval.clj -o "$dir/eval-fixed"
+EOF
 nm "$dir/symbols" | grep -q ' k:'
 "$compiler" build -m app.main -o "$dir/main" > "$dir/compile.out"
 test ! -s "$dir/compile.out"
-"$compiler" build --no-jit iso-instant.clj -o "$dir/iso-instant"
-for jobs in 1 4; do
-    DECLARATIVE_THREADS=$jobs "$compiler" build --no-jit batches.clj -o "$dir/batches-$jobs"
-done
-for part in refs maps agents futures channels io host; do
-    "$compiler" build "shared-$part.clj" -o "$dir/shared-$part"
-done
 /usr/bin/clang -O3 -Wall -Werror -dynamiclib ffi-abi.c -o "$dir/ffi-abi.dylib"
 export COIL_TEST_ABI="$dir/ffi-abi.dylib"
-"$compiler" build ffi-abi.clj --no-jit -o "$dir/ffi-fixed"
 if /usr/bin/otool -L "$dir/ffi-abi" | grep -q '/libffi\.'; then
     echo 'Foreign calls must use the native bridge' >&2
     exit 1
 fi
-"$compiler" build --no-jit eval.clj -o "$dir/eval-fixed"
-for name in overflow tooling compiling shutdown; do "$compiler" build $name.clj -o "$dir/$name"; done
-# Three independent groups follow. The programs within each stay in
+# Four independent groups follow. The programs within each stay in
 # sequence, and a failed group prints its own output.
 (
 expect_output "loaded
@@ -275,6 +284,11 @@ for bad in 0 -1 4097 abc 18446744073709551616; do
     fi
     grep -q 'SPOOL_GC_HEADROOM_MB must be between 1 and 4096' invalid-headroom.out
 done
+) >"$dir/threads.log" 2>&1 & threads=$!
+(
+cd "$dir"
+unset SPOOL_HOME SPOOL_PATH CLASSPATH
+export SPOOL_NO_JIT=1
 expect_output "Thread limit OK" env SPOOL_MAX_NATIVE_THREADS=3 ./thread-limit
 expect_output "Cached pool OK" env SPOOL_MAX_NATIVE_THREADS=16 ./cached-pool
 expect_output "Virtual threads OK" env SPOOL_MAX_NATIVE_THREADS=3 ./virtual-threads
@@ -392,6 +406,7 @@ expect_output "Compiling OK" ./compiling
 failed=0
 wait "$live" || { cat "$dir/live.log" >&2; failed=1; }
 wait "$helpers" || { cat "$dir/helpers.log" >&2; failed=1; }
+wait "$threads" || { cat "$dir/threads.log" >&2; failed=1; }
 wait "$programs" || { cat "$dir/programs.log" >&2; failed=1; }
 [ "$failed" = 0 ] || exit 1
 echo 'AOT script, namespace, macro, channel, archive, native threads, async, fibers, FFI, collections, records, Vars, interaction and explicit eval passed'
