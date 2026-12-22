@@ -1,4 +1,4 @@
-;;; Darwin native coroutines. A fiber is pinned to one carrier, so addresses
+;;; Native coroutines. A fiber is pinned to one carrier, so addresses
 ;;; of thread locals and stack objects remain valid across a park. Only the
 ;;; pages the fiber actually uses are committed. The GC scans the parent
 ;;; stack during execution and the live stack range of a suspended context.
@@ -28,9 +28,15 @@
     (set! (.span s) (gc/stack-range)) (set! (.locals s) (gc/words size))
     (gc/on-free! raw (fnptr-of release)) s))
 ;;; A suspended stack ends in the registers that a call preserves: x19 to
-;;; x30 and d8 to d15. Pushing them there also makes them roots. Push them,
+;;; x30 and d8 to d15 on ARM, and rbp, rbx, r12 to r15 and the address to
+;;; return to on x86-64. Pushing them there also makes them roots. Push them,
 ;;; save the stack pointer, change to another one and pop what it has.
-(defn exchange! :cc (cc/NativeCc::C) [(save (ptr u64)) (to u64)] (-> void)
+(defn define-exchange [(exchange Code) (entry Code)] (-> Code)
+  (match (target-arch)
+    (Aarch64 []
+      `(do
+(const ~entry 88)
+(defn ~exchange :cc (cc/NativeCc::C) [(save (ptr u64)) (to u64)] (-> void)
   (p/machine-code (Aarch64)
     0xff 0x83 0x02 0xd1 0xf3 0x53 0x00 0xa9 0xf5 0x5b 0x01 0xa9 0xf7 0x63 0x02 0xa9
     0xf9 0x6b 0x03 0xa9 0xfb 0x73 0x04 0xa9 0xfd 0x7b 0x05 0xa9 0xe8 0x27 0x06 0x6d
@@ -38,13 +44,23 @@
     0x09 0x00 0x00 0xf9 0x3f 0x00 0x00 0x91 0xf3 0x53 0x40 0xa9 0xf5 0x5b 0x41 0xa9
     0xf7 0x63 0x42 0xa9 0xf9 0x6b 0x43 0xa9 0xfb 0x73 0x44 0xa9 0xfd 0x7b 0x45 0xa9
     0xe8 0x27 0x46 0x6d 0xea 0x2f 0x47 0x6d 0xec 0x37 0x48 0x6d 0xee 0x3f 0x49 0x6d
-    0xff 0x83 0x02 0x91 0xc0 0x03 0x5f 0xd6))
-;;; The first switch to a stack pops a frame that returns to the entry.
+    0xff 0x83 0x02 0x91 0xc0 0x03 0x5f 0xd6))))
+    (X86_64 []
+      `(do
+(const ~entry 48)
+(defn ~exchange :cc (cc/NativeCc::C) [(save (ptr u64)) (to u64)] (-> void)
+  (p/machine-code (X86_64)
+    0x55 0x53 0x41 0x54 0x41 0x55 0x41 0x56 0x41 0x57 0x48 0x89 0x27 0x48 0x89 0xf4
+    0x41 0x5f 0x41 0x5e 0x41 0x5d 0x41 0x5c 0x5b 0x5d 0xc3))))
+    (_ (p/error "Spool runs on x86-64 and AArch64"))))
+(define-exchange exchange! ENTRY)
+;;; The first switch to a stack pops a frame that returns to the entry. On
+;;; x86-64 that leaves the stack as a call would, 8 bytes off a multiple of 16.
 (defn reset! [(s (ptr Stack)) (entry (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (let [frame (- (+ (.base s) SIZE) (: 176 u64))]
     (for [i (range 0 (.count s))] (store! (index (.locals s) i) 0))
     (for [i (range 0 22)] (store! (index (p/cast (ptr u64) frame) i) 0))
-    (store! (p/cast (ptr u64) (+ frame 88)) (p/cast u64 (p/cast (ptr i8) entry)))
+    (store! (p/cast (ptr u64) (+ frame (cast u64 ENTRY))) (p/cast u64 (p/cast (ptr i8) entry)))
     (set! (.low (.span s)) frame)))
 (defn swap-locals! [(s (ptr Stack))] (-> void)
   (let [(mut loc) (.locals (sched/current)) (mut i) 0]

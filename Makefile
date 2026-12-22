@@ -3,12 +3,30 @@ OPT ?= --backend native -O2
 COIL ?= $(if $(SPOOL_COIL),$(SPOOL_COIL),$(if $(wildcard build/toolchain/bin/coil),$(abspath build/toolchain/bin/coil),coil))
 all: build/spool
 sources := $(shell find src -name '*.coil') src/jvm/java.rules Coil.toml
-build/darwin-arm64.o: src/ffi/darwin-arm64.S
+# The machine code of the system that this runs on. See tools/icu-names for
+# icu.o.
+ifeq ($(shell uname -s),Darwin)
+CC := /usr/bin/clang
+native := build/darwin-arm64.o build/image-arm64.o
+ffi-object := build/darwin-arm64.o
+libraries := -licucore -lz -lcompression
+else
+ifneq ($(shell uname -sm),Linux x86_64)
+$(error Spool runs on macOS with Apple Silicon and on Linux with x86-64, not on $(shell uname -sm))
+endif
+CC := $(or $(shell command -v clang),$(shell command -v cc))
+native := build/linux-x64.o
+ffi-object := build/linux-x64.o
+libraries := --link-flag $(CURDIR)/build/icu.o -licui18n -licuuc -lz -lm
+all build/stage0 build/spool-core build/spool build/corpus: build/icu.o
+endif
+export CC
+build/%.o: src/ffi/%.S
 	@mkdir -p build
-	/usr/bin/clang -c $< -o $@
-build/image-arm64.o: src/compiler/image-arm64.S
+	$(CC) -c $< -o $@
+build/%.o: src/compiler/%.S
 	@mkdir -p build
-	/usr/bin/clang -c $< -o $@
+	$(CC) -c $< -o $@
 members := $(sort $(wildcard runtime/compat/*.coil))
 # macOS make compares timestamps to the second. Compare the compiler and
 # flags of each successful build directly, including rapid option changes.
@@ -29,12 +47,14 @@ build/jvm-members.o: $(members) $(wildcard sdk/*.coil) tools/coil-module $(compi
 	@mkdir -p build
 	SPOOL_COIL="$(COIL)" SPOOL_OPT="$(OPT)" tools/coil-module --builtins $@ $(members)
 	@$(config) > $@.config
-objects := build/darwin-arm64.o build/image-arm64.o build/jvm-members.o
+objects := $(native) build/jvm-members.o
 build/libclj.a: $(sources) $(objects) $(compiler) $(call changed,build/libclj.a)
 	@mkdir -p build
 	$(build-coil) build src/launcher.coil --release --lib $(OPT) -o "$(abspath $@)"
-	/usr/bin/ar rcs $@ $(objects)
+	ar rcs $@ $(objects)
 	@$(config) > $@.config
+build/icu.o: tools/icu-names build/libclj.a
+	tools/icu-names build/libclj.a $@
 build/stage0: build/libclj.a bootstrap/host.ir bootstrap/character.bin tools/link-image
 	tools/link-image $@ stage0
 kernel := build/kernel.code build/kernel.compact build/kernel.host build/kernel.characters build/kernel.symbols
@@ -71,7 +91,7 @@ clean:
 
 build/corpus: $(sources) tests/corpus.coil $(objects) $(compiler) $(call changed,build/corpus)
 	@mkdir -p build
-	$(build-coil) build tests/corpus.coil --release $(OPT) -licucore -lz -lcompression $(foreach obj,$(objects),--link-flag "$(abspath $(obj))") -o "$(abspath $@)"
+	$(build-coil) build tests/corpus.coil --release $(OPT) $(libraries) $(foreach obj,$(objects),--link-flag "$(abspath $(obj))") -o "$(abspath $@)"
 	@$(config) > $@.config
 JOLT_ROOT ?= ../jolt
 .PHONY: corpus
@@ -91,8 +111,8 @@ test-core-async: build/spool
 test-host: build/spool
 	SPOOL_COIL="$(COIL)" tests/host/run
 
-build/heap-test: src/rt/heap.coil src/rt/scheduler.coil tests/heap.coil build/darwin-arm64.o $(compiler) $(call changed,build/heap-test)
-	$(build-coil) build tests/heap.coil --release $(OPT) --link-flag "$(abspath build/darwin-arm64.o)" -o "$(abspath $@)"
+build/heap-test: src/rt/heap.coil src/rt/scheduler.coil tests/heap.coil $(ffi-object) $(compiler) $(call changed,build/heap-test)
+	$(build-coil) build tests/heap.coil --release $(OPT) --link-flag "$(abspath $(ffi-object))" -o "$(abspath $@)"
 	@$(config) > $@.config
 .PHONY: test-heap test-jvm
 test-heap: build/heap-test

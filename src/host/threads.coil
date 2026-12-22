@@ -18,12 +18,12 @@
 (import "clj.collections" :as col)
 (import "clj.print" :as pr)
 (import "clj.bind" :as bind :use [arg opname])
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.atomic" :as atomic)
 (import "coil.math" :use [min max])
 (import "coil.string" :use [format!])
-(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i32) (ptr isize) (ptr i8) isize] (-> i32))
 (const NEW 0)
 (const RUNNING 1)
 (const BLOCKED 2)
@@ -49,10 +49,9 @@
 (defn label [(prefix String) (number i64)] (-> u64)
   (let [(mut b) (utf/builder)] (format! (mut b) "{}{}" prefix number) (v/finish! (mut b))))
 (defn processors [] (-> i64)
-  (let [(mut cores) (: 0 i32) (mut size) (: 4 isize)]
-    (when (!= 0 (sysctlbyname c"hw.activecpu" (mut cores) (mut size) (p/cast (ptr i8) 0) 0))
-      (panic "cannot query processor count"))
-    (cast i64 cores)))
+  (let [cores (plat/processors)]
+    (when (<= cores 0) (panic "cannot query processor count"))
+    cores))
 (defn exception! [(name String)] (-> u64) (v/raise! (v/two v/ERROR (v/intern name) 0)))
 (defn illegal-state! [] (-> u64) (exception! "java.lang.IllegalThreadStateException"))
 (defn alive? [(x u64)] (-> bool)
@@ -275,7 +274,7 @@
       (let [b (v/buffer 8) (mut node) (.head (sched/runtime))]
         (while (!= 0 node)
           (let [ctx (p/cast (ptr sched/Thread) node) (mut at) (.low ctx)]
-            ;; ARM64 frame records are aligned pairs of the caller FP and LR.
+            ;; A frame record is an aligned pair: the caller's, and the return address.
             (when (and (= x (.owner ctx)) (!= at 0))
               (set! at (& (+ at 15) 0xfffffffffffffff0))
               (while (< (+ at 8) (.high ctx))
@@ -421,17 +420,8 @@
         (when (and (alive? x) (not (.virtual (state x))))
           (set! m (col/assoc m x (stack-trace x))))
         (set! node (.next ctx)))) m))
-; CLOCK_THREAD_CPUTIME_ID is a nanosecond counter. Mach additionally
-; separates user and kernel time, in seconds and microseconds.
-(extern pthread_mach_thread_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u32))
-(extern thread_info :cc (cc/NativeCc::C) [u32 i32 (ptr i32) (ptr u32)] (-> i32))
 (defn thread-bean [] (-> (ptr u64)) (p/alloc-static u64))
 (defn allocation-disabled [] (-> (ptr i64)) (p/alloc-static i64))
-(defn user-ns [] (-> i64)
-  (let [port (pthread_mach_thread_np (sched/pthread_self)) (mut count) (: 10 u32)
-        info (p/cast (ptr i32) (gc/bytes! 40))]
-    (if (= 0 (thread_info port 3 info (mut count)))
-        (+ (* 1000000000 (p/cast i64 (load info))) (* 1000 (p/cast i64 (load (index info 1))))) -1)))
 (defn bean-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) x (load argv)]
     (cond (= nm "isThreadAllocatedMemorySupported") v/TRUE
@@ -445,8 +435,8 @@
           (= nm "setThreadCpuTimeEnabled") (do (v/put-d! x (arg (slice::new argv n) 1)) 0)
           (= nm "isThreadCpuTimeEnabled") (v/d x)
           (= (v/d x) v/FALSE) (v/small -1)
-          (= nm "getCurrentThreadUserTime") (v/integer (user-ns))
-          :else (v/integer (p/cast i64 (sched/clock_gettime_nsec_np 16))))))
+          (= nm "getCurrentThreadUserTime") (v/integer (plat/thread-user-time))
+          :else (v/integer (plat/thread-time)))))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0)]
     (cond (and (= cl "ManagementFactory") (= nm "getThreadMXBean")) (load (thread-bean))

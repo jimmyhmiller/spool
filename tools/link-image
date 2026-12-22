@@ -1,16 +1,36 @@
 #!/bin/sh
 # Link immutable literal streams and position-independent native code.
-# argc and argv arrive in x0 and x1. Pass the section table in x2.
+# argc and argv arrive in x0 and x1, or rdi and rsi. Pass the section table
+# in x2 or rdx.
 set -eu
 target=$1
 mode=$2
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/spool.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
+# How the assembler of each system names sections, symbols and local labels.
+if [ "$(uname -s)" = Darwin ]; then
+  linux=
+  cc=/usr/bin/clang
+  global=_
+  constants='.section __TEXT,__const'
+  addresses='.section __DATA_CONST,__const'
+  start='  adrp x2, Lsections@PAGE
+  add x2, x2, Lsections@PAGEOFF
+  b'
+else
+  linux=1
+  cc=${CC:-$(command -v clang || command -v cc)}
+  global=
+  constants='.section .rodata'
+  addresses='.section .data.rel.ro,"aw"'
+  start='  lea Lsections(%rip), %rdx
+  jmp'
+fi
 text_image() {
   if [ -z "${SPOOL_SYMBOLS:-}" ] && [ "${SPOOL_PACK:-1}" != 0 ] && [ -s "$1.compact" ]; then
     ln -s "$1.compact" "$dir/$2.code"
-    echo '.section __TEXT,__const'
+    echo "$constants"
   else
     ln -s "$1.code" "$dir/$2.code"
     echo '.text'
@@ -29,10 +49,10 @@ else
   ln -s "$root/bootstrap/host.ir" "$dir/host"
   touch "$dir/kernel.data" "$dir/kernel.code"
 fi
-entry=_spool_main
+entry=${global}spool_main
 if [ "$mode" = app ]; then
-  entry=_spool_app
-  if [ "${5:-jit}" = no-jit ]; then entry=_spool_fixed; fi
+  entry=${global}spool_app
+  if [ "${5:-jit}" = no-jit ]; then entry=${global}spool_fixed; fi
   ln -s "$3.data" "$dir/app.data"
   app_section=$(text_image "$3" app)
   ln -s "$3.jar" "$dir/resources"
@@ -47,18 +67,16 @@ fi
 if [ "$mode" = app ] && [ -s "$3.java.data" ]; then
   ln -s "$3.java.data" "$dir/java.data"
   java_section=$(text_image "$3.java" java)
-  if [ "$entry" = _spool_fixed ]; then entry=_spool_fixed_java; fi
+  if [ "$entry" = "${global}spool_fixed" ]; then entry=${global}spool_fixed_java; fi
 else
   touch "$dir/java.data" "$dir/java.code"
 fi
 cat >"$dir/image.s" <<ASM
 .text
 .p2align 4
-.globl _main
-_main:
-  adrp x2, Lsections@PAGE
-  add x2, x2, Lsections@PAGEOFF
-  b $entry
+.globl ${global}main
+${global}main:
+$start $entry
 $kernel_section
 .p2align 4
 Lkernel_text:
@@ -75,7 +93,7 @@ Ljava_text:
 .incbin "java.code"
 Ljava_text_end:
 
-.section __TEXT,__const
+$constants
 .p2align 4
 Lhost:
 .incbin "host"
@@ -100,7 +118,7 @@ Lresources:
 .incbin "resources"
 Lresources_end:
 
-.section __DATA_CONST,__const
+$addresses
 .p2align 3
 Lsections:
 .quad Lhost, Lhost_end-Lhost
@@ -113,6 +131,7 @@ Lsections:
 .quad Ljava_data, Ljava_data_end-Ljava_data
 .quad Ljava_text, Ljava_text_end-Ljava_text
 ASM
+[ -z "$linux" ] || echo '.section .note.GNU-stack,"",@progbits' >>"$dir/image.s"
 # Name every compiled function for profilers and debuggers.
 if [ -n "${SPOOL_SYMBOLS:-}" ]; then
   symbols() {
@@ -125,7 +144,11 @@ if [ -n "${SPOOL_SYMBOLS:-}" ]; then
     symbols Ljava_text "$3.java.symbols" >>"$dir/image.s"
   fi
 fi
-(cd "$dir" && /usr/bin/clang -c image.s -o image.o)
+(cd "$dir" && "$cc" -c image.s -o image.o)
+# The external functions that an object or a library defines.
+defined() {
+  if [ -n "$linux" ]; then nm -g --defined-only "$1" | awk 'NF == 3 { print $3 }'; else /usr/bin/nm -gjU "$1"; fi
+}
 # The static native libraries of a program, with one argument of the linker on
 # each line. The program looks their functions up by name.
 natives=${4:-}
@@ -134,14 +157,14 @@ if [ -n "$natives" ]; then
   IFS='
 '
   set -f
-  set -- $natives -Wl,-export_dynamic
+  set -- $natives $(if [ -n "$linux" ]; then echo -Wl,--export-dynamic; else echo -Wl,-export_dynamic; fi)
 else
   set --
 fi
 # A REPL and a JIT-enabled app can load new .coil namespaces. A fixed
 # executable retains just the entries of the objects it actually links.
-if [ "$mode" = cli ] || [ "$entry" = _spool_app ]; then
-  for symbol in $(/usr/bin/nm -gjU "$root/build/libclj.a" | grep '^_spool_v1_'); do
+if [ "$mode" = cli ] || [ "$entry" = "${global}spool_app" ]; then
+  for symbol in $(defined "$root/build/libclj.a" | grep "^${global}spool_v1_"); do
     set -- "$@" "-Wl,-u,$symbol"
   done
 fi
@@ -151,12 +174,21 @@ if [ -n "$coil_objects" ]; then
   set -f
   for obj in $coil_objects; do
     set -- "$@" "$obj"
-    for symbol in $(/usr/bin/nm -gjU "$obj" | grep '^_spool_entry_'); do
+    for symbol in $(defined "$obj" | grep "^${global}spool_entry_"); do
       set -- "$@" "-Wl,-u,$symbol"
     done
   done
 fi
-if [ "$mode" = app ] && [ -z "${SPOOL_SYMBOLS:-}" ]; then
-  set -- -Wl,-x "$@"
+strip=
+if [ "$mode" = app ] && [ -z "${SPOOL_SYMBOLS:-}" ]; then strip=1; fi
+if [ -n "$linux" ]; then
+  # The program finds its own functions by name, as those of a library.
+  set -- "$dir/image.o" "$root/build/libclj.a" "$root/build/icu.o" "$@" -Wl,--gc-sections -Wl,--as-needed \
+    "-Wl,--export-dynamic-symbol=spool_v1_*" "-Wl,--export-dynamic-symbol=spool_entry_*" \
+    -licui18n -licuuc -lz -lm -ldl -lpthread
+  if [ -n "$strip" ]; then set -- -Wl,-x "$@"; fi
+else
+  if [ -n "$strip" ]; then set -- -Wl,-x "$@"; fi
+  set -- -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" "$@" -licucore -lz -lcompression
 fi
-/usr/bin/clang -Wl,-dead_strip "$dir/image.o" "$root/build/libclj.a" "$@" -licucore -lz -lcompression -o "$target"
+"$cc" "$@" -o "$target"

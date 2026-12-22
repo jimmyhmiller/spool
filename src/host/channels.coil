@@ -21,14 +21,14 @@
 (import "coil.math" :use [min max])
 (import "coil.string" :use [format!])
 (import "coil.os" :as sys)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 
 (extern fsync :cc (cc/NativeCc::C) [i32] (-> i32))
 (extern pread :cc (cc/NativeCc::C) [i32 (ptr i8) i64 i64] (-> i64))
 (extern pwrite :cc (cc/NativeCc::C) [i32 (ptr i8) i64 i64] (-> i64))
-(extern fstat :cc (cc/NativeCc::C) [i32 (ptr path/Stat)] (-> i32))
-(defstruct Flock [(start i64) (length i64) (pid i32) (kind i16) (whence i16)])
+(extern fstat :cc (cc/NativeCc::C) [i32 (ptr plat/Stat)] (-> i32))
 (defn modes [] (-> (ptr u64)) (p/alloc-static u64))
 (defn regions [] (-> (ptr u64)) (p/alloc-static u64))
 (defn mode-name :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -49,7 +49,7 @@
 (defn denied! [(write bool)] (-> u64)
   (nb/exception! (if write "java.nio.channels.NonWritableChannelException" "java.nio.channels.NonReadableChannelException")))
 (defn size [(x u64)] (-> i64)
-  (let [(mut stat) (zeroed path/Stat)]
+  (let [(mut stat) (zeroed plat/Stat)]
     (if (= 0 (fstat (fd x) (mut stat))) (.size stat) -1)))
 (defn channel [(stream u64) (flags i64)] (-> u64)
   (let [x (if (!= 0 (v/d stream)) 0
@@ -166,15 +166,15 @@
         (v/put! (v/a all) n r) (set! n (+ 1 n))))
     (for [j (range n (v/length all))] (v/put! (v/a all) j 0))
     (v/set-length! all n) found))
-(defstruct LockRequest [(flock Flock) (fd i32) (command i32) (error i64)])
+(defstruct LockRequest [(flock plat/Flock) (fd i32) (command i32) (error i64)])
 (defn request-lock :cc (cc/NativeCc::C) [(data u64)] (-> i64)
   (let [q (p/cast (ptr LockRequest) data) r (io/fcntl (.fd q) (.command q) (mut (.flock q)))]
     (when (< r 0) (set! (.error q) (sys/errno)))
     (cast i64 r)))
 ; The result is 0 or the error number.
 (defn apply-lock! [(ch u64) (pos i64) (len i64) (kind i16) (wait bool)] (-> i64)
-  (let [(mut q) (LockRequest :flock (Flock :start pos :length len :pid 0 :kind kind :whence 0)
-                             :fd (fd ch) :command (if wait 9 8) :error 0)]
+  (let [(mut q) (LockRequest :flock (plat/Flock :start pos :length len :pid 0 :kind kind :whence 0)
+                             :fd (fd ch) :command (if wait plat/F-SETLKW plat/F-SETLK) :error 0)]
     (sched/block! (fnptr-of request-lock) (p/cast u64 (p/cast (ptr LockRequest) (mut q))))
     (.error q)))
 (defn lock-error! [(code i64)] (-> u64) (input/err! (sys/errno-message code)))
@@ -200,13 +200,13 @@
                      (if (= v/TRUE (v/c data)) "shared" "exclusive") (if valid "valid" "invalid"))
             (v/finish! (mut b)))
           (not (io/use! (owner ch))) (closed!)
-          :else (let [code (if valid (apply-lock! ch pos len 2 false) 0)]
+          :else (let [code (if valid (apply-lock! ch pos len plat/F-UNLCK false) 0)]
                   (io/unuse! (owner ch))
                   (if (!= 0 code) (lock-error! code) (do (v/put-d! r 0) 0))))))
 (defn lock! [(x u64) (args (slice u64)) (wait bool)] (-> u64)
   (let [pos (num (arg args 0) 0) amount (num (arg args 1) 0) shared (= v/TRUE (arg args 2))
         len (if (= 0 amount) (- 9223372036854775807 (max 0 pos)) amount)
-        (mut stat) (zeroed path/Stat)]
+        (mut stat) (zeroed plat/Stat)]
     (cond (not (allowed? x (if shared os/READ os/WRITE))) (denied! (not shared))
           (< pos 0) (v/illegal! "Negative position") (< len 0) (v/illegal! "Negative size")
           (> pos (- 9223372036854775807 len)) (v/illegal! "Negative position + size")
@@ -214,9 +214,9 @@
           :else
           (let [r (v/make v/BOX len (p/cast u64 (.dev stat)) (.inode stat) (p/cast u64 pos) v/TRUE)]
             (if (not (claim! x r)) (nb/exception! "java.nio.channels.OverlappingFileLockException")
-              (let [code (apply-lock! x pos len (if shared 1 3) wait)]
+              (let [code (apply-lock! x pos len (if shared plat/F-RDLCK plat/F-WRLCK) wait)]
                 (when (!= code 0) (v/put-d! r 0))
-                (cond (and (not wait) (or (= 35 code) (= 13 code))) 0
+                (cond (and (not wait) (or (= plat/EAGAIN code) (= 13 code))) 0
                       (!= code 0) (lock-error! code)
                       :else (obj/parallel "sun.nio.ch.FileLockImpl" (v/make v/BOX 0 x r (v/boolean shared) 0)
                               "isValid release close position size channel acquiredBy overlaps isShared toString"

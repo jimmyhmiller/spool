@@ -1,0 +1,445 @@
+;;; What macOS and Linux number, name or lay out differently. The rest of the
+;;; runtime asks here and does not know which system it runs on. The machine
+;;; code of each is in src/ffi/darwin-arm64.S and src/ffi/linux-x64.S.
+(module clj.platform)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+(import "coil.libc" :as c)
+(import "coil.os" :as os)
+(import "coil.string" :use [from-cstr])
+
+(defn no-wasm [] (-> Code) (p/error "Spool runs on macOS and Linux"))
+
+;;; Error numbers. The ones that both systems share are written out in place.
+(const EAGAIN (os/os-pick 11 35 0))
+(const ENOTEMPTY (os/os-pick 39 66 0))
+(const ETIMEDOUT (os/os-pick 110 60 0))
+
+;;; The cell of this thread's error number, which every foreign call saves.
+(os/os-pick
+  (do (extern __errno_location :cc (cc/NativeCc::C) [] (-> (ptr i32)))
+      (defn errno-cell :inline (Always) [] (-> (ptr i32)) (__errno_location)))
+  (do (extern __error :cc (cc/NativeCc::C) [] (-> (ptr i32)))
+      (defn errno-cell :inline (Always) [] (-> (ptr i32)) (__error)))
+  (no-wasm))
+
+;;; Flags of open.
+(const O-WRONLY 1)
+(const O-RDWR 2)
+(const O-CREAT (os/os-pick 0x40 0x200 0))
+(const O-EXCL (os/os-pick 0x80 0x800 0))
+(const O-TRUNC (os/os-pick 0x200 0x400 0))
+(const O-APPEND (os/os-pick 0x400 0x8 0))
+(const O-SYNC (os/os-pick 0x101000 0x80 0))
+(const O-DSYNC (os/os-pick 0x1000 0x400000 0))
+(const O-NOFOLLOW (os/os-pick 0x20000 0x100 0))
+(const O-CLOEXEC (os/os-pick 0x80000 0x1000000 0))
+
+;;; Commands of fcntl and ioctl, and the kinds of file locks.
+(const F-DUPFD-CLOEXEC (os/os-pick 1030 67 0))
+(const F-SETLK (os/os-pick 6 8 0))
+(const F-SETLKW (os/os-pick 7 9 0))
+(const F-RDLCK (os/os-pick 0 1 0))
+(const F-WRLCK (os/os-pick 1 3 0))
+(const F-UNLCK 2)
+(const FIONREAD (os/os-pick 0x541b 0x4004667f 0))
+(os/os-pick
+  (defstruct Flock [(kind i16) (whence i16) (start i64) (length i64) (pid i32)])
+  (defstruct Flock [(start i64) (length i64) (pid i32) (kind i16) (whence i16)])
+  (no-wasm))
+
+;;; Memory. A reservation takes no memory until something is written there.
+(const MAP-RESERVE (os/os-pick 0x4022 0x1002 0))
+(const MS-SYNC (os/os-pick 4 16 0))
+
+;;; Dynamic libraries.
+(const LIBRARY-SUFFIX (os/os-pick ".so" ".dylib" ""))
+(const RTLD-NOW (os/os-pick 2 6 0))
+(const RTLD-OWN (os/os-pick 2 262 0))
+(defn all-libraries [] (-> (ptr i8)) (p/cast (ptr i8) (os/os-pick (: 0 i64) (: -2 i64) (: 0 i64))))
+
+;;; Names that programs ask for.
+(const NAME (os/os-pick "linux" "darwin" ""))
+(const JAVA-NAME (os/os-pick "Linux" "Mac OS X" ""))
+(defn machine-name [] (-> Code)
+  (match (target-arch)
+    (X86_64 [] `"amd64")
+    (Aarch64 [] `"aarch64")
+    (_ (p/error "Spool runs on x86-64 and AArch64"))))
+(const JAVA-MACHINE (machine-name))
+
+;;; The status of a file. Linux has the time of its creation elsewhere: see
+;;; birth!, which puts it into words that the system leaves unused.
+(os/os-pick
+  (defstruct Stat
+    [(dev u64) (inode u64) (links u64) (mode u32) (uid u32) (gid u32) (padding u32)
+     (rdev u64) (size i64) (block-size i64) (blocks i64)
+     (atime i64) (atime-ns i64) (mtime i64) (mtime-ns i64) (ctime i64) (ctime-ns i64)
+     (birth i64) (birth-ns i64) (spare i64)])
+  (defstruct Stat
+    [(dev i32) (mode u16) (links u16) (inode u64) (uid u32) (gid u32) (rdev i32) (padding u32)
+     (atime i64) (atime-ns i64) (mtime i64) (mtime-ns i64) (ctime i64) (ctime-ns i64)
+     (birth i64) (birth-ns i64) (size i64) (blocks i64) (block-size i32) (flags u32)
+     (gen u32) (spare i32) (q1 i64) (q2 i64)])
+  (no-wasm))
+(os/os-pick
+  (do
+    (extern statx :cc (cc/NativeCc::C) [i32 (ptr i8) i32 u32 (ptr u8)] (-> i32))
+    (defn birth! [(name (ptr i8)) (follow bool) (st (ptr Stat))] (-> void)
+      ; AT_FDCWD, AT_SYMLINK_NOFOLLOW and STATX_BTIME. A file system without
+      ; the time has that of the last change, as in Java.
+      (let [(mut buf) (zeroed (array u64 32)) at (p/cast (ptr u8) (mut buf))]
+        (if (and (= 0 (statx -100 name (if follow 0 0x100) 0x800 at)) (!= 0 (& 0x800 (load (p/cast (ptr u32) at)))))
+          (do (set! (.birth st) (load (p/cast (ptr i64) (index at 80))))
+              (set! (.birth-ns st) (cast i64 (load (p/cast (ptr u32) (index at 88))))))
+          (do (set! (.birth st) (.mtime st)) (set! (.birth-ns st) (.mtime-ns st)))))))
+  (defn birth! [(name (ptr i8)) (follow bool) (st (ptr Stat))] (-> void) (do))
+  (no-wasm))
+
+;;; Permissions have 16 bits on macOS and 32 on Linux.
+(os/os-pick
+  (do
+    (extern chmod :cc (cc/NativeCc::C) [(ptr i8) u32] (-> i32))
+    (defn chmod! [(name (ptr i8)) (mode i64)] (-> bool) (= 0 (chmod name (p/cast u32 mode))))
+    (extern posix_spawn_file_actions_addopen :cc (cc/NativeCc::C) [(ptr u64) i32 (ptr i8) i32 u32] (-> i32))
+    (defn spawn-open! [(actions (ptr u64)) (fd i32) (name (ptr i8)) (flags i32)] (-> i32)
+      (posix_spawn_file_actions_addopen actions fd name flags 0o666)))
+  (do
+    (extern chmod :cc (cc/NativeCc::C) [(ptr i8) u16] (-> i32))
+    (defn chmod! [(name (ptr i8)) (mode i64)] (-> bool) (= 0 (chmod name (p/cast u16 mode))))
+    (extern posix_spawn_file_actions_addopen :cc (cc/NativeCc::C) [(ptr u64) i32 (ptr i8) i32 u16] (-> i32))
+    (defn spawn-open! [(actions (ptr u64)) (fd i32) (name (ptr i8)) (flags i32)] (-> i32)
+      (posix_spawn_file_actions_addopen actions fd name flags 0o666)))
+  (no-wasm))
+
+;;; The file system that a file is on.
+(defstruct Volume
+  [(block i64) (blocks u64) (free u64) (avail u64) (readonly bool) (type (array u8 256)) (device (array u8 1024))])
+(defn copy-text! [(to (ptr u8)) (room i64) (from (ptr i8))] (-> void)
+  (let [n (min (cast i64 (c/strlen from)) (- room 1))]
+    (c/memcpy (p/cast (ptr i8) to) from (cast isize n)) (store! (index to n) 0)))
+(os/os-pick
+  (do
+    (defstruct FileSystemStat
+      [(type i64) (block i64) (blocks u64) (free u64) (avail u64) (files u64) (ffree u64) (id u64)
+       (name-size i64) (fragment i64) (flags i64) (spare (array i64 4))])
+    (extern statfs :cc (cc/NativeCc::C) [(ptr i8) (ptr FileSystemStat)] (-> i32))
+    (extern stat :cc (cc/NativeCc::C) [(ptr i8) (ptr Stat)] (-> i32))
+    (extern setmntent :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+    (extern endmntent :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+    ; The device, folder, type and options, and two numbers.
+    (extern getmntent_r :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8)) (ptr i8) i32] (-> (ptr (ptr i8))))
+    ; The last mount of the device hides those before it.
+    (defn volume! [(name (ptr i8)) (out (ptr Volume))] (-> bool)
+      (let [(mut fs) (zeroed FileSystemStat) (mut own) (zeroed Stat)]
+        (if (or (!= 0 (statfs name (mut fs))) (!= 0 (stat name (mut own)))) false
+          (let [table (setmntent c"/proc/self/mounts" c"r") (mut row) (zeroed (array (ptr i8) 5))
+                (mut text) (zeroed (array u8 8192)) (mut more) (!= 0 (p/cast u64 table))]
+            (set! (.block out) (.block fs)) (set! (.blocks out) (.blocks fs))
+            (set! (.free out) (.free fs)) (set! (.avail out) (.avail fs)) (set! (.readonly out) (!= 0 (& 1 (.flags fs))))
+            (while more
+              (if (= 0 (p/cast u64 (getmntent_r table (p/cast (ptr (ptr i8)) (mut row)) (p/cast (ptr i8) (mut text)) 8192)))
+                (set! more false)
+                (let [(mut st) (zeroed Stat)]
+                  (when (and (= 0 (stat (get row 1) (mut st))) (= (.dev st) (.dev own)))
+                    (copy-text! (p/cast (ptr u8) (mut (.device out))) 1024 (get row 0))
+                    (copy-text! (p/cast (ptr u8) (mut (.type out))) 256 (get row 2))))))
+            (when (!= 0 (p/cast u64 table)) (endmntent table) (do))
+            true)))))
+  (do
+    (defstruct FileSystemStat
+      [(block u32) (io-size i32) (blocks u64) (free u64) (avail u64) (files u64) (ffree u64)
+       (id u64) (owner u32) (type u32) (flags u32) (subtype u32)
+       (type-name (array u8 16)) (folder (array u8 1024)) (device (array u8 1024)) (spare (array u32 8))])
+    (extern statfs :cc (cc/NativeCc::C) [(ptr i8) (ptr FileSystemStat)] (-> i32))
+    (defn volume! [(name (ptr i8)) (out (ptr Volume))] (-> bool)
+      (let [(mut fs) (zeroed FileSystemStat)]
+        (if (!= 0 (statfs name (mut fs))) false
+          (do (set! (.block out) (cast i64 (.block fs))) (set! (.blocks out) (.blocks fs))
+              (set! (.free out) (.free fs)) (set! (.avail out) (.avail fs)) (set! (.readonly out) (!= 0 (& 1 (.flags fs))))
+              (copy-text! (p/cast (ptr u8) (mut (.type out))) 256 (p/cast (ptr i8) (mut (.type-name fs))))
+              (copy-text! (p/cast (ptr u8) (mut (.device out))) 1024 (p/cast (ptr i8) (mut (.device fs))))
+              true)))))
+  (no-wasm))
+
+;;; Clocks, in nanoseconds. That of now goes on while the machine sleeps, and
+;;; the one of uptime does not.
+(os/os-pick
+  (do
+    (extern clock_gettime :cc (cc/NativeCc::C) [i32 (ptr i64)] (-> i32))
+    (defn clock [(id i32)] (-> i64)
+      (let [(mut time) [0 0]] (clock_gettime id (p/cast (ptr i64) (mut time))) (+ (* 1000000000 (get time 0)) (get time 1))))
+    (defn now [] (-> i64) (clock 7))
+    (defn uptime [] (-> i64) (clock 1))
+    (defn thread-time [] (-> i64) (clock 3))
+    (extern getrusage :cc (cc/NativeCc::C) [i32 (ptr i64)] (-> i32))
+    ; RUSAGE_THREAD. The seconds and microseconds of the user come first.
+    (defn thread-user-time [] (-> i64)
+      (let [(mut use) (zeroed (array i64 18))]
+        (if (= 0 (getrusage 1 (p/cast (ptr i64) (mut use)))) (+ (* 1000000000 (get use 0)) (* 1000 (get use 1))) -1))))
+  (do
+    (extern clock_gettime_nsec_np :cc (cc/NativeCc::C) [i32] (-> u64))
+    (defn now [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 6)))
+    (defn uptime [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 8)))
+    (defn thread-time [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 16)))
+    (extern pthread_self :as "pthread_self" :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+    (extern pthread_mach_thread_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u32))
+    (extern thread_info :cc (cc/NativeCc::C) [u32 i32 (ptr i32) (ptr u32)] (-> i32))
+    ; Mach separates user and kernel time, in seconds and microseconds.
+    (defn thread-user-time [] (-> i64)
+      (let [port (pthread_mach_thread_np (pthread_self)) (mut count) (: 10 u32)
+            (mut words) (zeroed (array i32 10)) info (p/cast (ptr i32) (mut words))]
+        (if (= 0 (thread_info port 3 info (mut count)))
+          (+ (* 1000000000 (p/cast i64 (load info))) (* 1000 (p/cast i64 (load (index info 1))))) -1))))
+  (no-wasm))
+
+;;; The machine.
+(os/os-pick
+  (do
+    (extern sysconf :cc (cc/NativeCc::C) [i32] (-> i64))
+    (extern sched_getaffinity :cc (cc/NativeCc::C) [i32 i64 (ptr u64)] (-> i32))
+    ; _SC_PHYS_PAGES and _SC_PAGESIZE. The result is 0 if it is not known.
+    (defn physical-memory [] (-> i64)
+      (let [pages (sysconf 85) size (sysconf 30)] (if (or (< pages 0) (< size 0)) 0 (* pages size))))
+    ; The processors that this process may use.
+    (defn processors [] (-> i64)
+      (let [(mut set) (zeroed (array u64 128)) (mut n) 0]
+        (if (!= 0 (sched_getaffinity 0 1024 (p/cast (ptr u64) (mut set)))) (sysconf 84)
+          (do (for [i (range 0 128)]
+                (let [(mut word) (get set i)]
+                  (while (!= 0 word) (set! word (& word (p/isub word (: 1 u64)))) (set! n (+ n 1)))))
+              n)))))
+  (do
+    (extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr isize) (ptr i8) isize] (-> i32))
+    (defn physical-memory [] (-> i64)
+      (let [(mut size) 0 (mut width) (p/cast isize 8)]
+        (if (!= 0 (sysctlbyname c"hw.memsize" (p/cast (ptr i8) (mut size)) (mut width) (p/cast (ptr i8) 0) 0)) 0 size)))
+    (defn processors [] (-> i64)
+      (let [(mut cores) (: 0 i32) (mut size) (: 4 isize)]
+        (if (!= 0 (sysctlbyname c"hw.activecpu" (p/cast (ptr i8) (mut cores)) (mut size) (p/cast (ptr i8) 0) 0)) 0
+          (cast i64 cores)))))
+  (no-wasm))
+
+;;; A lock for a few words, in a word that begins as 0. Its waiters sleep.
+(os/os-pick
+  (do
+    (extern syscall :cc (cc/NativeCc::C) [i64 ...] (-> i64))
+    ; 0 is free, 1 is held, and 2 is held with others that may be asleep.
+    ; The numbers are SYS_futex, FUTEX_WAIT_PRIVATE and FUTEX_WAKE_PRIVATE.
+    (defn lock-slow! :inline (Never) [(cell (ptr i64))] (-> void)
+      (let [(mut spins) 0]
+        (while (and (< spins 100) (!= 0 (atomic/read cell))) (pause-cpu!) (set! spins (+ spins 1)))
+        (while (!= 0 (atomic/xchg cell 2))
+          (syscall 202 cell (: 128 i64) (: 2 i64) (: 0 i64)) (do))))
+    (defn lock! [(cell (ptr i64))] (-> void) (when (!= 0 (atomic/cas cell 0 1)) (lock-slow! cell)))
+    (defn unlock! [(cell (ptr i64))] (-> void)
+      (when (= 2 (atomic/xchg cell 0)) (syscall 202 cell (: 129 i64) (: 1 i64)) (do))))
+  (do
+    (extern os_unfair_lock_lock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+    (extern os_unfair_lock_unlock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
+    (defn lock! [(cell (ptr i64))] (-> void) (os_unfair_lock_lock (p/cast (ptr u32) cell)))
+    (defn unlock! [(cell (ptr i64))] (-> void) (os_unfair_lock_unlock (p/cast (ptr u32) cell))))
+  (no-wasm))
+
+;;; Threads.
+(const DETACHED (os/os-pick 1 2 0))
+(os/os-pick
+  (do
+    (extern pthread_cond_clockwait :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i64)] (-> i32))
+    ; Wait for so many nanoseconds at most.
+    (defn wait-for! [(cond (ptr i8)) (mutex (ptr i8)) (nanos i64)] (-> i32)
+      (let [start (uptime) end (if (> nanos (- 9223372036854775807 start)) 9223372036854775807 (+ start nanos))
+            (mut time) [(/ end 1000000000) (% end 1000000000)]]
+        (pthread_cond_clockwait cond mutex 1 (p/cast (ptr i64) (mut time)))))
+    (extern pthread_self :cc (cc/NativeCc::C) [] (-> u64))
+    (extern pthread_getattr_np :cc (cc/NativeCc::C) [u64 (ptr i8)] (-> i32))
+    (extern pthread_attr_getstack :cc (cc/NativeCc::C) [(ptr i8) (ptr u64) (ptr u64)] (-> i32))
+    (extern pthread_attr_destroy :as "pthread_attr_destroy" :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+    ; The first thread's stack can have no limit. Use the size that the
+    ; others have.
+    (const MOST-STACK 8388608)
+    (defn stack! [(low (ptr u64)) (high (ptr u64))] (-> void)
+      (let [(mut attr) (zeroed (array u64 8)) at (p/cast (ptr i8) (mut attr)) (mut base) (: 0 u64) (mut size) (: 0 u64)]
+        (when (or (!= 0 (pthread_getattr_np (pthread_self) at)) (!= 0 (pthread_attr_getstack at (mut base) (mut size))))
+          (panic "cannot find the stack of a thread"))
+        (pthread_attr_destroy at)
+        (store! high (+ base size))
+        (store! low (if (> size (cast u64 MOST-STACK)) (- (+ base size) (cast u64 MOST-STACK)) base))))
+    ; The system maps the first thread's stack as far as it has been used.
+    (defn extend-stack! [(at u64)] (-> void) (store! (p/cast (ptr u64) at) 0))
+    ; A word of thread-local storage, as a distance from the thread pointer.
+    (extern spool_thread_slot :cc (cc/NativeCc::C) [] (-> i64))
+    (defn thread-slot! [] (-> i64) (spool_thread_slot)))
+  (do
+    (extern pthread_cond_timedwait_relative_np :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr i64)] (-> i32))
+    (defn wait-for! [(cond (ptr i8)) (mutex (ptr i8)) (nanos i64)] (-> i32)
+      (let [(mut time) [(/ nanos 1000000000) (% nanos 1000000000)]]
+        (pthread_cond_timedwait_relative_np cond mutex (p/cast (ptr i64) (mut time)))))
+    (extern pthread_get_stacksize_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+    (extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+    (defn stack! [(low (ptr u64)) (high (ptr u64))] (-> void)
+      (let [top (pthread_get_stackaddr_np (pthread_self))]
+        (store! high top) (store! low (- top (pthread_get_stacksize_np (pthread_self))))))
+    (defn extend-stack! [(at u64)] (-> void) (do))
+    ; The slot of a pthread key can be read directly. It is twice as fast as a
+    ; Mach-O thread local.
+    (extern pthread_key_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8)] (-> i32))
+    (defn thread-slot! [] (-> i64)
+      (let [(mut k) (: 0 u64)]
+        (when (!= 0 (pthread_key_create (mut k) (p/cast (ptr i8) 0))) (panic "cannot create a pthread key"))
+        (p/cast i64 k))))
+  (no-wasm))
+
+;;; Signals. A handler is an address, or 0 for what the system does and 1 for
+;;; nothing. All run on the signal stack, if the thread has one.
+(const SIGBUS (os/os-pick 7 10 0))
+(const SIGSEGV 11)
+(const SIGPIPE 13)
+(os/os-pick
+  (do
+    (const ACTION-WORDS 19)
+    (const FAULT-ADDRESS 2)
+    (const FLAGS-WORD 17)
+    (const FLAGS-SHIFT 0)
+    (const SA-INFO 4)
+    (const SA-STACK 0x08000000)
+    (const SA-RESTART 0x10000000)
+    (defn stack-record [(at u64) (size u64) (on bool)] (-> (array u64 3)) [at (if on (: 0 u64) (: 2 u64)) size]))
+  (do
+    (const ACTION-WORDS 2)
+    (const FAULT-ADDRESS 3)
+    (const FLAGS-WORD 1)
+    (const FLAGS-SHIFT 32)
+    (const SA-INFO 64)
+    (const SA-STACK 1)
+    (const SA-RESTART 2)
+    (defn stack-record [(at u64) (size u64) (on bool)] (-> (array u64 3)) [at size (if on (: 0 u64) (: 4 u64))]))
+  (no-wasm))
+(extern sigaction :cc (cc/NativeCc::C) [i32 (ptr u64) (ptr u64)] (-> i32))
+(extern sigaltstack :cc (cc/NativeCc::C) [(ptr u64) (ptr u64)] (-> i32))
+(defn handle! [(signal i32) (handler u64) (flags i64)] (-> i32)
+  (let [(mut action) (zeroed (array u64 ACTION-WORDS))]
+    (set! action 0 handler)
+    (set! action FLAGS-WORD (p/cast u64 (<< (if (= flags 0) 0 (| flags SA-STACK)) FLAGS-SHIFT)))
+    (sigaction signal (p/cast (ptr u64) (mut action)) (p/cast (ptr u64) 0))))
+(defn handler-of [(signal i32)] (-> u64)
+  (let [(mut action) (zeroed (array u64 ACTION-WORDS))]
+    (sigaction signal (p/cast (ptr u64) 0) (p/cast (ptr u64) (mut action))) (get action 0)))
+(defn signal-stack! [(at u64) (size i64) (on bool)] (-> i32)
+  (let [(mut place) (stack-record at (p/cast u64 size) on)]
+    (sigaltstack (p/cast (ptr u64) (mut place)) (p/cast (ptr u64) 0))))
+
+;;; A write to a pipe that nobody reads fails with EPIPE, and also sends a
+;;; signal that ends the process. macOS can turn the signal off for one
+;;; pipe. Linux cannot, so there it does nothing, and writes to the standard
+;;; output, which should end the program like any other, repeat it.
+(os/os-pick
+  (do
+    (extern raise :as "raise" :cc (cc/NativeCc::C) [i32] (-> i32))
+    (defn nothing! :cc (cc/NativeCc::C) [(signal i32)] (-> void) (do))
+    ; A handler, unlike SIG_IGN, does not pass on to other programs.
+    (defn watch-pipes! [] (-> void)
+      (when (= 0 (handler-of SIGPIPE)) (handle! SIGPIPE (p/cast u64 (p/cast (ptr i8) (fnptr-of nothing!))) SA-RESTART) (do)))
+    (defn quiet-pipe! [(fd i32)] (-> bool) true)
+    (defn write-failed! [(fd i32) (code i64)] (-> void)
+      (when (and (= code 32) (or (= fd 1) (= fd 2))
+                 (= (handler-of SIGPIPE) (p/cast u64 (p/cast (ptr i8) (fnptr-of nothing!)))))
+        (handle! SIGPIPE 0 0) (raise SIGPIPE) (do))))
+  (do
+    (defn watch-pipes! [] (-> void) (do))
+    ; F_SETNOSIGPIPE
+    (defn quiet-pipe! [(fd i32)] (-> bool) (>= (c/fcntl fd 73 (: 1 i32)) 0))
+    (defn write-failed! [(fd i32) (code i64)] (-> void) (do)))
+  (no-wasm))
+
+;;; Launching programs. The records are as large as the larger of the two.
+(const ACTIONS-WORDS 10)
+(const ATTRIBUTE-WORDS 42)
+(os/os-pick
+  (do
+    (extern posix_spawn_file_actions_addclosefrom_np :cc (cc/NativeCc::C) [(ptr u64) i32] (-> i32))
+    (const SPAWN-FLAGS 0)
+    ; The new program gets the first three descriptors and no others.
+    (defn inherit! [(actions (ptr u64)) (fd i32)] (-> i32) 0)
+    (defn close-others! [(actions (ptr u64))] (-> i32) (posix_spawn_file_actions_addclosefrom_np actions 3))
+    ; The processes that another one has started, as many as fit. The result
+    ; is their number, or -1 if there may be more.
+    (defn children [(id i32) (out (ptr i32)) (room i64)] (-> i64)
+      (let [(mut path) (zeroed (array u8 64)) at (p/cast (ptr i8) (mut path)) (mut n) 0]
+        (snprintf at 64 c"/proc/%d/task" id)
+        (let [folder (c/opendir at)]
+          (when (!= 0 (p/cast u64 folder))
+            (let [(mut item) (c/readdir folder)]
+              (while (!= 0 (p/cast u64 item))
+                (let [name (index item c/DIRENT-NAME-OFFSET)]
+                  (when (and (!= 46 (load name)) (>= n 0))
+                    (let [(mut file) (zeroed (array u8 384)) to (p/cast (ptr i8) (mut file))]
+                      (snprintf to 384 c"/proc/%d/task/%s/children" id name)
+                      (set! n (read-numbers to out room n)))))
+                (set! item (c/readdir folder))))
+            (c/closedir folder) (do))
+          n)))
+    (extern snprintf :cc (cc/NativeCc::C) [(ptr i8) i64 (ptr i8) ...] (-> i32))
+    (defn read-numbers [(name (ptr i8)) (out (ptr i32)) (room i64) (from i64)] (-> i64)
+      (let [fd (c/open name (p/cast i32 O-CLOEXEC)) (mut n) from (mut value) 0 (mut some) false (mut more) (>= fd 0)
+            (mut bytes) (zeroed (array u8 4096))]
+        (while more
+          (let [k (cast i64 (c/read fd (p/cast (ptr i8) (mut bytes)) 4096))]
+            (when (<= k 0) (set! more false))
+            (for [i (range 0 (max k 0))]
+              (let [x (cast i64 (get bytes i))]
+                (cond (and (>= x 48) (<= x 57)) (do (set! value (+ (* value 10) (- x 48))) (set! some true))
+                      some (do (when (>= n 0)
+                                 (if (< n room) (do (store! (index out n) (p/cast i32 value)) (set! n (+ n 1))) (set! n -1)))
+                               (set! value 0) (set! some false))
+                      :else (do))))))
+        (when (>= fd 0) (c/close fd) (do))
+        n)))
+  (do
+    (extern posix_spawn_file_actions_addinherit_np :cc (cc/NativeCc::C) [(ptr u64) i32] (-> i32))
+    (extern proc_listchildpids :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+    ; POSIX_SPAWN_CLOEXEC_DEFAULT
+    (const SPAWN-FLAGS 0x4000)
+    (defn inherit! [(actions (ptr u64)) (fd i32)] (-> i32) (posix_spawn_file_actions_addinherit_np actions fd))
+    (defn close-others! [(actions (ptr u64))] (-> i32) 0)
+    (defn children [(id i32) (out (ptr i32)) (room i64)] (-> i64)
+      (let [n (proc_listchildpids id out (p/cast i32 (* 4 room)))] (if (< (cast i64 n) room) (max 0 (cast i64 n)) -1))))
+  (no-wasm))
+
+;;; The path of the running executable, or false if it is not known.
+(os/os-pick
+  (do
+    (extern readlink :as "readlink" :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) isize] (-> isize))
+    (defn executable! [(out (ptr i8)) (size i64)] (-> bool)
+      (let [n (cast i64 (readlink c"/proc/self/exe" out (cast isize (- size 1))))]
+        (if (< n 0) false (do (store! (index out n) 0) true)))))
+  (do
+    (extern _NSGetExecutablePath :cc (cc/NativeCc::C) [(ptr i8) (ptr u32)] (-> i32))
+    (defn executable! [(out (ptr i8)) (size i64)] (-> bool)
+      (let [(mut room) (p/cast u32 size)] (= 0 (_NSGetExecutablePath out (mut room))))))
+  (no-wasm))
+
+;;; Instructions that no Coil operation has.
+(defn define-instructions [] (-> Code)
+  (match (target-arch)
+    (Aarch64 []
+      `(do
+         ; isb; ret
+         (defn ~(name-of `pause-cpu!) :cc (cc/NativeCc::C) [] (-> void)
+           (p/machine-code (Aarch64) 0xdf 0x3f 0x03 0xd5 0xc0 0x03 0x5f 0xd6))
+         ; Reads before it happen before those after it. dmb ishld; ret
+         (defn ~(name-of `settle-reads!) :cc (cc/NativeCc::C) [] (-> void)
+           (p/machine-code (Aarch64) 0xbf 0x39 0x03 0xd5 0xc0 0x03 0x5f 0xd6))))
+    (X86_64 []
+      `(do
+         ; pause; ret
+         (defn ~(name-of `pause-cpu!) :cc (cc/NativeCc::C) [] (-> void)
+           (p/machine-code (X86_64) 0xf3 0x90 0xc3))
+         ; The processor keeps the order of reads, and the compiler that of
+         ; reads around a call. ret
+         (defn ~(name-of `settle-reads!) :cc (cc/NativeCc::C) [] (-> void)
+           (p/machine-code (X86_64) 0xc3))))
+    (_ (p/error "Spool runs on x86-64 and AArch64"))))
+(defn name-of [(name Code)] (-> Code) (p/syntax->datum name))
+(define-instructions)

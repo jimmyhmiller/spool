@@ -9,6 +9,7 @@
 (import "clj.print" :as pr)
 (import "clj.utf" :as utf)
 (import "clj.bind" :as bind :use [arg opname])
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
@@ -28,7 +29,7 @@
       (when (= (v/string (v/a e)) (v/string path)) (return-from :done (v/b e)))) 0))
 (defn load! [(path u64)] (-> u64)
   (if (!= 0 (find path)) v/TRUE
-    (let [ptr (dlopen (cstr path) 6) addr (p/cast u64 ptr)]
+    (let [ptr (dlopen (cstr path) plat/RTLD-NOW) addr (p/cast u64 ptr)]
       (if (= addr 0)
           (let [message (p/cast u64 (dlerror))]
             (when (and (!= 0 message) (= 0 (c/access (cstr path) 0)))
@@ -42,7 +43,7 @@
   (block :done
     (for [e (v/view (load (handles)))]
       (let [a (symbol (v/b e) name)] (when (!= a 0) (return-from :done a))))
-    (if global (symbol (p/cast u64 (: -2 i64)) name) 0)))
+    (if global (symbol (p/cast u64 (plat/all-libraries)) name) 0)))
 (defn definitions [(name u64)] (-> u64)
   (let [(mut seen) (col/map-new) (mut result) (vec/empty)]
     (for [e (v/view (load (handles)))]
@@ -51,7 +52,7 @@
           (set! seen (col/assoc seen k v/TRUE))
           (set! result (vec/conj result (v/a e)))))) result))
 (defn candidates [(name u64)] (-> u64)
-  (let [s (v/string (v/join (v/string name) ".dylib"))]
+  (let [s (v/string (v/join (v/string name) plat/LIBRARY-SUFFIX))]
     (vec/from [(v/join "lib" s) (v/text s)])))
 (defn note [(paths u64)] (-> u64)
   (let [b (col/collect paths) (mut msg) (utf/builder) (mut found) false]
@@ -63,11 +64,15 @@
                 (format! (mut msg) "{}: {}" (v/string path) (v/string reason))
                 (set! found true))))
           (if found (v/finish! (mut msg)) 0)))))
+; A spec can also say :mac for :darwin.
+(defn os-entry [(spec u64)] (-> u64)
+  (let [own (col/lookup spec (v/kw plat/NAME) 0)]
+    (if (and (= own 0) (= plat/NAME "darwin")) (col/field-of spec "mac") own)))
 (defn choose! [(spec u64)] (-> u64)
   (block :done
     (when (= 0 spec) (return-from :done 0))
-    (let [xs (if (v/is? spec v/MAP) (col/lookup spec (v/kw "darwin") (col/field-of spec "mac")) spec)]
-      (when (= 0 xs) (return-from :done (mem/info! "spool.ffi/load-library: no :darwin entry in the per-OS spec" spec)))
+    (let [xs (if (v/is? spec v/MAP) (os-entry spec) spec)]
+      (when (= 0 xs) (return-from :done (mem/info! (v/string (v/join (v/string (v/join "spool.ffi/load-library: no :" plat/NAME)) " entry in the per-OS spec")) spec)))
       (let [paths (if (col/sequential? xs) (col/collect xs) (col/collect (vec/from [xs])))
             (mut msg) (utf/builder) (mut i) 0]
         (when (= v/FAIL paths) (return-from :done v/FAIL))

@@ -2,19 +2,45 @@
 ;;; initializers together, then group the remaining procedures at function
 ;;; boundaries. A group becomes executable on its first call. The unmodified
 ;;; text and symbol table remain available for builds with debugger symbols.
+;;;
+;;; All of this is for ARM on macOS. An image on Linux has the plain text,
+;;; which the functions here pass on.
 (module clj.compact)
 (import "clj.code" :as code)
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.primitive" :as p)
+(import "clj.platform" :as plat)
+(import "coil.os" :as os)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 
+(defstruct Chunk [(first i64) (end i64) (src (ptr u8)) (bytes i64) (ready bool)])
+; The adapter calls the function in the first word. The images live
+; for the entire process and contain no pointers into the managed heap.
+(defstruct Image
+  [(resolve u64) (lock i64) (offsets (ptr u32)) (count i64) (base u64) (stubs u64)
+   (groups (ArrayList Chunk))])
+(defn kernel [] (-> (ptr Image)) (p/alloc-static Image))
+(defn application [] (-> (ptr Image)) (p/alloc-static Image))
+(defn java [] (-> (ptr Image)) (p/alloc-static Image))
+(defn plain! [(im (ptr Image)) (bytes (slice u8))] (-> (slice u8))
+  (set! (.base im) (p/cast u64 (data bytes))) bytes)
+(defn none [] (-> (ArrayList u8)) (ArrayList::new [u8] (malloc-allocator)))
+(os/os-pick
+(do
+(defn encode [(text (slice u8)) (entries (slice i64))] (-> (ArrayList u8)) (none))
+(defn literals [(bytes (slice u8))] (-> (ArrayList u8)) (none))
+(defn original [(pc u64)] (-> u64) pc)
+(defn materialize [(pc u64)] (-> u64) pc)
+(defn entry [(im (ptr Image)) (at i64) (id i64) (count i64)] (-> u64) (+ (.base im) (cast u64 at)))
+(defn open! [(im (ptr Image)) (bytes (slice u8))] (-> (slice u8)) (plain! im bytes))
+(defn unpack [(bytes (slice u8))] (-> (slice u8)) bytes)
+(defn release! [(bytes (slice u8)) (decoded (slice u8))] (-> void) (do)))
+(do
 (extern compression_encode_buffer :cc (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i32] (-> i64))
 (extern compression_decode_buffer :cc (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i32] (-> i64))
 (extern coil_image_adapter :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
-(extern os_unfair_lock_lock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
-(extern os_unfair_lock_unlock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
 
 (const MAGIC 0x31504c43) ; CLP1
 (const LZFSE 0x801)
@@ -51,15 +77,6 @@
           (set! first end))))
     (free! (mut tmp)) out))
 
-(defstruct Chunk [(first i64) (end i64) (src (ptr u8)) (bytes i64) (ready bool)])
-; The adapter calls the function in the first word. The images live
-; for the entire process and contain no pointers into the managed heap.
-(defstruct Image
-  [(resolve u64) (lock u32) (offsets (ptr u32)) (count i64) (base u64) (stubs u64)
-   (groups (ArrayList Chunk))])
-(defn kernel [] (-> (ptr Image)) (p/alloc-static Image))
-(defn application [] (-> (ptr Image)) (p/alloc-static Image))
-(defn java [] (-> (ptr Image)) (p/alloc-static Image))
 (defn offset [(im (ptr Image)) (i i64)] (-> i64) (cast i64 (load (index (.offsets im) i))))
 (defn body [(im (ptr Image)) (i i64)] (-> u64) (+ (.base im) (cast u64 (offset im i))))
 (defn stub [(im (ptr Image)) (i i64)] (-> u64) (+ (.stubs im) (cast u64 (* i 8))))
@@ -118,13 +135,13 @@
         (set! (.ready g) true)))))
 (defn resolve :cc (cc/NativeCc::C) [(im (ptr Image)) (pc u64)] (-> u64)
   (let [i (slot im pc) (mut lo) 0 (mut hi) (len (.groups im))]
-    (os_unfair_lock_lock (mut (.lock im)))
+    (plat/lock! (mut (.lock im)))
     (while (< lo hi)
       (let [mid (/ (+ lo hi) 2)]
         (if (<= (.end (get (.groups im) mid)) i) (set! lo (+ mid 1)) (set! hi mid))))
     (when (>= lo (len (.groups im))) (panic "invalid native call"))
     (load-group! im lo)
-    (os_unfair_lock_unlock (mut (.lock im)))
+    (plat/unlock! (mut (.lock im)))
     (body im i)))
 (defn read32 [(bytes (slice u8)) (at i64)] (-> i64)
   (when (> (+ at 4) (len bytes)) (panic "truncated native directory"))
@@ -137,8 +154,7 @@
 (defn open! [(im (ptr Image)) (bytes (slice u8))] (-> (slice u8))
   (block :done
     (unless (and (>= (len bytes) 4) (= MAGIC (read32 bytes 0)))
-      (set! (.base im) (p/cast u64 (data bytes)))
-      (return-from :done bytes))
+      (return-from :done (plain! im bytes)))
     (let [n (read32 bytes 4) size (read32 bytes (+ 8 (* 4 n))) aligned (code/round-up size 16)
           (mut at) (+ 12 (* n 4)) (mut first) 0 a (code/arena-new)]
       (when (or (= size 0) (>= (+ aligned (* 8 n) 32) RANGE)) (panic "native image too large"))
@@ -196,4 +212,5 @@
       (decode! (p/cast u64 ptr) n (mut chunk))
       (slice::new (p/cast (ptr u8) ptr) n))))
 (defn release! [(bytes (slice u8)) (decoded (slice u8))] (-> void)
-  (when (!= (p/cast u64 (data bytes)) (p/cast u64 (data decoded))) (free (p/cast (ptr i8) (data decoded)))))
+  (when (!= (p/cast u64 (data bytes)) (p/cast u64 (data decoded))) (free (p/cast (ptr i8) (data decoded))))))
+(do))

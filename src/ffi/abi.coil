@@ -1,7 +1,9 @@
-;;; Apple arm64 C calling convention. Each binding lays out its arguments
-;;; once. Both directions use the same register and stack locations.
+;;; The C calling conventions of Apple arm64 and System V x86-64. Each binding
+;;; lays out its arguments once. Both directions use the same register and
+;;; stack locations.
 ;;; https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
 ;;; https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+;;; https://gitlab.com/x86-psABIs/x86-64-ABI
 (module clj.ffi-abi)
 (import "clj.ffi-layout" :as lay)
 (import "clj.ffi-memory" :as mem)
@@ -14,20 +16,80 @@
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
+(import "coil.os" :as os)
 
-; Keep in sync with darwin-arm64.S. First x0-x7, then d0-d7, the hidden
-; result pointer x8 and the address of the first stacked argument.
+; Keep in sync with darwin-arm64.S and linux-x64.S. First the integer
+; registers, x0-x7 or rdi, rsi, rdx, rcx, r8 and r9, then d0-d7 or
+; xmm0-xmm7, the hidden result pointer and the address of the first stacked
+; argument. A result is in the first two of each kind, or four of ARM's d.
 (const FP 64)
 (const HIDDEN 128)
 (const STACK 144)
 (extern coil_ffi_invoke :cc (cc/NativeCc::C) [u64 u64 i64] (-> void))
 (extern coil_ffi_stub :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
 
-(defstruct Slot [(kind i64) (size i64) (offset i64) (indirect bool) (spread bool) (extend bool)])
-(defstruct Cursor [(gp i64) (fp i64) (stack i64)])
+; Where a value is. On x86-64 the second word of a struct can be in another
+; register than the one after the first. Its place is in second then, and a
+; callback puts the two together at whole.
+(defstruct Slot
+  [(kind i64) (size i64) (offset i64) (second i64) (whole i64) (indirect bool) (spread bool) (extend bool)])
+(defstruct Cursor [(gp i64) (fp i64) (stack i64) (split i64)])
 (defstruct Signature [(result Slot) (args (ptr Slot)) (n i64) (fixed i64) (stack i64) (words bool)])
 (defn sig [(raw u64)] (-> (ptr Signature)) (p/cast (ptr Signature) raw))
 
+(os/os-pick
+(do
+;;; A struct of up to two words travels in registers, if there are enough
+;;; for all of it. A word with nothing but floating-point fields takes a
+;;; vector register. Any larger struct is copied to the stack.
+(const REGISTERS 6)
+; The hidden result pointer is the first argument.
+(const HIDDEN-REGISTERS 1)
+; A bit for each word that has another kind of field.
+(defn integers [(s (ptr lay/Shape)) (base i64)] (-> i64)
+  (if (v/is? (.descriptor s) v/VECTOR)
+    (let [array (= (vec/nth (.descriptor s) 0) (v/kw "array")) (mut bits) 0]
+      (for [i (range 0 (.count s))]
+        (let [item (lay/shape (if array (.items s) (v/at (.items s) i)))
+              off (if array (* i (.size item)) (cast i64 (v/at (.offsets s) i)))]
+          (set! bits (| bits (integers item (+ base off))))))
+      bits)
+    (let [k (mem/kind (.type s))]
+      (if (or (= k mem/FLOAT) (= k mem/DOUBLE)) 0 (<< 1 (/ base 8))))))
+(defn register! [(pnt (ptr Cursor)) (integer bool)] (-> i64)
+  (if integer
+    (let [i (.gp pnt)] (set! (.gp pnt) (+ i 1)) (* 8 i))
+    (let [i (.fp pnt)] (set! (.fp pnt) (+ i 1)) (+ FP (* 8 i)))))
+(defn place! [(s (ptr Slot)) (pnt (ptr Cursor)) (type u64) (tail bool) (result bool)] (-> u64)
+  (block :done
+    (let [k (mem/kind type) rep (mem/representation k) (mut n) (mem/width k)
+          (mut bits) (if (or (= k mem/FLOAT) (= k mem/DOUBLE)) 0 1)]
+      (when (or (< k 0) (and (not result) (= k mem/VOID))) (return-from :done (mem/bad-type! type)))
+      (when (= k mem/STRUCT)
+        (let [raw (lay/layout type)]
+          (when (= raw v/FAIL) (return-from :done raw))
+          (let [shape (lay/shape raw)]
+            (set! n (.size shape))
+            (when (or (<= n 0) (> n (* gc/PAGE gc/PAGES)))
+              (return-from :done (mem/invalid! "Aggregate is too large or empty" "type" type)))
+            (when (<= n 16) (set! bits (integers shape 0))))))
+      ; A variable argument is promoted as in C, and otherwise like others.
+      (set! (.kind s) (if (and tail (= k mem/FLOAT)) mem/DOUBLE k))
+      (set! (.size s) (if (and tail (= k mem/FLOAT)) 8 n))
+      (set! (.second s) -1)
+      (when (and result (> n 16)) (set! (.indirect s) true) (set! (.offset s) HIDDEN) (return-from :done 0))
+      (set! (.extend s) (or (= rep mem/I8) (= rep mem/I16)))
+      (let [two (> n 8) gp (+ (& bits 1) (>> bits 1)) fp (- (if two 2 1) gp)]
+        (if (and (<= n 16) (<= (+ (.gp pnt) gp) REGISTERS) (<= (+ (.fp pnt) fp) 8))
+          (do (set! (.offset s) (register! pnt (!= 0 (& bits 1))))
+              (when two
+                (set! (.second s) (register! pnt (!= 0 (& bits 2))))
+                (set! (.whole s) (+ STACK (* 16 (.split pnt)))) (set! (.split pnt) (+ (.split pnt) 1))))
+          (do (set! (.offset s) (+ STACK (.stack pnt)))
+              (set! (.stack pnt) (+ (.stack pnt) (lay/align (.size s) 8)))))))
+    0)))
+(do
+(const HIDDEN-REGISTERS 0)
 ;;; A homogeneous floating-point aggregate has one to four fields after
 ;;; flattening nested records, arrays and overlapping union alternatives.
 ;;; Its size determines the number of registers, even for a union.
@@ -82,13 +144,15 @@
             (set! (.extend s) (and narrow tail))
             (set! (.offset s) (+ STACK off))
             (set! (.stack pnt) (+ off (if words (lay/align n 8) n)))))))
-    0))
+    0)))
+(do))
 (defn prepare! [(args u64) (ret u64) (fixed i64)] (-> u64)
   (block :done
     (let [n (v/length args) raw (gc/allocate (sizeof Signature) false) s (sig raw)
           (mut pos) (zeroed Cursor) slots (p/cast (ptr Slot) (gc/allocate (* n (sizeof Slot)) true))]
       (when (= v/FAIL (place! (mut (.result s)) (mut pos) ret false true)) (return-from :done v/FAIL))
       (set! pos (zeroed Cursor))
+      (when (.indirect (.result s)) (set! (.gp pos) HIDDEN-REGISTERS))
       (set! (.args s) slots) (set! (.n s) n) (set! (.fixed s) fixed)
       (let [r (.kind (.result s))]
         (set! (.words s) (and (< fixed 0) (<= n 8) (!= r mem/STRUCT) (!= r mem/DOUBLE)
@@ -114,6 +178,29 @@
       (store! (p/cast (ptr i32) at) num))))
 (defn copy! [(to u64) (from u64) (n i64)] (-> void)
   (c/memcpy (mem/ptr to) (mem/ptr from) (cast isize n)) (do))
+(os/os-pick
+(do
+;;; Gather a value from its registers, or spread it over them.
+(defn gather! [(frame u64) (a (ptr Slot)) (out u64)] (-> void)
+  (if (< (.second a) 0) (copy! out (address frame a) (.size a))
+    (do (copy! out (address frame a) 8)
+        (copy! (+ out 8) (+ frame (cast u64 (.second a))) (- (.size a) 8)))))
+(defn argument! [(frame u64) (a (ptr Slot)) (from u64)] (-> void)
+  (if (< (.second a) 0) (copy! (address frame a) from (.size a))
+    (do (copy! (address frame a) from 8)
+        (copy! (+ frame (cast u64 (.second a))) (+ from 8) (- (.size a) 8)))))
+; The frame of a callback has room for all the structs that need it.
+(defn packed [(frame u64) (a (ptr Slot))] (-> u64)
+  (if (< (.second a) 0) (address frame a)
+    (let [whole (+ frame (cast u64 (.whole a)))] (gather! frame a whole) whole)))
+(defn hidden! [(frame u64) (out u64)] (-> void) (v/put! frame 0 out))
+; Take the struct that a function has returned.
+(defn result! [(frame u64) (a (ptr Slot)) (out u64)] (-> void) (gather! frame a out))
+; Return what a callback has left in memory.
+(defn return! [(frame u64) (a (ptr Slot)) (from u64)] (-> void)
+  (store! (p/cast (ptr u64) (address frame a)) 0)
+  (argument! frame a from) (widen! (address frame a) a)))
+(do
 ;;; A float HFA has a stride of four bytes in memory and eight bytes in
 ;;; the register save area. Order the moves to permit in-place conversion.
 (defn spread! [(to u64) (from u64) (a (ptr Slot))] (-> void)
@@ -136,6 +223,15 @@
       (let [copy (p/cast u64 (gc/bytes! (.size a)))]
         (copy! copy ptr (.size a)) (store! (p/cast (ptr u64) at) copy))
       (spread! at ptr a))))
+(defn hidden! [(frame u64) (out u64)] (-> void) (v/put! frame 16 out))
+; Take the struct that a function has returned.
+(defn result! [(frame u64) (a (ptr Slot)) (out u64)] (-> void) (copy! out (packed frame a) (.size a)))
+; Return what a callback has left in memory.
+(defn return! [(frame u64) (a (ptr Slot)) (from u64)] (-> void)
+  (let [to (address frame a)]
+    (store! (p/cast (ptr u64) to) 0)
+    (spread! to from a) (widen! to a))))
+(do))
 (defn invoke! [(entry u64) (frame u64) (stack i64)] (-> void)
   (coil_ffi_invoke entry frame stack))
 

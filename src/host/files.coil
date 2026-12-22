@@ -15,6 +15,7 @@
 (import "coil.os" :as os)
 (import "coil.libc" :as c)
 (import "coil.primitive" :as p)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.math" :use [min])
 (import "coil.string" :use [format!])
@@ -25,21 +26,21 @@
 
 (defn create! [(name u64) (nio bool)] (-> u64)
   (if (path/has-nul? (v/string name)) (input/err! "Invalid file path")
-      (let [fd (c/open (path/ptr-of name) 0x1000a01 (: 438 i32))]
+      (let [fd (c/open (path/ptr-of name) (p/cast i32 (| (| plat/O-CLOEXEC plat/O-WRONLY) (| plat/O-CREAT plat/O-EXCL))) (: 438 i32))]
         (cond (>= fd 0) (do (c/close fd) v/TRUE)
               nio (path/nio-error! name)
               (= 17 (os/errno)) v/FALSE
               :else (io/io-err!)))))
-(defn time-ms [(s (ptr path/Stat))] (-> i64) (+ (* (.mtime s) 1000) (/ (.mtime-ns s) 1000000)))
+(defn time-ms [(s (ptr plat/Stat))] (-> i64) (+ (* (.mtime s) 1000) (/ (.mtime-ns s) 1000000)))
 (defn set-ms! [(name u64) (ms i64)] (-> bool)
-  (let [(mut s) (p/zeroed path/Stat)]
+  (let [(mut s) (p/zeroed plat/Stat)]
     (and (path/attribute name true (mut s))
          (let [(mut times) [(.atime s) (/ (.atime-ns s) 1000) (/ ms 1000) (* (% ms 1000) 1000)]]
            (= 0 (path/utimes (path/ptr-of name) (p/cast (ptr i64) (mut times))))))))
-(defn set-mode! [(name u64) (mask u16) (on bool)] (-> bool)
-  (let [(mut s) (p/zeroed path/Stat)]
+(defn set-mode! [(name u64) (mask i64) (on bool)] (-> bool)
+  (let [(mut s) (p/zeroed plat/Stat)]
     (and (path/attribute name true (mut s))
-         (= 0 (path/chmod (path/ptr-of name) (if on (| (.mode s) mask) (& (.mode s) (^ mask 65535))))))))
+         (let [old (p/cast i64 (.mode s))] (plat/chmod! (path/ptr-of name) (if on (| old mask) (& old (^ mask 65535))))))))
 (defn file [(args (slice u64))] (-> u64)
   (let [n (len args) x (arg args 0) y (arg args 1)]
     (cond
@@ -72,7 +73,7 @@
       (= nm "isFile") (v/boolean (path/regular? name))
       (= nm "isHidden") (v/boolean (utf/starts? (path/basename s) "."))
       (or (= nm "length") (= nm "lastModified"))
-      (let [(mut st) (p/zeroed path/Stat)]
+      (let [(mut st) (p/zeroed plat/Stat)]
         (v/integer (if (path/attribute name true (mut st))
                        (if (= nm "length") (.size st) (time-ms (mut st))) 0)))
       (= nm "list") (path/listing x false y)
@@ -93,7 +94,7 @@
       (= nm "setReadOnly") (v/boolean (set-mode! name 146 false))
       (or (= nm "setWritable") (= nm "setReadable") (= nm "setExecutable"))
       (let [bit (cond (= nm "setWritable") 2 (= nm "setReadable") 4 :else 1)]
-        (v/boolean (set-mode! name (p/cast u16 (* bit (if (= z v/FALSE) 73 64))) (v/truth? y))))
+        (v/boolean (set-mode! name (* bit (if (= z v/FALSE) 73 64)) (v/truth? y))))
       :else v/ABSENT)))
 (defn get-path [(args (slice u64))] (-> u64)
   (block :done

@@ -21,21 +21,18 @@
 ;;; Native locks around a few words, which never cover an allocation, a
 ;;; poll or a call into Clojure code.
 (module clj.scheduler)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as c)
 (import "coil.atomic" :as atomic)
 
-(extern pthread_self :cc (cc/NativeCc::C) [] (-> (ptr i8)))
-(extern pthread_get_stacksize_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
-(extern pthread_get_stackaddr_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
-; See darwin-arm64.S. Use the actual stack pointer as the lower bound,
+; See darwin-arm64.S and linux-x64.S. Use the actual stack pointer as the lower bound,
 ; since an ABI may place saved registers below a local array.
 (const ROOT-WORDS 20)
 (extern spool_stack_roots :cc (cc/NativeCc::C) [(ptr u64)] (-> u64))
 (extern calloc :cc (cc/NativeCc::C) [isize isize] (-> (ptr i8)))
 (extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
-(extern clock_gettime_nsec_np :cc (cc/NativeCc::C) [i32] (-> u64))
 (extern pthread_mutex_init :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
 (extern pthread_mutex_lock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_mutex_unlock :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
@@ -45,16 +42,12 @@
 (extern pthread_cond_signal :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_cond_broadcast :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_cond_wait :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
-(extern pthread_cond_timedwait_relative_np :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr i64)] (-> i32))
 (extern pthread_attr_init :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_attr_destroy :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
 (extern pthread_attr_setstacksize :cc (cc/NativeCc::C) [(ptr i8) isize] (-> i32))
 (extern pthread_attr_setdetachstate :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
 (extern pthread_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)) (ptr i8)] (-> i32))
-(extern pthread_key_create :cc (cc/NativeCc::C) [(ptr u64) (ptr i8)] (-> i32))
 (extern mprotect :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
-(extern sigaction :cc (cc/NativeCc::C) [i32 (ptr u64) (ptr u64)] (-> i32))
-(extern sigaltstack :cc (cc/NativeCc::C) [(ptr u64) (ptr u64)] (-> i32))
 (extern sched_yield :cc (cc/NativeCc::C) [] (-> i32))
 
 ;;; Registration records are outside the GC. A new thread's owner becomes
@@ -106,9 +99,8 @@
   (atomic/add (p/cast (ptr i64) (mut (.reserved (runtime)))) 1) (do))
 (defn unreserve! [] (-> void)
   (when (<= (atomic/sub (p/cast (ptr i64) (mut (.reserved (runtime)))) 1) 0) (panic "unbalanced thread reservation")))
-;;; The current record is in a pthread key's slot, which is read directly.
-;;; It is needed on every allocation, and is twice as fast as a Mach-O
-;;; thread local.
+;;; The current record is in a word at a fixed distance from the thread
+;;; pointer. It is needed on every allocation. See plat/thread-slot!.
 (defn key [] (-> (ptr i64)) (p/alloc-static i64))
 (defn local :inline (Always) [] (-> (ptr u64))
   (index (p/cast (ptr u64) (p/thread-pointer)) (load (key))))
@@ -188,18 +180,17 @@
 ;;; The handler runs on a stack of its own. Any other fault ends the program
 ;;; when it happens again.
 (defn on-fault :cc (cc/NativeCc::C) [(signal i32) (info (ptr u64)) (context (ptr u64))] (-> void)
-  (let [x (load (local)) t (p/cast (ptr Thread) x) at (load (index info 3))]
+  (let [x (load (local)) t (p/cast (ptr Thread) x) at (load (index info plat/FAULT-ADDRESS))]
     (if (and (!= x 0) (!= 0 (.zone t)) (not (.open t)) (>= at (.zone t)) (< at (+ (.zone t) (cast u64 ZONE)))) (open-zone! t)
-      (let [(mut plain) [(: 0 u64) (: 0 u64)]] (sigaction signal (p/cast (ptr u64) (mut plain)) (p/cast (ptr u64) 0)) (do)))))
+      (do (plat/handle! signal 0 0) (do)))))
 (defn watch-faults! [] (-> void)
-  ; SA_SIGINFO and SA_ONSTACK, after the mask.
-  (let [(mut action) [(p/cast u64 (p/cast (ptr i8) (fnptr-of on-fault))) (<< (: 65 u64) 32)]]
-    (for [signal [10 11]] (check! (sigaction (cast i32 signal) (p/cast (ptr u64) (mut action)) (p/cast (ptr u64) 0))))))
+  (for [signal [plat/SIGBUS plat/SIGSEGV]]
+    (check! (plat/handle! (cast i32 signal) (p/cast u64 (p/cast (ptr i8) (fnptr-of on-fault))) plat/SA-INFO))))
 (defn guard-stack! [(t (ptr Thread)) (low u64)] (-> void)
-  (let [base (& (+ low (cast u64 (* 2 PAGE))) (p/cast u64 (- 0 PAGE))) perch (p/cast (ptr i8) (calloc 1 (cast isize PERCH)))
-        (mut place) [(p/cast u64 perch) (cast u64 PERCH) (: 0 u64)]]
+  (let [base (& (+ low (cast u64 (* 2 PAGE))) (p/cast u64 (- 0 PAGE))) perch (p/cast (ptr i8) (calloc 1 (cast isize PERCH)))]
     (when (= 0 (p/cast u64 perch)) (panic "no memory for a signal stack"))
-    (check! (sigaltstack (p/cast (ptr u64) (mut place)) (p/cast (ptr u64) 0)))
+    (check! (plat/signal-stack! (p/cast u64 perch) PERCH true))
+    (plat/extend-stack! base)
     (set! (.perch t) perch) (set! (.zone t) base)
     (set! (.limit t) (+ base (cast u64 (+ ZONE MARGIN))))
     (set-zone! base true)))
@@ -207,8 +198,7 @@
 (defn leave-stack! [(t (ptr Thread))] (-> void)
   (when (!= 0 (.zone t))
     (if (.open t) (forget-zone!) (set-zone! (.zone t) false))
-    (let [(mut place) [(: 0 u64) (cast u64 PERCH) (: 4 u64)]]
-      (check! (sigaltstack (p/cast (ptr u64) (mut place)) (p/cast (ptr u64) 0))))
+    (check! (plat/signal-stack! 0 PERCH false))
     (set! (.zone t) 0) (set! (.open t) false) (free (.perch t))))
 (defn check-zone! [(t (ptr Thread))] (-> void)
   (let [(mut mark) (: 0 u64) at (p/cast u64 (p/cast (ptr u64) (mut mark)))]
@@ -304,10 +294,10 @@
   (let [sleeping (p/cast (ptr i64) (mut (.sleeping (runtime))))]
     (check! (pthread_mutex_lock (gate)))
     (atomic/add sleeping 1)
-    (let [got (try! FREE) left (- limit (now)) (mut duration) [0 left]]
+    (let [got (try! FREE) left (- limit (now))]
       (unless (or got (<= left 0))
-        (let [rc (pthread_cond_timedwait_relative_np (turn) (gate) (p/cast (ptr i64) (mut duration)))]
-          (unless (or (= rc 60) (= rc 4)) (check! rc))))
+        (let [rc (plat/wait-for! (turn) (gate) left)]
+          (unless (or (= rc plat/ETIMEDOUT) (= rc 4)) (check! rc))))
       (atomic/sub sleeping 1)
       (check! (pthread_mutex_unlock (gate)))
       got)))
@@ -460,8 +450,8 @@
   (free (p/cast (ptr i8) t)))
 (defn enter! [(t (ptr Thread)) (own bool)] (-> void)
   (store! (local) (p/cast u64 t))
-  (set! (.high t) (pthread_get_stackaddr_np (pthread_self)))
-  (let [low (- (.high t) (pthread_get_stacksize_np (pthread_self)))]
+  (let [(mut low) (: 0 u64)]
+    (plat/stack! (mut low) (mut (.high t)))
     (set! (.limit t) (+ 131072 low))
     (when own (guard-stack! t low))))
 ;;; Keep enough stack for exception construction, unwinding and GC.
@@ -492,9 +482,7 @@
 (defn on-leave! [(f (fnptr (cc/NativeCc::C) [] void))] (-> void)
   (set! (.retire (runtime)) (p/cast u64 (p/cast (ptr i8) f))))
 (defn start! [] (-> void)
-  (let [(mut k) (: 0 u64)]
-    (check! (pthread_key_create (mut k) (p/cast (ptr i8) 0)))
-    (store! (key) (p/cast i64 k)))
+  (store! (key) (plat/thread-slot!))
   (set! (.limit (runtime)) MAX-NATIVE-THREADS) (set! (.crowd (runtime)) 1)
   (check! (pthread_mutex_init (safety) (p/cast (ptr i8) 0)))
   (check! (pthread_cond_init (parked) (p/cast (ptr i8) 0)))
@@ -510,10 +498,10 @@
   (unless (.live (runtime))
     (when (mine?) (atomic/store (held) HELD))
     (set! (.live (runtime)) true)))
-(defn now [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 6)))
+(defn now [] (-> i64) (plat/now))
 ;;; The clock of System.nanoTime. It stands still while the machine sleeps,
 ;;; which the one of now does not, so the two must not be compared.
-(defn uptime [] (-> i64) (p/cast i64 (clock_gettime_nsec_np 8)))
+(defn uptime [] (-> i64) (plat/uptime))
 (const FOREVER 9223372036854775807)
 (defn deadline [(nanos i64)] (-> i64)
   (let [t (now)] (cond (<= nanos 0) t (> nanos (- FOREVER t)) FOREVER :else (+ t nanos))))
@@ -523,15 +511,12 @@
 ;;; A latch guards a few words for a few instructions, without any call
 ;;; that could allocate, poll or block. Its holder can only be delayed by
 ;;; the operating system, so waiting threads spin and then yield.
-; isb; ret
-(defn pause-cpu! :cc (cc/NativeCc::C) [] (-> void)
-  (p/machine-code (Aarch64) 0xdf 0x3f 0x03 0xd5 0xc0 0x03 0x5f 0xd6))
 (defn latch-slow! :inline (Never) [(cell (ptr i64))] (-> void)
   (let [(mut tries) 0 (mut pause) 1]
     (while (or (!= 0 (atomic/read cell)) (!= 0 (atomic/cas cell 0 1)))
       (set! tries (+ tries pause))
       ; Looking at the latch slows its holder down.
-      (if (< tries 400) (do (for [i (range 0 pause)] (pause-cpu!)) (when (< pause 32) (set! pause (* 2 pause))))
+      (if (< tries 400) (do (for [i (range 0 pause)] (plat/pause-cpu!)) (when (< pause 32) (set! pause (* 2 pause))))
         (do (set! tries 0) (set! pause 1) (sched_yield) (do))))))
 (defn latch! :inline (Always) [(cell (ptr i64))] (-> void)
   (when (!= 0 (atomic/cas cell 0 1)) (latch-slow! cell)))
@@ -704,7 +689,7 @@
 (defn linger! [(w (ptr Waiter)) (end i64)] (-> void)
   (when (< (atomic/add (lingering) 1) LINGERERS)
     (while (and (!= WOKEN (atomic/read (phase w))) (< (now) end))
-      (for [i (range 0 8)] (pause-cpu!))))
+      (for [i (range 0 8)] (plat/pause-cpu!))))
   (atomic/sub (lingering) 1) (do))
 (defn sleep! [(t (ptr Thread)) (until i64)] (-> void)
   (let [start (now) patience (max BRIEF (.patience t)) end (+ start patience)]
@@ -716,10 +701,10 @@
     (check! (pthread_mutex_lock (bed t)))
     (while (and waiting (!= WOKEN (atomic/read (phase w))))
       (if (= limit FOREVER) (check! (pthread_cond_wait (doze t) (bed t)))
-        (let [left (- limit (now)) (mut duration) [(/ left 1000000000) (% left 1000000000)]]
+        (let [left (- limit (now))]
           (if (> left 0)
-            (let [rc (pthread_cond_timedwait_relative_np (doze t) (bed t) (p/cast (ptr i64) (mut duration)))]
-              (unless (or (= rc 60) (= rc 4)) (check! rc)))
+            (let [rc (plat/wait-for! (doze t) (bed t) left)]
+              (unless (or (= rc plat/ETIMEDOUT) (= rc 4)) (check! rc)))
             (do (set! limit FOREVER)
                 (when (withdraw! w) (set! waiting false)))))))
     (atomic/store (phase w) IDLE)
@@ -794,7 +779,7 @@
     (while (and (not got) (< tries SPINS))
       (set! tries (+ tries 1))
       (if (and (= FREE (atomic/read (cell word))) (= FREE (atomic/cas (cell word) FREE HELD))) (set! got true)
-        (do (pause-cpu!) (when (= 0 (& tries 63)) (give-way!)))))
+        (do (plat/pause-cpu!) (when (= 0 (& tries 63)) (give-way!)))))
     (while (not got)
       (prepare! word)
       (if (= FREE (atomic/xchg (cell word) CONTENDED)) (do (cancel!) (set! got true))
@@ -900,7 +885,7 @@
       (when (= 0 (p/cast u64 t)) (return-from :done (cast i32 THREAD-LIMIT)))
       (check! (pthread_attr_init ptr))
       (check! (pthread_attr_setstacksize ptr 8388608))
-      (check! (pthread_attr_setdetachstate ptr 2))
+      (check! (pthread_attr_setdetachstate ptr plat/DETACHED))
       (let [rc (pthread_create (p/cast (ptr u64) (mut (.handle t))) ptr worker (p/cast (ptr i8) t))]
         (check! (pthread_attr_destroy ptr))
         (when (!= rc 0) (let [took (take!)] (unregister! t) (drop! took))) rc))))
