@@ -1,12 +1,12 @@
 #!/bin/sh
 # deps-run COMPILER: projects whose libraries are named in deps.edn. Nothing
-# outside the temporary folder is read, and nothing is downloaded.
+# outside the temporary folder is read. What is downloaded comes from there too.
 set -eu
 compiler=$1
 work=$(mktemp -d "${TMPDIR:-/tmp}/spool-deps.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 unset CLJ_CONFIG XDG_CONFIG_HOME GITLIBS SPOOL_GITLIBS_DIR GRENADINE_GITLIBS_DIR || true
-export HOME="$work/home" SPOOL_NO_USER_DEPS=1
+export HOME="$work/home" SPOOL_NO_USER_DEPS=1 SPOOL_OFFLINE=1
 mkdir -p "$HOME"
 cd "$work"
 expect() {
@@ -93,7 +93,7 @@ expect_error "/m2/org/shapes/absent/3.1/absent-3.1.jar" "$compiler" -M:jar:main
 expect_error "0123456789012345678901234567890123456789 is in no local cache" "$compiler" -M:git:main
 expect_error "at tag v1 (0123456) is in no local cache" "$compiler" -M:tag:main
 expect_error "Local lib org.shapes/folder not found: ./../absent" "$compiler" -M:folder:main
-expect_error "-X:main is not supported" "$compiler" -X:main
+expect_error "-Tname, which names an installed tool, is not supported" "$compiler" -Tname f
 expect "true" "$compiler" -A:native -m native
 (cd ../tagged && expect "5" "$compiler" -m marked && build build -m marked -o "$work/marked")
 build -A:native build -m native -o "$work/native-app"
@@ -112,4 +112,71 @@ expect "#:a{b #:mvn{:version 1}}" "$compiler" -e "(do (require 'spool.deps.decla
   (let [d (fn [g] (str \"<dependency><groupId>\" g \"</groupId><artifactId>b</artifactId><version>1</version></dependency>\"))]
     (str \"<project><!--\" (d \"comment\") \"--><dependencyManagement>\" (d \"managed\") \"</dependencyManagement><dependencies>\" (d \"a\")
          \"</dependencies><build><plugins>\" (d \"plugin\") \"</plugins></build><profiles>\" (d \"profile\") \"</profiles></project>\")))))"
+# Functions that take a map.
+mkdir -p "$work/exec/src" "$work/exec/tool"; cd "$work/exec"
+cat >deps.edn <<'END'
+{:aliases {:x {:exec-fn job/show :exec-args {:a 1 :b {:c 2}}}
+           :names {:ns-default job :ns-aliases {j job}}
+           :build {:deps {} :paths ["tool"] :ns-default build}}}
+END
+echo '(ns job) (defn show [m] (prn (into (sorted-map) m)))' >src/job.clj
+echo '(ns build (:require [clojure.java.io :as io])) (defn jar [m] (prn m (some? (io/resource "job.clj"))))' >tool/build.clj
+expect "{:a 1, :b {:c 2}}" "$compiler" -X:x
+expect "{:a 3, :b {:c 4}, :d x}" "$compiler" -X:x :a 3 '[:b :c]' 4 '{:d x}'
+expect "{:e 5}" "$compiler" -X job/show :e 5
+expect "{:e 5}" "$compiler" -X:names show :e 5
+expect "{:e 5}" "$compiler" -X:names j/show '{:e 5}'
+expect "{:v 1} false" "$compiler" -T:build jar :v 1
+expect_error "Key is missing value: :a" "$compiler" -X:x :a
+expect_error "No function found" "$compiler" -X
+expect_error "Function not found: job/none" "$compiler" -X job/none
+# A project whose libraries are elsewhere: a Maven repository, here in a folder,
+# and a git repository. They go into the caches, and then nothing is asked again.
+unset SPOOL_OFFLINE
+sum() { if command -v shasum >/dev/null; then shasum "$1"; else sha1sum "$1"; fi | cut -d' ' -f1; }
+export SPOOL_MAVEN_REPOSITORY="$work/cache"
+mkdir -p "$work/remote"; cp -R "$work/m2/org" "$work/remote/"
+for file in $(find "$work/remote" -name '*.jar' -o -name '*.pom'); do sum "$file" >"$file.sha1"; done
+echo '<metadata><versioning><release>2.0</release></versioning></metadata>' >"$work/remote/org/shapes/area/maven-metadata.xml"
+mkdir -p "$work/source/src" "$work/remote-app/src"; cd "$work/source"
+echo '(ns tagged-lib) (def answer 42)' >src/tagged_lib.clj; echo '{}' >deps.edn
+git init -q .; git add .; git -c user.name=t -c user.email=t@example.com commit -qm one; git -c user.name=t -c user.email=t@example.com tag -a v1 -m v1
+commit=$(git rev-parse HEAD)
+cd "$work/remote-app"
+cat >deps.edn <<END
+{:mvn/repos {"central" {:url "file://$work/none"} "clojars" {:url "file://$work/none"} "own" {:url "file://$work/remote"}}
+ :aliases {:area {:extra-deps {org.shapes/area {:mvn/version "2.0"}}}
+           :git {:extra-deps {org.shapes/tagged {:git/url "file://$work/source" :git/tag "v1" :git/sha "$(echo "$commit" | cut -c1-7)"}}}}}
+END
+expect_error "SPOOL_OFFLINE is set" env SPOOL_OFFLINE=1 "$compiler" -A:area -e 1
+"$compiler" -P -A:area >fetched 2>&1 </dev/null
+grep -q "Downloaded: org/shapes/area/2.0/area-2.0.jar" fetched; grep -q "units-1.0.jar" fetched
+[ -f "$work/cache/org/shapes/units/1.0/units-1.0.jar.sha1" ]
+expect "9 m2" env SPOOL_OFFLINE=1 "$compiler" -Sforce -A:area -e "(do (require 'shapes.area) (println (shapes.area/square 3)))"
+expect_error "SPOOL_OFFLINE is set" env SPOOL_OFFLINE=1 "$compiler" -A:git -e 1
+"$compiler" -P -A:git >fetched 2>&1 </dev/null; grep -q "Cloning" fetched
+expect "42" env SPOOL_OFFLINE=1 "$compiler" -Sforce -A:git -e "(do (require 'tagged-lib) (println tagged-lib/answer))"
+# At the REPL.
+cat >"$work/add.clj" <<END
+(require '[clojure.repl.deps :as d] '[clojure.java.basis :as b])
+(prn (try (d/add-lib 'org.shapes/area) (catch RuntimeException e (ex-message e))))
+(set! *warn-on-reflection* false)
+(defmacro at-repl [& body] \`(binding [*repl* true] ~@body))
+(prn (at-repl (d/add-lib 'org.shapes/area)))
+(require 'shapes.area) (println (shapes.area/square 4))
+(prn (at-repl (d/add-lib 'org.shapes/area {:mvn/version "1.0"})))
+(prn (at-repl (d/sync-deps :aliases [:git])) (get-in (b/current-basis) [:libs 'org.shapes/units :mvn/version]) (:libs (b/initial-basis)))
+(prn (try (at-repl (d/add-lib 'org.shapes/none)) (catch Exception e (ex-message e))))
+END
+expect '"add-libs is only available at the REPL"
+[org.shapes/area org.shapes/units]
+16 m2
+nil
+[org.shapes/tagged] "1.0" {}
+"No version found for lib org.shapes/none"' "$compiler" -Sforce "$work/add.clj"
+# A file that isn't what its repository says it is.
+rm -rf "$work/cache"; echo 0123456789012345678901234567890123456789 >"$work/remote/org/shapes/units/1.0/units-1.0.jar.sha1"
+expect_error "the SHA-1 of file://$work/remote/org/shapes/units/1.0/units-1.0.jar is not 0123456789012345678901234567890123456789" "$compiler" -Sforce -A:area -e 1
+[ ! -e "$work/cache/org/shapes/units/1.0/units-1.0.jar" ]
+[ -z "$(find "$work/cache" -name '*.part*')" ]
 echo "Dependencies OK"

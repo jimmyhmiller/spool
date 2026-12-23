@@ -91,7 +91,7 @@
      (main/with-bindings
        (get-thread-bindings))
      {#'*out* out #'*err* (java.io.PrintWriter. ^Writer (writer :err current) true)
-      #'*in* (stdin-reader current input) #'*ns* (the-ns 'user)
+      #'*in* (stdin-reader current input) #'*ns* (the-ns 'user) #'*repl* true
       #'*1 nil #'*2 nil #'*3 nil #'*e nil})))
 
 (defn- start-worker! [{:keys [^LinkedBlockingQueue jobs running] :as session}]

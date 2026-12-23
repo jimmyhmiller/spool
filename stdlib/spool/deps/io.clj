@@ -76,6 +76,37 @@
         {:exit 127 :out "" :err (ex-message e)})
       (finally (rm-f err-f)))))
 
+;; --- retrying the network steps ---------------------------------------------
+;; A git command that talks to a remote fails transiently more often than not — a
+;; reset, a rate limit, a DNS blip — and the cost of finding out is one more
+;; round trip. The HTTPS fetch already works this way (spool/mvn_http.clj); these
+;; are the git-side equivalents, and they matter for the same reason: a flake
+;; here fails a whole build, and a release with it.
+(def net-attempts 3)
+;; Deliberately short, same reasoning as the fetch's: this sits in front of a
+;; developer waiting on a build, and the failures it covers clear in well under a
+;; second. A long backoff trades a rare recovery for a guaranteed stall on the
+;; genuinely-unreachable case.
+(def ^:private net-backoff-ms [200 600])
+
+(defn with-net-retries
+  "Call ATTEMPT until `ok?` accepts its result, at most net-attempts times, with
+  a short backoff between. Returns the LAST result either way — still a failing
+  one when the cap is reached, so the caller reports the failure it actually got
+  rather than treating the cap as a different kind of answer."
+  [ok? attempt]
+  (loop [n 1]
+    (let [r (attempt)]
+      (if (or (ok? r) (>= n net-attempts))
+        r
+        (do (when-let [ms (nth net-backoff-ms (dec n) nil)] (Thread/sleep ms))
+            (recur (inc n)))))))
+
+(defn offline?
+  "Whether SPOOL_OFFLINE says to use only what the local caches have."
+  []
+  (contains? #{"1" "true" "yes" "on"} (some-> (getenv "SPOOL_OFFLINE") str/lower-case)))
+
 (defn warn [& xs] (binding [*out* *err*] (println (str "[spool.deps] " (apply str xs)))))
 
 (defonce ^:private warned (atom #{}))

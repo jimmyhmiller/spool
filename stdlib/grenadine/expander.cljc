@@ -250,6 +250,16 @@
    {}
    version-map))
 
+;; Changed for Spool: the classpath of tools.deps has the libraries nearest to
+;; the project first, and those that are equally near by the names on their way.
+(defn- classpath-order
+  [version-map order]
+  (let [ways (for [[lib {:keys [select paths]}] version-map
+                   parents (get paths select)]
+               (conj (vec parents) lib))
+        found (distinct (map peek (sort-by count (sort ways))))]
+    (vec (distinct (concat found order)))))
+
 (defn expand-deps
   "Expand dependencies with tools.deps-compatible version selection.
 
@@ -367,6 +377,6 @@
                  version-map
                  version-map)]
             {:libs (selected-libraries version-map)
-             :order (vec (distinct order))
+             :order (classpath-order version-map order)
              :warnings @warnings
              :trace (when trace? {:log trace :vmap version-map})}))))))

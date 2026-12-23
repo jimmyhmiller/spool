@@ -85,4 +85,4 @@
       ;; A sequence without end shouldn't be printed until someone stops it.
       (set! *print-length* 200)
       (interactive ed))
-    (main/repl)))
+    (main/repl :init #(apply require main/repl-requires))))

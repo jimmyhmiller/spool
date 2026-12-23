@@ -59,9 +59,12 @@
           (set! room (* 2 room)))))))
 (defn cstr [(x u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string x))))
 (defn invalid! [(msg String)] (-> u64) (v/error! "java.io.IOException" msg))
-(defn os-error! [(err i64) (program u64)] (-> u64)
+; DIR is the folder that the program was to run in, or nil.
+(defn os-error! [(err i64) (program u64) (dir u64)] (-> u64)
   (let [(mut b) (utf/builder)]
-    (format! (mut b) "Cannot run program \"{}\": error={}, {}" (v/string program) err (os/errno-message err))
+    (format! (mut b) "Cannot run program \"{}\"" (v/string program))
+    (when (!= dir 0) (format! (mut b) " (in directory \"{}\")" (v/string (v/a dir))))
+    (format! (mut b) ": error={}, {}" err (os/errno-message err))
     (invalid! (v/string (v/finish! (mut b))))))
 (defn command [(items u64)] (-> u64)
   (block :done
@@ -157,14 +160,14 @@
         (when (= envp v/FAIL) (return-from :done v/FAIL))
         (let [(mut state) (zeroed Launch) s (p/cast (ptr Launch) (mut state))
               first (posix_spawnattr_init (attributes s))]
-          (when (!= first 0) (return-from :done (os-error! (p/cast i64 first) (v/b argv))))
+          (when (!= first 0) (return-from :done (os-error! (p/cast i64 first) (v/b argv) dir)))
           (let [second (posix_spawn_file_actions_init (actions s))]
             (when (!= second 0)
-              (posix_spawnattr_destroy (attributes s)) (return-from :done (os-error! (p/cast i64 second) (v/b argv)))))
+              (posix_spawnattr_destroy (attributes s)) (return-from :done (os-error! (p/cast i64 second) (v/b argv) dir))))
           (set! (.argv s) (v/a argv)) (set! (.env s) envp)
           (set! (.child s) (ends)) (set! (.parent s) (ends))
           (let [err (configure! s dir redirects merge previous)]
             (posix_spawnattr_destroy (attributes s)) (posix_spawn_file_actions_destroy (actions s))
             (dispose! (.child s))
             (if (= err 0) (v/make v/BOX (p/cast i64 (.pid s)) (.parent s) 0 0 0)
-              (do (dispose! (.parent s)) (os-error! err (v/b argv))))))))))
+              (do (dispose! (.parent s)) (os-error! err (v/b argv) dir)))))))))

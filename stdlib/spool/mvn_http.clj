@@ -546,7 +546,7 @@
 ;; corrupt jar at the final path (which deps.clj would then trust and never
 ;; re-fetch).
 (defn- write-bytes-to-file [path ba]
-  (let [tmp (str path ".part")]
+  (let [tmp (str path ".part-" (System/nanoTime))]
     (doto (java.io.FileOutputStream. tmp) (.write ba) (.close))
     (let [t (java.io.File. tmp) f (java.io.File. path)]
       (.delete f)
@@ -635,6 +635,32 @@
                   retry-after (assoc :retry-after retry-after))))
       (finally (tls-close st)))))
 
+;; curl is a part of macOS, and knows of proxies. It takes the place of the
+;; transport here where OpenSSL is not installed or HTTPS_PROXY is set.
+(defn- proxied? []
+  (some #(seq (System/getenv %)) ["HTTPS_PROXY" "https_proxy" "ALL_PROXY" "all_proxy"]))
+
+(defn- fetch-with-curl [url out-path]
+  (let [tmp (str out-path ".curl-" (System/nanoTime)) out (java.io.File. tmp)]
+    (try
+      (let [p (.start (ProcessBuilder. ^java.util.List
+                        ["curl" "--silent" "--show-error" "--location" "--proto" "=https" "--proto-redir" "=https"
+                         "--max-redirs" (str max-redirects) "--connect-timeout" "30" "--speed-limit" "1" "--speed-time" "30"
+                         "--output" tmp "--write-out" "%{http_code}" url]))
+            err (future (slurp (.getErrorStream p)))
+            status (or (parse-long (str/trim (slurp (.getInputStream p)))) 0)
+            exit (.waitFor p)]
+        (cond
+          (pos? exit) {:outcome :retryable :error (str/trim @err)}
+          (= :ok (classify-status status))
+          (if (.renameTo out (java.io.File. ^String out-path))
+            {:outcome :ok :status status}
+            {:outcome :failed :error (str "could not write " out-path)})
+          :else {:outcome (classify-status status) :status status}))
+      (catch java.io.IOException e
+        {:outcome :failed :error (str "curl can't be run: " (ex-message e))})
+      (finally (.delete out)))))
+
 (defn fetch*
   "GET `url` (HTTPS only) over a cert-verified TLS connection and write the
   response body as raw bytes to `out-path`. Follows up to 5 redirects, and
@@ -643,8 +669,11 @@
   Returns {:outcome :ok|:not-found|:retryable|:failed, :status n, :error s}.
   Only :ok wrote a file; a failed fetch never leaves a partial one."
   [url out-path]
-  (if-not (ensure-native!)
-    {:outcome :failed :error (transport-load-error @native-failure)}
+  (if (or (proxied?) (not (ensure-native!)))
+    (let [r (with-retries #(fetch-with-curl url out-path))]
+      (if (and (:error r) @native-failure)
+        (assoc r :error (str (transport-load-error @native-failure) ", and " (:error r)))
+        r))
     (with-retries
       (fn []
         ;; The catch stays — a fetch must not escape into dependency resolution

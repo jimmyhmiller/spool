@@ -941,3 +941,12 @@
                      (.append sb ^chars str-cbuf ^int off ^int len)))))
         java.io.BufferedWriter.
         (java.io.PrintWriter. ^boolean autoflush?)))))
+
+;; clojure.java.process calls it by its Var.
+(defn- deref-future
+  ([^java.util.concurrent.Future fut]
+   (.get fut))
+  ([^java.util.concurrent.Future fut timeout-ms timeout-val]
+   (try (.get fut timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+        (catch java.util.concurrent.TimeoutException e
+          timeout-val))))

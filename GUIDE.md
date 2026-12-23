@@ -16,6 +16,30 @@ spool build --no-jit -m hello.core -o hello
 `--no-jit` leaves the compiler out of the executable. Without it the program is
 about twice as large, and can use `eval` and `load-file`.
 
+## Libraries
+
+Spool downloads what `deps.edn` names, from Maven Central, Clojars, your
+`:mvn/repos` and git. It needs no JVM for that, only OpenSSL or `curl`, and `git`
+for git libraries. The files go to `~/.m2/repository`, which the Clojure CLI also
+uses, and the classpath has the same order as there.
+
+The options are those of `clojure`:
+
+```sh
+spool -P                       # only download
+spool -Stree                   # what needs what
+spool -M:alias args            # the :main-opts of an alias
+spool -X:test                  # its :exec-fn
+spool -T:build jar :version 1  # a function of a tool, without the project
+```
+
+`-Sforce` resolves again, `-Srepro` leaves out your own `deps.edn`, and `-Sdeps`
+adds to the one of the project. `SPOOL_OFFLINE=1` uses only what has been
+downloaded. Repositories that ask for a password don't work yet.
+
+At the REPL, `(add-lib 'org.clojure/data.csv)` gets the newest release of a library,
+and `(sync-deps)` what you have added to `deps.edn` since you started.
+
 ## The REPL
 
 `spool` in a terminal edits entries of several lines, completes names, shows

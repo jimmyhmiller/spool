@@ -406,15 +406,12 @@
     (print (err->msg e))
     (flush)))
 
-;; The reference's list names clojure.repl's source and pst, which spool's
-;; clojure.repl does not carry (image-baked vars have no source text to show),
-;; and clojure.repl.deps, which spool has no port of. A :refer of a missing var
-;; fails the whole require, so the list is what this runtime can satisfy.
 (def ^{:doc "A sequence of lib specs that are applied to `require`
 by default when a new command-line REPL is started."} repl-requires
-  '[[clojure.repl :refer (apropos dir doc find-doc)]
+  '[[clojure.repl :refer (source apropos dir pst doc find-doc)]
     [clojure.java.javadoc :refer (javadoc)]
-    [clojure.pprint :refer (pp pprint)]])
+    [clojure.pprint :refer (pp pprint)]
+    [clojure.repl.deps :refer (add-libs add-lib sync-deps)]])
 
 (defmacro with-read-known
   "Evaluates body with *read-eval* set to a \"known\" value,

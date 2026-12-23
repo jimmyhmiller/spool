@@ -76,11 +76,15 @@
 
 (defn- shown
   "The frames of a stack from the outermost to the innermost, without those that
-  only started the profiler."
+  only started the profiler. nil if the profiler itself was at work."
   [stack]
   (let [frames (mapv frame (rseq stack))
         i (last (keep-indexed (fn [i f] (when (= "spool.profile/profile-call" (:fn f)) i)) frames))]
-    (if (and i (< (inc i) (count frames))) (subvec frames (inc i)) frames)))
+    (if-not i
+      frames
+      (let [own (subvec frames (inc i))]
+        (when-not (or (empty? own) (str/starts-with? (str (:fn (first own))) "spool.profile/"))
+          own)))))
 
 (defn stop!
   "Ends what start! began. Returns a profile:
@@ -97,7 +101,7 @@
       (when error (throw error))
       {:ms (/ nanos 1e6) :looks looks
        :stacks (->> counts
-                    (map (fn [[[thread stack] n]] [{:thread thread :stack (shown stack)} n]))
+                    (keep (fn [[[thread stack] n]] (when-let [frames (seq (shown stack))] [{:thread thread :stack (vec frames)} n])))
                     (reduce (fn [m [k n]] (update m k (fnil + 0) n)) {})
                     (mapv (fn [[k n]] (assoc k :count n))))})))
 
