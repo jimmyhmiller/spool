@@ -27,12 +27,23 @@
                           (filter #(= f (file (val %))) vars)))
                "\"")))
   (println "  ])")
+  ;; The tags of arglists are those of the reference, which the compiler reads.
   (println ";;; A map from names to their arguments, or to all of :arglists, :forms, :special-form and :url.")
+  (println ";;; Names with a namespace are of libraries that are written in Coil, with what else their Vars tell.")
   (println "(defn details [] (-> String)")
   (print "  \"{")
-  (println (str/escape (wrapped (for [[n v] vars
-                                      :let [m (select-keys (meta v) [:arglists :forms :special-form :url])]
-                                      :when (seq m)]
-                                  (str n " " (pr-str (if (= [:arglists] (keys m)) (:arglists m) m)))))
-                       {\" "\\\"" \\ "\\\\"}))
+  (let [tagged (fn [args] (if-let [t (:tag (meta args))] (with-meta args {:tag (if (class? t) (symbol (.getName ^Class t)) t)}) (with-meta args nil)))
+        plain (fn [m] (cond-> m (:arglists m) (update :arglists #(apply list (map tagged %)))))
+        text (fn [x] (binding [*print-meta* true] (pr-str x)))
+        class-tag (fn [t] (cond (class? t) (symbol (.getName ^Class t)) (fn? t) nil :else t))
+        core (for [[n v] vars
+                   :let [t (:tag (meta v))
+                         m (cond-> (plain (select-keys (meta v) [:arglists :forms :special-form :url]))
+                             (string? t) (assoc :tag t))]
+                   :when (seq m)]
+               (str n " " (text (if (= [:arglists] (keys m)) (:arglists m) m))))
+        libraries (for [lib '[clojure.java.io clojure.math] :let [_ (require lib)] [n v] (sort-by key (ns-publics lib))
+                        :let [m (plain (select-keys (meta v) [:arglists :doc :added :static])) t (class-tag (:tag (meta v)))]]
+                    (str lib "/" n " " (text (cond-> m t (assoc :tag t)))))]
+    (println (str/escape (wrapped (concat core libraries)) {\" "\\\"" \\ "\\\\"})))
   (println "  }\")"))

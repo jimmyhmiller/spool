@@ -21,7 +21,7 @@
      [(str "clojure." lib) "stdlib/" (str "clojure/" lib ".clj")])
    (for [part ["90-docs" "91-docs" "92-docs" "93-docs"]]
      ["clojure.core" "core/" (str "clojure/core/" part ".clj")])
-   (for [lib ["op-registry" "ir" "analyzer.diagnostics" "analyzer.hints" "analyzer.tree" "analyzer.ffi"
+   (for [lib ["op-registry" "ir" "analyzer.diagnostics" "analyzer.hints" "analyzer.warnings" "analyzer.tree" "analyzer.ffi"
               "analyzer.interop" "analyzer.native" "analyzer.load-eval" "analyzer" "passes.facts" "passes.fold"
               "passes.numeric" "passes.transducers" "passes.inline" "passes.loop-maps" "passes.edit-chains"
               "passes.types.lattice" "passes.types.check" "passes.types.records" "passes.types.narrow"

@@ -134,6 +134,12 @@ The report has each class or member that is missing, the line that uses it, and
 what could take its place. A library can load and still have parts that do
 not work, because a missing member throws only when it is reached.
 
+`(set! *warn-on-reflection* true)` and `(set! *unchecked-math* :warn-on-boxed)`
+print the warnings that the JVM's compiler prints, with the same words and
+positions, so you can find a missing type hint in a library for both without
+starting a JVM. A warning about a loop comes once, not once for each time that
+the JVM compiles the loop.
+
 Put code for Spool in a `.cljc` file, in a branch of its own. `:spool` comes
 before `:clj`, since Spool reads both:
 

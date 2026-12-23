@@ -1310,6 +1310,16 @@
   (let [literal? (or (nil? tsym) (symbol? tsym))
         tn (gensym "tname")
         tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
+        ;; the first parameter of a method has the type as its hint
+        hinted (fn [args] (if (and tsym literal? (symbol? (first args)))
+                            (vec (cons (vary-meta (first args) assoc :tag tsym) (rest args)))
+                            args))
+        hinted-spec (fn [tail] (if (vector? (first tail))
+                                 (cons (hinted (first tail)) (rest tail))
+                                 (map (fn [arity] (if (and (seq? arity) (vector? (first arity)))
+                                                    (cons (hinted (first arity)) (rest arity))
+                                                    arity))
+                                      tail)))
         emit (fn []
                ;; the methods of one protocol, then what makes them its whole
                ;; extension, in the place of an earlier one
@@ -1318,7 +1328,7 @@
                            (concat
                              (map (fn [x]
                                     `(register-method ~tref ~proto ~(name (first x))
-                                                      (fn ~(nth x 1) ~@(drop 2 x))))
+                                                      (fn ~@(hinted-spec (rest x)))))
                                   (rest group))
                              [`(register-extension! ~tref ~proto ~(mapv (comp name first) (rest group)))])))
                        (impl-groups body)))]

@@ -3,6 +3,8 @@
 (module clj.signatures)
 (import "clj.declarations" :as decl)
 (import "coil.string" :use [format!])
+(import "clj.members" :as members)
+(import "clj.providers" :as prov)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.scheduler" :as sched)
@@ -184,6 +186,52 @@
             args (if ret w z) sig (pick cls nm static args)]
         (cond (= 0 sig) (if (= op "method-overload-entry") (reflection cls nm args) 0) (= v/TRUE sig) (if params v/TRUE 0)
               ret (v/d sig) params (v/c sig) :else (overload sig nm args))))))
+;;; Whether a class has a constructor for arguments of these types: nil if it
+;;; has none with that many parameters that this runtime knows. One alone is
+;;; taken without a look at the types, as the JVM's compiler does.
+(defn constructor-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "constructor-fits?")
+    (block :done
+      (let [args (load (p/index argv 1)) (mut found) 0]
+        (for [part (split (members/line (v/string (load argv))) "|")]
+          (when (and (!= part "") (= 75 (get part 0)))
+            (let [ps (.params (members/parse part))]
+              (when (= (v/length ps) (col/count args))
+                (when (matches? ps args) (return-from :done v/TRUE))
+                (set! found (+ found 1))))))
+        (cond (= found 0) 0 (= found 1) v/TRUE :else v/FALSE)))))
+;;; What the class of a target has under a name, for arguments of these
+;;; types: true if a method or a field fits, false if there are only other
+;;; methods with as many parameters, :absent if there is nothing, and nil if
+;;; that is not known, as for a class that a library makes or completes.
+(defn member-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 3) (v/arity! n "member-fit")
+    (let [cls (v/string (load argv)) name (v/string (load (p/index argv 1))) args (load (p/index argv 2)) cl (ty/named cls)
+          (mut out) (member-in cls name args) (mut unknown) (or (= out v/ABSENT) (not (members/java? cls)) (!= 0 (v/lookup (load (prov/claims)) cls)))]
+      (block :done
+        (when (= out v/TRUE) (return-from :done v/TRUE))
+        (let [tab (v/rows-of (v/c cl))]
+          (for [i (range 0 (+ 1 (v/rows tab)))]
+            (let [k (if (= i (v/rows tab)) (v/intern "java.lang.Object") (v/item tab (* 2 i)))]
+              (when (and (!= k 0) (>= (utf/find-byte (v/string k) 46 0 (v/length k)) 0))
+                (let [r (member-in (v/string k) name args)]
+                  (cond (= r v/TRUE) (return-from :done r) (= r v/ABSENT) (set! unknown true) (= r v/FALSE) (set! out r) :else (do)))))))
+        (cond unknown 0 (= out v/FALSE) out :else (v/kw "absent"))))))
+; That for the members of one class alone: 0 for none, and v/ABSENT if the
+; table lacks the class.
+(defn member-in [(cls String) (name String) (args u64)] (-> u64)
+  (block :done
+    (let [line (members/line cls) count (col/count args) (mut found) 0]
+      (when (= line "") (return-from :done v/ABSENT))
+      (for [part (split line "|")]
+        (when (and (!= part "") (or (= 77 (get part 0)) (= 70 (get part 0))))
+          (let [m (members/parse part)]
+            (when (and (= name (.name m)) (= 0 (& 8 (.modifiers m))))
+              (cond (= 70 (get part 0)) (when (= count 0) (return-from :done v/TRUE))
+                    (!= count (v/length (.params m))) (do)
+                    (matches? (.params m) args) (return-from :done v/TRUE)
+                    :else (set! found (+ found 1)))))))
+      (cond (= found 0) 0 (= found 1) v/TRUE :else v/FALSE))))
 (defn table! [(cell (ptr u64)) (items u64)] (-> void)
   (gc/root! cell) (store! cell (v/table))
   (for [i (range 0 (v/length items))]
@@ -238,4 +286,5 @@
     (gc/root! (mut (.strings (descriptors))))
     (gc/root! (mut (.refs (descriptors)))))
   (bind/parallel-core! "bases" (fnptr-of op))
+  (bind/parallel-host! "constructor-fits?" (fnptr-of constructor-op)) (bind/parallel-host! "member-fit" (fnptr-of member-op))
   (bind/parallel-host! "resolve-class-hint class-bases class-supers method-return-class method-param-classes method-sig-registered? method-overload-entry method-instance-overload-entry" (fnptr-of op)))

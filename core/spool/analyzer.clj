@@ -51,12 +51,13 @@
             [spool.analyzer.hints :refer [jvm-boolean-prim? jvm-non-boolean-class hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class tag-class init-jclass add-jclass
-                                         binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
+                                         binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo *warnings* jvm-type
                                          host-call-arg-casts host-call-entry static-invoke refuse-member host-call-target-class stamp-prim-ret
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
+            [spool.analyzer.warnings :as warn]
             [spool.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
             [spool.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -430,6 +431,14 @@
         env0 (-> (add-locals env names) (with-recur rname (+ (count fixed) (if rst 1 0))))
         env* (reduce (fn [e pr] (add-hint e (nth pr 0) (nth pr 1))) env0 (:hints pp))
         env* (reduce (fn [e pr] (add-jclass e (nth pr 0) (nth pr 1))) env* (:jclasses pp))
+        ;; The name of a defn is its var to the reference, whose arglists say
+        ;; what a call returns.
+        env* (if (and fn-name (= fn-name (:defn-self env)) (not-any? #{fn-name} (conj (vec fixed) rst)))
+               (add-jlocal env* fn-name :defn-self)
+               env*)
+        ;; The JVM gives the parameters of a type's method the types that its
+        ;; interface declares, which nothing here knows.
+        env* (if (and type-method? *warnings*) (reduce (fn [e nm] (add-jlocal e nm :unknown)) env* (:fixed pp)) env*)
         env* (reduce (fn [e pr] (add-jlocal e (nth pr 0) (nth pr 1))) env* (:jlocals pp))
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
@@ -498,7 +507,8 @@
                  (str (nth sp 1) (objx-seg-name seg))
                  (objx-path-name path))]
         ;; the fn's own class name, which (class f) reports (:class on the node)
-        (assoc env :objx path :objx-spelled [path nm] :fn-class nm :deferred? true)))))
+        (assoc env :objx path :objx-spelled [path nm] :fn-class nm :deferred? true
+               :defn-self (when defn-self? fn-name))))))
 
 ;; Is the form's own head already the bare, meta-free symbol fn*? Then the form IS
 ;; what :src-form rebuilds and the rebuild can be skipped — see analyze-fn.
@@ -716,6 +726,27 @@
                       "but its name suggests otherwise. Please either indicate ^:dynamic " nm
                       " or change the name. (" (or (:file p) *file*) ":" (:line p) ")"))))))
 
+;; The metadata M of a def with the classes that the hints on its quoted
+;; arglists name here: a caller elsewhere may not have them imported.
+(defn- resolve-arglist-tags [ctx m]
+  (let [args (:arglists m)]
+    (if (and (form-list? args) (= 2 (count (form-elements args))) (= 'quote (first (form-elements args)))
+             (sequential? (second (form-elements args)))
+             (some #(:tag (meta %)) (second (form-elements args))))
+      (assoc m :arglists
+             (list 'quote
+                   (with-meta
+                     (apply list
+                            (map (fn [arity]
+                                   (let [tag (:tag (meta arity))
+                                         c (when (and tag (or (symbol? tag) (string? tag))
+                                                      (not (tag->nkind tag))
+                                                      (not (some #{\.} (str tag))))
+                                             (tag-class ctx tag))]
+                                     (if c (vary-meta arity assoc :tag (symbol c)) arity)))
+                                 (second (form-elements args))))
+                     (meta (second (form-elements args))))))
+      m)))
 (defn- analyze-def [ctx items env]
   ;; The reference's arity rule: a docstring may sit between name and value, so
   ;; four elements are allowed only when the third is a string.
@@ -765,13 +796,18 @@
                         (let [c (resolve-class-hint tag-name)]
                           (if c (assoc base0 :tag c) base0))
                         base0)
-            node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
+            node-meta (resolve-arglist-tags ctx (if has-doc (assoc base-meta :doc (nth items 2)) base-meta))]
         ;; the name of a type has been checked by its own rules
         (when-not (or (:spool/interface node-meta)
                       (and (form-list? val-form) (= 'clojure.core/make-deftype-ctor (first val-form))))
           (spool.host/defining! cur nm))
         (host-intern! ctx cur nm)
         (warn-if-earmuffed cur nm node-meta)
+        ;; The body can call the function, whose arglists say what it returns.
+        (let [args (:arglists node-meta)
+              args (when (and (form-list? args) (= 2 (count (form-elements args)))) (second (form-elements args)))]
+          (when (and (sequential? args) (some #(:tag (meta %)) args))
+            (alter-meta! (intern (symbol cur) (symbol nm)) assoc :arglists args)))
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
         (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
@@ -787,7 +823,7 @@
        (let [r (resolve-global ctx (first ti))]
          (and (= :var (:kind r)) (= "clojure.core" (:ns r))))))
 
-(defn- analyze-set-member [ctx ti thead val-node env]
+(defn- analyze-set-member [ctx form ti thead val-node env]
   (cond
     (deftype-slot-place? ctx ti thead)
     (invoke (var-ref "clojure.core" "__deftype-slot-set!")
@@ -796,8 +832,9 @@
     ;; field in Clojure; accept either. The "." static-field head is handled
     ;; by the next arm (it isn't a .-/.name field head).
     (and (> (count thead) 1) (= \. (first thead)))
-    {:op :set-field :obj (analyze ctx (nth ti 1) env)
-     :field (if (field-head? thead) (subs thead 2) (subs thead 1)) :val val-node}
+    (let [obj (analyze ctx (nth ti 1) env) field (if (field-head? thead) (subs thead 2) (subs thead 1))]
+      (warn/place! form ctx field obj env)
+      {:op :set-field :obj obj :field field :val val-node})
     ;; (set! (. Class member) val) — a host static-field set. clojure.spec.alpha
     ;; toggles clojure.lang.RT/checkSpecAsserts this way. Lowered to a runtime
     ;; spool.host/set-static-field! call (the read side is a :host-static ref).
@@ -811,9 +848,10 @@
     ;; mutable fields as (set! (. this -field) v). After the static arm, so a
     ;; class name in the object position still means a static field.
     (and (= thead ".") (= 3 (count ti)) (form-sym? (nth ti 2)))
-    (let [mname (form-sym-name (nth ti 2))]
-      {:op :set-field :obj (analyze ctx (nth ti 1) env)
-       :field (if (= \- (first mname)) (subs mname 1) mname) :val val-node})
+    (let [mname (form-sym-name (nth ti 2)) field (if (= \- (first mname)) (subs mname 1) mname)
+          obj (analyze ctx (nth ti 1) env)]
+      (warn/place! form ctx field obj env)
+      {:op :set-field :obj obj :field field :val val-node})
     :else (analysis-error :analyze/invalid-set "Invalid assignment target")))
 
 (defn- analyze-set-var [ctx target val-node env]
@@ -843,7 +881,7 @@
         thead (when (and ti (pos? (count ti)) (form-sym? (first ti)))
                 (form-sym-name (first ti)))]
     (cond
-      thead (analyze-set-member ctx ti thead val-node env)
+      thead (analyze-set-member ctx target ti thead val-node env)
       (form-sym? target) (analyze-set-var ctx target val-node env)
       :else (analysis-error :analyze/invalid-set "Invalid assignment target"))))
 
@@ -1127,14 +1165,16 @@
 ;; The class the JVM compiler would resolve (.m target …) against (hints.clj
 ;; node-jclass): a tag written on the target form wins, ^Object included, which
 ;; names a class with no such method and so leaves the call reflective.
-(defn- analyze-host-call [ctx hname items env]
+;; OWNER is the class of (Class/.method target ...), or nil.
+(defn- analyze-host-call [ctx hname items env owner]
   (when (< (count items) 2)
     (analysis-error :analyze/invalid-member-access
       (str "Malformed member expression, expecting (.method target ...): " hname)))
   (let [raw (nth items 1)
         target (analyze ctx raw env)
-        cls (host-call-target-class ctx raw target env)
+        cls (or owner (host-call-target-class ctx raw target env))
         args (mapv #(analyze ctx % env) (drop 2 items))
+        _ (warn/method! ctx (subs hname 1) cls target args env)
         casts (host-call-arg-casts ctx cls (subs hname 1) args env)
         entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
     (if entry
@@ -1156,7 +1196,9 @@
   ;; still reaches java.io.PushbackReader.
   (let [own (deftype-ctor-class ctx class)]
     (when-not own (refuse-member (tag-class ctx class) "" (count args) "new" (str class ".")))
-    (host-new (or own class) (mapv #(analyze ctx % env) args))))
+    (let [args (mapv #(analyze ctx % env) args)]
+      (when-not own (warn/constructor! ctx class args env))
+      (host-new (or own class) args))))
 
 ;; spool.ffi/__ccallable: the foreign-CALLBACK form (via the spool.ffi/foreign-callable
 ;; macro) — the inverse of __cfn. It wraps a spool fn as a C-callable function
@@ -1234,13 +1276,14 @@
                                       [(const class-target) (const (form-sym-name member))])
                           env))
       (and class-target (form-sym? member))
-        (static-invoke ctx (host-static class-target (form-sym-name member))
-                       (mapv #(analyze ctx % env) (drop 3 items)) env ".")
+        (let [args (mapv #(analyze ctx % env) (drop 3 items))]
+          (warn/static! ctx class-target (form-sym-name member) args env)
+          (static-invoke ctx (host-static class-target (form-sym-name member)) args env "."))
       ;; (. obj method args*) is (.method obj args*): one analysis, so a receiver
       ;; whose class is known resolves the same overload either way
       (form-sym? member)
         (analyze-host-call ctx (str "." (form-sym-name member))
-                           (into [(nth items 0) target] (drop 3 items)) env)
+                           (into [(nth items 0) target] (drop 3 items)) env nil)
       ;; (. obj :kw) is a keyword lookup — invoke the keyword on the target.
       (form-keyword? member)
         (invoke (analyze ctx member env) [(analyze ctx (nth items 1) env)])
@@ -1255,10 +1298,15 @@
   ;; method whose name genuinely begins with a dash gets invoked, e.g.
   ;; cognitect aws-api's (.-invoke-async client op-map). Dropping those args
   ;; silently read the field instead and then called it one argument short.
-  {:op :host-call
-   :method (subs hname 1)        ; ".-field" -> "-field"
-   :target (analyze ctx (nth items 1) env)
-   :args (mapv #(analyze ctx % env) (drop 2 items))})
+  (let [target (analyze ctx (nth items 1) env)
+        args (mapv #(analyze ctx % env) (drop 2 items))]
+    (if (empty? args)
+      (warn/field! ctx (subs hname 2) nil target env)
+      (warn/method! ctx (subs hname 1) nil target args env))
+    {:op :host-call
+     :method (subs hname 1)        ; ".-field" -> "-field"
+     :target target
+     :args args}))
 
 ;; A macro referenced in VALUE position — a bare reference or an argument, never
 ;; the head of a call (a macro head macroexpands in analyze-list before this is
@@ -1509,6 +1557,8 @@
          mbox *macro-run-box*
          mprev (when mbox @mbox)
          _ (when mbox (reset! mbox [(macro-symbol ctx head) head form]))
+         _ (when (= 'clojure.core/case (macro-symbol ctx head))
+             (warn/case! form #(binding [*warnings* nil] (jvm-type ctx (analyze ctx (second (form-elements form)) (dissoc env :top?)) env))))
          expanded (expand-1-in ctx form (amp-env-map env)
                                (if (:top? env) :top (:objx env)))
          _ (when mbox (reset! mbox mprev))
@@ -1527,6 +1577,10 @@
                             (macro-symbol ctx head))
          _ (when (and ebox (not own-sf?)) (reset! ebox [(form-sym-name head) form]))
          node (analyze ctx expanded env)
+         ;; The JVM knows the class that these make.
+         node (if (and *warnings* (contains? '#{clojure.core/proxy clojure.core/reify} (macro-symbol ctx head)))
+                (assoc node :jtag true)
+                node)
          _ (when ebox (reset! ebox prev))]
     (stamp-def ctx env form node)))
 
@@ -1557,7 +1611,7 @@
 (defn- analyze-bare-interop [ctx hname form items env]
   (cond
     (method-head? hname)
-      (stamp-pos (analyze-host-call ctx hname items env) form)
+      (stamp-pos (analyze-host-call ctx hname items env nil) form)
     ;; (Class. args*) — trailing-dot constructor sugar.
     (ctor-head? hname)
       (analyze-ctor ctx (subs hname 0 (dec (count hname))) (rest items) env)
@@ -1600,7 +1654,7 @@
       ;; (Class/.method target arg*) — qualified instance method call (Clojure 1.12).
       ;; The class part is a type hint; dispatch on the first arg's runtime type.
       (and (> (count n) 1) (= "." (subs n 0 1)))
-        (stamp-pos (analyze-host-call ctx n items env) form)
+        (stamp-pos (analyze-host-call ctx n items env (tag-class ctx cns)) form)
       ;; (Class/MEMBER) with no arguments carries the same ambiguity that
       ;; (. Class MEMBER) does, and Clojure reads it as a static field when one
       ;; exists: (Math/PI), (Integer/MAX_VALUE) and (Locale/US) all evaluate to
@@ -1652,6 +1706,8 @@
               (deny-private head (resolve-global ctx head) true))
           f (analyze ctx head env)
           args (mapv #(analyze ctx % env) (rest items))
+          _ (cond (= :host-static (:op f)) (warn/static! ctx (:class f) (:member f) args env)
+                  (and (= :var (:op f)) (= "clojure.core" (str (:ns f)))) (warn/math! ctx (str (:name f)) args env))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
       (if p (assoc n :pos p) n)))))
@@ -1901,7 +1957,7 @@
        ;; Stamp the compile namespace on the TOP-LEVEL node so the back end can
        ;; gate anon-fn naming/registration on it even for a non-def form (a def
        ;; carries its own :ns). Invisible to emission unless read.
-       (assoc (analyze ctx (form-syntax-quote-expand ctx form) (assoc (empty-env) :top? true :cx :return))
+       (assoc (warn/collected #(analyze ctx (form-syntax-quote-expand ctx form) (assoc (empty-env) :top? true :cx :return)))
               :fnsrc-ns (compile-ns ctx))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]

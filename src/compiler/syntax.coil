@@ -15,7 +15,11 @@
       (= s ".") (= s "&") (= s "catch") (= s "finally") (= s "case*") (= s "letfn*") (= s "var")
       (= s "reify*") (= s "deftype*")))
 (defn resolve [(sym u64) (gens u64)] (-> u64)
-  (let [ns (v/string (v/b sym)) here (reg/active) nm (v/string (v/c sym)) cl (ty/resolve here nm)]
+  (let [ns (v/string (v/b sym)) here (reg/active) nm (v/string (v/c sym))
+        ; long and its like are functions here, not the types.
+        named (if (ty/primitive? nm) 0 (ty/resolve here nm))
+        ; The name of a protocol is that of its Var, not of its interface.
+        cl (if (and (!= named 0) (!= 0 (ty/interface-protocol (ty/cls-name named))) (v/is? (reg/resolve here sym) v/VAR)) 0 named)]
     (cond
       (!= ns "") (let [alias (reg/resolve-ns here ns) klass (ty/resolve here ns)]
                    (cond (!= 0 alias) (v/symbol (reg/ns-name alias) nm) (!= 0 klass) (v/symbol (ty/cls-name klass) nm) :else sym))
@@ -65,9 +69,18 @@
   (cond
     (headed? x "unquote") (col/nth x 1 0)
     (headed? x "unquote-splicing") (v/illegal! "~@ used outside of a list or vector in syntax-quote")
-    (v/is? x v/SYM) (quote-form (resolve x gens))
-    (or (col/sequential? x) (col/dict? x)) (lower-coll x gens)
+    (v/is? x v/SYM) (with-own-meta x (quote-form (resolve x gens)) gens)
+    (or (col/sequential? x) (col/dict? x)) (with-own-meta x (lower-coll x gens) gens)
     :else x))
+;;; FORM, which makes what the quoted X stands for, with the metadata of X,
+;;; such as a type hint or ^:private. The position that the reader noted does
+;;; not count.
+(defn with-own-meta [(x u64) (form u64) (gens u64)] (-> u64)
+  (if (or (= form v/FAIL) (not (v/is? (v/meta x) v/MAP))) form
+    (let [(mut md) (v/meta x)]
+      (for [k ["line" "column" "end-line" "end-column" "file"]] (set! md (col/dissoc md (v/kw k))))
+      (if (= 0 (v/length md)) form
+        (let [m (lower md gens)] (if (= m v/FAIL) m (col/list-of [(core-symbol "with-meta") form m])))))))
 (defn expand [(x u64)] (-> u64) (lower x (v/table)))
 (defn lower-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (< n 1) (v/arity! n "form-syntax-quote-lower") (expand (load (index argv (- n 1))))))

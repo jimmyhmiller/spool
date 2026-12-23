@@ -22,6 +22,19 @@
                     :let [c (try (Class/forName n false (ClassLoader/getSystemClassLoader)) (catch Throwable _))]
                     :when (and c (public? c) (re-find #"^javax?\." n))]
                 c)
+      listed (set classes)
+      unlisted-above (fn [c]
+                       (let [above (take-while some? (iterate #(.getSuperclass %) (some-> c .getSuperclass)))]
+                         ;; The nearest of those that override each other counts.
+                         (reduce (fn [found m]
+                                   (if (some #(and (= (.getName %) (.getName m)) (= (names %) (names m)))
+                                             (concat (.getDeclaredMethods c) found))
+                                     found
+                                     (conj found m)))
+                                 []
+                                 (for [a (take-while (complement listed) above) :when (and (public? a) (not= Object a))
+                                       m (.getDeclaredMethods a) :when (not (.isSynthetic m))]
+                                   m))))
       interface (fn [c]
                   (when (.isInterface c)
                     [(str "I;0;"
@@ -36,7 +49,9 @@
                          (str "K;" (.getModifiers k) ";;;" (names k)))
                        (for [f (sort-by #(.getName %) (.getDeclaredFields c)) :when (and (public? f) (implemented? f))]
                          (str "F;" (.getModifiers f) ";" (.getName f) ";" (.getName (.getType f)) ";"))
-                       (for [m (sort-by (juxt #(.getName %) names) (.getDeclaredMethods c))
+                       (for [m (sort-by (juxt #(.getName %) names)
+                                        ;; Those of an abstract class above that has no line of its own are its too.
+                                        (concat (.getDeclaredMethods c) (unlisted-above c)))
                              :when (and (public? m) (implemented? m)
                                         ;; A synthetic one counts when it stands for the method of a hidden class above.
                                         (or (not (.isSynthetic m))

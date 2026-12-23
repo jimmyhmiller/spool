@@ -5,13 +5,13 @@
   adaptation of a hinted let binding, fn parameter-vector parsing, and the
   arglist return hint. Reads forms and analyzed nodes; never analyzes."
   (:require [spool.host :refer [form-sym? form-sym-name form-sym-ns form-sym-meta
-                               form-coll-meta form-list? form-vec? form-elements
+                               form-coll-meta form-list? form-vec? form-elements compile-ns
                                record-type? record-ctor-key resolve-global
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
                                method-instance-overload-entry method-sig-registered?
                                member-refusal]]
-            [spool.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
+            [spool.analyzer.diagnostics :refer [analysis-error analysis-error-iae current-form-position]]
             [spool.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
@@ -283,8 +283,21 @@
 (defn- static-member-call? [f args]
   (and (= :var (:op f)) (= "spool.host" (str (:ns f))) (= "static-member" (str (:name f)))
        (every? #(= :const (:op %)) args)))
-(defn- invoke-jclass [ctx node env]
+;; The :tag of the arglist of the var F that takes N arguments, or nil.
+(defn- arglist-tag [f n]
+  (some (fn [args]
+          (when (vector? args)
+            (let [fixed (count (take-while (fn [p] (not= '& p)) args))]
+              (when (if (= fixed (count args)) (= n fixed) (>= n fixed)) (:tag (meta args))))))
+        (:arglists (meta (find-var (symbol (str (:ns f)) (str (:name f))))))))
+;; The function of a call, which a defn has as a local in its own body, as its var.
+(defn- invoked [ctx node env]
   (let [f (:fn node)]
+    (if (and (= :local (:op f)) (= :defn-self (get (:jlocals env) (:name f))))
+      {:op :var :ns (compile-ns ctx) :name (:name f)}
+      f)))
+(defn- invoke-jclass [ctx node env]
+  (let [f (invoked ctx node env)]
     (cond
       (= :host-static (:op f))
       (call-return-class ctx (tag-class ctx (:class f)) (:member f) true (:args node) env)
@@ -294,8 +307,9 @@
       (let [[c m] (map :val (:args node))]
         (when (and (string? c) (string? m)) (call-return-class ctx (tag-class ctx c) m true [] env)))
       :else
-      (let [c (invoke-jvm-class f)]
-        (when (and (string? c) (not= c "Object")) (tag-class ctx c))))))
+      (let [sig (when (= :var (:op f)) (arglist-tag f (count (:args node))))
+            c (if sig (str sig) (invoke-jvm-class f))]
+        (when (and (string? c) (not= c "Object") (not (jvm-prims c))) (tag-class ctx c))))))
 ;; IfExpr: both branches typed, and the same class, or one null and the other
 ;; not a primitive; the then branch's class unless it is null. A primitive
 ;; result is left untyped here, as node-jclass types no primitive.
@@ -443,6 +457,7 @@
             (method-sig-registered? cls method static? (count ts)) nil
             :else :unknown))))
 (defn- args-jtypes [ctx args env] (mapv #(jvm-type ctx % env) args))
+(declare var-invoke-jtype)
 (defn- core-invoke-jtype [ctx node nm args env]
   (let [n (count args)
         ts #(args-jtypes ctx args env)]
@@ -459,21 +474,20 @@
       (and (= nm "aget") (= n 2))
       (let [a (jvm-type ctx (first args) env)]
         (if (keyword? a) :unknown (get array-components a)))
+      ;; a field of a type; one with a hint gives that to its local
+      (= nm "__deftype-slot") "java.lang.Object"
       ;; a helper spool's own macros expand to has no JVM expansion to compare
       (or (= "__" (subs nm 0 (min 2 (count nm))))
           (:private (meta (find-var (symbol "clojure.core" nm)))))
       :unknown
-      :else nil)))
+      :else (var-invoke-jtype ctx (:fn node) n))))
 ;; InvokeExpr of a var: the arglist's :tag at this arity (a ^double arglist is
 ;; a primitive invoke), else the var's :tag (node-jclass has the class ones).
 (defn- var-invoke-jtype [ctx f n]
   (let [ns (str (:ns f))]
     (if (= "spool." (subs ns 0 (min 5 (count ns))))
       :unknown
-      (let [m (meta (find-var (symbol ns (str (:name f)))))
-            al (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) %)
-                     (:arglists m))
-            st (some-> al meta :tag)
+      (let [st (arglist-tag f n)
             vt (invoke-jvm-class f)]
         (cond st (tag-jtype ctx st)
               (or (nil? vt) (= vt "Object")) nil
@@ -484,7 +498,7 @@
   (let [[c m] (map :val args) cls (when (and (string? c) (string? m)) (tag-class ctx c))]
     (if cls (method-jtype cls m true []) :unknown)))
 (defn- invoke-jtype [ctx node env]
-  (let [f (:fn node) args (:args node)]
+  (let [f (invoked ctx node env) args (:args node)]
     (case (:op f)
       :var (cond (static-member-call? f args) (static-member-jtype ctx args)
                  (= "clojure.core" (str (:ns f))) (core-invoke-jtype ctx node (str (:name f)) args env)
@@ -529,6 +543,9 @@
   (let [v (find-var (symbol (str (:ns node)) (str (:name node))))
         tag (some-> v meta :tag)]
     (cond (nil? v) :unknown
+          ;; the compiler puts the value of a constant in its place
+          (and (:const (meta v)) (bound? v))
+          (let [x @v c (const-jvm-class x)] (cond (= :null c) "null" (string? c) c :else (or (const-jclass x) :unknown)))
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
 (defn jvm-type [ctx node env]
@@ -569,6 +586,17 @@
       (mapv #(cond (or (nil? %) (= % "null")) "java.lang.Object" (jvm-prims %) (get jvm-boxes %)
                    :else %) ts))))
 
+;; The warnings of the form that is analyzed, a volatile with their texts, or
+;; nil if nobody wants them (spool.analyzer.warnings).
+(def ^:dynamic *warnings* nil)
+(defn warning! [text] (when *warnings* (vswap! *warnings* conj text)))
+;; What the reference says of a loop local that it can't keep a primitive.
+(defn- boxing! [nm kind t]
+  (when (and *warnings* *warn-on-reflection*)
+    (warning! (str *source-path* ":" (:line (current-form-position)) " recur arg for primitive local: " nm
+                   " is not matching primitive, had: " (if (jvm-prims t) t "Object") ", needed: " kind
+                   "\nAuto-boxing loop arg: " nm))))
+
 ;; --- loop locals the JVM types a primitive ------------------------------------
 ;; LetExpr compiles a loop whose local starts as a primitive long or double (an
 ;; int or float init widened) with that local primitive, and, when a recur
@@ -593,7 +621,7 @@
                         (cond (contains? m nm) m
                               (keyword? t) (assoc m nm :unknown)
                               (contains? (recur-fits p) t) m
-                              :else (assoc m nm "java.lang.Number"))))
+                              :else (do (boxing! nm p t) (assoc m nm "java.lang.Number")))))
                     m cands))
           boxed recur-types))
 (defn loop-body [ctx names env analyze]
@@ -604,13 +632,18 @@
                names)]
     (if (empty? cands)
       (analyze env)
-      (loop [boxed {}]
-        (let [seen (volatile! false) recurs (volatile! [])
+      ;; Another round finds the warnings of the body again.
+      (loop [boxed {} before (when *warnings* @*warnings*)]
+        (let [seen (volatile! (some? *warnings*)) recurs (volatile! [])
               e (reduce (fn [e [_ nm p]] (add-jlocal e nm (or (get boxed nm) {:tag p :seen seen})))
                         (assoc env :jloop [(:recur env) recurs]) cands)
               node (analyze e)
+              body (when *warnings* @*warnings*)
+              _ (when *warnings* (vreset! *warnings* before))
               m (if @seen (recur-mismatches boxed cands (map #(%) @recurs)) boxed)]
-          (if (= m boxed) node (recur m)))))))
+          (if (= m boxed)
+            (do (when *warnings* (vreset! *warnings* body)) node)
+            (recur m (when *warnings* @*warnings*))))))))
 
 ;; The resolved record ctor-key ("ns/->Name") for a ^Type param hint, or nil.
 ;; Unlike hint-of (which collapses any record hint to the coarse :struct guard-
