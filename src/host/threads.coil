@@ -18,12 +18,12 @@
 (import "clj.collections" :as col)
 (import "clj.print" :as pr)
 (import "clj.bind" :as bind :use [arg opname])
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.atomic" :as atomic)
 (import "coil.math" :use [min max])
 (import "coil.string" :use [format!])
-(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i32) (ptr isize) (ptr i8) isize] (-> i32))
 (const NEW 0)
 (const RUNNING 1)
 (const BLOCKED 2)
@@ -33,7 +33,9 @@
 (defstruct Thread
   [(fiber u64) (num i64) (name u64) (target u64) (group u64) (handler u64) (loader u64) (locals u64) (trace u64) (blocker u64) (random u64) (doom u64)
    (status i64) (priority i64) (daemon bool) (virtual bool) (managed bool) (permit i64) (interrupt i64)
-   (recent-key u64) (recent-value u64)])
+   (recent-key u64) (recent-value u64)
+   ; The promise, future or thread that it waits for, while it sleeps.
+   (awaits u64)])
 (defn state [(x u64)] (-> (ptr Thread)) (p/cast (ptr Thread) (v/d x)))
 (defn current [] (-> u64) (sched/owner))
 (defn self [] (-> (ptr Thread)) (state (current)))
@@ -47,24 +49,23 @@
 (defn label [(prefix String) (number i64)] (-> u64)
   (let [(mut b) (utf/builder)] (format! (mut b) "{}{}" prefix number) (v/finish! (mut b))))
 (defn processors [] (-> i64)
-  (let [(mut cores) (: 0 i32) (mut size) (: 4 isize)]
-    (when (!= 0 (sysctlbyname c"hw.activecpu" (mut cores) (mut size) (p/cast (ptr i8) 0) 0))
-      (panic "cannot query processor count"))
-    (cast i64 cores)))
+  (let [cores (plat/processors)]
+    (when (<= cores 0) (panic "cannot query processor count"))
+    cores))
 (defn exception! [(name String)] (-> u64) (v/raise! (v/two v/ERROR (v/intern name) 0)))
 (defn illegal-state! [] (-> u64) (exception! "java.lang.IllegalThreadStateException"))
 (defn alive? [(x u64)] (-> bool)
   (let [k (.status (state x))] (and (> k NEW) (< k TERMINATED))))
 (defn check-interrupt! [] (-> bool)
-  (cond (sched/interrupted?) true (not (interrupted? (self))) false
+  (cond (sched/called-off?) true (not (interrupted? (self))) false
         :else (!= 0 (atomic/xchg (p/cast (ptr i64) (mut (.interrupt (self)))) 0))))
 (defn interrupted? [(t (ptr Thread))] (-> bool) (!= 0 (atomic/read (p/cast (ptr i64) (mut (.interrupt t))))))
 ;;; Whether check-interrupt! would report something.
-(defn flagged? [] (-> bool) (or (sched/interrupted?) (interrupted? (self))))
+(defn flagged? [] (-> bool) (or (sched/called-off?) (interrupted? (self))))
 (defn pinned! [] (-> u64)
   (v/error! "java.lang.RuntimeException" (if (= 0 (.lent (sched/current))) "a fiber cannot leave the CPU during a foreign callback" "a fiber cannot leave the CPU while its carrier holds a counted lock")))
 (defn interrupted! [] (-> u64)
-  (if (sched/interrupted?) (v/interrupted!) (exception! "java.lang.InterruptedException")))
+  (if (sched/called-off?) (v/interrupted!) (exception! "java.lang.InterruptedException")))
 (defn on-interrupt [] (-> (ptr u64)) (p/alloc-static u64))
 (defn on-schedule [] (-> (ptr u64)) (p/alloc-static u64))
 (defn on-stop [] (-> (ptr u64)) (p/alloc-static u64))
@@ -103,6 +104,10 @@
 ;;; can be missed any more.
 (defn await-when! [(key Code) (until Code) (blocked Code)] (-> Code)
   `(do (sched/prepare! ~key) (if ~blocked (rest! ~until) (sched/cancel!))))
+;;; The same, with the object that a tool can show meanwhile.
+(defn await-object! [(x Code) (until Code) (blocked Code)] (-> Code)
+  `(let [me (self) outer (.awaits me)]
+     (set! (.awaits me) ~x) (await-when! ~x ~until ~blocked) (set! (.awaits me) outer)))
 ;;; Wait unless the thread is interrupted, or regardless of that. Only for
 ;;; state that changes with a lock which the caller has.
 (defn await! [(key u64) (until i64)] (-> void) (await-when! key until (not (flagged?))))
@@ -136,13 +141,13 @@
         (await! (current) until)
         (when (check-interrupt!) (return-from :done (sleepless!))))) 0))
 (defn sleepless! [] (-> u64)
-  (if (sched/interrupted?) (interrupted!) (v/error! "java.lang.InterruptedException" "sleep interrupted")))
+  (if (sched/called-off?) (interrupted!) (v/error! "java.lang.InterruptedException" "sleep interrupted")))
 (defn join! [(x u64) (until i64)] (-> u64)
   (block :done
     (when (< until 0) (return-from :done v/FAIL))
     (while (and (alive? x) (not (sched/expired? until)))
       (when (check-interrupt!) (return-from :done (interrupted!)))
-      (await-when! x until (and (alive? x) (not (flagged?))))
+      (await-object! x until (and (alive? x) (not (flagged?))))
       (when (check-interrupt!) (return-from :done (interrupted!)))) 0))
 (defn parent? [(group u64) (sub u64)] (-> bool)
   (block :done
@@ -269,7 +274,7 @@
       (let [b (v/buffer 8) (mut node) (.head (sched/runtime))]
         (while (!= 0 node)
           (let [ctx (p/cast (ptr sched/Thread) node) (mut at) (.low ctx)]
-            ;; ARM64 frame records are aligned pairs of the caller FP and LR.
+            ;; A frame record is an aligned pair: the caller's, and the return address.
             (when (and (= x (.owner ctx)) (!= at 0))
               (set! at (& (+ at 15) 0xfffffffffffffff0))
               (while (< (+ at 8) (.high ctx))
@@ -415,17 +420,8 @@
         (when (and (alive? x) (not (.virtual (state x))))
           (set! m (col/assoc m x (stack-trace x))))
         (set! node (.next ctx)))) m))
-; CLOCK_THREAD_CPUTIME_ID is a nanosecond counter. Mach additionally
-; separates user and kernel time, in seconds and microseconds.
-(extern pthread_mach_thread_np :cc (cc/NativeCc::C) [(ptr i8)] (-> u32))
-(extern thread_info :cc (cc/NativeCc::C) [u32 i32 (ptr i32) (ptr u32)] (-> i32))
 (defn thread-bean [] (-> (ptr u64)) (p/alloc-static u64))
 (defn allocation-disabled [] (-> (ptr i64)) (p/alloc-static i64))
-(defn user-ns [] (-> i64)
-  (let [port (pthread_mach_thread_np (sched/pthread_self)) (mut count) (: 10 u32)
-        info (p/cast (ptr i32) (gc/bytes! 40))]
-    (if (= 0 (thread_info port 3 info (mut count)))
-        (+ (* 1000000000 (p/cast i64 (load info))) (* 1000 (p/cast i64 (load (index info 1))))) -1)))
 (defn bean-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) x (load argv)]
     (cond (= nm "isThreadAllocatedMemorySupported") v/TRUE
@@ -439,8 +435,8 @@
           (= nm "setThreadCpuTimeEnabled") (do (v/put-d! x (arg (slice::new argv n) 1)) 0)
           (= nm "isThreadCpuTimeEnabled") (v/d x)
           (= (v/d x) v/FALSE) (v/small -1)
-          (= nm "getCurrentThreadUserTime") (v/integer (user-ns))
-          :else (v/integer (p/cast i64 (sched/clock_gettime_nsec_np 16))))))
+          (= nm "getCurrentThreadUserTime") (v/integer (plat/thread-user-time))
+          :else (v/integer (plat/thread-time)))))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0)]
     (cond (and (= cl "ManagementFactory") (= nm "getThreadMXBean")) (load (thread-bean))

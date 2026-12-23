@@ -1,8 +1,7 @@
-;;; Darwin's CommonCrypto keeps incremental hash state in a caller-owned
-;;; struct. Keep the context separate from the Java algorithm name so the GC
-;;; never scans the digest state for pointers. The largest is CC_SHA512_CTX,
-;;; 2 counters, 8 hash words and 16 block words, all 64-bit.
+;;; Incremental hash state is in a struct of its own, separate from the Java
+;;; algorithm name, so that the GC never scans it for pointers.
 (module clj.message-digest)
+(import "clj.digests" :as dig)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -14,57 +13,17 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
-(const CONTEXT-SIZE 208)
-(extern CC_MD5_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_MD5_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_MD5_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
-(extern CC_SHA1_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_SHA1_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_SHA1_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
-(extern CC_SHA224_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_SHA224_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_SHA224_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
-(extern CC_SHA256_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_SHA256_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_SHA256_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
-(extern CC_SHA384_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_SHA384_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_SHA384_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
-(extern CC_SHA512_Init :cc (cc/NativeCc::C) [u64] (-> i32))
-(extern CC_SHA512_Update :cc (cc/NativeCc::C) [u64 (ptr u8) u32] (-> i32))
-(extern CC_SHA512_Final :cc (cc/NativeCc::C) [(ptr u8) u64] (-> i32))
 (defn size [(name String)] (-> i64)
   (let [a (v/string (utf/ascii-case name true))]
     (cond (= a "MD5") 16 (or (= a "SHA") (= a "SHA1") (= a "SHA-1")) 20
           (or (= a "SHA224") (= a "SHA-224")) 28 (or (= a "SHA256") (= a "SHA-256")) 32
           (or (= a "SHA384") (= a "SHA-384")) 48 (or (= a "SHA512") (= a "SHA-512")) 64
           :else 0)))
-(defn check [(ok i32)] (-> u64)
-  (if (= ok 1) 0 (v/error! "java.security.ProviderException" "CommonCrypto digest operation failed")))
-(defn reset! [(s u64)] (-> u64)
-  (let [ctx (v/b s) k (v/length s)]
-    (check (cond (= k 16) (CC_MD5_Init ctx)
-                 (= k 20) (CC_SHA1_Init ctx)
-                 (= k 28) (CC_SHA224_Init ctx)
-                 (= k 32) (CC_SHA256_Init ctx)
-                 (= k 48) (CC_SHA384_Init ctx)
-                 :else (CC_SHA512_Init ctx)))))
-(defn add! [(s u64) (data (ptr u8)) (n u32)] (-> u64)
-  (let [ctx (v/b s) k (v/length s)]
-    (check (cond (= k 16) (CC_MD5_Update ctx data n)
-                 (= k 20) (CC_SHA1_Update ctx data n)
-                 (= k 28) (CC_SHA224_Update ctx data n)
-                 (= k 32) (CC_SHA256_Update ctx data n)
-                 (= k 48) (CC_SHA384_Update ctx data n)
-                 :else (CC_SHA512_Update ctx data n)))))
-(defn finish! [(s u64) (out (ptr u8))] (-> u64)
-  (let [ctx (v/b s) k (v/length s)]
-    (check (cond (= k 16) (CC_MD5_Final out ctx)
-                 (= k 20) (CC_SHA1_Final out ctx)
-                 (= k 28) (CC_SHA224_Final out ctx)
-                 (= k 32) (CC_SHA256_Final out ctx)
-                 (= k 48) (CC_SHA384_Final out ctx)
-                 :else (CC_SHA512_Final out ctx)))))
+(defn check [(ok bool)] (-> u64)
+  (if ok 0 (v/error! "java.security.ProviderException" "The digest operation failed")))
+(defn reset! [(s u64)] (-> u64) (check (dig/start! (v/b s) (v/length s))))
+(defn add! [(s u64) (data (ptr u8)) (n u32)] (-> u64) (check (dig/add! (v/b s) (v/length s) data n)))
+(defn finish! [(s u64) (out (ptr u8))] (-> u64) (check (dig/finish! (v/b s) (v/length s) out)))
 (defn instance [(s u64)] (-> u64)
   (obj/owned "java.security.MessageDigest" s "getAlgorithm getDigestLength reset update digest clone"
              (bind/address (fnptr-of op))))
@@ -72,7 +31,7 @@
   (let [n (size (v/string name))]
     (cond (= 0 name) (ub/npe! "null algorithm name")
           (= 0 n) (v/error! "java.security.NoSuchAlgorithmException" (v/string (v/join (v/string name) " MessageDigest not available")))
-          :else (let [s (v/make v/BOX n name (gc/allocate CONTEXT-SIZE true) 0 0)]
+          :else (let [s (v/make v/BOX n name (gc/allocate dig/CONTEXT-SIZE true) 0 0)]
                   (if (= (reset! s) v/FAIL) v/FAIL (instance s))))))
 (defn update! [(s u64) (x u64)] (-> u64)
   (cond (= x 0) (ub/npe! "input")
@@ -101,8 +60,8 @@
     (cond (and (= name "getAlgorithm") (= n 1)) (v/a s)
           (and (= name "getDigestLength") (= n 1)) (v/small (v/length s))
           (and (= name "clone") (= n 1))
-          (let [fresh (gc/allocate CONTEXT-SIZE true)]
-            (v/move-bytes! fresh (v/b s) CONTEXT-SIZE)
+          (let [fresh (gc/allocate dig/CONTEXT-SIZE true)]
+            (v/move-bytes! fresh (v/b s) dig/CONTEXT-SIZE)
             (instance (v/make v/BOX (v/length s) (v/a s) fresh 0 0)))
           (and (= name "reset") (= n 1)) (reset! s)
           (and (= name "update") (= n 2)) (update! s a)

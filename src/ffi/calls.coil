@@ -20,10 +20,10 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.string" :use [format!])
 (import "coil.primitive" :as p)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 
-(extern __error :cc (cc/NativeCc::C) [] (-> (ptr i32)))
 (defstruct Function
   [(signature u64) (symbol u64) (address u64) (spec u64) (cache u64)
    (closure u64) (callback u64) (keep u64) (pointer bool) (capture bool) (blocking bool) (dynamic bool)])
@@ -57,7 +57,7 @@
                 (gc/fence!) (set! (.cache f) more)))
             (sched/drop! took) r))))))
 (defn invoke-native :cc (cc/NativeCc::C) [(raw u64)] (-> i64)
-  (let [call (p/cast (ptr Call) raw) e (__error)]
+  (let [call (p/cast (ptr Call) raw) e (plat/errno-cell)]
     (store! e (.errno call))
     (abi/invoke! (.entry call) (.frame call) (.stack call))
     (set! (.errno call) (load e)) 0))
@@ -90,7 +90,7 @@
 (defn run! [(self u64) (argv (ptr u64)) (entry u64) (frame u64) (stack i64)
              (initial i32) (blocking bool) (err (ptr i32))] (-> u64)
   (if (and (not blocking) (leaf?))
-    (let [e (__error)]
+    (let [e (plat/errno-cell)]
       (store! e initial) (abi/invoke! entry frame stack) (store! err (load e)) 0)
     (let [t (sched/current)
           (mut call) (Call :entry entry :frame frame :stack stack :errno initial :active (not blocking)
@@ -105,7 +105,7 @@
       (if (= 0 (.error call)) 0 (v/raise! (.error call))))))
 (defn invoke-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
-    (let [f (fn-of (v/c self)) xs (slice::new argv n) (mut err) (load (__error)) signature (signature! f xs)]
+    (let [f (fn-of (v/c self)) xs (slice::new argv n) (mut err) (load (plat/errno-cell)) signature (signature! f xs)]
       (when (= signature v/FAIL) (return-from :done signature))
       (let [s (abi/sig signature) argc (.n s) result (p/cast (ptr abi/Slot) (mut (.result s)))
             ret (.kind result) aggregate (= ret mem/STRUCT)
@@ -122,7 +122,8 @@
               frame (if (<= (.stack s) 128) (p/cast u64 (p/cast (ptr u64) (mut space)))
                         (v/slots (/ (+ abi/STACK (.stack s)) 8)))]
           (when (or (= v/FAIL entry) (= v/FAIL out)) (return-from :done v/FAIL))
-          (store! (index (v/raw frame) 16) out) (store! (index (v/raw frame) 17) (+ frame (cast u64 abi/STACK)))
+          (when (.indirect result) (abi/hidden! frame out))
+          (store! (index (v/raw frame) 17) (+ frame (cast u64 abi/STACK)))
           (for [i (range 0 argc)]
             (let [a (index (.args s) i) k (.kind a) x (get xs (+ start i))]
               (if (= k mem/STRUCT)
@@ -137,10 +138,10 @@
           (when (= v/FAIL (run! self argv entry frame (.stack s) err (.blocking f) (mut err)))
             (return-from :done v/FAIL))
           (when (and aggregate (not (.indirect result)))
-            (abi/copy! out (abi/packed frame result) (.size result)))
+            (abi/result! frame result out))
           (let [value (if aggregate dest (mem/read (abi/address frame result) ret))
                 r (if (and (.capture f) (!= value v/FAIL)) (vec/from [value (v/small (cast i64 err))]) value)]
-            (store! (__error) err) r))))))
+            (store! (plat/errno-cell) err) r))))))
 
 ;;; A fixed signature entirely in the integer register bank can call the
 ;;; C entry directly. Check the tags before dispatch. Wide numbers, nil,
@@ -192,7 +193,7 @@
         (cond (= r v/FAIL) r (or (= ret mem/VOID) (= ret mem/STRUCT)) 0
               :else (do (when (= ret mem/STRING) (set! (.keep f) r)) (mem/write! out ret r)))))))
 (defn callback :cc (cc/NativeCc::C) [(raw u64) (frame u64)] (-> void)
-  (let [errno (load (__error)) outside (sched/come-back!)]
+  (let [errno (load (plat/errno-cell)) outside (sched/come-back!)]
     (when outside
       (let [t (th/create 0 (v/text "foreign-callback") (load (th/main-group)) false false)]
         (set! (.owner (sched/current)) t) (set! (.daemon (th/state t)) true) (set! (.status (th/state t)) th/RUNNING)
@@ -214,9 +215,7 @@
             (when (= v/FAIL (th/report! (th/current) err (load (th/default-handler)))) (v/take-error!))
             (set! (.error (p/cast (ptr Call) (.call t))) err))))
       (unless (.indirect result)
-        (let [to (abi/address frame result)]
-          (store! (p/cast (ptr u64) to) 0)
-          (abi/spread! to out result) (abi/widen! to result)))
+        (abi/return! frame result out))
       (sched/unpin!)
       (when (.blocking f) (store! (watch/callbacks) (- (load (watch/callbacks)) 1)))
       (when (and (!= 0 (.call t)) (.active (p/cast (ptr Call) (.call t)))) (watch/enter!))
@@ -225,7 +224,7 @@
       (if outside
           (do (set! (.status (th/self)) th/TERMINATED) (sched/leave!))
           (sched/go-back!)))
-    (store! (__error) errno)))
+    (store! (plat/errno-cell) errno)))
 (defn callable! [(f (ptr Function))] (-> u64)
   (let [raw (abi/callback! (p/cast u64 f) (fnptr-of callback)) key (mem/unsigned (.entry (abi/closure raw)))]
     (set! (.closure f) raw)
@@ -271,13 +270,13 @@
               (bind/parallel (if fast (bind/address (fnptr-of words)) (bind/address (fnptr-of invoke-fn)))
                              (if (.pointer f) "pointer-fn" (v/string (.symbol f))) raw))))))
 ;;; Probe the stack argument boundary in the ABI used by this executable.
-;;; The first eight integer arguments consume x0 through x7.
+;;; The first six or eight integer arguments are in registers.
 (defn probe :cc (cc/NativeCc::C)
   [(a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i8) (j i16) (k i64)] (-> i64)
   (+ (+ (+ a h) (cast i64 i)) (+ (cast i64 j) k)))
 (defn stack-args? [] (-> u64)
   (let [long (v/intern "long") types (vec/from [long long long long long long long long (v/intern "int8") (v/intern "int16") long])
-        raw (abi/prepare! types long -1) (mut space) (zeroed (array u64 20))
+        raw (abi/prepare! types long -1) (mut space) (zeroed (array u64 26))
         frame (p/cast u64 (p/cast (ptr u64) (mut space)))]
     (if (= raw v/FAIL) v/FAIL
       (let [s (abi/sig raw)]

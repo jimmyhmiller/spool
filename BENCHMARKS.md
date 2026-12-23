@@ -1,6 +1,7 @@
 # Comparing Spool with Jolt and JVM Clojure
 
-Build and measure on Apple Silicon macOS. By default, `make build/spool`
+Build and measure on Apple Silicon macOS. Spool runs on Linux with x86-64 too, but
+these tools and numbers are for macOS. By default, `make build/spool`
 uses Coil's `--release --backend native -O2` for the runtime and its
 built-in JVM compatibility modules. Use a Coil compiler built with
 Stogir's symbol address allocation fix (`4f487fd`). The backend in
@@ -107,6 +108,12 @@ linked text, set `SPOOL_PACK=0` when building the application.
 `SPOOL_SYMBOLS=1` also retains the function names for debuggers.
 The application and kernel image formats changed together. Rebuild the
 compiler with `make build/spool` before rebuilding applications.
+
+On Linux an application is about three times as large, for two reasons.
+Coil's ELF objects hold all functions in one section, so the linker can't
+discard the compiler and machine backend from a `--no-jit` application: that is
+7.2 MB of the 21 MB of "Hello, world". Nothing is compressed either, which
+accounts for about 6 MB more.
 
 On Darwin arm64, `spool.ffi` resolves a C symbol once. Eligible fixed
 integer and pointer calls use the function address directly. A native

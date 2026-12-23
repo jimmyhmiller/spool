@@ -1,6 +1,9 @@
 ;;; ICU supplies the process locale, the case of letters, the symbols of
 ;;; numbers and the names in dates.
 (module clj.locale)
+(import "coil.os" :as os)
+(import "coil.libc" :as c)
+(import "clj.icu" :as icu)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -24,12 +27,32 @@
 (extern unum_getSymbol :cc (cc/NativeCc::C) [(ptr i8) i32 (ptr u16) i32 (ptr i32)] (-> i32))
 
 (const SLOTS 16)
-;;; Read at process startup, including when running an AOT image.
-(defn default-part [(language bool)] (-> u64)
-  (let [name (uloc_getDefault) (mut status) (: 0 i32) (mut buf) (p/zeroed (array i8 32))
-        dest (p/cast (ptr i8) (mut buf))
-        n (if language (uloc_getLanguage name dest 32 (mut status)) (uloc_getCountry name dest 32 (mut status)))]
-    (if (or (> status 0) (<= n 0) (>= n 32)) 0 (v/text (c-string dest)))))
+;;; The language or the country of the user. Read at process startup, including
+;;; when running an AOT image. On Linux they are in the environment, as in
+;;; de_AT.UTF-8, and a program that needs no more than that starts without ICU.
+(defn environment-part [(language bool)] (-> u64)
+  (let [(mut name) (v/string (v/intern ""))]
+    (for [key ["LC_ALL" "LC_MESSAGES" "LANG"]]
+      (when (= (len name) 0)
+        (let [found (c/getenv (p/cast (ptr i8) (data key)))] (when (!= 0 (p/cast u64 found)) (set! name (c-string found))))))
+    (let [n (letters name 0) more (+ n 1)]
+      (cond ; The locales C and POSIX are American English.
+            (or (< n 2) (> n 3)) (v/text (if language "en" "US"))
+            language (v/text (sub name 0 n))
+            (and (< n (len name)) (= 95 (get name n)) (= (+ n 3) (letters name more))) (v/text (sub name more (+ n 3)))
+            :else 0))))
+(os/os-pick
+  (defn default-part [(language bool)] (-> u64) (environment-part language))
+  (defn default-part [(language bool)] (-> u64)
+    (let [name (uloc_getDefault) (mut status) (: 0 i32) (mut buf) (p/zeroed (array i8 32))
+          dest (p/cast (ptr i8) (mut buf))
+          n (if language (uloc_getLanguage name dest 32 (mut status)) (uloc_getCountry name dest 32 (mut status)))]
+      (if (or (> status 0) (<= n 0) (>= n 32)) 0 (v/text (c-string dest)))))
+  (do))
+; Where the letters from I on end.
+(defn letters [(s String) (i i64)] (-> i64)
+  (let [(mut k) i]
+    (while (and (< k (len s)) (>= (| 32 (get s k)) 97) (<= (| 32 (get s k)) 122)) (set! k (+ k 1))) k))
 ;;; What is known about recent locales: the fields of the instance, the result,
 ;;; the epoch in which its methods were asked, and the methods.
 (defn known [] (-> (ptr u64)) (p/alloc-static u64))

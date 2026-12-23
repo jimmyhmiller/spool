@@ -1,4 +1,4 @@
-;;; Darwin-side NIO options, descriptor lifetime and file metadata.
+;;; NIO options, descriptor lifetime and file metadata.
 (module clj.nio-os)
 (import "clj.scheduler" :as sched)
 (import "clj.digits" :as digits)
@@ -18,6 +18,7 @@
 (import "clj.bind" :as bind :use [arg opname])
 (import "clj.invoke" :as inv)
 (import "coil.os" :as os)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.libc" :as c)
 (import "coil.primitive" :as p)
@@ -28,10 +29,6 @@
 (extern chown :cc (cc/NativeCc::C) [(ptr i8) u32 u32] (-> i32))
 (extern getpwuid :cc (cc/NativeCc::C) [u32] (-> (ptr (ptr i8))))
 (extern getgrgid :cc (cc/NativeCc::C) [u32] (-> (ptr (ptr i8))))
-(defstruct FileSystemStat
-  [(block u32) (io-size i32) (blocks u64) (free u64) (avail u64) (files u64) (ffree u64)
-   (id u64) (owner u32) (type u32) (flags u32) (subtype u32)])
-(extern statfs :cc (cc/NativeCc::C) [(ptr i8) (ptr FileSystemStat)] (-> i32))
 (const READ 1)
 (const WRITE 2)
 (const APPEND 4)
@@ -80,15 +77,15 @@
   (block :done
     (when (< bits 0) (return-from :done -1))
     (when (= name 0) (io/null!) (return-from :done -1))
-    (let [write (has? bits WRITE) (mut flags) (cond (not write) 0x1000000 (has? bits READ) 0x1000002 :else 0x1000001)]
+    (let [write (has? bits WRITE) (mut flags) (| plat/O-CLOEXEC (cond (not write) 0 (has? bits READ) plat/O-RDWR :else plat/O-WRONLY))]
       (when write
-        (when (has? bits TRUNCATE) (set! flags (| flags 0x400)))
-        (when (has? bits APPEND) (set! flags (| flags 0x8)))
-        (when (has? bits CREATE) (set! flags (| flags 0x200)))
-        (when (has? bits EXCLUSIVE) (set! flags (| flags 0xa00)))
-        (when (has? bits SYNC) (set! flags (| flags 0x80)))
-        (when (has? bits DSYNC) (set! flags (| flags 0x400000))))
-      (when (has? bits (| NOFOLLOW DELETE)) (set! flags (| flags 0x100)))
+        (when (has? bits TRUNCATE) (set! flags (| flags plat/O-TRUNC)))
+        (when (has? bits APPEND) (set! flags (| flags plat/O-APPEND)))
+        (when (has? bits CREATE) (set! flags (| flags plat/O-CREAT)))
+        (when (has? bits EXCLUSIVE) (set! flags (| flags (| plat/O-CREAT plat/O-EXCL))))
+        (when (has? bits SYNC) (set! flags (| flags plat/O-SYNC)))
+        (when (has? bits DSYNC) (set! flags (| flags plat/O-DSYNC))))
+      (when (has? bits (| NOFOLLOW DELETE)) (set! flags (| flags plat/O-NOFOLLOW)))
       (let [fd (c/open (path/ptr-of name) (p/cast i32 flags) mode)]
         (cond (< fd 0) (do (path/nio-error! name) (do))
               (has? bits DELETE) (do (c/unlink (path/ptr-of name)) (do))
@@ -145,7 +142,7 @@
         (set! p (col/next-of p))) (if (= p v/FAIL) -1 bits))))
 (defn set-mode! [(x u64) (perms u64)] (-> u64)
   (let [bits (mode perms) name (path/raw x)]
-    (cond (< bits 0) v/FAIL (= 0 (path/chmod (path/ptr-of name) (p/cast u16 bits))) x
+    (cond (< bits 0) v/FAIL (plat/chmod! (path/ptr-of name) bits) x
           :else (path/nio-error! name))))
 (defn file-attr-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= (opname f) "name") (v/text "posix:permissions") (v/d (load argv))))
@@ -189,10 +186,12 @@
       (let [name (path/raw file) id (p/cast u32 (v/length (v/d owner)))]
         (if (= 0 (chown (path/ptr-of name) (if group 4294967295 id) (if group id 4294967295))) file (path/nio-error! name)))))
 (defn stat [(file u64) (follow bool)] (-> u64)
-  (let [buf (gc/allocate (sizeof path/Stat) true)]
-    (if (path/state-of file follow (p/cast (ptr path/Stat) buf)) buf 0)))
+  (let [buf (gc/allocate (sizeof plat/Stat) true) st (p/cast (ptr plat/Stat) buf)]
+    (cond (not (path/state-of file follow st)) 0
+          (!= 0 (path/system file)) buf
+          :else (do (plat/birth! (path/ptr-of (path/raw file)) follow st) buf))))
 (defn query [(buf u64) (nm String)] (-> u64)
-  (let [s (p/cast (ptr path/Stat) buf) mode (p/cast i64 (.mode s)) kind (& mode 61440)]
+  (let [s (p/cast (ptr plat/Stat) buf) mode (p/cast i64 (.mode s)) kind (& mode 61440)]
     (cond (= nm "size") (v/integer (.size s))
           (= nm "isRegularFile") (v/boolean (= kind 32768))
           (= nm "isDirectory") (v/boolean (= kind 16384))
@@ -240,7 +239,7 @@
             (when (= r v/FAIL) (return-from :done r))
             (set! m (col/assoc m (v/text key) r)))) m))))
 (defn set-times! [(x u64) (mtime u64) (atime u64)] (-> u64)
-  (let [name (path/raw x) (mut st) (p/zeroed path/Stat)]
+  (let [name (path/raw x) (mut st) (p/zeroed plat/Stat)]
     (if (not (path/attribute name true (mut st))) (path/nio-error! name)
         (let [a (if (v/is? atime v/FILE-TIME) (v/length atime) (+ (* (.atime st) 1000) (/ (.atime-ns st) 1000000)))
               m (if (v/is? mtime v/FILE-TIME) (v/length mtime) (files/time-ms (mut st)))
@@ -276,14 +275,13 @@
                   :else "name readAttributes setTimes getOwner setOwner setPermissions setGroup")
             (bind/address (fnptr-of view-op))))))
 (defn file-store-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [xs (slice::new argv n) file (v/d (arg xs 0)) nm (opname f) mem (gc/allocate 4096 true)
-        ptr (p/cast (ptr i8) mem) st (p/cast (ptr FileSystemStat) mem)]
-    (cond (!= 0 (statfs (path/ptr-of (path/raw file)) st)) (path/nio-error! (path/raw file))
-          (= nm "type") (v/text (from-cstr (index ptr (sizeof FileSystemStat))))
-          (= nm "name") (v/text (from-cstr (index ptr (+ 1040 (sizeof FileSystemStat)))))
-          (= nm "isReadOnly") (v/boolean (!= 0 (& (.flags st) 1)))
-          (= nm "getBlockSize") (v/small (p/cast i64 (.block st)))
-          :else (v/integer (* (p/cast i64 (.block st))
+  (let [xs (slice::new argv n) file (v/d (arg xs 0)) nm (opname f) st (p/cast (ptr plat/Volume) (gc/allocate (sizeof plat/Volume) true))]
+    (cond (not (plat/volume! (path/ptr-of (path/raw file)) st)) (path/nio-error! (path/raw file))
+          (= nm "type") (v/text (from-cstr (p/cast (ptr i8) (mut (.type st)))))
+          (= nm "name") (v/text (from-cstr (p/cast (ptr i8) (mut (.device st)))))
+          (= nm "isReadOnly") (v/boolean (.readonly st))
+          (= nm "getBlockSize") (v/small (.block st))
+          :else (v/integer (* (.block st)
                         (p/cast i64 (cond (= nm "getTotalSpace") (.blocks st)
                                          (= nm "getUsableSpace") (.avail st) :else (.free st))))))))
 (defn file-store [(file u64)] (-> u64)

@@ -35,20 +35,26 @@
 (defn now [] (-> i64)
   (let [t (time/SystemTime::now)] (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
 (defn offset [(ms i64)] (-> i64) (% (+ (% ms 1000) 1000) 1000))
-(defn default-zone [] (-> (ptr u64)) (p/alloc-static u64))
+;;; 0 until somebody asks: most programs start and end without a zone.
+(defn default-cell [] (-> (ptr u64)) (p/alloc-static u64))
+(defn default-zone [] (-> u64)
+  (when (= 0 (load (default-cell))) (find-zone!))
+  (load (default-cell)))
+(defn set-default! [(zone u64)] (-> void) (store! (default-cell) zone))
 (defn zone [(id String)] (-> u64) (v/one v/ZONE (v/intern id)))
 ;;; The zone that a library names, for a system where ICU finds none.
 (defn fallback-zone [] (-> (ptr u64)) (p/alloc-static u64))
 (defn unknown-zone? [] (-> bool) (= "Etc/Unknown" (zone-id 0)))
-(defn reset-zone! [] (-> void)
+(defn reset-zone! [] (-> void) (set-default! 0))
+(defn find-zone! [] (-> void)
   (let [(mut error) (: 0 i32) buf (p/cast (ptr u16) (gc/bytes! 1024))
         n (ucal_getDefaultTimeZone buf 512 (mut error))]
     (when (> error 0) (panic "could not resolve platform time zone"))
-    (store! (default-zone) (v/one v/ZONE (utf/decode buf (p/cast i64 n))))
-    (when (and (unknown-zone?) (!= 0 (load (fallback-zone)))) (store! (default-zone) (load (fallback-zone))))))
-(defn init! [] (-> void) (zones/init!) (gc/root! (default-zone)) (gc/root! (fallback-zone)) (reset-zone!))
+    (let [id (utf/decode buf (p/cast i64 n)) unknown (= "Etc/Unknown" (v/string id))]
+      (set-default! (if (and unknown (!= 0 (load (fallback-zone)))) (load (fallback-zone)) (v/one v/ZONE id))))))
+(defn init! [] (-> void) (zones/init!) (gc/root! (default-cell)) (gc/root! (fallback-zone)))
 (defn zone-id [(z u64)] (-> String)
-  (v/string (v/a (if (v/is? z v/ZONE) z (load (default-zone))))))
+  (v/string (v/a (if (v/is? z v/ZONE) z (default-zone)))))
 (defn open [(z u64) (ms i64)] (-> (ptr i8))
   (let [zone (zone-id z) (mut err) (: 0 i32)
         cal (ucal_open (utf/encode zone) (p/cast i32 (utf/units zone)) c"en_US" 1 (mut err))]

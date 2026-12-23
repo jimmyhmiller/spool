@@ -3,6 +3,7 @@
 # dependencies, when it runs and in executables.
 set -eu
 compiler=$1
+. "$(dirname "$0")/../platform.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/spool-natives.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 unset CLJ_CONFIG XDG_CONFIG_HOME SPOOL_NATIVE_BUILD || true
@@ -21,29 +22,29 @@ expect_error() {
 }
 shared() { # FILE NAME VALUE
     echo "int $2(void) { return $3; }" > "$work/lib/$2.c"
-    /usr/bin/clang -dynamiclib "$work/lib/$2.c" -o "$1"
+    "$cc" $shared "$work/lib/$2.c" -o "$1"
 }
 build() {
     notes=$("$compiler" "$@" 2>&1 </dev/null) || { echo "Failed: $*"; echo "$notes"; exit 1; }
 }
 # The library of the app, one of a dependency that the app requires, one of
 # another that it only calls, and one that nobody has.
-shared "app/libown.dylib" own_answer 1
-shared "dep/native/libdep.dylib" dep_answer 2
-shared "other/libother.dylib" other_answer 3
-cat > dep/deps.edn <<'EOF'
-{:paths ["src"] :spool/native [{:name "dep" :darwin ["native/libdep.dylib"]}]}
+shared "app/libown.$suffix" own_answer 1
+shared "dep/native/libdep.$suffix" dep_answer 2
+shared "other/libother.$suffix" other_answer 3
+cat > dep/deps.edn <<EOF
+{:paths ["src"] :spool/native [{:name "dep" :$os ["native/libdep.$suffix"]}]}
 EOF
 echo '(ns dep (:require [spool.ffi :as ffi])) (ffi/defcfn answer "dep_answer" [] :int)' > dep/src/dep.clj
-cat > other/deps.edn <<'EOF'
-{:paths ["src"] :spool/native [{:name "other" :darwin "libother.dylib"}]}
+cat > other/deps.edn <<EOF
+{:paths ["src"] :spool/native [{:name "other" :$os "libother.$suffix"}]}
 EOF
 echo '(ns other)' > other/src/other.clj
-cat > app/deps.edn <<'EOF'
+cat > app/deps.edn <<EOF
 {:paths ["src"]
  :deps {shapes/dep {:local/root "../dep"} shapes/other {:local/root "../other"}}
- :spool/native [{:name "own" :darwin ["absent.dylib" "libown.dylib"]}
-               {:name "absent" :optional true :darwin ["native/absent.dylib"]}
+ :spool/native [{:name "own" :$os ["absent.$suffix" "libown.$suffix"]}
+               {:name "absent" :optional true :$os ["native/absent.$suffix"]}
                {:name "libc" :process true}]}
 EOF
 cat > app/src/app.clj <<'EOF'
@@ -68,12 +69,12 @@ expect "$line" env -u SPOOL_HOME "$work/built"
 expect_error "No foreign entry for absent_answer" env -u SPOOL_HOME "$work/built" x
 # The library that only a call needs is missing, and then one that the
 # program needs from the beginning.
-mv other/libother.dylib lib/
+mv other/libother.$suffix lib/
 expect_error "No foreign entry for other_answer — a dependency's native library that may define it did not load: required native library other (declared by dependency shapes/other) not found" env -u SPOOL_HOME "$work/built"
 (cd app && expect_error "a dependency's native library that may define it did not load: required native library other not found" "$compiler" -m app)
-mv dep/native/libdep.dylib lib/
+mv dep/native/libdep.$suffix lib/
 expect_error "required native library dep (declared by dependency shapes/dep) not found — tried" env -u SPOOL_HOME "$work/built"
-echo "not a library" > dep/native/libdep.dylib
+echo "not a library" > dep/native/libdep.$suffix
 expect_error "required native library dep (declared by dependency shapes/dep) did not load — " env -u SPOOL_HOME "$work/built"
 # Archives are in the executable, which needs no file afterwards. The program
 # can call them while it is compiled. One archive refers to another.
@@ -81,15 +82,15 @@ mkdir -p fixed/src "fixed/some libs"
 echo 'int base_answer(void) { return 40; }' > lib/base.c
 echo 'extern int base_answer(void); int top_answer(void) { return base_answer() + 2; }' > lib/top.c
 for name in base top; do
-    /usr/bin/clang -c "lib/$name.c" -o "lib/$name.o"
-    /usr/bin/ar rcs "fixed/some libs/lib$name.a" "lib/$name.o"
+    "$cc" -c "lib/$name.c" -o "lib/$name.o"
+    ar rcs "fixed/some libs/lib$name.a" "lib/$name.o"
 done
-cat > fixed/deps.edn <<'EOF'
+cat > fixed/deps.edn <<EOF
 {:paths ["src"]
  :spool/native [{:name "top" :static {:archive "some libs/libtop.a"}}
-               {:name "base" :static {:darwin {:archive "some libs/libbase.a"}}}
+               {:name "base" :static {:$os {:archive "some libs/libbase.a"}}}
                {:name "z" :static {:lib "z"}}
-               {:name "gone" :optional true :static {:archive "gone.a"} :darwin "gone.dylib"}]}
+               {:name "gone" :optional true :static {:archive "gone.a"} :$os "gone.$suffix"}]}
 EOF
 cat > fixed/src/fixed.clj <<'EOF'
 (ns fixed (:require [spool.ffi :as ffi]) (:gen-class))

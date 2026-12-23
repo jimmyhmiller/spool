@@ -2,6 +2,7 @@
 # Exercise scripts, a namespace dependency, a macro and the JIT boundary
 # with no class path or application source available at execution time.
 set -eu
+. "$(dirname "$0")/../platform.sh"
 # Checking the output of a substitution inside test loses its exit
 # status. Fail even when a program prints the right text before failing.
 expect_output() {
@@ -83,6 +84,11 @@ thread-limit
 cached-pool
 virtual-threads
 async
+async-protocols
+parking-anywhere
+coordination-semantics
+scopes
+task-list
 fibers
 ffi
 ffi-abi
@@ -124,6 +130,7 @@ assocs
 truths
 runs
 doubles
+every-system
 held
 keyword-arguments
 captures
@@ -132,30 +139,41 @@ cells
 moving-fibers
 callable-types
 unsupported
+overflow
+tooling
+compiling
+shutdown
+shared-refs
+shared-maps
+shared-agents
+shared-futures
+shared-channels
+shared-io
+shared-host
 EOF
+# The same programs built in other ways.
+xargs -P 6 -L 1 env <<EOF
 "$compiler" build --no-jit script.clj -o "$dir/fixed"
 SPOOL_PACK=0 "$compiler" build script.clj -o "$dir/unpacked"
 SPOOL_SYMBOLS=1 "$compiler" build script.clj -o "$dir/symbols"
+"$compiler" build --no-jit iso-instant.clj -o "$dir/iso-instant"
+DECLARATIVE_THREADS=1 "$compiler" build --no-jit batches.clj -o "$dir/batches-1"
+DECLARATIVE_THREADS=4 "$compiler" build --no-jit batches.clj -o "$dir/batches-4"
+"$compiler" build ffi-abi.clj --no-jit -o "$dir/ffi-fixed"
+"$compiler" build --no-jit eval.clj -o "$dir/eval-fixed"
+EOF
 nm "$dir/symbols" | grep -q ' k:'
+# A program runs with whatever version of ICU is there, or none.
+if [ "$os" = linux ] && ldd "$dir/script" | grep -q icu; then echo 'A program must not be linked with ICU' >&2; exit 1; fi
 "$compiler" build -m app.main -o "$dir/main" > "$dir/compile.out"
 test ! -s "$dir/compile.out"
-"$compiler" build --no-jit iso-instant.clj -o "$dir/iso-instant"
-for jobs in 1 4; do
-    DECLARATIVE_THREADS=$jobs "$compiler" build --no-jit batches.clj -o "$dir/batches-$jobs"
-done
-for part in refs maps agents futures channels io host; do
-    "$compiler" build "shared-$part.clj" -o "$dir/shared-$part"
-done
-/usr/bin/clang -O3 -Wall -Werror -dynamiclib ffi-abi.c -o "$dir/ffi-abi.dylib"
-export COIL_TEST_ABI="$dir/ffi-abi.dylib"
-"$compiler" build ffi-abi.clj --no-jit -o "$dir/ffi-fixed"
-if /usr/bin/otool -L "$dir/ffi-abi" | grep -q '/libffi\.'; then
+"$cc" -O3 -Wall -Werror $shared ffi-abi.c -o "$dir/ffi-abi.$suffix"
+export COIL_TEST_ABI="$dir/ffi-abi.$suffix"
+if { if [ "$os" = darwin ]; then /usr/bin/otool -L "$dir/ffi-abi"; else ldd "$dir/ffi-abi"; fi; } | grep -q '/libffi\.'; then
     echo 'Foreign calls must use the native bridge' >&2
     exit 1
 fi
-"$compiler" build --no-jit eval.clj -o "$dir/eval-fixed"
-for name in overflow tooling compiling shutdown; do "$compiler" build $name.clj -o "$dir/$name"; done
-# Three independent groups follow. The programs within each stay in
+# Four independent groups follow. The programs within each stay in
 # sequence, and a failed group prints its own output.
 (
 expect_output "loaded
@@ -186,6 +204,9 @@ expect_output "$root" env -u SPOOL_HOME "$compiler" -e "(do (require 'clojure.re
 # executable has the classes that its program refers to.
 expect_output "java.util.logging.Level" "$compiler" -e "(println (.getName (resolve (symbol \"java.util.logging.Level\"))))"
 expect_output "Overflow OK" "$compiler" overflow.clj
+expect_output "Every system OK" "$compiler" every-system.clj
+# Like any other program, one ends in silence when nobody reads its output.
+expect_output "0" sh -c '"$1" -e "(run! println (range 100000))" 2>&1 | head -1' sh "$compiler"
 expect_output "Tooling OK" "$compiler" tooling.clj
 expect_output "Compiling OK" "$compiler" compiling.clj
 ) >"$dir/live.log" 2>&1 & live=$!
@@ -206,6 +227,20 @@ expect_output "Providers OK" ./providers-run "$compiler"
 expect_output "Natives OK" ./natives-run "$compiler"
 expect_output "Embedding OK" ./embed-run "$compiler"
 expect_output "nREPL OK" ./nrepl-run "$compiler"
+expect_output "nREPL server OK" "$compiler" ./nrepl-server.clj
+expect_output "nREPL reload OK" ./nrepl-reload-run "$compiler"
+expect_output "Debugger OK" "$compiler" ./debugger.clj
+expect_output "from a thread
+Browsing OK" sh -c 'cd browse && exec "$1" browse.clj' sh "$compiler"
+expect_output "Layout OK" "$compiler" ./layout.clj
+expect_output "Format OK" "$compiler" ./format.clj
+expect_output "Porting OK" "$compiler" ./porting.clj
+expect_output "Interpolation OK" "$compiler" ./interpolation.clj
+expect_output "Profiling OK" "$compiler" ./profiling.clj
+expect_output "Tour OK" ./tour-run "$compiler"
+expect_output "Test command OK" ./test-command-run "$compiler"
+expect_output "Line editor OK" "$compiler" ./line-editor.clj
+expect_output "REPL in a terminal OK" python3 ./repl-terminal.py "$compiler"
 ) >"$dir/helpers.log" 2>&1 & helpers=$!
 (
 cd "$dir"
@@ -268,10 +303,20 @@ for bad in 0 -1 4097 abc 18446744073709551616; do
     fi
     grep -q 'SPOOL_GC_HEADROOM_MB must be between 1 and 4096' invalid-headroom.out
 done
+) >"$dir/threads.log" 2>&1 & threads=$!
+(
+cd "$dir"
+unset SPOOL_HOME SPOOL_PATH CLASSPATH
+export SPOOL_NO_JIT=1
 expect_output "Thread limit OK" env SPOOL_MAX_NATIVE_THREADS=3 ./thread-limit
 expect_output "Cached pool OK" env SPOOL_MAX_NATIVE_THREADS=16 ./cached-pool
 expect_output "Virtual threads OK" env SPOOL_MAX_NATIVE_THREADS=3 ./virtual-threads
 expect_output "Async OK" ./async
+expect_output "Async protocols OK" ./async-protocols
+expect_output "Parking anywhere OK" ./parking-anywhere
+expect_output "Coordination semantics OK" ./coordination-semantics
+expect_output "Scopes OK" ./scopes
+expect_output "Task list OK" ./task-list
 expect_output "Fibers OK" ./fibers
 expect_output "FFI OK" ./ffi
 expect_output "Native ABI OK" ./ffi-abi
@@ -302,6 +347,7 @@ expect_output "Assocs OK" ./assocs
 expect_output "Truths OK" ./truths
 expect_output "Runs OK" ./runs
 expect_output "Doubles OK" ./doubles
+expect_output "Every system OK" ./every-system
 expect_output "Held OK" ./held
 expect_output "Keyword arguments OK" ./keyword-arguments
 expect_output "Captures OK" ./captures
@@ -386,6 +432,7 @@ expect_output "Compiling OK" ./compiling
 failed=0
 wait "$live" || { cat "$dir/live.log" >&2; failed=1; }
 wait "$helpers" || { cat "$dir/helpers.log" >&2; failed=1; }
+wait "$threads" || { cat "$dir/threads.log" >&2; failed=1; }
 wait "$programs" || { cat "$dir/programs.log" >&2; failed=1; }
 [ "$failed" = 0 ] || exit 1
 echo 'AOT script, namespace, macro, channel, archive, native threads, async, fibers, FFI, collections, records, Vars, interaction and explicit eval passed'

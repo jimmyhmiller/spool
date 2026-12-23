@@ -117,6 +117,14 @@ _spool_stack_roots:
     mov x0, sp
     ret
 
+// The caller's frame record: the one of its own caller, and where it returns.
+.p2align 2
+.globl _spool_frame_record
+.private_extern _spool_frame_record
+_spool_frame_record:
+    mov x0, x29
+    ret
+
 // Skip whole blocks with no possible pointers into the young generation.
 // x0 = first word, x1 = exclusive limit, x2 = base, x3 = byte extent.
 // Return the start of the first candidate block or the unscanned tail.

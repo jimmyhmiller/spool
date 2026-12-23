@@ -31,6 +31,7 @@
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
 (import "clj.numeric" :as num)
+(import "clj.vector" :as vec)
 (import "clj.system" :as sys)
 (import "clj.invoke" :as inv)
 (import "clj.bind" :as bind :use [arg opname])
@@ -139,6 +140,9 @@
     (sched/leave-object! token)
     (if (and over (= v/FAIL (inv/one cb (.err f)))) v/FAIL 0)))
 (defn finish! [(f (ptr Fiber)) (value u64)] (-> void)
+  ; A kill or an interrupt that comes too late is nothing for the monitors,
+  ; which run here and must not be cut short.
+  (set! (.masked (p/cast (ptr sched/Slice) (mut (.slice f)))) true)
   (let [t (th/state (.thread f)) token (sched/enter-object! (.who (waiter f))) monitors (.monitors f)]
     (if (= value v/FAIL)
         (do (set! (.err f) (v/take-error!)) (set! (.status f) DEAD))
@@ -333,7 +337,9 @@
 ;;; A fiber registers what it waits for before it looks for an interrupt.
 ;;; Whoever interrupts it withdraws that before returning, so that no
 ;;; subsequent put loses its value. The callback decides for itself whether
-;;; it is too late, or does not apply to Thread.interrupt.
+;;; it is too late, or does not apply to Thread.interrupt. If the fiber has
+;;; masked its interrupts meanwhile, it finds no reason for this, and starts
+;;; to wait anew.
 (defn registration [(f (ptr Fiber))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.registration f))))
 (defn register-wait! [(x u64) (reg u64) (cancel (fnptr (cc/NativeCc::C) [u64 bool] void))] (-> void)
   (let [f (state x)]
@@ -344,15 +350,14 @@
     (when (!= r 0) (cancel (p/cast u64 r) java))
     (wake! x) (sched/disturb! (waiter f))))
 (defn java-interrupt :cc (cc/NativeCc::C) [(x u64)] (-> void) (withdraw! x true))
-(defn interrupt! [(x u64) (err u64) (kill bool)] (-> u64)
+(defn interrupt! [(x u64) (err u64) (kill bool) (gentle bool)] (-> u64)
   (let [f (state x) slice (p/cast (ptr sched/Slice) (mut (.slice f)))]
     (cond (>= (.status f) DONE) v/FALSE
           (= 0 err) (v/illegal! "A fiber interrupt needs a throwable")
           :else
-          (do (when (or kill (not (.kill slice)))
-                (set! (.kill slice) kill) (atomic/store (sched/notice slice) (p/cast i64 err)) (do))
-              (unless (.masked slice) (withdraw! x false)) v/TRUE))))
-(defn stop-logical :cc (cc/NativeCc::C) [(x u64) (err u64)] (-> u64) (interrupt! x err false))
+          (do (sched/send-notice! slice err kill gentle)
+              (unless (or (.masked slice) (and gentle (!= 0 (.unwind slice)))) (withdraw! x false)) v/TRUE))))
+(defn stop-logical :cc (cc/NativeCc::C) [(x u64) (err u64)] (-> u64) (interrupt! x err false false))
 (defn masked! [(body u64) (flag bool)] (-> u64)
   (if (= 0 (sched/fiber)) (inv/zero body)
     (let [s (sched/active) old (.masked s) unwind (.unwind s)]
@@ -379,12 +384,25 @@
 (defn called [(f (ptr Fiber))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.called f))))
 (defn await-call! [] (-> u64)
   (let [cell (called (state (current))) key (p/cast u64 cell)]
-    (while (and (= 0 (atomic/read cell)) (not (sched/interrupted?)))
+    (while (and (= 0 (atomic/read cell)) (not (sched/called-off?)))
       (sched/prepare! key)
-      (if (or (!= 0 (atomic/read cell)) (sched/interrupted?)) (sched/cancel!) (sched/commit! sched/FOREVER)))
-    (if (sched/interrupted?) (v/interrupted!) 0)))
+      (if (or (!= 0 (atomic/read cell)) (sched/called-off?)) (sched/cancel!) (sched/commit! sched/FOREVER)))
+    (if (sched/called-off?) (v/interrupted!) 0)))
 (defn resume! [(x u64)] (-> u64)
   (let [cell (called (state x))] (atomic/store cell 1) (sched/signal! (p/cast u64 cell)) 0))
+;;; Run a function with interrupts allowed, and return what happened: true and
+;;; its value, or false, what it has thrown and whether that is a kill, which
+;;; no catch in there has seen.
+(defn attempt! [(body u64)] (-> u64)
+  (let [on (!= 0 (sched/fiber)) s (sched/active) old (and on (.masked s)) unwind (if on (.unwind s) (: 0 u64))]
+    (when on (set! (.masked s) false))
+    (let [r (if (and on (sched/interrupted?)) (v/interrupted!) (inv/zero body)) err (if (= r v/FAIL) (v/take-error!) 0)
+          killed (and on (!= err 0) (= err (.unwind s)))]
+      (when on (set! (.masked s) old) (set! (.unwind s) unwind))
+      (if (= r v/FAIL) (vec/from [v/FALSE err (v/boolean killed)]) (vec/from [v/TRUE r])))))
+;;; Take back a kill or an interrupt that has not been raised yet.
+(defn withdraw-kill! [(x u64) (err u64)] (-> u64)
+  (v/boolean (sched/retract! (p/cast (ptr sched/Slice) (mut (.slice (state x)))) err)))
 ;;; Returned continuations park without a native stack. They have called
 ;;; arm! for the channel or interrupt that wakes them.
 (defn enter :cc (cc/NativeCc::C) [] (-> void)
@@ -393,7 +411,8 @@
       (do (th/run-current!) (finish! f 0))
       (do
         (store! (reg/current) (.ns f)) (store! (reg/stack) (.bindings f))
-        (let [r (inv/zero (.body f))]
+        ; It may have been killed before it started.
+        (let [r (if (sched/called-off?) (v/interrupted!) (inv/zero (.body f)))]
           (if (= r v/ABSENT) (set! (.status f) PARKED) (finish! f r)))))
     (set! (.restart f) true)
     (ctx/suspend! (stack f))
@@ -602,8 +621,11 @@
           (= nm "fiber-pool?") (v/boolean (pool? x))
           (and (= nm "fiber-yield") (sched/pinned?)) (th/pinned!)
           (= nm "fiber-yield")
-          (do (sched/yield!) (if (sched/interrupted?) (v/interrupted!) 0))
+          (do (sched/yield!) (if (sched/called-off?) (v/interrupted!) 0))
           (or (= nm "fiber-masked") (= nm "fiber-unmasked")) (masked! x (= nm "fiber-masked"))
+          (= nm "fiber-attempt") (attempt! x)
+          (= nm "fiber-self") (current)
+          (= nm "fiber-masked?") (v/boolean (and (!= 0 (sched/fiber)) (.masked (sched/active))))
           (= nm "fiber-live") (live)
           (or (= nm "fiber-park-commit!") (= nm "fiber-to-scheduler!"))
           (cond (= 0 (public-fiber)) (v/illegal! "Only a fiber can wait for its scheduler")
@@ -625,13 +647,17 @@
                   :else (v/illegal! "Expected a fiber")))
           (not (fiber? x)) (v/illegal! "Expected a fiber")
           (= nm "fiber-resume") (resume! x)
+          (= nm "fiber-withdraw-kill!") (withdraw-kill! x y)
           (= nm "fiber-state") (state-key (.status (state x)))
           (= nm "fiber-result") (.result (state x))
           (= nm "fiber-pool-of")
           (let [group (.pool (.worker (state x)))] (if (= group (load (default-pool))) 0 group))
           (= nm "fiber-join-wait") (join-wait! x y)
           (= nm "fiber-monitor!") (monitor! x y)
-          (or (= nm "fiber-kill!") (= nm "fiber-interrupt!")) (interrupt! x y (= nm "fiber-kill!"))
+          (or (= nm "fiber-kill!") (= nm "fiber-interrupt!")) (interrupt! x y (= nm "fiber-kill!") false)
+          ; A kill that is only raised where the fiber waits, and that leaves one
+          ; which is still to be raised in its place.
+          (= nm "fiber-cancel!") (interrupt! x y true true)
           :else (v/illegal! "Expected a fiber pool"))))
 (defn init! [] (-> void)
   (gc/root! (default-pool))
@@ -641,4 +667,4 @@
   (store! (th/on-interrupt) (p/cast u64 (p/cast (ptr i8) (fnptr-of java-interrupt))))
   (reg/root! "clojure.core.async" "*fiber-carrier-count*" 0)
   (reg/root! "clojure.core.async" "*fiber-preempt-ticks*" 0)
-  (bind/host! "fiber-spawn current-fiber fiber? fiber-instance? fiber-pool? fiber-yield fiber-masked fiber-unmasked fiber-live fiber-carrier-count fiber-preempt-ticks fiber-carrier-count-set! fiber-preempt-ticks-set! fiber-pool-make fiber-pool-spawn fiber-pool-shutdown! fiber-pool-name fiber-pool-size fiber-state fiber-result fiber-pool-of fiber-join-wait fiber-monitor! fiber-kill! fiber-interrupt! fiber-park-commit! fiber-to-scheduler! fiber-resume" (fnptr-of op)))
+  (bind/host! "fiber-spawn current-fiber fiber? fiber-instance? fiber-pool? fiber-yield fiber-masked fiber-unmasked fiber-live fiber-carrier-count fiber-preempt-ticks fiber-carrier-count-set! fiber-preempt-ticks-set! fiber-pool-make fiber-pool-spawn fiber-pool-shutdown! fiber-pool-name fiber-pool-size fiber-state fiber-result fiber-pool-of fiber-join-wait fiber-monitor! fiber-kill! fiber-interrupt! fiber-park-commit! fiber-to-scheduler! fiber-resume fiber-attempt fiber-self fiber-withdraw-kill! fiber-cancel! fiber-masked?" (fnptr-of op)))

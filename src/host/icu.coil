@@ -1,0 +1,53 @@
+;;; ICU on Linux, where every version of it is another library, whose functions
+;;; have the version in their names. The newest one is opened at the first call,
+;;; so a program runs with the one that is installed, and without any if it does
+;;; not need it. See tools/icu-names for the calls. macOS has one ICU.
+(module clj.icu)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(import "coil.os" :as os)
+(import "coil.primitive" :as p :use [zeroed])
+(import "clj.platform" :as plat)
+
+(os/os-pick
+  (do
+    (extern dlopen :cc (cc/NativeCc::C) [(ptr i8) i32] (-> (ptr i8)))
+    (extern snprintf :cc (cc/NativeCc::C) [(ptr i8) i64 (ptr i8) ...] (-> i32))
+    (const NEWEST 120)
+    (const OLDEST 50)
+    (defn handles [] (-> (ptr (array u64 2))) (p/alloc-static (array u64 2)))
+    (defn version [] (-> (ptr i64)) (p/alloc-static i64))
+    ;; Threads may do this at the same time: each finds the same.
+    (defn open! [] (-> void)
+      (let [(mut name) (zeroed (array u8 64)) at (p/cast (ptr i8) (mut name)) (mut n) NEWEST]
+        (while (and (= 0 (load (version))) (>= n OLDEST))
+          (snprintf at 64 c"libicuuc.so.%d" (cast i32 n))
+          (let [common (p/cast u64 (dlopen at plat/RTLD-NOW))]
+            (when (!= 0 common)
+              (snprintf at 64 c"libicui18n.so.%d" (cast i32 n))
+              (let [other (p/cast u64 (dlopen at plat/RTLD-NOW))]
+                (when (!= 0 other)
+                  (store! (index (load-handles) 0) common) (store! (index (load-handles) 1) other)
+                  (store! (version) n)))))
+          (set! n (- n 1)))
+        (when (= 0 (load (version)))
+          (panic "This needs ICU, the library for calendars, locales, character sets and some regular expressions. Install libicu (its libicuuc and libicui18n)."))))
+    (defn load-handles [] (-> (ptr u64)) (p/cast (ptr u64) (handles)))
+    ;; The address of the function NAME of ICU. This runs in the middle of a
+    ;; foreign call, so it must not touch the heap.
+    (defn find :cc (cc/NativeCc::C) [(name (ptr i8))] (-> u64)
+      (when (= 0 (load (version))) (open!))
+      (let [(mut full) (zeroed (array u8 128)) at (p/cast (ptr i8) (mut full)) (mut found) (: 0 u64)]
+        (snprintf at 128 c"%s_%d" name (cast i32 (load (version))))
+        (for [i (range 0 2)]
+          (let [library (p/cast (ptr i8) (load (index (load-handles) i)))]
+            ; Some builds of ICU leave the version out.
+            (when (= found 0) (set! found (p/cast u64 (c/dlsym library at))))
+            (when (= found 0) (set! found (p/cast u64 (c/dlsym library name))))))
+        (when (= found 0)
+          (c/write 2 at (c/strlen at))
+          (panic " is a function that the installed ICU {} does not have" (load (version))))
+        found))
+    (export-c [find :as "spool_icu_find"]))
+  (do)
+  (do))

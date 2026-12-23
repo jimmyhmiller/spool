@@ -1,23 +1,22 @@
-;;; Where compiled code lives. Code is written in batches: one top-level form
-;;; and the procedures in it. Code is never freed.
+;;; Where compiled code lives. One procedure follows the other, and code is
+;;; never freed. With a page for each form, the many small procedures of a
+;;; program would each take an entry of the instruction TLB, and their entries
+;;; would share a few cache sets.
 ;;;
-;;; On macOS the pages are MAP_JIT, where each thread either writes or runs
-;;; code. One procedure follows the other, and a thread writes only while it
-;;; copies one, as other threads run what is on the same page. With a page for
-;;; each form, the many small procedures of a program would each take an entry
-;;; of the instruction TLB, and their entries would share a few cache sets.
-;;;
-;;; Elsewhere each batch starts on a page of its own, its pages writable while
-;;; it is written and executable after, never both.
+;;; A procedure can run in every thread as soon as `place!` returns, while others
+;;; run what is on the same page. No address can be both written and run:
+;;; - On macOS the pages are MAP_JIT, where each thread either writes or runs
+;;;   code. A thread writes only while it copies a procedure.
+;;; - On Linux the memory is mapped twice, once to write and once to run.
 (module clj.code)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.os" :as os)
+(import "coil.libc" :as c)
 
 (extern mmap :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
-(extern mprotect :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
 (extern getpagesize :cc (cc/NativeCc::C) [] (-> i32))
 
 (os/os-pick
@@ -31,53 +30,50 @@
     (extern pthread_jit_write_protect_np :cc (cc/NativeCc::C) [i32] (-> void))
     (defn writing! [(on bool)] (-> void) (pthread_jit_write_protect_np (if on 0 1))))
   (defn writing! [(on bool)] (-> void) (do)))
-;;; Whether threads write and run code on the same page, each in its turn.
-(defn shared-pages? [] (-> bool) (os/os-pick false true false))
+
+(os/os-pick
+  (do
+    (extern memfd_create :cc (cc/NativeCc::C) [(ptr i8) u32] (-> i32))
+    (extern ftruncate :cc (cc/NativeCc::C) [i32 i64] (-> i32))
+    ; The memory is there until both mappings are gone, without the descriptor.
+    (defn map! [(size i64) (writable (mut (ptr u8)))] (-> (ptr u8))
+      (let [fd (memfd_create c"spool code" 1)]
+        (when (or (< fd 0) (!= 0 (ftruncate fd size))) (panic "clojure: cannot make memory for code"))
+        (set! writable (mapped! size 3 1 fd))
+        (let [p (mapped! size 5 1 fd)] (c/close fd) p))))
+  (defn map! [(size i64) (writable (mut (ptr u8)))] (-> (ptr u8))
+    (let [p (mapped! size 7 0x1802 -1)] (set! writable p) p))
+  (defn map! [(size i64) (writable (mut (ptr u8)))] (-> (ptr u8)) (panic "clojure: no native code on this system")))
+(defn mapped! [(size i64) (access i32) (flags i32) (fd i32)] (-> (ptr u8))
+  (let [p (mmap (primitive/cast (ptr u8) 0) size access flags fd 0)]
+    (when (= (primitive/cast i64 p) -1) (panic "clojure: cannot map memory for code"))
+    p))
 
 (const CHUNK 8388608)
 
 (defstruct Arena
-  [(chunk (ptr u8))
+  [; Where the current chunk runs, and where it is written.
+   (chunk (ptr u8))
+   (view (ptr u8))
    (used i64)
    (size i64)
    (page i64)
-   ; The batch being written: where it starts in the current chunk.
-   (batch-chunk (ptr u8))
-   (batch-start i64)
    (bytes i64)])
 
 (defn arena-new [] (-> (ptr Arena))
   (alloc/box! (malloc-allocator) Arena
-              (Arena :chunk (primitive/cast (ptr u8) 0) :used 0 :size 0 :page (cast i64 (getpagesize))
-                     :batch-chunk (primitive/cast (ptr u8) 0) :batch-start 0 :bytes 0)))
+              (Arena :chunk (primitive/cast (ptr u8) 0) :view (primitive/cast (ptr u8) 0) :used 0 :size 0
+                     :page (cast i64 (getpagesize)) :bytes 0)))
 
 (defn round-up [(n i64) (to i64)] (-> i64) (* (/ (+ n (- to 1)) to) to))
 
 (defn new-chunk! [(a (ptr Arena)) (need i64)] (-> void)
   (let [size (round-up (if (> need CHUNK) need CHUNK) (.page a))
-        p (mmap (primitive/cast (ptr u8) 0) size (os/os-pick 3 7 3) (os/os-pick 0x22 0x1802 0) -1 0)]
-    (when (= (primitive/cast i64 p) -1) (panic "clojure: cannot map memory for code"))
-    (set! (.chunk a) p)
+        (mut view) (primitive/cast (ptr u8) 0)]
+    (set! (.chunk a) (map! size (mut view)))
+    (set! (.view a) view)
     (set! (.size a) size)
     (set! (.used a) 0)))
-
-(defn begin-batch! [(a (ptr Arena))] (-> void)
-  (when (= (primitive/cast u64 (.chunk a)) 0) (new-chunk! a CHUNK))
-  (unless (shared-pages?)
-    (set! (.used a) (round-up (.used a) (.page a)))
-    (when (>= (.used a) (.size a)) (new-chunk! a CHUNK)))
-  (set! (.batch-chunk a) (.chunk a))
-  (set! (.batch-start a) (.used a)))
-
-(defn protect-batch! [(a (ptr Arena))] (-> void)
-  (let [start (.batch-start a)
-        end (round-up (.used a) (.page a))
-        base (primitive/index (.batch-chunk a) start)]
-    (when (> end start)
-      (when (!= (mprotect base (- end start) 5) 0) (panic "clojure: cannot make code executable"))
-      (os/os-pick (__clear_cache base (primitive/index (.batch-chunk a) (.used a)))
-                  (do)
-                  (do)))))
 
 ;;; The entry stays aligned. Its preceding word describes which parameters
 ;;; accept a continuation token. Stubs and other entries use zero.
@@ -87,27 +83,17 @@
 (defn certificate [(entry u64)] (-> u64)
   (load (primitive/cast (ptr u64) (primitive/index (primitive/cast (ptr u8) entry) ENTRY-CERTIFICATE))))
 
-;;; Where `code` will run. It is written now, and runnable at the latest once
-;;; the batch ends.
+;;; Where `code` runs, from now on and in every thread.
 (defn place! [(a (ptr Arena)) (code (ArrayList u8)) (certificate u64)] (-> u64)
-  (let [n (len code)
-        at (round-up (.used a) 16)
-        bytes (+ ENTRY-PREFIX n)]
-    (when (> (+ at bytes) (.size a))
-      (unless (shared-pages?) (protect-batch! a))
-      (new-chunk! a bytes)
-      (set! (.batch-chunk a) (.chunk a))
-      (set! (.batch-start a) 0))
-    (let [start (round-up (.used a) 16)
-          p (primitive/index (.chunk a) (+ start ENTRY-PREFIX))]
+  (let [n (len code) bytes (+ ENTRY-PREFIX n)]
+    (when (> (+ (round-up (.used a) 16) bytes) (.size a)) (new-chunk! a bytes))
+    (let [start (round-up (.used a) 16) at (+ start ENTRY-PREFIX)
+          to (primitive/index (.view a) at) p (primitive/index (.chunk a) at)]
       (writing! true)
-      (store! (primitive/cast (ptr u64) (primitive/index p ENTRY-CERTIFICATE)) certificate)
-      (for [i (range 0 n)] (set! (index p i) (get code i)))
+      (store! (primitive/cast (ptr u64) (primitive/index to ENTRY-CERTIFICATE)) certificate)
+      (for [i (range 0 n)] (set! (index to i) (get code i)))
       (writing! false)
-      (os/os-pick (do) (sys_icache_invalidate p n) (do))
+      (os/os-pick (__clear_cache p (primitive/index p n)) (sys_icache_invalidate p n) (do))
       (set! (.used a) (+ start bytes))
       (set! (.bytes a) (+ (.bytes a) n))
       (primitive/cast u64 p))))
-
-(defn end-batch! [(a (ptr Arena))] (-> void)
-  (unless (shared-pages?) (protect-batch! a)))

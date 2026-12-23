@@ -1,0 +1,39 @@
+;;; Functions of java.lang.Math that a C library may answer in another way, so
+;;; that a program computes the same on every system.
+(module clj.java-math)
+(import "coil.cc" :as cc)
+(import "coil.math" :as math)
+(import "coil.primitive" :as p)
+
+(defn from-bits :inline (Always) [(bits u64)] (-> f64)
+  (let [(mut x) bits] (load (p/cast (ptr f64) (mut x)))))
+(defn to-bits :inline (Always) [(f f64)] (-> u64)
+  (let [(mut x) f] (load (p/cast (ptr u64) (mut x)))))
+(defn nan [] (-> f64) (from-bits 0x7ff8000000000000))
+
+;;; C has 1 for a power of 1 and for -1 to an infinite power, where Java has
+;;; NaN. A square is one multiplication, as HotSpot has it.
+(defn power :cc (cc/NativeCc::C) [(x f64) (y f64)] (-> f64)
+  (cond (= y 2.0) (* x x)
+        (!= y y) (nan)
+        (and (= (math/abs x) 1.0) (= (math/abs y) (from-bits 0x7ff0000000000000))) (nan)
+        :else (math/pow x y)))
+
+;;; The algorithm of fdlibm, which Java specifies for StrictMath: a guess from
+;;; a third of the exponent, a rational step to 23 bits, rounded up to 20, and
+;;; a step of Newton's to within 0.667 of the last place.
+(defn cube-root :cc (cc/NativeCc::C) [(value f64)] (-> f64)
+  (let [x (math/abs value) high (>> (to-bits x) 32)]
+    (if (or (= x 0.0) (>= high 0x7ff00000)) (+ value value)
+      (let [guess (if (< high 0x00100000)
+                      ; A subnormal number, scaled by 2^54.
+                      (let [scaled (to-bits (* x 18014398509481984.0))]
+                        (| (<< (+ (/ (>> scaled 32) 3) 696219795) 32) (& scaled 0xffffffff)))
+                      (<< (+ (/ high 3) 715094163) 32))
+            t (from-bits guess)
+            s (+ 0.5428571428571428 (* (/ (* t t) x) t))
+            near (* t (+ 0.35714285714285715 (/ 1.6071428571428572 (+ (+ s 1.4142857142857144) (/ -0.7053061224489796 s)))))
+            u (from-bits (<< (+ (>> (to-bits near) 32) 1) 32))
+            r (/ x (* u u))
+            root (+ u (* u (/ (- r u) (+ (+ u u) r))))]
+        (if (< value 0.0) (- 0.0 root) root)))))

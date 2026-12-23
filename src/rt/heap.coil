@@ -10,6 +10,7 @@
 ;;; of a page to the thread that next allocates from it.
 (module clj.heap)
 (import "clj.scheduler" :as sched)
+(import "clj.platform" :as plat)
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "coil.atomic" :as atomic)
@@ -19,9 +20,6 @@
 (import "coil.result" :use *)
 (import "coil.arraylist" :use [ArrayList])
 
-(extern os_unfair_lock_lock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
-(extern os_unfair_lock_unlock :cc (cc/NativeCc::C) [(ptr u32)] (-> void))
-(extern sysctlbyname :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr isize) (ptr i8) isize] (-> i32))
 (extern spool_skip_blocks :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
 
 (const PAGE 65536)
@@ -56,7 +54,7 @@
 (defstruct Cleanup [(object u64) (release (fnptr (cc/NativeCc::C) [u64] void))])
 (defstruct Weak [(slot u64) (owner u64) (notify u64)])
 (defstruct Heap
-  [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (lists (array (ptr Page) 70)) (lock u32)
+  [(base u64) (table (ptr Page)) (pages i64) (cursor i64) (lists (array (ptr Page) 70)) (lock i64)
    (image-pages i64) (image-bytes i64) (image-payload i64) (remembered (ArrayList u64))
    (young i64) (mature-bytes i64) (mature-payload i64) (mature (ArrayList Range))
    (minors i64) (previous i64) (ended i64) (stretch i64)
@@ -68,7 +66,7 @@
 (defn state [] (-> (ptr Heap)) (p/alloc-static Heap))
 (defn trace-cycles [] (-> (ptr bool)) (p/alloc-static bool))
 (defn memory [(size i64)] (-> u64)
-  (let [addr (c/mmap (p/cast (ptr i8) 0) size 3 4098 -1 0)]
+  (let [addr (c/mmap (p/cast (ptr i8) 0) size 3 plat/MAP-RESERVE -1 0)]
     (when (= -1 (p/cast i64 addr)) (panic "could not reserve {} bytes" size))
     (p/cast u64 addr)))
 
@@ -86,9 +84,7 @@
     (when (= 0 (.cycles s)) (set! (.limit s) (.room s)))))
 ; A 128th of the physical memory, within bounds.
 (defn default-room [] (-> i64)
-  (let [(mut size) 0 (mut width) (p/cast isize 8)]
-    (if (!= 0 (sysctlbyname c"hw.memsize" (p/cast (ptr i8) (mut size)) (mut width) (p/cast (ptr i8) 0) 0)) LEAST-ROOM
-      (max LEAST-ROOM (min MOST-ROOM (/ size (* 128 MIB)))))))
+  (max LEAST-ROOM (min MOST-ROOM (/ (plat/physical-memory) (* 128 MIB)))))
 (defn start! [] (-> void)
   (sched/start!)
   (let [s (state)]
@@ -105,8 +101,8 @@
     (set! (.roots s) (ArrayList::new [(ptr u64)] (malloc-allocator)))
     (set! (.gray s) (ArrayList::new [u64] (malloc-allocator)))
     (set! (.room s) (* MIB (default-room))) (set! (.limit s) (.room s))))
-(defn lock! [] (-> void) (os_unfair_lock_lock (p/cast (ptr u32) (mut (.lock (state))))))
-(defn unlock! [] (-> void) (os_unfair_lock_unlock (p/cast (ptr u32) (mut (.lock (state))))))
+(defn lock! [] (-> void) (plat/lock! (mut (.lock (state)))))
+(defn unlock! [] (-> void) (plat/unlock! (mut (.lock (state)))))
 (defn cache :inline (Always) [] (-> (ptr Cache)) (p/cast (ptr Cache) (sched/cache)))
 (defn bin-at :inline (Always) [(c (ptr Cache)) (b i64)] (-> (ptr Bin))
   (index (p/cast (ptr Bin) (mut (.bins c))) b))
@@ -389,10 +385,20 @@ ret i64 0") (do))
 ;;; each is fetched ahead and waits behind a few others. The object marked last
 ;;; is scanned first, while it is still there.
 (const AHEAD 16)
-; PRFM PSTL1KEEP, [x0]. Visiting the header will set its mark bit.
-(defcc prefetch-cc :params [x0] :clobber [] :lower (cc/Lowering::Shim))
-(defn prefetch! :cc prefetch-cc :inline (Always) [(at u64)] (-> void)
-  (p/machine-code (Aarch64) 0x10 0x00 0x80 0xf9))
+; Visiting the header will set its mark bit. The instructions are
+; PRFM PSTL1KEEP, [x0] and PREFETCHW [rdi].
+(defn define-prefetch [(cc Code) (fetch Code)] (-> Code)
+  (match (target-arch)
+    (Aarch64 []
+      `(do (defcc ~cc :params [x0] :clobber [] :lower (cc/Lowering::Shim))
+           (defn ~fetch :cc ~cc :inline (Always) [(at u64)] (-> void)
+             (p/machine-code (Aarch64) 0x10 0x00 0x80 0xf9))))
+    (X86_64 []
+      `(do (defcc ~cc :params [rdi] :clobber [] :lower (cc/Lowering::Shim))
+           (defn ~fetch :cc ~cc :inline (Always) [(at u64)] (-> void)
+             (p/machine-code (X86_64) 0x0f 0x0d 0x0f))))
+    (_ (p/error "Spool runs on x86-64 and AArch64"))))
+(define-prefetch prefetch-cc prefetch!)
 (defn trace! [(s (ptr Heap))] (-> void)
   (let [(mut waiting) (zeroed (array u64 AHEAD)) ring (p/cast (ptr u64) (mut waiting)) (mut at) 0]
     (while (> (len (.gray s)) 0)

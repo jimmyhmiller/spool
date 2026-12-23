@@ -136,7 +136,8 @@
         (when (>= (+ i 1) (v/length argv)) (return-from :done (v/illegal! (v/string (v/join (at argv i) " needs an argument")))))
         (set! i (+ i 2)))
       (let [cmd (at argv i) main (or (= cmd "-m") (= cmd "--main"))]
-        (when (= 0 (v/length argv)) (return-from :done (v/illegal! "The aliases have no :main-opts, and no command was given")))
+        (when (or (= 0 (v/length argv)) (= cmd "-r") (= cmd "--repl"))
+          (return-from :done (command-ns! (words ["repl"]))))
         (arguments! (from argv (+ i (if main 2 1))))
         (for [k (range 0 (/ i 2))]
           (let [value (at argv (+ 1 (* 2 k)))]
@@ -191,10 +192,17 @@
           (eprintln "Unable to record JVM lookups: {}" (v/string (v/b (v/take-error!)))))
         (store! (v/pending) pending)))
     result))
+(defn words [(xs (slice String))] (-> u64)
+  (let [b (v/buffer (len xs))] (for [x xs] (v/append! b (v/text x))) b))
+;;; The commands that are written in Clojure, stdlib/spool/command.clj.
+(const COMMANDS ["repl" "nrepl" "test" "fmt" "new" "port" "profile" "doc" "help" "version"])
+(defn tool? [(cmd String)] (-> bool) (block :found (for [x COMMANDS] (when (= x cmd) (return-from :found true))) false))
+(defn command-ns! [(argv u64)] (-> u64) (main-ns! "spool.command" argv))
 (defn command! [(argv u64)] (-> u64)
   (let [cmd (at argv 0)]
     (cond
-      (= cmd "") (usage!)
+      (= cmd "") (command-ns! (words ["repl"]))
+      (tool? cmd) (command-ns! argv)
       (= cmd "-M") (main-options! (from argv 1))
       (= cmd "-e") (do (arguments! (from argv 2)) (ev/source! (at argv 1) 0 true))
       (= cmd "-m") (main-ns! (at argv 1) (from argv 2))
@@ -227,15 +235,6 @@
         (let [result (java/main! name (from argv (+ i 1)))]
           (guards/report!)
           (when (= "1" (ns/environment "SPOOL_STATS")) (report!)) result)))))
-(defn usage! [] (-> u64)
-  (println "Usage: spool [-A:ALIAS | -Sdeps EDN]... COMMAND
-  -e EXPR | FILE [args] | -m NS [args]
-  --java [--rules FILE] [-cp PATH] CLASS [args]
-  --java --print-rules | --java [--rules FILE] --rule-files
-  -M[:ALIAS...] [args]         run the main options of aliases
-  build (-m NS | FILE) [--include NS]... [--no-jit | --jit-java] -o OUTPUT
-  compat (missing | members | catalog | check | generate) [CLASS[/MEMBER]] [--require NS] [--coil | --clj]
-  -Spath | -Stree              print the source roots or the dependencies") 0)
 (defn run! [] (-> u64)
   (setup!)
   (unless (= "0" (ns/environment "SPOOL_REPORT_MISSING")) (store! (decl/misses) (v/table)))
@@ -245,6 +244,7 @@
       (cond
         (= cmd "--java") (java! (given (+ i 1)))
         (= cmd "--stats") (do (gc/collect!) (report!) 0)
-        (or (= cmd "") (= cmd "-h") (= cmd "--help")) (usage!)
-        :else (let [argv (project! (given i))]
+        (or (= cmd "-h") (= cmd "--help")) (command-ns! (words ["help"]))
+        (or (= cmd "-version") (= cmd "--version")) (command-ns! (words ["version"]))
+        :else (let [argv (project! (if (= cmd "") (words ["repl"]) (given i)))]
                 (cond (or (= argv v/FAIL) (= argv 0)) argv (= v/FAIL (tags/load!)) v/FAIL :else (record! (command! argv))))))))

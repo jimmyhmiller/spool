@@ -59,7 +59,7 @@
   (check "a block does not wait for a long operation" true (boolean (some true? (repeatedly 5 early?)))))
 ;; Nothing is lost or served twice with many of them on both sides.
 (defn crowd [writers readers each size]
-  (let [c (a/chan size)
+  (let [c (if (pos? size) (a/chan size) (a/chan))
         ws (mapv (fn [w] (a/go (dotimes [i each] (a/>! c (+ i (* w each)))) :ok)) (range writers))
         rs (mapv (fn [r] (a/go (loop [n 0 sum 0]
                                  (if-let [x (a/<! c)]

@@ -23,6 +23,7 @@
 (import "clj.collections" :as col)
 (import "clj.utf" :as utf)
 (import "coil.atomic" :as atomic)
+(import "clj.platform" :as plat)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.os" :as os)
@@ -31,7 +32,7 @@
 (import "coil.string" :use [format!])
 (extern ioctl :cc (cc/NativeCc::C) [i32 u64 ...] (-> i32))
 (extern fcntl :cc (cc/NativeCc::C) [i32 i32 ...] (-> i32))
-(extern fstat :cc (cc/NativeCc::C) [i32 (ptr paths/Stat)] (-> i32))
+(extern fstat :cc (cc/NativeCc::C) [i32 (ptr plat/Stat)] (-> i32))
 
 (const MEMORY 0)
 (const FILE 1)
@@ -120,7 +121,7 @@
 ; can't redirect the size check. Shorter replacements discard the old
 ; contents before writing. Streams of unknown length still use O_TRUNC.
 (defn prepare-write! [(fd i32) (bytes i64)] (-> bool)
-  (let [(mut st) (zeroed paths/Stat)]
+  (let [(mut st) (zeroed plat/Stat)]
     (and (= 0 (fstat fd (mut st)))
          (or (!= 0x8000 (& (cast i64 (.mode st)) 0xf000)) (<= (.size st) bytes)
              (= 0 (c/ftruncate fd 0))))))
@@ -133,8 +134,9 @@
           (and (not write) (paths/dir? name)) (open-failed! name 21)
           :else
           (let [overwrite (and write (not append) (> bytes 0))
-                flags (cond (not write) 0 append 0x209 overwrite 0x201 :else 0x601)
-                fd (paths/open! name (p/cast i32 (| flags 0x1000000)))]
+                flags (if (not write) 0
+                        (| plat/O-WRONLY (| plat/O-CREAT (cond append plat/O-APPEND overwrite 0 :else plat/O-TRUNC))))
+                fd (paths/open! name (p/cast i32 (| flags plat/O-CLOEXEC)))]
             (cond (< fd 0) (open-failed! name (p/cast i64 (- 0 fd)))
                   (and overwrite (not (prepare-write! fd bytes)))
                   (let [err (os/errno)] (c/close fd) (input/err! (os/errno-message err)))
@@ -177,7 +179,7 @@
                   (if (< (c/pipe (p/cast (ptr i32) (mut fds))) 0) (io-err!)
                       (do (assign-fd! in (get fds 0) true) (assign-fd! out (get fds 1) true)
                           (fcntl (get fds 0) 2 (: 1 i32)) (fcntl (get fds 1) 2 (: 1 i32))
-                          (fcntl (get fds 1) 48 (: 1 i32))
+                          (plat/quiet-pipe! (get fds 1))
                           (v/put-c! in out) (v/put-c! out in) 0))))))
 (defn pipe [(in bool) (parent u64) (size i64)] (-> u64)
   (let [x (instance (if in v/BYTE-IN v/BYTE-OUT) PIPE (if in "java.io.PipedInputStream" "java.io.PipedOutputStream") 0)]
@@ -227,17 +229,17 @@
 ;;; The size of a file tells how much is left without moving the offset,
 ;;; which other threads may be using.
 (defn rest-of-file [(fd i32)] (-> i64)
-  (let [(mut st) (zeroed paths/Stat) pos (c/lseek fd 0 1)]
+  (let [(mut st) (zeroed plat/Stat) pos (c/lseek fd 0 1)]
     (if (or (< pos 0) (!= 0 (fstat fd (mut st)))) 0
       (let [size (if (= 0x8000 (& (cast i64 (.mode st)) 0xf000)) (.size st) pos)] (min 2147483647 (max (- size pos) 0))))))
 (defn waiting-bytes [(fd i32)] (-> i64)
   (let [(mut count) (: 0 i32)]
-    (if (< (ioctl fd 0x4004667f (mut count)) 0) 0 (p/cast i64 count))))
+    (if (< (ioctl fd (cast u64 plat/FIONREAD) (mut count)) 0) 0 (p/cast i64 count))))
 (defstruct Transfer [(fd i32) (ptr (ptr i8)) (size isize) (write bool) (error i64)])
 (defn transfer-fd :cc (cc/NativeCc::C) [(data u64)] (-> i64)
   (let [t (p/cast (ptr Transfer) data)
         k (if (.write t) (c/write (.fd t) (.ptr t) (.size t)) (c/read (.fd t) (.ptr t) (.size t)))]
-    (when (< k 0) (set! (.error t) (os/errno)))
+    (when (< k 0) (set! (.error t) (os/errno)) (when (.write t) (plat/write-failed! (.fd t) (.error t)) (do)))
     (p/cast i64 k)))
 (defn transfer-fd! [(fd i32) (b u64) (off i64) (n i64) (write bool)] (-> i64)
   (let [(mut t) (Transfer :fd fd :ptr (p/cast (ptr i8) (index (bs/ptr-of b) off))

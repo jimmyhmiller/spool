@@ -154,41 +154,24 @@
   (LineNumberingPushbackReader.
     (StringReader. s)))
 
-;; spool: Compiler/load is spool.host/load-string, which binds *ns* for the load
-;; the same way and takes the source path the load reports as *file*.
 (defn ns-load-file [content ns ^File file]
   (let [[_ ext] (re-matches #".*\.([^.]+)" (.getName file))
         path    (-> ns str (str/replace #"\-" "_") (str/replace #"\." "/") (str "." ext))]
-    (spool.host/load-string content path)
-    ;; spool: mark it loaded the way a require would (see spool.host/mark-loaded!)
+    (clojure.lang.Compiler/load (StringReader. content) path (.getName file))
     (when (find-ns ns)
-      (spool.host/mark-loaded! ns))))
+      (spool.host/ns-loaded! ns))))
 
-;; spool: a binary spool build made is the uberjar case: its sources are compiled
-;; in, and its source roots are the project's relative paths resolved against
-;; whatever directory it runs in, so scanning them would read some other tree.
-;; The build's launcher defines spool-app-init! (build.ss), which nothing else
-;; does, so a top-level probe for it answers "am I a built binary".
-(defn built-binary? []
-  (try (spool.host/scheme-proc "spool-app-init!") true
-    (catch Exception _ false)))
-
-;; spool: there is no class loader chain to walk; the loader's source roots are
-;; the class path (deps.edn :paths, then each dependency's). spool's own install
-;; roots are on it too, as relative paths the loader resolves against spool's
-;; home. They are not the program's sources: resolved against the working
-;; directory they name some other tree (or, run from a spool checkout, the
-;; compiler itself, which a reload would then unload), so they are left out.
-;; A built binary has no class path dirs, as an uberjar has none upstream.
+;; spool: the source roots are the class path (deps.edn :paths, then those of
+;; each dependency). A jar is not a directory, and the namespaces that belong to
+;; the installation are never reloaded.
 (defn classpath-dirs []
-  (if (built-binary?)
-    []
-    (->> (spool.host/source-roots)
-      (remove spool.host/install-root?)
-      (map io/as-file)
-      (filter directory?)
-      (distinct)
-      (mapv file-path))))
+  (->> (spool.host/source-roots)
+    (remove #(spool.host/installed-source? (str % "/clojure/core.clj")))
+    (remove #{(str (System/getProperty "java.home") "/stdlib")})
+    (map io/as-file)
+    (filter directory?)
+    (distinct)
+    (mapv file-path)))
 
 (comment
   (classpath-dirs))

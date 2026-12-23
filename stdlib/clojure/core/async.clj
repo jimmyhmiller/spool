@@ -3,32 +3,147 @@
 ;;   The use and distribution terms for that software are covered by the
 ;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
 
-;; clojure.core.async — higher-level dataflow API over the channel primitives.
-;;
-;; The primitives (chan, <!, >!, <!!, >!!, close!, put!, take!, offer!, timeout,
-;; promise-chan, buffer/dropping-buffer/sliding-buffer, thread, go-spawn,
-;; fiber-spawn, fiber-execute) are provided natively (host/chez/java/async.ss);
-;; everything but the two fiber ones (fiber-spawn is io-thread's carrier — see
-;; thread-call below; fiber-execute is the same spawn without a result channel,
-;; behind clojure.core.async.impl.dispatch's :io Executor) runs on real OS
-;; threads. go and go-loop
-;; are NOT: they are defined below, because the pass that picks a park's
-;; representation per site needs &env, macroexpand and resolve. This overlay
-;; adds the portable dataflow operators — alts!, pipe, pipeline, split, reduce,
-;; transduce, mult, mix, pub/sub, map, merge, and the deprecated map</map>/… —
-;; ported from clojure.core.async over those primitives. go runs its body on a
-;; fiber by default (*go-backend* :fiber, async.ss): a park holds no OS thread, as
-;; on the JVM, and parking ops work anywhere in the body, including in functions
-;; it calls, which is a superset of the JVM model. *go-backend* :thread gives each
-;; go an OS thread of its own instead. A channel keeps the JVM's limit of 1024
-;; pending puts and 1024 pending takes (async.ss ac-check-pending!).
+;; The channels, buffers and timers and what runs go blocks are native, in
+;; src/rt/ports.coil, async.coil and fibers.coil. The native operations are vars
+;; of this namespace from the start. Here are the go macro and what core.async
+;; builds from channels, which follows upstream's file.
 
 (ns clojure.core.async
+  "Facilities for async programming and communication.
+
+A go block has a fiber of its own, and so has the body of io-thread. It
+parks wherever it waits: <!, >!, alts! and alt! can be anywhere in what
+it calls, such as in a function that is passed to map, in the body of
+for, or in finally, and take nothing from other blocks while they wait.
+So do the blocking operations, deref and Thread/sleep, so that nothing
+is wrong with <!! in a go block. The property
+`clojure.core.async.go-checking` therefore has no effect. Outside of go
+blocks <! and >! block, too.
+
+Use the Java system property `clojure.core.async.executor-factory`
+to specify a function that will provide an Executor instance for
+application-wide use by core.async in lieu of its defaults. The
+property value should name a fully qualified var. The function
+will be passed a keyword indicating the context of use of the
+executor, and should return either an Executor, or nil to
+use the default. Results per keyword will be cached and used for
+the remainder of the application. Possible context arguments are:
+
+:io - used in async/io-thread and for :io workloads in flow/process
+
+:mixed - used by async/thread and for :mixed workloads in
+flow/process
+
+:compute - used for :compute workloads in flow/process
+
+:core-async-dispatch - used for completion fn handling (e.g. in put!
+and take!). If not supplied, the Executor for :mixed will be
+used instead.
+
+The set of contexts may grow in the future so the function should
+return nil for unexpected contexts."
   (:refer-clojure :exclude [reduce transduce into merge map take partition partition-by bounded-count])
-  ;; The port protocol the macros and any ported caller ask about, loaded here so
-  ;; a bare (require 'clojure.core.async) installs it — upstream's ns form lists
-  ;; it the same way. It requires nothing back, so there is no cycle.
-  (:require [clojure.core.async.impl.protocols :as impl]))
+  (:require [clojure.core.async.impl.protocols :as impl]
+            [clojure.core.async.impl.channels :as channels]
+            [clojure.core.async.impl.dispatch :as dispatch]
+            [clojure.core.async.impl.mutex :as mutex])
+  (:import [java.util.concurrent.atomic AtomicLong]
+           [java.util.concurrent.locks Lock]
+           [java.util Arrays]))
+
+;; --- the native operations ----------------------------------------------------
+
+(defn- document! [v arglists doc]
+  (alter-meta! v assoc :arglists arglists :doc doc))
+
+(document! #'buffer '([n])
+  "Returns a fixed buffer of size n. When full, puts will block/park.")
+(document! #'dropping-buffer '([n])
+  "Returns a buffer of size n. When full, puts will complete but
+  val will be dropped (no transfer).")
+(document! #'sliding-buffer '([n])
+  "Returns a buffer of size n. When full, puts will complete, and be
+  buffered, but oldest elements in buffer will be dropped (not
+  transferred).")
+(document! #'chan '([] [buf-or-n] [buf-or-n xform] [buf-or-n xform ex-handler])
+  "Creates a channel with an optional buffer, an optional transducer
+  (like (map f), (filter p) etc or a composition thereof), and an
+  optional exception-handler.  If buf-or-n is a number, will create
+  and use a fixed buffer of that size. If a transducer is supplied a
+  buffer must be specified. ex-handler must be a fn of one argument -
+  if an exception occurs during transformation it will be called with
+  the Throwable as an argument, and any non-nil return value will be
+  placed in the channel. Channels implement Datafiable; use datafy
+  to obtain the state of the channel and its buffer.")
+(document! #'promise-chan '([] [xform] [xform ex-handler])
+  "Creates a promise channel with an optional transducer, and an optional
+  exception-handler. A promise channel can take exactly one value that consumers
+  will receive. Once full, puts complete but val is dropped (no transfer).
+  Consumers will block until either a value is placed in the channel or the
+  channel is closed, then return the value (or nil) forever. See chan for the
+  semantics of xform and ex-handler.")
+(document! #'timeout '([msecs])
+  "Returns a channel that will close after msecs")
+(document! #'take! '([port fn1] [port fn1 on-caller?])
+  "Asynchronously takes a val from port, passing to fn1. Will pass nil
+   if closed. If on-caller? (default true) is true, and value is
+   immediately available, will call fn1 on calling thread.
+
+   fn1 may be run in a fixed-size dispatch thread pool and should not
+   perform blocking IO, including core.async blocking ops (those that
+   end in !!).
+
+   Returns nil.")
+(document! #'put! '([port val] [port val fn1] [port val fn1 on-caller?])
+  "Asynchronously puts a val into port, calling fn1 (if supplied) when
+   complete, passing false iff port is already closed. nil values are
+   not allowed. If on-caller? (default true) is true, and the put is
+   immediately accepted, will call fn1 on calling thread.
+
+   fn1 may be run in a fixed-size dispatch thread pool and should not
+   perform blocking IO, including core.async blocking ops (those that
+   end in !!).
+
+   Returns true unless port is already closed.")
+(document! #'close! '([chan])
+  "Closes a channel. The channel will no longer accept any puts (they
+  will be ignored). Data in the channel remains available for taking, until
+  exhausted, after which takes will return nil. If there are any
+  pending takes, they will be dispatched with nil. Closing a closed
+  channel is a no-op. Returns nil.
+
+  Logically closing happens after all puts have been delivered. Therefore, any
+  blocked or parked puts will remain blocked/parked until a taker releases them.")
+(document! #'offer! '([port val])
+  "Puts a val into port if it's possible to do so immediately.
+   nil values are not allowed. Never blocks. Returns true if offer succeeds.")
+(document! #'<!! '([port])
+  "takes a val from port. Will return nil if closed. Will block
+  if nothing is available. An interrupt of the thread ends the wait.")
+(document! #'<! '([port])
+  "takes a val from port. Will return nil if closed. Will park if
+  nothing is available.")
+(document! #'>!! '([port val])
+  "puts a val into port. nil values are not allowed. Will block if no
+  buffer space is available. Returns true unless port is already closed.
+  An interrupt of the thread ends the wait.")
+(document! #'>! '([port val])
+  "puts a val into port. nil values are not allowed. Will park if no
+  buffer space is available. Returns true unless port is already closed.")
+(document! #'thread '([& body])
+  "Executes the body in another thread, returning immediately to the
+  calling thread. Returns a channel which will receive the result of
+  the body when completed, then close.")
+(document! #'go-monitor '([ch])
+  "Returns a channel for how the go block or thread with the result
+  channel ch ends: it gets the throwable if the body throws, and closes.")
+
+(defn unblocking-buffer?
+  "Returns true if a channel created with buff will never block. That is to say,
+   puts into this buffer will never cause the buffer to be full. "
+  [buff]
+  (or (clojure.core.async/__unblocking-buffer? buff)
+      (extends? impl/UnblockingBuffer (class buff))))
 
 ;; --- go, and the cheap park -------------------------------------------------
 ;; go spawns its body on the backend *go-backend* names, read at spawn time.
@@ -465,15 +580,25 @@
           nil)))))
 
 (defmacro go
-  "Spawn body as a process and return a channel carrying its value. Parking ops
-  inside the body — including ones in functions it calls — park the process."
+  "Asynchronously executes the body, returning immediately to the
+  calling thread. Any channel operation within the body, or in what it
+  calls, will block (if necessary) by 'parking' the go block rather than
+  tying up an OS thread. Upon completion of the operation, the body will
+  be resumed.
+
+  Returns a channel which will receive the result of the body when
+  completed.
+
+  The resources associated with a go block may be reclaimed, and the block
+  never resumed, when the channels with which it interacts are no longer
+  referenced (outside of the go block)."
   [& body]
   (if-let [f (sm-cps-go-body &env body)]
     (list 'clojure.core.async/__sm-spawn f)
     (list 'clojure.core.async/go-spawn (list* 'fn* [] body))))
 
 (defmacro go-loop
-  "(go (loop bindings body...))"
+  "Like (go (loop ...))"
   [bindings & body]
   (list 'clojure.core.async/go (list* 'clojure.core/loop bindings body)))
 
@@ -482,64 +607,78 @@
 ;; The __do-alts host primitive handles the fast pass, registration, wait, and
 ;; unregistration atomically under per-channel locks.
 
-;; alts over ports that are not all native channels: upstream's do-alts. One
-;; flag, shared by a Handler per op, is offered to each port's take!/put! in
-;; turn (in order with :priority, else shuffled); the first port to complete
-;; at once answers, else the first to commit the flag later delivers to the
-;; promise. A native channel claims the Handler under its own lock
-;; (impl/__claim-handler), so a port of your own that forwards it to a channel
-;; takes part like the channel itself.
-(def ^:private alt-flag-ids (atom 0))
+;; alts over ports that are not all native channels, as upstream. One flag,
+;; shared by a Handler for each operation, is offered to the ports in turn. The
+;; first one that can do it at once answers, or else the first that commits the
+;; flag later does. A native channel claims the Handler under its own lock, so
+;; that a port of your own which passes it on to a channel takes part like the
+;; channel itself.
+(defonce ^:private ^AtomicLong id-gen (AtomicLong.))
 
 (defn- alt-flag []
-  (let [lk (java.util.concurrent.locks.ReentrantLock.)
+  (let [^Lock m (mutex/mutex)
         flag (atom true)
-        id (swap! alt-flag-ids inc)]
+        id (.incrementAndGet id-gen)]
     (reify
-      java.util.concurrent.locks.Lock
-      (lock [_] (.lock lk))
-      (unlock [_] (.unlock lk))
+      Lock
+      (lock [_] (.lock m))
+      (unlock [_] (.unlock m))
+
       impl/Handler
       (active? [_] @flag)
       (blockable? [_] true)
       (lock-id [_] id)
-      (commit [_] (reset! flag nil) true))))
+      (commit [_]
+        (reset! flag nil)
+        true))))
 
-(defn- alt-handler [flag cb]
+(defn- alt-handler [^Lock flag cb]
   (reify
-    java.util.concurrent.locks.Lock
-    (lock [_] (.lock ^java.util.concurrent.locks.Lock flag))
-    (unlock [_] (.unlock ^java.util.concurrent.locks.Lock flag))
+    Lock
+    (lock [_] (.lock flag))
+    (unlock [_] (.unlock flag))
+
     impl/Handler
     (active? [_] (impl/active? flag))
     (blockable? [_] true)
     (lock-id [_] (impl/lock-id flag))
-    (commit [_] (impl/commit flag) cb)))
+    (commit [_]
+      (impl/commit flag)
+      cb)))
 
-(defn- do-alts-handlers [fret ports opts]
+(defn do-alts
+  "returns derefable [val port] if immediate, nil if enqueued"
+  [fret ports opts]
+  (assert (pos? (count ports)) "alts must have at least one channel operation")
   (let [flag (alt-flag)
+        ports (vec ports)
         n (count ports)
-        order (if (:priority opts) (range n) (shuffle (range n)))
-        ret (loop [[idx & more] (seq order)]
-              (when idx
-                (let [port (nth ports idx)
-                      wport (when (vector? port) (nth port 0))
+        _ (doseq [port ports]
+            (when (vector? port)
+              (assert (some? (port 1)) "can't put nil on channel")))
+        fret-with (fn [port] (with-meta #(fret [% port]) (meta fret)))
+        ret (loop [order (seq (if (:priority opts) (range n) (shuffle (range n))))]
+              (when order
+                (let [port (nth ports (first order))
+                      wport (when (vector? port) (port 0))
                       vbox (if wport
-                             (impl/put! wport (nth port 1) (alt-handler flag (fn [v] (fret [v wport]))))
-                             (impl/take! port (alt-handler flag (fn [v] (fret [v port])))))]
+                             (impl/put! wport (port 1) (alt-handler flag (fret-with wport)))
+                             (impl/take! port (alt-handler flag (fret-with port))))]
                   (if vbox
-                    (delay [@vbox (or wport port)])
-                    (recur more)))))]
-    (or ret
-        (when (contains? opts :default)
-          (.lock ^java.util.concurrent.locks.Lock flag)
-          (let [got (try (and (impl/active? flag) (impl/commit flag))
-                         (finally (.unlock ^java.util.concurrent.locks.Lock flag)))]
-            (when got (delay [(:default opts) :default])))))))
+                    (channels/box [@vbox (or wport port)])
+                    (recur (next order))))))]
+    (or
+     ret
+     (when (contains? opts :default)
+       (.lock ^Lock flag)
+       (let [got (and (impl/active? flag) (impl/commit flag))]
+         (.unlock ^Lock flag)
+         (when got
+           (channels/box [(:default opts) :default])))))))
 
 (defn- do-alts-custom [ports opts]
   (let [p (promise)
-        ret (do-alts-handlers #(deliver p %) ports opts)]
+        ret (do-alts (with-meta (fn [v] (deliver p v)) {:on-caller? true}) ports opts)]
     (if ret @ret (deref p))))
 
 (defn- do-alts*
@@ -553,7 +692,7 @@
                   (if (< i n)
                     (let [port (nth ports i)]
                       (when (vector? port)
-                        (assert (some? (nth port 1)) "Can't put nil on channel"))
+                        (assert (some? (nth port 1)) "can't put nil on channel"))
                       (recur (inc i)
                              (and native?
                                   (clojure.core.async/chan? (if (vector? port) (nth port 0) port)))))
@@ -565,28 +704,40 @@
     (or (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking? has-default)
         [(:default opts) :default]))))
 
-(defn do-alts
-  "Returns [val port] for the first ready op among ports. ports is a vector of
-  take ports and/or [channel val] put specs. opts may include :priority true
-  (try in order) and :default val (return [val :default] if none ready)."
-  [ports opts]
-  (do-alts* ports opts false))
-
 ;; alts!! is the blocking one, and the only one a Thread.interrupt reaches: it
 ;; throws InterruptedException out of the wait with no op completed, as the JVM's
 ;; promise deref does. alts! parks, and a parked go block holds no thread.
 (defn alts!!
-  "Completes at most one of several channel operations. ports is a vector of take
-  ports and/or [channel val] put specs. Returns [val port]. Blocks until ready."
+  "Like alts!, except takes will be made as if by <!!, and puts will
+  be made as if by >!!, will block until completed, and an interrupt of
+  the thread ends it."
   [ports & {:as opts}]
   (do-alts* ports opts true))
 
 (defn alts!
-  "Like alts!!. Parking and blocking alts are the same operation in spool: on a
-  thread-backed go both block, and on a fiber both park. Only alts!! is
-  interruptible."
+  "Completes at most one of several channel operations. ports is a vector of channel endpoints,
+  which can be either a channel to take from or a vector of
+  [channel-to-put-to val-to-put], in any combination. Takes will be
+  made as if by <!, and puts will be made as if by >!. Unless
+  the :priority option is true, if more than one port operation is
+  ready a non-deterministic choice will be made. If no operation is
+  ready and a :default value is supplied, [default-val :default] will
+  be returned, otherwise alts! will park until the first operation to
+  become ready completes. Returns [val port] of the completed
+  operation, where val is the value taken for takes, and a
+  boolean (true unless already closed, as per put!) for puts.
+
+  opts are passed as :key val ... Supported options:
+
+  :default val - the value to use if none of the operations are immediately ready
+  :priority true - (default nil) when true, the operations will be tried in order.
+
+  Note: there is no guarantee that the port exps or val exprs will be
+  used, nor in what order should they be, so they should not be
+  depended upon for side effects."
+
   [ports & {:as opts}]
-  (do-alts ports opts))
+  (do-alts* ports opts false))
 
 ;; --- alt! / alt!! -----------------------------------------------------------
 ;; Upstream's expansion for the two macros, over the alts! above. The pass that
@@ -676,42 +827,29 @@
   (do-alt `alts! clauses))
 
 (defn poll!
-  "Takes a val from port if possible immediately. Never blocks. Returns the value
-  or nil."
+  "Takes a val from port if it's possible to do so immediately.
+   Never blocks. Returns value if successful, nil otherwise."
   [port]
-  (let [r (clojure.core.async/__poll! port)]
-    (when (not= r ::none) r)))
+  (clojure.core.async/__poll! port))
 
 ;; --- thread variants --------------------------------------------------------
 
-;; Three carriers, three names, no options — the choice is the call you write:
-;; thread is a real OS thread, io-thread is a fiber, go is the CPS pass on
-;; whatever *go-backend* names. So workload is not a hint here, it selects:
-;;
-;;   :io       a FIBER. Cheap enough to have thousands of, and a park releases
-;;             the carrier — which is what the JVM buys with a virtual thread.
-;;   :mixed    a real OS thread (the default, as on the JVM).
-;;   :compute  a real OS thread.
-;;
-;; :compute is a thread rather than a fiber deliberately, even though preemption
-;; means a compute-bound fiber no longer starves its carrier's queue: fibers are
-;; capped at the carrier count, so N compute bodies on N carriers leave nothing to
-;; run the io-thread bodies that are ready. A thread per compute body is what the
-;; caller asked for by saying :compute.
-;;
-;; What a fiber does NOT get is an OS thread of its own, so a body that blocks
-;; SOMEWHERE THE RUNTIME DOES NOT KNOW ABOUT pins its carrier for the duration.
-;; Channel ops park, and so do spool.socket's reads and writes and spool.process's
-;; subprocess pipe reads and writes (R8: an EAGAIN registers with the io-poller
-;; and parks), and Thread/sleep. A blocking read on a raw fd you opened yourself and
-;; an FFI call that blocks do not — they hold the carrier's OS thread. Use thread
-;; for those; that is what it is for.
+;; The kind of work decides what runs it. An :io body has a fiber, so that there
+;; can be thousands, and a wait lets go of the carrier. A body that blocks where
+;; the runtime cannot see it, as in a foreign call, keeps the carrier. The other
+;; two kinds have a thread. That is on purpose for :compute, too: there are only
+;; as many carriers as processors, and long computations would keep all of them.
 (defn thread-call
-  "Executes f elsewhere, returning a channel that receives f's result then closes.
-  workload says what f does and picks the carrier: :io runs f on a fiber
-  (blocking-shaped I/O, parks instead of holding a thread), :mixed (the default)
-  and :compute run it on a real OS thread. No workload honors *go-backend* —
-  unlike go/go-loop, thread-call's carrier is fixed by the call site."
+  "Executes f in another thread, returning immediately to the calling
+  thread. Returns a channel which will receive the result of calling
+  f when completed, then close. workload is a keyword that describes
+  the work performed by f, where:
+
+  :io - may do blocking I/O but must not do extended computation
+  :compute - must not ever block
+  :mixed - anything else (default)
+
+  when workload not supplied, defaults to :mixed"
   ([f] (thread-call f :mixed))
   ([f workload]
    (case workload
@@ -727,12 +865,12 @@
 
 (defn fn-handler
   ([f] (fn-handler f true))
-  ([f blockable?] (impl/->FnHandler f blockable?)))
+  ([f blockable] (impl/->FnHandler f blockable)))
 
 ;; upstream's put!/take!: the callback runs on the caller when the op completes
-;; at once and on-caller? holds, else on the :mixed pool; a pending one carries
-;; :on-caller? meta, so a native channel the port forwards to runs it on the
-;; thread completing the op (host/chez/java/async-dispatch.ss).
+;; at once and on-caller? holds, else on the :mixed pool. A pending one carries
+;; :on-caller? meta, so that a native channel runs it on the thread that
+;; completes the operation.
 (defn- port-callback! [cb value on-caller?]
   (if on-caller? (cb value) (clojure.core.async/__mixed-execute #(cb value))))
 
@@ -759,33 +897,39 @@
 ;; straight from the box the port answers when it completes at once.
 (defn ^:no-doc __custom-take!! [port]
   (let [p (promise)
-        box (impl/take! port (fn-handler (fn [v] (deliver p v))))]
+        box (impl/take! port (fn-handler (on-caller (fn [v] (deliver p v)) true)))]
     (if box @box (deref p))))
+
+(defn ^:no-doc __custom-offer! [port v]
+  (when-let [box (impl/put! port v (fn-handler (on-caller (fn [_]) true) false))] @box))
+
+(defn ^:no-doc __custom-poll! [port]
+  (when-let [box (impl/take! port (fn-handler (on-caller (fn [_]) true) false))] @box))
 
 (defn ^:no-doc __custom-put!! [port v]
   (let [p (promise)
-        box (impl/put! port v (fn-handler (fn [open?] (deliver p open?))))]
+        box (impl/put! port v (fn-handler (on-caller (fn [open?] (deliver p open?)) true)))]
     (if box @box (deref p))))
 
 (defmacro io-thread
-  "Executes body on a FIBER, returning a channel that receives the result then
-  closes. For blocking-shaped I/O: a channel op or a spool.socket read that would
-  block parks the fiber and frees its carrier for other work, so thousands of
-  these cost thousands of stacks rather than thousands of OS threads. A park works
-  anywhere in the body — inside a called function, a try, a loop — because a fiber
-  parks by capturing its continuation, not by being rewritten.
+  "Executes the body on a fiber, returning immediately to the calling
+  thread. The body may do blocking I/O but should not do extended
+  computation. Returns a channel which will receive the result of the
+  body when completed, then close.
 
-  Use thread instead when the body blocks in a way the runtime cannot see
-  (a raw fd read, a blocking FFI call): that pins the fiber's
-  carrier, and a real OS thread is the escape."
+  Waiting for a channel, a promise, a socket, a pipe or a sleep parks the
+  fiber, so that thousands of them are cheap. Use 'thread' for a body that
+  blocks in a foreign call, which would keep other fibers waiting."
   [& body]
   `(thread-call (fn [] ~@body) :io))
 
 ;; --- pipe / pipeline --------------------------------------------------------
 
 (defn pipe
-  "Takes elements from the from channel and supplies them to the to channel.
-  Closes to when from closes unless close? is false."
+  "Takes elements from the from channel and supplies them to the to
+  channel. By default, the to channel will be closed when the from
+  channel closes, but can be determined by the close?  parameter. Will
+  stop consuming the from channel if the to channel closes"
   ([from to] (pipe from to true))
   ([from to close?]
    (go-loop []
@@ -849,8 +993,18 @@
             (recur)))))))
 
 (defn pipeline
-  "Takes elements from from, applies transducer xf with parallelism n, supplies to
-  to. Outputs are ordered relative to inputs."
+  "Takes elements from the from channel and supplies them to the to
+  channel, subject to the transducer xf, with parallelism n. Because
+  it is parallel, the transducer will be applied independently to each
+  element, not across elements, and may produce zero or more outputs
+  per input.  Outputs will be returned in order relative to the
+  inputs. By default, the to channel will be closed when the from
+  channel closes, but can be determined by the close?  parameter. Will
+  stop consuming the from channel if the to channel closes. Note this
+  should be used for computational parallelism. If you have multiple
+  blocking operations to put in flight, use pipeline-blocking instead,
+  If you have multiple asynchronous operations to put in flight, use
+  pipeline-async instead. See chan for semantics of ex-handler."
   ([n to xf from] (pipeline n to xf from true))
   ([n to xf from close?] (pipeline n to xf from close? nil))
   ([n to xf from close? ex-handler] (pipeline* n to xf from close? ex-handler :compute)))
@@ -862,12 +1016,29 @@
   ([n to xf from close? ex-handler] (pipeline* n to xf from close? ex-handler :blocking)))
 
 (defn pipeline-async
-  "Like pipeline, for async fns af of two args [input result-channel]."
+  "Takes elements from the from channel and supplies them to the to
+  channel, subject to the async function af, with parallelism n. af
+  must be a function of two arguments, the first an input value and
+  the second a channel on which to place the result(s). The
+  presumption is that af will return immediately, having launched some
+  asynchronous operation whose completion/callback will put results on
+  the channel, then close! it. Outputs will be returned in order
+  relative to the inputs. By default, the to channel will be closed
+  when the from channel closes, but can be determined by the close?
+  parameter. Will stop consuming the from channel if the to channel
+  closes. See also pipeline, pipeline-blocking."
   ([n to af from] (pipeline-async n to af from true))
   ([n to af from close?] (pipeline* n to af from close? nil :async)))
 
 (defn split
-  "Splits ch by predicate p into [true-chan false-chan]."
+  "Takes a predicate and a source channel and returns a vector of two
+  channels, the first of which will contain the values for which the
+  predicate returned true, the second those for which it returned
+  false.
+
+  The out channels will be unbuffered by default, or two buf-or-ns can
+  be supplied. The channels will close after the source channel has
+  closed."
   ([p ch] (split p ch nil nil))
   ([p ch t-buf-or-n f-buf-or-n]
    (let [tc (chan t-buf-or-n)
@@ -883,7 +1054,11 @@
 ;; --- reduce / transduce / collection sinks ----------------------------------
 
 (defn reduce
-  "Returns a channel with the single result of reducing ch with f from init."
+  "f should be a function of 2 arguments. Returns a channel containing
+  the single result of applying f to init and the first item from the
+  channel, then applying f to that result and the 2nd item, etc. If
+  the channel closes without yielding items, returns init and f is not
+  called. ch must close before reduce produces a result."
   [f init ch]
   (go-loop [ret init]
     (let [v (<! ch)]
@@ -895,8 +1070,9 @@
             (recur ret')))))))
 
 (defn transduce
-  "async/reduces ch with the transformation (xform f), returning a channel with the
-  result."
+  "async/reduces a channel with a transformation (xform f).
+  Returns a channel containing the result.  ch must close before
+  transduce produces a result."
   [xform f init ch]
   (let [f (xform f)]
     (go
@@ -912,8 +1088,14 @@
         i))))
 
 (defn onto-chan!
-  "Puts the contents of coll into ch, closing ch after unless close? is false.
-  Returns a channel that closes when done."
+  "Puts the contents of coll into the supplied channel.
+
+  By default the channel will be closed after the items are copied,
+  but can be determined by the close? parameter.
+
+  Returns a channel which will close after the items are copied.
+
+  If accessing coll might block, use onto-chan!! instead"
   ([ch coll] (onto-chan! ch coll true))
   ([ch coll close?]
    (go-loop [vs (seq coll)]
@@ -923,7 +1105,10 @@
          (close! ch))))))
 
 (defn to-chan!
-  "Returns a channel containing the contents of coll, closing when exhausted."
+  "Creates and returns a channel which contains the contents of coll,
+  closing when exhausted.
+
+  If accessing coll might block, use to-chan!! instead"
   [coll]
   (let [c (bounded-count 100 coll)]
     (if (pos? c)
@@ -935,7 +1120,8 @@
         ch))))
 
 (defn onto-chan!!
-  "Like onto-chan! for use when accessing coll might block."
+  "Like onto-chan! for use when accessing coll might block,
+  e.g. a lazy seq of blocking operations"
   ([ch coll] (onto-chan!! ch coll true))
   ([ch coll close?]
    (thread
@@ -946,7 +1132,8 @@
            (close! ch)))))))
 
 (defn to-chan!!
-  "Like to-chan! for use when accessing coll might block."
+  "Like to-chan! for use when accessing coll might block,
+  e.g. a lazy seq of blocking operations"
   [coll]
   (let [c (bounded-count 100 coll)]
     (if (pos? c)
@@ -959,22 +1146,28 @@
 
 (defn onto-chan
   "Deprecated - use onto-chan! or onto-chan!!"
+  {:deprecated "1.2"}
   ([ch coll] (onto-chan! ch coll true))
   ([ch coll close?] (onto-chan! ch coll close?)))
 
 (defn to-chan
   "Deprecated - use to-chan! or to-chan!!"
+  {:deprecated "1.2"}
   [coll]
   (to-chan! coll))
 
 (defn into
-  "Returns a channel with the single collection result of conjoining items from ch
-  onto coll. ch must close first."
+  "Returns a channel containing the single (collection) result of the
+  items taken from the channel conjoined to the supplied
+  collection. ch must close before into produces a result."
   [coll ch]
   (reduce conj coll ch))
 
 (defn take
-  "Returns a channel that returns at most n items from ch, then closes."
+  "Returns a channel that will return, at most, n items from ch. After n items
+   have been returned, or ch has been closed, the return channel will close.
+
+  The output channel is unbuffered by default, unless buf-or-n is given."
   ([n ch] (take n ch nil))
   ([n ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -998,8 +1191,17 @@
   (untap-all* [m]))
 
 (defn mult
-  "Creates a mult of ch. Copies can be created with tap and removed with untap.
-  Each item is distributed to all taps synchronously."
+  "Creates and returns a mult(iple) of the supplied channel. Channels
+  containing copies of the channel can be created with 'tap', and
+  detached with 'untap'.
+
+  Each item is distributed to all taps in parallel and synchronously,
+  i.e. each tap must accept before the next item is distributed. Use
+  buffering/windowing to prevent slow taps from holding up the mult.
+
+  Items received when there are no taps get dropped.
+
+  If a tap puts to a closed channel, it will be removed from the mult."
   [ch]
   (let [cs (atom {})
         m (reify
@@ -1029,18 +1231,20 @@
     m))
 
 (defn tap
-  "Copies the mult source onto ch. Closes ch when the source closes unless close?
-  is false."
+  "Copies the mult source onto the supplied channel.
+
+  By default the channel will be closed when the source closes,
+  but can be determined by the close? parameter."
   ([mult ch] (tap mult ch true))
   ([mult ch close?] (tap* mult ch close?) ch))
 
 (defn untap
-  "Disconnects ch from a mult."
+  "Disconnects a target channel from a mult"
   [mult ch]
   (untap* mult ch))
 
 (defn untap-all
-  "Disconnects all channels from a mult."
+  "Disconnects all target channels from a mult"
   [mult]
   (untap-all* mult))
 
@@ -1054,8 +1258,24 @@
   (solo-mode* [m mode]))
 
 (defn mix
-  "Creates a mix of input channels put onto out. Inputs are added with admix,
-  removed with unmix, and toggled (:mute/:pause/:solo) with toggle."
+  "Creates and returns a mix of one or more input channels which will
+  be put on the supplied out channel. Input sources can be added to
+  the mix with 'admix', and removed with 'unmix'. A mix supports
+  soloing, muting and pausing multiple inputs atomically using
+  'toggle', and can solo using either muting or pausing as determined
+  by 'solo-mode'.
+
+  Each channel can have zero or more boolean modes set via 'toggle':
+
+  :solo - when true, only this (ond other soloed) channel(s) will appear
+          in the mix output channel. :mute and :pause states of soloed
+          channels are ignored. If solo-mode is :mute, non-soloed
+          channels are muted, if :pause, non-soloed channels are
+          paused.
+
+  :mute - muted channels will have their contents consumed but not included in the mix
+  :pause - paused channels will not have their contents consumed (and thus also not included in the mix)
+"
   [out]
   (let [cs (atom {})
         solo-modes #{:mute :pause}
@@ -1106,27 +1326,34 @@
     m))
 
 (defn admix
-  "Adds ch as an input to the mix."
+  "Adds ch as an input to the mix"
   [mix ch]
   (admix* mix ch))
 
 (defn unmix
-  "Removes ch as an input to the mix."
+  "Removes ch as an input to the mix"
   [mix ch]
   (unmix* mix ch))
 
 (defn unmix-all
-  "Removes all inputs from the mix."
+  "removes all inputs from the mix"
   [mix]
   (unmix-all* mix))
 
 (defn toggle
-  "Atomically sets the state of one or more channels in a mix."
+  "Atomically sets the state(s) of one or more channels in a mix. The
+  state map is a map of channels -> channel-state-map. A
+  channel-state-map is a map of attrs -> boolean, where attr is one or
+  more of :mute, :pause or :solo. Any states supplied are merged with
+  the current state.
+
+  Note that channels can be added to a mix via toggle, which can be
+  used to add channels in a particular (e.g. paused) state."
   [mix state-map]
   (toggle* mix state-map))
 
 (defn solo-mode
-  "Sets the solo mode of the mix (:mute or :pause)."
+  "Sets the solo mode of the mix. mode must be one of :mute or :pause"
   [mix mode]
   (solo-mode* mix mode))
 
@@ -1138,7 +1365,26 @@
   (unsub-all* [p] [p v]))
 
 (defn pub
-  "Creates a pub of ch partitioned by topic-fn. Subscribe with sub."
+  "Creates and returns a pub(lication) of the supplied channel,
+  partitioned into topics by the topic-fn. topic-fn will be applied to
+  each value on the channel and the result will determine the 'topic'
+  on which that value will be put. Channels can be subscribed to
+  receive copies of topics using 'sub', and unsubscribed using
+  'unsub'. Each topic will be handled by an internal mult on a
+  dedicated channel. By default these internal channels are
+  unbuffered, but a buf-fn can be supplied which, given a topic,
+  creates a buffer with desired properties.
+
+  Each item is distributed to all subs in parallel and synchronously,
+  i.e. each sub must accept before the next item is distributed. Use
+  buffering/windowing to prevent slow subs from holding up the pub.
+
+  Items received when there are no matching subs get dropped.
+
+  Note that if buf-fns are used then each topic is handled
+  asynchronously, i.e. if a channel is subscribed to more than one
+  topic it should not expect them to be interleaved identically with
+  the source."
   ([ch topic-fn] (pub ch topic-fn (constantly nil)))
   ([ch topic-fn buf-fn]
    (let [mults (atom {})
@@ -1173,45 +1419,56 @@
      p)))
 
 (defn sub
-  "Subscribes ch to a topic of pub p."
+  "Subscribes a channel to a topic of a pub.
+
+  By default the channel will be closed when the source closes,
+  but can be determined by the close? parameter."
   ([p topic ch] (sub p topic ch true))
   ([p topic ch close?] (sub* p topic ch close?)))
 
 (defn unsub
-  "Unsubscribes ch from a topic of pub p."
+  "Unsubscribes a channel from a topic of a pub"
   [p topic ch]
   (unsub* p topic ch))
 
 (defn unsub-all
-  "Unsubscribes all channels from a pub, or from a topic."
+  "Unsubscribes all channels from a pub, or a topic of a pub"
   ([p] (unsub-all* p))
   ([p topic] (unsub-all* p topic)))
 
 ;; --- map / merge ------------------------------------------------------------
 
 (defn map
-  "Applies f to the set of first items from each source channel, then second, etc.
-  Closes the output channel when any source closes."
+  "Takes a function and a collection of source channels, and returns a
+  channel which contains the values produced by applying f to the set
+  of first items taken from each source channel, followed by applying
+  f to the set of second items from each channel, until any one of the
+  channels is closed, at which point the output channel will be
+  closed. The returned channel will be unbuffered by default, or a
+  buf-or-n can be supplied"
   ([f chs] (map f chs nil))
   ([f chs buf-or-n]
    (let [chs (vec chs)
          out (chan buf-or-n)
          cnt (count chs)
-         rets (atom (vec (repeat cnt nil)))
+         rets (object-array cnt)
          dchan (chan 1)
          dctr (atom nil)
          done (mapv (fn [i]
                       (fn [ret]
-                        (swap! rets assoc i ret)
+                        (aset rets i ret)
                         (when (zero? (swap! dctr dec))
-                          (put! dchan @rets))))
+                          (put! dchan (Arrays/copyOf rets cnt)))))
                     (range cnt))]
      (if (zero? cnt)
        (close! out)
        (go-loop []
          (reset! dctr cnt)
          (dotimes [i cnt]
-           (take! (nth chs i) (nth done i)))
+           (try
+             (take! (nth chs i) (nth done i))
+             (catch Exception _
+               (swap! dctr dec))))
          (let [rets (<! dchan)]
            (if (some nil? rets)
              (close! out)
@@ -1220,8 +1477,10 @@
      out)))
 
 (defn merge
-  "Returns a channel with all values taken from the source channels chs. Closes
-  after all sources close."
+  "Takes a collection of source channels and returns a channel which
+  contains all values taken from them. The returned channel will be
+  unbuffered by default, or a buf-or-n can be supplied. The channel
+  will close after all the source channels have closed."
   ([chs] (merge chs nil))
   ([chs buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1235,28 +1494,59 @@
          (close! out)))
      out)))
 
-;; --- deprecated channel ops (rewritten as go-loops) -------------------------
+;; --- deprecated channel ops -------------------------
 
 (defn map<
-  "Deprecated - use a transducer. Returns a read-side channel mapping f over ch."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   [f ch]
-  (let [out (chan)]
-    (go-loop []
-      (let [v (<! ch)]
-        (if (nil? v) (close! out) (do (>! out (f v)) (recur)))))
-    out))
+  (reify
+   impl/Channel
+   (close! [_] (impl/close! ch))
+   (closed? [_] (impl/closed? ch))
+
+   impl/ReadPort
+   (take! [_ fn1]
+     (let [ret
+       (impl/take! ch
+         (reify
+          Lock
+          (lock [_] (.lock ^Lock fn1))
+          (unlock [_] (.unlock ^Lock fn1))
+
+          impl/Handler
+          (active? [_] (impl/active? fn1))
+          (blockable? [_] true)
+          (lock-id [_] (impl/lock-id fn1))
+          (commit [_]
+           (let [f1 (impl/commit fn1)]
+             #(f1 (if (nil? %) nil (f %)))))))]
+       (if (and ret (not (nil? @ret)))
+         (channels/box (f @ret))
+         ret)))
+
+   impl/WritePort
+   (put! [_ val fn1] (impl/put! ch val fn1))))
 
 (defn map>
-  "Deprecated - use a transducer. Returns a write-side channel mapping f into out."
-  [f out]
-  (let [in (chan)]
-    (go-loop []
-      (let [v (<! in)]
-        (if (nil? v) (close! out) (do (>! out (f v)) (recur)))))
-    in))
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
+  [f ch]
+  (reify
+   impl/Channel
+   (close! [_] (impl/close! ch))
+   (closed? [_] (impl/closed? ch))
+
+   impl/ReadPort
+   (take! [_ fn1] (impl/take! ch fn1))
+
+   impl/WritePort
+   (put! [_ val fn1]
+    (impl/put! ch (f val) fn1))))
 
 (defn filter<
-  "Deprecated - use a transducer."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([p ch] (filter< p ch nil))
   ([p ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1269,26 +1559,34 @@
      out)))
 
 (defn remove<
-  "Deprecated - use a transducer."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([p ch] (remove< p ch nil))
   ([p ch buf-or-n] (filter< (complement p) ch buf-or-n)))
 
 (defn filter>
-  "Deprecated - use a transducer."
-  [p out]
-  (let [in (chan)]
-    (go-loop []
-      (let [v (<! in)]
-        (if (nil? v)
-          (close! out)
-          (do (when (p v) (>! out v))
-              (recur)))))
-    in))
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
+  [p ch]
+  (reify
+   impl/Channel
+   (close! [_] (impl/close! ch))
+   (closed? [_] (impl/closed? ch))
+
+   impl/ReadPort
+   (take! [_ fn1] (impl/take! ch fn1))
+
+   impl/WritePort
+   (put! [_ val fn1]
+    (if (p val)
+      (impl/put! ch val fn1)
+      (channels/box (not (impl/closed? ch)))))))
 
 (defn remove>
-  "Deprecated - use a transducer."
-  [p out]
-  (filter> (complement p) out))
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
+  [p ch]
+  (filter> (complement p) ch))
 
 (defn- mapcat* [f in out]
   (go-loop []
@@ -1297,10 +1595,12 @@
         (close! out)
         (do (doseq [v (f val)]
               (>! out v))
-            (recur))))))
+            (when-not (impl/closed? out)
+              (recur)))))))
 
 (defn mapcat<
-  "Deprecated - use a transducer."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([f in] (mapcat< f in nil))
   ([f in buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1308,7 +1608,8 @@
      out)))
 
 (defn mapcat>
-  "Deprecated - use a transducer."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([f out] (mapcat> f out nil))
   ([f out buf-or-n]
    (let [in (chan buf-or-n)]
@@ -1316,7 +1617,8 @@
      in)))
 
 (defn unique
-  "Deprecated - use a transducer. Drops consecutive duplicates."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([ch] (unique ch nil))
   ([ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1331,7 +1633,8 @@
      out)))
 
 (defn partition
-  "Deprecated - use a transducer. Partitions ch into vectors of n."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([n ch] (partition n ch nil))
   ([n ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1347,7 +1650,8 @@
      out)))
 
 (defn partition-by
-  "Deprecated - use a transducer. Partitions ch by runs of (f v)."
+  "Deprecated - this function will be removed. Use transducer instead"
+  {:deprecated "0.1.319.0-6b1aca-alpha", :skip-wiki true}
   ([f ch] (partition-by f ch nil))
   ([f ch buf-or-n]
    (let [out (chan buf-or-n)]

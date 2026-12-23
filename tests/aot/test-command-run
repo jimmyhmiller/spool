@@ -1,0 +1,42 @@
+#!/bin/sh
+# test-command-run COMPILER: spool test in a project of its own.
+set -eu
+spool=$1
+dir=$(mktemp -d "${TMPDIR:-/tmp}/spool-test.XXXXXXXX")
+watcher=
+trap '[ -z "$watcher" ] || kill $watcher 2>/dev/null || true; rm -rf "$dir"' EXIT
+mkdir -p "$dir/src/app" "$dir/test/app"; cd "$dir"
+export SPOOL_NO_USER_DEPS=1 NO_COLOR=1
+echo '{:paths ["src"] :aliases {:test {:extra-paths ["test"]}}}' >deps.edn
+echo '(ns app.core) (defn add [a b] (+ a b)) (defn boom [x] (/ x 0))' >src/app/core.clj
+cat >test/app/core_test.clj <<'T'
+(ns app.core-test (:require [app.core :as c] [clojure.test :refer [deftest is testing]]))
+(deftest adds (is (= 3 (c/add 1 2))))
+(deftest differs (testing "users" (is (= {:name "Ada" :id 1} {:name "Ada"}))))
+(deftest throws (is (= 1 (c/boom 1))))
+T
+has() { grep -qF "$1" out || { echo "No \"$1\" in:"; cat out; exit 1; }; }
+# Without a failure the status is 0, with one it is 1, and a mistake in the command is 2.
+"$spool" test app.core-test/adds >out; has "1 tests, 1 assertions in 1 namespaces: all passed"
+code=0; "$spool" test >out || code=$?
+[ $code = 1 ]; has "FAIL app.core-test/differs"; has "missing  {:id 1}"; has "Divide by zero"; has "app.core\$boom (core.clj:1)"
+has "3 tests, 3 assertions in 1 namespaces: 1 failed, 1 errors"
+code=0; "$spool" test --nonsense 2>out || code=$?; [ $code = 2 ]; has "unknown option"
+code=0; "$spool" test no.such >out || code=$?; [ $code = 1 ]; has "Could not load no.such"
+# Without deps.edn the tests are in test.
+rm deps.edn; "$spool" test app.core-test/adds >out; has "all passed"
+"$spool" test --watch app.core-test/adds >out 2>&1 & watcher=$!
+wait_for() { for _ in $(seq 100); do grep -qF "$1" out && return; sleep 0.1; done; has "$1"; }
+wait_for "Watching for changes"
+echo '(ns app.core) (defn add [a b] (- a b)) (defn boom [x] x)' >src/app/core.clj; wait_for "FAIL app.core-test/adds"
+# A new project runs, is formatted, passes its test and can be built.
+"$spool" new hello-there >out; has "Made hello-there"
+code=0; "$spool" new hello-there 2>out || code=$?; [ $code = 2 ]; has "already"
+code=0; "$spool" new ../Up 2>out || code=$?; [ $code = 2 ]; has "can't be the name"
+(cd hello-there; "$spool" -m hello-there.core; "$spool" test; "$spool" fmt --check; "$spool" port
+ "$spool" build -m hello-there.core -o hello; ./hello Ada) >out
+has "Hello, world!"; has "all passed"; has "0 to change"; has "0 missing"; has "Hello, Ada!"
+"$spool" doc map clojure.string/join clojure.set >out
+has "clojure.core/map"; has "(join separator coll)"; has "rename-keys"
+code=0; "$spool" doc no.such/thing 2>out || code=$?; [ $code = 2 ]; has "could not be found"
+echo "Test command OK"

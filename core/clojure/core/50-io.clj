@@ -599,6 +599,52 @@
 (defn await1 [a]
   (await a)
   a)
+;; As the reference, but an exception of s is thrown to who reads the queue. There
+;; it only fails the agent, and the seq ends as if s did. An item is in the queue
+;; before the next one is asked for, so that none before the exception is lost.
+(defn seque
+  "Creates a queued seq on another (presumably lazy) seq s. The queued
+  seq will produce a concrete seq in the background, and can get up to
+  n items ahead of the consumer. n-or-q can be an integer n buffer
+  size, or an instance of java.util.concurrent BlockingQueue. Note
+  that reading from a seque can block if the reader gets ahead of the
+  producer."
+  ([s] (seque 100 s))
+  ([n-or-q s]
+   (let [q (if (instance? java.util.concurrent.BlockingQueue n-or-q)
+             n-or-q
+             (java.util.concurrent.LinkedBlockingQueue. (int n-or-q)))
+         NIL (Object.)
+         failure (atom nil)
+         agt (agent (lazy-seq s)) ; never start with nil; that signifies we've already put eos
+         end (fn [] (if (.offer q q) nil ())) ; q itself is eos sentinel. empty seq, not nil, so we know to put eos next time
+         fill (fn [s]
+                (cond
+                  (nil? s) nil
+                  @failure (end)
+                  :else
+                  (try
+                    (loop [s (seq s)]
+                      (if s
+                        (if (.offer q (let [x (first s)] (if (nil? x) NIL x)))
+                          (recur (next s))
+                          s)
+                        (end)))
+                    (catch Throwable e
+                      (reset! failure e)
+                      (end)))))
+         drain (fn drain []
+                 (lazy-seq
+                   (let [x (.take q)]
+                     (if (identical? x q)
+                       (when-let [e @failure] (throw e))
+                       (do
+                         (send-off agt fill)
+                         (release-pending-sends)
+                         (cons (if (identical? x NIL) nil x) (drain)))))))]
+     (send-off agt fill)
+     (release-pending-sends)
+     (drain))))
 (defn print-ctor [o print-args w]
   (.write w "#=(")
   (.write w (.getName (class o)))

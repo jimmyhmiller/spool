@@ -322,12 +322,6 @@
 
 (defn newline [] (__append "\n") nil)
 
-;; seque: spool is single-threaded eager here — the queue is a no-op and the
-;; coll passes through.
-(defn seque
-  ([s] s)
-  ([n-or-q s] s))
-
 (defn array-seq [arr & _] (seq arr))
 
 ;; An Object[][] like the reference's (make-array of Object[]), each row an Object[].

@@ -231,9 +231,11 @@
         set-meta (if ns-meta
                    (list `(reset-meta! (create-ns (quote ~nm)) ~ns-meta))
                    ())]
+    ;; From here on the namespace counts as loaded, so that one which its file
+    ;; loads later can require it in turn. The loader takes that back if the
+    ;; rest of the file fails.
     `(do (in-ns (quote ~nm)) ~@set-meta ~@default ~@calls
-         ;; a namespace made by the form alone needs no file when it is required
-         (spool.host/lib-loaded! (quote ~(with-meta nm nil))))))
+         ~@(if (= nm 'clojure.core) () (list (list 'spool.host/ns-loaded! (list 'quote (with-meta nm nil))))))))
 
 ;; letfn is a macro over the letfn* special form, matching Clojure: each
 ;; (name [params] body*) spec becomes a name + a (fn name [params] body*) binding.

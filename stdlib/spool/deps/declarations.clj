@@ -228,9 +228,13 @@
 ;; The dependencies a pom.xml's text declares, as a deps map the expansion walks
 ;; like any other: each with its literal version and exclusions, minus what Maven
 ;; does not pass on (optional, test/provided/system scope) and Clojure itself.
-;; One with no literal version is skipped.
+;; One with no literal version is skipped. So are those of the build's plugins, of
+;; profiles, and the versions that dependencyManagement only suggests.
 (defn pom-xml-deps [xml]
-  (let [grab (fn [tag block] (second (re-find (re-pattern (str "<" tag ">(.*?)</" tag ">")) block)))]
+  (let [xml (reduce (fn [xml part] (str/replace xml (re-pattern (str "(?s)" part)) "")) xml
+                    ["<!--.*?-->" "<build>.*?</build>" "<profiles>.*?</profiles>" "<reporting>.*?</reporting>"
+                     "<dependencyManagement>.*?</dependencyManagement>"])
+        grab (fn [tag block] (second (re-find (re-pattern (str "<" tag ">(.*?)</" tag ">")) block)))]
     (into {}
       (for [[_ block] (re-seq #"(?s)<dependency>(.*?)</dependency>" xml)
             :let [excluded (re-seq #"(?s)<exclusion>(.*?)</exclusion>" block)
