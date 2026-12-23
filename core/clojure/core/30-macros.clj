@@ -224,8 +224,12 @@
 ;; protocol's map), any non-symbol -- is cast to Class at run time, as the JVM's
 ;; isInstance does (spool.host/class-arg). A protocol's INTERFACE, the dotted
 ;; my.ns.P, is a class name.
-(defmacro instance? [t x]
-  (let [local? (or (seq? t) (contains? &env t) (not (symbol? t)))
+(defmacro instance? [& args]
+  (if (not= 2 (count args))
+    ;; A function on the JVM, which only throws when it is called.
+    `(do ~@args (throw (clojure.lang.ArityException. ~(count args) "clojure.core/instance?")))
+  (let [[t x] args
+        local? (or (seq? t) (contains? &env t) (not (symbol? t)))
         pkey (when (and (symbol? t) (not local?)) (spool.host/protocol-key-of t))
         pvar? (and pkey (or (namespace t) (not (some #(= % \.) (name t)))))]
     (cond
@@ -242,7 +246,7 @@
                  (and (clojure.core/bound? v)
                       (spool.host/class-object? (clojure.core/var-get v))))))
       `(instance-check ~t ~x)
-      :else `(instance-check (quote ~t) ~x))))
+      :else `(instance-check (quote ~t) ~x)))))
 
 ;; Take x's monitor for the duration of body (futures/agents/threads share one
 ;; heap, so this is a real per-object lock), releasing on any exit.
@@ -1418,12 +1422,6 @@
           (recur (rest specs)
                  (assoc clauses k (conj (get clauses k []) `(~(nth spec 1) ~@(drop 2 spec))))
                  (if (contains? clauses k) order (conj order k))))))))
-;; definterface is JVM-only; bind the name to a marker and return the name (not a
-;; var), matching the JVM where definterface yields the interface Class.
-(defmacro definterface [name-sym & body]
-  `(do (spool.host/check-type-name! '~name-sym)
-       (def ~(vary-meta name-sym assoc :spool/interface true) {}) (quote ~name-sym)))
-
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
 (defn- trim-gen-id [s]

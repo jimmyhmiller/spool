@@ -387,8 +387,17 @@
           (and (load (im/recording)) (!= 0 (load (im/active)))) (scoped-unit! (v/text path) file 0)
           :else (scoped-load! file (ev/resource-path (v/text (sub path 1 (len path))) file)))))
 (defn ensure-lib! [(lib u64) (force bool)] (-> u64)
+  (let [ns (load-lib! lib force)]
+    (if (!= ns 0) ns (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " (v/string lib)))))))
+;;; The libraries that make no namespace with their own name, which matters
+;;; only to those who need it.
+(defn nameless [] (-> (ptr u64)) (p/alloc-static u64))
+;;; The namespace of a library, or 0 for one of those.
+(defn load-lib! [(lib u64) (force bool)] (-> u64)
   (block :done
     (let [name (v/string lib) old (space lib) sym (v/symbol "" name)]
+      (when (and (not force) (= 0 old) (!= 0 (v/lookup (load (nameless)) name)))
+        (return-from :done 0))
       (when (and (not force) (!= 0 old) (!= 0 (col/get-key (loaded) sym 0)))
         (return-from :done old))
       (when (member? (load (prov/loading)) sym)
@@ -412,7 +421,7 @@
               (when (or (= old 0) (= known 0)) (drop-loaded! sym))
               (return-from :done val))
             (when (and (!= 0 ns) (reg/runtime? name) (not (ours? (v/string file)))) (reg/flags! ns reg/HIDDEN 0))
-            (when (= 0 ns) (return-from :done (v/error! "java.lang.Exception" (v/string (v/join "No namespace declared for " name)))))
+            (when (= 0 ns) (v/add! (load (nameless)) (v/intern name) v/TRUE))
             (add-loaded! sym) ns))))))
 ;;; The paths of the project itself, as its deps.edn has them. While an
 ;;; executable loads its namespaces, these are the directories that the build
@@ -469,11 +478,15 @@
       (let [buf (col/collect args) opts (col/from-pairs (v/view buf) false)]
         (when (= opts v/FAIL) (return-from :done v/FAIL))
         (let [alias (col/field-of opts "as") only-alias (col/field-of opts "as-alias")
-              ns (if (!= 0 only-alias) (reg/ensure-ns (v/string sym)) (ensure-lib! sym reload))]
+              ns (if (!= 0 only-alias) (reg/ensure-ns (v/string sym)) (load-lib! sym reload)) refers (or use (!= 0 (col/field-of opts "refer")) (!= 0 (col/field-of opts "only")))]
           (when (= ns v/FAIL) (return-from :done ns))
+          (when (and (= ns 0) (or refers (!= 0 alias)))
+            (let [(mut b) (utf/builder)]
+              (format! (mut b) "namespace '{}' not found after loading '/{}'" (v/string sym) (v/string (file-name (v/string sym))))
+              (return-from :done (v/error! "java.lang.Exception" (v/string (v/finish! (mut b)))))))
           (when (!= alias 0) (when (= v/FAIL (alias! alias ns)) (return-from :done v/FAIL)))
           (when (!= only-alias 0) (when (= v/FAIL (alias! only-alias ns)) (return-from :done v/FAIL)))
-          (if (or use (!= 0 (col/field-of opts "refer")) (!= 0 (col/field-of opts "only")))
+          (if refers
               (refer! ns opts false) 0))))))
 (defn requiring [(xs (slice u64)) (use bool)] (-> u64)
   (block :done
@@ -663,20 +676,20 @@
                               (col/list-of [(v/symbol "clojure.core" "alter-meta!") vr (v/symbol "clojure.core" "assoc") (v/kw "inline") template]) vr])))))))
     (v/illegal! "definline expects a parameter vector")))
 ;;; (definterface name signature*) defines the class of the interface, and its
-;;; short name in this namespace. The value is the class. Methods are looked up
-;;; by name, so the signatures say nothing more.
-(defn interface-definition [(name u64)] (-> u64)
+;;; short name in this namespace. The value is the class.
+(defn interface-definition [(name u64) (sigs u64)] (-> u64)
   (if (not (and (v/is? name v/SYM) (= 0 (v/b name)))) (v/illegal! "definterface expects a simple name")
-    (let [old (v/meta name) meta (col/assoc (if (= 0 old) (col/map-new) old) (v/keyword "spool" "interface") v/TRUE)]
-      (col/list-of [(v/symbol "" "do")
+    (let [line (inv/one (reg/value (reg/find-var "clojure.core" "signatures-line")) sigs)
+          old (v/meta name) meta (col/assoc (if (= 0 old) (col/map-new) old) (v/keyword "spool" "interface") v/TRUE)]
+      (if (= line v/FAIL) line (col/list-of [(v/symbol "" "do")
                     (col/list-of [(v/symbol "spool.host" "check-type-name!") (col/list-of [(v/symbol "" "quote") name])])
                     (col/list-of [(v/symbol "" "def") (v/with-meta name meta)
-                                  (col/list-of [(v/symbol "clojure.core" "__define-interface") (v/c name)])])
-                    name]))))
+                                  (col/list-of [(v/symbol "clojure.core" "__define-interface") (v/c name) line])])
+                    name])))))
 (defn macro-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) nm (opname self)]
     (cond (< n 2) (v/arity! n nm)
-          (= nm "definterface") (if (= n 2) (v/arity! n nm) (interface-definition (get xs 2)))
+          (= nm "definterface") (if (= n 2) (v/arity! n nm) (interface-definition (get xs 2) (vec/from (subslice xs 3 n))))
           (= nm "definline") (inline-definition (get xs 2) (subslice xs 3 n))
           (= nm "defmacro") (inv/one (reg/value (reg/find-var "spool.analyzer" "defmacro-expansion")) (get xs 0))
           :else
@@ -702,7 +715,7 @@
 (defn init! [] (-> void)
   (coilmod/init!)
   (bind/core! "__import" (fnptr-of import-op))
-  (gc/root! (prov/loading)) (gc/root! (roots))
+  (gc/root! (prov/loading)) (gc/root! (roots)) (gc/root! (nameless)) (store! (nameless) (v/table))
   (store! (roots) (v/buffer 8)) (gc/root! (replaced)) (store! (replaced) (v/buffer 1)) (gc/root! (project)) (store! (project) (v/buffer 1)) (gc/root! (include)) (store! (include) (v/buffer 1)) (gc/root! (packer))
   (bind/host! "enter-project! bundle-project!" (fnptr-of project-op)) (reg/dynamic! "*loaded-libs*" (refs/make-ref v/REF (col/set-new) []))
   (cp/init!)

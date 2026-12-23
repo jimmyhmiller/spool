@@ -820,9 +820,15 @@
   (when (local? env (form-sym-name target))
     (analysis-error :analyze/invalid-set
                     (str "Cannot assign to non-mutable: " (form-sym-name target))))
-  (let [r (resolve-global ctx target)]
-    (when-not (= :var (:kind r)) (analysis-error :analyze/invalid-set "Invalid assignment target"))
-    {:op :set-var :the-var (the-var (:ns r) (:name r)) :val val-node}))
+  (let [r (resolve-global ctx target)
+        owner (when (form-sym-ns target) (resolve-global ctx (symbol (form-sym-ns target))))]
+    (cond
+      (= :var (:kind r)) {:op :set-var :the-var (the-var (:ns r) (:name r)) :val val-node}
+      ;; Class/member is the same place as (. Class member)
+      (= :class (:kind owner))
+      (invoke (var-ref "spool.host" "set-static-field!")
+              [(const (:name owner)) (const (form-sym-name target)) val-node])
+      :else (analysis-error :analyze/invalid-set "Invalid assignment target"))))
 
 ;; (set! (.-field obj) v) mutates a deftype instance field in place; (set! *var* v)
 ;; sets the var's innermost thread binding through spool.host/set-var! — Var.set,

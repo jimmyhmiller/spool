@@ -663,11 +663,49 @@
    (spool.host/spool-class-for "double") "Double/TYPE"
    (spool.host/spool-class-for "byte") "Byte/TYPE"
    (spool.host/spool-class-for "short") "Short/TYPE"})
+;; What the runtime keeps about the methods of an interface of the program, in
+;; the notation of src/host/java-members.coil.
+(def ^:private type-descriptors
+  {"boolean" "Z" "byte" "B" "char" "C" "short" "S" "int" "I" "long" "J" "float" "F" "double" "D"})
+(defn- interface-type
+  "The name of the class that a hint of a signature stands for."
+  [t]
+  (let [s (str t)]
+    (cond
+      (nil? t) "java.lang.Object"
+      (string? t) t
+      (class? t) (.getName ^Class t)
+      (or (= s "void") (type-descriptors s)) s
+      (and (= \s (last s)) (type-descriptors (subs s 0 (dec (count s))))) (str "[" (type-descriptors (subs s 0 (dec (count s)))))
+      ;; String/2 is an array of arrays
+      (and (symbol? t) (namespace t) (re-matches #"[1-9]" (name t)))
+      (let [c (interface-type (symbol (namespace t)))]
+        (str (apply str (repeat (parse-long (name t)) "[")) (or (type-descriptors c) (str "L" c ";"))))
+      :else (let [c (try (resolve t) (catch Throwable _ nil))]
+              (cond (class? c) (.getName ^Class c)
+                    (some #{\. \[} s) (munge s)
+                    :else (str "java.lang." s))))))
+(defn- interface-line
+  "SIGS are [name [parameter-type ...] return-type], PARENTS the names of the
+  interfaces that it extends."
+  [sigs parents]
+  (when (some (fn [[nm]] (some #{\-} (name nm))) sigs)
+    (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
+  (let [sigs (distinct (map (fn [[nm params ret]] [(munge (name nm)) (mapv interface-type params) (interface-type ret)]) sigs))
+        own (map (fn [[nm params]] (str nm "/" (count params))) sigs)]
+    (apply str "I;0;" (apply str (interpose " " (distinct (concat own (mapcat spool.host/interface-methods parents))))) ";;"
+           (map (fn [[nm params ret]] (str "|M;1025;" nm ";" ret ";" (apply str (interpose "," params)))) sigs))))
+(defn- signatures-line
+  "The same for the signatures of definterface."
+  [sigs]
+  (interface-line (map (fn [[nm params]] [nm (map (comp :tag meta) params) (:tag (meta nm))]) sigs) []))
 ;; Not compiling ahead of time, the JVM's gen-class does nothing, and spool never
-;; compiles to classes. gen-interface defines a JVM interface, which spool has no
-;; use for either (definterface binds a marker), so it too expands to nil.
+;; compiles to classes.
 (defmacro gen-class [& options] nil)
-(defmacro gen-interface [& options] nil)
+(defmacro gen-interface [& options]
+  (let [{:keys [name extends methods]} (apply hash-map options)
+        parents (mapv #'clojure.core/interface-type extends)]
+    `(clojure.core/__define-interface ~(str name) ~(#'clojure.core/interface-line methods parents) ~parents)))
 ;; There is no context classloader to bind: the body runs as it is.
 (defmacro with-loading-context [& body]
   `((fn loading# [] ~@body)))
