@@ -2,9 +2,11 @@
 ;;; prefix as one replacement, except for overlong or out-of-range leads.
 (module clj.charset)
 (import "clj.objects" :as obj)
+(import "clj.maps" :as maps)
+(import "clj.bridge" :as bridge)
 (import "clj.types" :as ty)
 (import "clj.print" :as pr)
-(import "coil.string" :use [StringBuilder format!])
+(import "coil.string" :use [StringBuilder format! from-cstr])
 (import "clj.bytes" :as bs)
 (import "clj.arrays" :as ar)
 (import "coil.libc" :as c)
@@ -115,13 +117,25 @@
 (extern ucnv_setToUCallBack :cc (cc/NativeCc::C)
   [(ptr i8) (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u8) i32 i32 (ptr i32)] void)
    u64 u64 u64 (ptr i32)] (-> void))
+(extern ucnv_cbToUWriteUChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 i32 (ptr i32)] (-> void))
 (extern ucnv_getInvalidUChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) (ptr i8) (ptr i32)] (-> void))
 (extern ucnv_getInvalidChars :cc (cc/NativeCc::C) [(ptr i8) (ptr u8) (ptr i8) (ptr i32)] (-> void))
 (defn policy! [(cd (ptr i8)) (encode bool) (strict bool) (status (ptr i32))] (-> void)
   (cond (and strict encode) (ucnv_setFromUCallBack cd (fnptr-of UCNV_FROM_U_CALLBACK_STOP) 0 0 0 status)
         strict (ucnv_setToUCallBack cd (fnptr-of UCNV_TO_U_CALLBACK_STOP) 0 0 0 status)
         encode (ucnv_setSubstChars cd c"?" 1 status)
-        :else (do)))
+        :else (ucnv_setToUCallBack cd (fnptr-of replace!) 0 0 0 status)))
+; What cannot be decoded is U+FFFD. ICU itself writes the control character 26 for
+; a single byte. The reasons up to 2 are about bytes, and the others tell that the
+; conversion begins or ends.
+(defn replace! :cc (cc/NativeCc::C) [(context (ptr i8)) (args (ptr i8)) (bytes (ptr u8)) (n i32) (reason i32) (status (ptr i32))] (-> void)
+  (when (<= reason 2)
+    (let [(mut c) (: 65533 u16)]
+      (store! status 0) (ucnv_cbToUWriteUChars args (mut c) 1 0 status)
+      ; A character of ASCII behind the first byte of a pair is not part of it.
+      (when (= n 2)
+        (let [(mut second) (p/cast u16 (load (index bytes 1)))]
+          (when (< second 128) (ucnv_cbToUWriteUChars args (mut second) 1 0 status)))))))
 (defn invalid! [(cd (ptr i8)) (encode bool) (code i32)] (-> u64)
   (let [(mut n) (: 64 i8) (mut err) (: 0 i32) buffer (input/alloc 64)]
     (if encode (ucnv_getInvalidUChars cd buffer (mut n) (mut err))
@@ -140,7 +154,16 @@
           (let [cap (+ 16 (* 2 (v/length x))) units (input/alloc cap)
                 n (ucnv_toUChars cd units (p/cast i32 cap) (bs/ptr-of x) (p/cast i32 (v/length x)) (mut status))]
             (let [r (if (> status 0) (invalid! cd false status) (utf/decode units (p/cast i64 n)))]
-              (ucnv_close cd) r)))))
+              (ucnv_close cd) (if (= r v/FAIL) r (undefined name r)))))))
+;;; ICU gives the bytes that a code page of Windows leaves undefined the control
+;;; characters with their numbers, and 80 and FF of GBK others. In Java they are
+;;; errors like others.
+(defn undefined [(name String) (text u64)] (-> u64)
+  (if (or (not (or (utf/starts? name "windows-125") (= name "GBK"))) (utf/ascii? text)) text
+    (let [(mut out) (utf/builder)]
+      (for [r (runes (v/string text))]
+        (let [c (p/cast i64 (.value r))] (utf/write! (mut out) (if (or (and (>= c 128) (< c 160)) (and (or (= c 63733) (= c 8364)) (= name "GBK"))) 65533 c))))
+      (v/finish! (mut out)))))
 (defn encode [(x u64) (encoding u64) (strict bool)] (-> u64)
   (block :done
     (let [cs (resolve encoding)]
@@ -309,6 +332,20 @@
           (= nm "canEncode") v/TRUE
           (= nm "compareTo") (compare x y)
           :else v/ABSENT)))
+(extern ucnv_countAvailable :cc (cc/NativeCc::C) [] (-> i32))
+(extern ucnv_getAvailableName :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
+(extern ucnv_getStandardName :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr i32)] (-> (ptr i8)))
+;;; A sorted map with the charsets of the runtime and those of ICU that have a
+;;; name of IANA. Its keys are the same in any case, as in Java.
+(defn available [] (-> u64)
+  (block :done
+    (let [m (maps/construct "TreeMap" [(bridge/static (ty/named "java.lang.String") "CASE_INSENSITIVE_ORDER" [])])]
+      (for [i (range 0 (p/cast i64 (ucnv_countAvailable)))]
+        (let [(mut status) (: 0 i32) s (ucnv_getStandardName (ucnv_getAvailableName (p/cast i32 i)) c"IANA" (mut status))]
+          (when (and (<= status 0) (!= 0 (p/cast u64 s)))
+            (let [name (from-cstr s) cs (if (legal? name) (named name false) v/FAIL)]
+              (if (= cs v/FAIL) (do (v/take-error!) (do)) (do (maps/change! m (v/a cs) cs) (do)))))))
+      m)))
 (defn static [(cl String) (nm String) (x u64)] (-> u64)
   (cond
     (= cl "StandardCharsets")
@@ -317,6 +354,7 @@
           (= nm "UTF_16BE") (named "UTF-16BE" false) (= nm "UTF_16LE") (named "UTF-16LE" false)
           :else v/ABSENT)
     (and (= cl "Charset") (= nm "defaultCharset")) (resolve 0)
+    (and (= cl "Charset") (= nm "availableCharsets")) (available)
     (and (= cl "Charset") (= nm "forName"))
     (if (= 0 x) (v/illegal! "Null charset name") (named (v/string x) false))
     (and (= cl "Charset") (= nm "isSupported"))

@@ -1,0 +1,8 @@
+(def t (ThreadLocal/withInitial (reify java.util.function.Supplier (get [_] 5))))
+(println (.get t))
+(def t2 (proxy [ThreadLocal] [] (initialValue [] 7))) (println (.get t2))
+(let [f (.get ^ThreadLocal @#'clojure.instant/thread-local-utc-date-format)] (println (.format f #inst "2020-01-02T03:04:05.678Z") (class f)))
+(let [f (.get ^ThreadLocal @#'clojure.instant/thread-local-utc-timestamp-format)] (println (.format f #inst "2020-01-02T03:04:05.678Z")))
+(println (#'clojure.core/deref-as-map (atom 1)) (#'clojure.core/deref-as-map (promise)) (#'clojure.core/deref-as-map (delay (throw (ex-info "x" {})))))
+(def ^:dynamic *d* 1)
+(println (let [f (binding [*d* 2] (#'clojure.core/binding-conveyor-fn (fn [& xs] [*d* xs])))] [@(future (f)) @(future (f 1)) @(future (f 1 2 3))]))

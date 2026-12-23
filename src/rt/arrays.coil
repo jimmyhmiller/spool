@@ -14,6 +14,8 @@
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.slice" :use [subslice])
+(import "clj.utf" :as utf)
+(import "coil.string" :use [format!])
 (defn array-type [(s String)] (-> u64)
   (v/intern (cond (= s "int-array") "[I" (= s "float-array") "[F" (= s "double-array") "[D"
                   (= s "long-array") "[J" (= s "short-array") "[S" (= s "boolean-array") "[Z"
@@ -75,11 +77,8 @@
         (= desc "[Z") (if (v/is? x v/BOOL) x (v/type-error! "Expected boolean"))
         (and (= desc "[C") (v/is? x v/CHAR)) x
         (v/is? x v/CHAR) (element desc (v/small (v/code x)))
-        ; Jolt widens integer arrays to boxed storage when given a
-        ; nonnumeric value. These arrays already have value slots.
-        (and (or (= desc "[I") (= desc "[S") (= desc "[J")) (not (number/number? x))) x
         (= x 0) (v/error! "java.lang.NullPointerException" "Cannot unbox nil")
-        (not (number/number? x)) (v/type-error! "Expected a number")
+        (not (number/number? x)) (err/cast-error! x "java.lang.Number")
         (= desc "[D") (if (v/is? x v/DOUBLE) x (v/floating (number/real x)))
         (= desc "[F") (if (v/is? x v/FLOAT) x (v/one v/FLOAT (v/bits (cast f64 (cast f32 (number/real x))))))
         :else (let [n (integral x (= desc "[J"))]
@@ -165,16 +164,28 @@
           :else (let [n (v/number val)]
                   (cond (= k v/A-INT) (= n (p/cast i64 (p/cast i32 n))) (= k v/A-BYTE) (= n (p/cast i64 (p/cast i8 n)))
                         :else (= n (p/cast i64 (p/cast i16 n))))))))
+(defn bounds! [(i i64) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)]
+    (format! (mut b) "Index {} out of bounds for length {}" i n)
+    (v/error! "java.lang.ArrayIndexOutOfBoundsException" (v/string (v/finish! (mut b))))))
+; Something that is not an array was given to a function on arrays.
+(defn unfit! [(name String) (n i64)] (-> u64)
+  (let [(mut b) (utf/builder)] (format! (mut b) "No matching method {} found taking {} args" name n) (v/illegal! (v/string (v/finish! (mut b))))))
+(defn no-array! [(x u64) (name String)] (-> u64)
+  (if (= x 0) (v/error! "java.lang.NullPointerException" (if (= name "alength") "Cannot read the array length because \"xs\" is null" "The array is nil"))
+      (v/illegal! (v/string (v/join (v/string (v/join "No matching method " name)) " found taking 1 args")))))
 (defn read-write [(x u64) (key u64) (val u64)] (-> u64)
   (let [idx (nums/index-cast key)]
    (cond (= idx v/FAIL) v/FAIL
         (= x 0) (v/raise! (v/two v/ERROR (v/intern "java.lang.NullPointerException") 0))
-        (not (v/is? x v/ARRAY)) (v/type-error! "Expected array")
+        (not (v/is? x v/ARRAY)) (unfit! (if (= val v/ABSENT) "aget" "aset") (if (= val v/ABSENT) 2 3))
         (or (< (v/number idx) 0) (>= (v/number idx) (v/length x)))
-        (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Array index out of bounds")
+        (bounds! (v/number idx) (v/length x))
         (= val v/ABSENT) (v/item x (v/number idx))
         (exact? x val) (do (v/put-item! x (v/number idx) val) val)
-        ; A number that does not fit is an error, never cut off.
+        ; What does not fit is an error, never cut off.
+        (and (!= 0 (v/c x)) (or (= val 0) (not (or (number/number? val) (v/is? val v/CHAR))) (and (<= (v/c x) v/A-LONG) (not (number/int? val)) (not (v/is? val v/CHAR)))))
+        (unfit! "aset" 3)
         :else (let [y (if (and (v/is? val v/LONG) (or (= (v/c x) v/A-BYTE) (= (v/c x) v/A-SHORT) (= (v/c x) v/A-INT)))
                           (typed-element (v/string (v/b x)) val) (element (v/string (v/b x)) val))]
                 (when (!= v/FAIL y) (v/put-item! x (v/number idx) y)) y))))
@@ -230,10 +241,10 @@
       (if (= x 0) (v/error! "java.lang.NullPointerException" "The size of an array is nil") (err/cast-error! x "java.lang.Number"))
       (= name "bytes?") (v/boolean (and (v/is? x v/ARRAY) (= "[B" (v/string (v/b x)))))
       (or (= name "array-value?") (= name "array?")) (v/boolean (v/is? x v/ARRAY))
-      (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (v/type-error! "Expected array"))
+      (= name "alength") (if (v/is? x v/ARRAY) (v/small (v/length x)) (no-array! x name))
       (= name "aclone") (if (v/is? x v/ARRAY)
                         (clone x)
-                        (v/type-error! "Expected array"))
+                        (no-array! x name))
       (or (= name "aget") (and (>= (len name) 4) (= (sub name 0 4) "aset")))
       (let [get? (= name "aget") end (if get? n (- n 1)) (mut arr) x]
         (for [i (range 1 (- end 1))]

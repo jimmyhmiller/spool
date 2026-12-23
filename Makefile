@@ -70,8 +70,10 @@ $(kernel): | build/kernel.data ;
 build/spool-core: $(kernel) build/kernel.data build/libclj.a tools/link-image
 	tools/link-image $@ cli
 tool-sources := $(shell find stdlib compatibility -name '*.clj' -o -name '*.cljc')
+# Libraries that many programs load, which the tools do not need: java.time.
+included := spool.time.fields spool.time.format spool.uncaught
 build/tools.names: build/spool-core $(tool-sources)
-	SPOOL_HOME="$(CURDIR)" SPOOL_NO_USER_DEPS=1 ./build/spool-core build -m spool.command --units build/tools
+	SPOOL_HOME="$(CURDIR)" SPOOL_NO_USER_DEPS=1 ./build/spool-core build -m spool.command $(addprefix --include ,$(included)) --units build/tools
 build/spool: build/tools.names
 	tools/link-image $@ cli "$(abspath build/tools)"
 # clojure.core and the compiler, from core/ and stdlib/, compiled by Spool

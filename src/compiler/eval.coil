@@ -6,11 +6,13 @@
 (import "clj.utf" :as utf)
 (import "clj.classpath" :as cp)
 (import "clj.providers" :as prov)
+(import "clj.supplements" :as sup)
 (import "clj.vector" :as vec)
 (import "clj.input" :as input)
 (import "clj.paths" :as paths)
 (import "clj.reader" :as rdr)
 (import "clj.types" :as ty)
+(import "clj.throwable" :as err)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.collections" :as col)
@@ -29,7 +31,7 @@
 (defn compiler [] (-> (ptr Compiler)) (p/alloc-static Compiler))
 (defn disabled :cc (cc/NativeCc::C) [(node u64)] (-> u64)
   (v/error! "java.lang.UnsupportedOperationException" "Runtime compilation is disabled"))
-(defn disable! [] (-> void) (set! (.run (compiler)) (fnptr-of disabled)))
+(defn disable! [] (-> void) (set! (.run (compiler)) (fnptr-of disabled)) (store! (prov/closed) true))
 ; Whether a name means a class that no library provides, like a deftype of
 ; the program with the short name of a provided class.
 (defn own-class? [(name String)] (-> bool)
@@ -52,6 +54,26 @@
         (gc/publish! (wanted) (col/next names))
         (when (and (prov/pending? name) (= v/FAIL (prov/install! name))) (return-from :done v/FAIL))))
     0))
+(defn want! [(name String)] (-> void)
+  (when (prov/pending? name) (gc/publish! (wanted) (col/cons (v/text name) (load (wanted))))))
+;;; slurp and its like take addresses, for which HTTP has to be there. That is
+;;; so for a program that has one, or that makes a URL.
+(defn address? [(x u64)] (-> bool)
+  (and (v/is? x v/STR) (or (utf/starts? (v/string x) "http://") (utf/starts? (v/string x) "https://"))))
+(defn connects? [(op u64) (x u64)] (-> bool)
+  (and (= op (v/kw "host-call"))
+       (let [name (v/string (col/field-of x "method"))] (or (= name "openStream") (= name "openConnection") (= name "toURL")))))
+; Whether a reference to a static member is one to this member.
+(defn mentions? [(x u64) (member String)] (-> bool)
+  (or (= member (v/string (col/field-of x "member")))
+      (let [xs (col/field-of x "args")]
+        (and (!= "" (member-class x)) (= member (v/string (col/field-of (vec/nth xs 1) "val")))))))
+; The namespaces with members that the runtime lacks, if this is a call of one.
+(defn supplements [(x u64) (op u64) (class String)] (-> u64)
+  (cond (= op (v/kw "host-static")) (sup/spaces true class (v/string (col/field-of x "member")) 0)
+        (= op (v/kw "host-call")) (sup/spaces false "" (v/string (col/field-of x "method")) (col/count (col/field-of x "args")))
+        (and (!= class "") (= op (v/kw "invoke"))) (sup/spaces true class (v/string (col/field-of (vec/nth (col/field-of x "args") 1) "val")) 0)
+        :else (v/buffer 1)))
 (defn provide-for! [(x u64)] (-> void)
   (block :done
     (cond (v/is? x v/MAP)
@@ -60,8 +82,13 @@
                            (= op (v/kw "invoke")) (member-class x)
                            (and (= op (v/kw "host-call")) (= "toInstant" (v/string (col/field-of x "method")))) "java.time.Instant"
                            :else "")]
+            (when (or (and (= op (v/kw "const")) (address? (col/field-of x "val"))) (= name "java.net.URL") (connects? op x)) (want! "sun.net.www.protocol.http.Handler"))
+            (when (and (or (= name "java.lang.System") (= name "System")) (mentions? x "console")) (want! "java.io.Console"))
+            (when (or (and (utf/starts? name "java.sql.") (or (mentions? x "valueOf") (mentions? x "from")))
+                      (and (= op (v/kw "host-call")) (utf/starts? (v/string (col/field-of x "method")) "toLocal"))) (want! "spool.sql.Dates"))
             (when (= op (v/kw "const")) (return-from :done (do)))
-            (when (and (!= name "") (prov/pending? name) (not (own-class? name))) (gc/publish! (wanted) (col/cons (v/text name) (load (wanted)))))
+            (when (and (!= name "") (not (own-class? name))) (want! name))
+            (for [space (v/view (supplements x op name))] (want! (v/string space)))
             (let [ps (col/pairs x)]
               (for [i (range 0 (v/length x))]
                 (provide-for! (v/at ps (+ 1 (* 2 i)))))))
@@ -270,9 +297,9 @@
       (= name "slurp") (if (v/is? x v/READER) (input/drain! x false) (slurp (v/string x)))
       (= name "load-reader") (let [s (input/drain! x false)]
                               (if (= s v/FAIL) s (detached! name s)))
-      (= name "in-ns") (reg/enter! (v/string x))
+      (= name "in-ns") (if (v/is? x v/SYM) (reg/enter! (v/string x)) (err/cast-error! x "clojure.lang.Symbol"))
       (= name "ns-name") (if (v/is? x v/NS) (v/a x) (v/illegal! "Expected namespace"))
-      (= name "the-ns") (let [ns (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x)))]
+      (= name "the-ns") (let [ns (if (v/is? x v/NS) x (reg/space-named (v/string x)))]
                           (if (= 0 ns) (v/illegal! (v/string (v/join "No namespace: " (v/string x)))) ns))
       :else (panic "unknown evaluator operation {}" name))))
 (defn init! [] (-> void)

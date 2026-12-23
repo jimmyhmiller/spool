@@ -78,7 +78,7 @@
           "var?" (= t v/VAR)
           "class?" (= t v/CLASS)
           "record?" (= t v/RECORD)
-          "coll?" (or (col/dict? x) (col/sequential? x) (col/seq? x) (= t v/RECORD)
+          "coll?" (or (col/dict? x) (and (not (v/object? x)) (col/sequential? x)) (col/seq? x) (= t v/RECORD)
                             (v/implements? x "clojure.lang.IPersistentCollection"))
           "map-entry?" (col/map-entry? x)
           "reduced?" (= t v/REDUCED)
@@ -117,7 +117,7 @@
         (v/is? m v/RECORD)
         (col/record-assoc m k val)
         :else (let [f (ty/method m "assoc")]
-                (if (= f 0) (bind/wrong-type! "assoc requires an associative value" m) (inv/three f m k val)))))
+                (if (= f 0) (err/cast-error! m "clojure.lang.Associative") (inv/three f m k val)))))
 ;;; A map with the pairs of another one, in their order. Neither is sorted.
 ;;; F combines the values of a key that both have, or is ABSENT, and then the
 ;;; second one counts. An array map is copied only once.
@@ -146,6 +146,9 @@
               (when (= ret v/FAIL) (return-from :done ret))))
           ret)))))
 (defn plain-map? [(x u64)] (-> bool) (and (v/is? x v/MAP) (= 0 (v/c x))))
+; A part of an entry of the user's own class.
+(defn bridge-entry [(x u64) (name String)] (-> u64)
+  (let [f (ty/method x name)] (if (= f 0) (v/error! "java.lang.AbstractMethodError" name) (inv/one f x))))
 (defn conj-one [(m u64) (x u64)] (-> u64)
   (cond
     (= m 0) (col/cons x 0)
@@ -158,6 +161,9 @@
       (vec/vector? x)
       (if (or (= (v/length x) 2) (and (v/is? m v/RECORD) (> (v/length x) 2))) (assoc-one m (vec/nth x 0) (vec/nth x 1))
           (v/illegal! "Vector arg to map conj must be a pair"))
+      ;; A record that says it is an entry is one, though it is a map as well.
+      (and (or (v/object? x) (v/is? x v/RECORD)) (v/implements? x "java.util.Map$Entry"))
+      (let [k (bridge-entry x "getKey") y (if (= k v/FAIL) k (bridge-entry x "getValue"))] (if (= y v/FAIL) y (assoc-one m k y)))
       (and (plain-map? m) (plain-map? x)) (extend-map m x v/ABSENT)
       :else
       (let [(mut s) (col/seq x) (mut ret) m]
@@ -169,7 +175,7 @@
     (!= 0 (ty/method m "cons")) (inv/two (ty/method m "cons") m x)
     (v/is? m v/LIST) (v/set-meta! (col/cons x m) (v/meta m))
     (col/seq? m) (v/two v/CONS x m)
-    :else (bind/wrong-type! "conj requires a collection" m)))
+    :else (err/cast-error! m "clojure.lang.IPersistentCollection")))
 (defn get-value :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (or (= n 2) (= n 3))
       (if (= n 3) (col/get-or (load argv) (load (index argv 1)) (load (index argv 2))) (col/get-key (load argv) (load (index argv 1)) 0))
@@ -210,8 +216,8 @@
               (cond (!= r v/ABSENT) r
                     (v/is? x v/STR) (text-bounds! (v/number k) (utf/size x))
                     (v/is? x v/STRING-BUILDER) (text-bounds! (v/number k) (col/char-length x))
-                    :else (v/error! (if (v/is? x v/ARRAY) "java.lang.ArrayIndexOutOfBoundsException" "java.lang.IndexOutOfBoundsException")
-                                    "Index out of bounds")))))))
+                    (v/is? x v/ARRAY) (arrays/bounds! (v/number k) (v/length x))
+                    :else (v/error! "java.lang.IndexOutOfBoundsException" "Index out of bounds")))))))
 (defn no-nth! [(x u64)] (-> u64)
   (col/unsupported! "java.lang.UnsupportedOperationException" "nth not supported on this type: " (col/simple-name x)))
 (defn text-bounds! [(i i64) (n i64)] (-> u64)
@@ -241,10 +247,10 @@
       (= op "entry-at") (if (v/is? x v/MAP) (let [p (col/find-pair x k)] (if (or (= p 0) (= p v/FAIL)) p (vec/entry (v/at p 0) (v/at p 1))))
                          (let [own (if (v/implements? x "clojure.lang.Associative") (v/object-method x "entryAt") 0)] (if (= own 0) d (inv/two own x k))))
       (= op "map-entry") (vec/entry x k)
-      (and (= op "contains?") (or (v/flavor? x v/JSET) (and (or (v/implements? x "clojure.lang.IPersistentSet") (v/implements? x "clojure.lang.ITransientSet")) (!= 0 (v/object-method x "contains"))))) (inv/two (ty/method x "contains") x k)
+      (and (= op "contains?") (or (v/flavor? x v/JSET) (and (or (v/implements? x "clojure.lang.IPersistentSet") (v/implements? x "clojure.lang.ITransientSet") (v/implements? x "java.util.Set")) (!= 0 (v/object-method x "contains"))))) (inv/two (ty/method x "contains") x k)
       (and (= op "contains?") (or (v/is? x v/ARRAY) (v/is? x v/STR)) (not (num/number? k)))
       (unsupported! op x)
-      (and (= op "contains?") (v/implements? x "clojure.lang.Associative") (!= 0 (v/object-method x "containsKey")))
+      (and (= op "contains?") (or (v/implements? x "clojure.lang.Associative") (v/implements? x "java.util.Map")) (!= 0 (v/object-method x "containsKey")))
       (let [r (inv/two (v/object-method x "containsKey") x k)] (if (= r v/FAIL) r (v/boolean (v/truth? r))))
       (and (or (= op "contains?") (= op "find")) (asked-only? x))
       (unsupported! op x)
@@ -257,8 +263,8 @@
       (if (v/is? x v/MAP)
           (let [p (col/find-pair x k)] (if (or (= 0 p) (= v/FAIL p)) p (vec/entry (v/at p 0) (v/at p 1))))
           (let [r (col/get-key x k v/ABSENT)] (cond (= r v/FAIL) r (= v/ABSENT r) 0 :else (vec/entry k r))))
-      (= op "key") (if (col/map-entry? x) (col/nth x 0 0) (v/type-error! "Expected map entry"))
-      (= op "val") (if (col/map-entry? x) (col/nth x 1 0) (v/type-error! "Expected map entry"))
+      (= op "key") (if (col/map-entry? x) (col/nth x 0 0) (err/cast-error! x "java.util.Map$Entry"))
+      (= op "val") (if (col/map-entry? x) (col/nth x 1 0) (err/cast-error! x "java.util.Map$Entry"))
       :else (panic "unknown lookup {}" op))))
 (defn lookup-fn :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (lookup-fn-as (opname self) self n argv))
@@ -291,7 +297,7 @@
         (vec/vector? x) (vec/get-or x (- (v/length x) 1) 0)
         (or (v/is? x v/QUEUE) (v/is? x v/LIST)) (col/first (if (v/is? x v/QUEUE) (v/a x) x))
         (!= 0 (v/object-method x "peek")) (inv/one (v/object-method x "peek") x)
-        :else (v/type-error! "Expected a stack")))
+        :else (err/cast-error! x "clojure.lang.IPersistentStack")))
 (defn pop-direct :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64)
   (cond (= x 0) 0
         (vec/vector? x) (vec/pop x)
@@ -301,7 +307,7 @@
               (and (= 1 (v/length x)) (!= 0 (v/meta x))) (v/with-meta (col/empty-list) (v/meta x))
               :else (col/rest x))
         (!= 0 (v/object-method x "pop")) (inv/one (v/object-method x "pop") x)
-        :else (v/type-error! "Expected a stack")))
+        :else (err/cast-error! x "clojure.lang.IPersistentStack")))
 ;;; Whether several pairs can go into X at once, and what that makes.
 (defn several? :inline (Always) [(x u64) (n i64)] (-> bool)
   (and (> n 3) (or (v/is? x v/RECORD) (and (col/array-map? x) (<= (+ (v/length x) (/ n 2)) col/ROOM)))))
@@ -448,6 +454,10 @@
 (defn quick-lazy :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (v/one v/LAZY x))
 (defn cells [(x u64)] (-> u64) (if (col/seqable? x) x (col/seq x)))
 (defn quick-cells :cc (cc/NativeCc::C) [(x u64) (n i64) (unused (ptr u64))] (-> u64) (cells x))
+;;; An object with only a seq or an iterator, which count is not for.
+(defn only-iterable? [(x u64)] (-> bool)
+  (and (v/object? x) (col/iterable? x) (= 0 (v/object-method x "size")) (not (col/map-entry? x)) (not (col/character-seq? x))
+       (not (v/implements? x "clojure.lang.IPersistentCollection")) (not (v/implements? x "java.util.Map")) (not (v/implements? x "java.util.Collection"))))
 (defn coll-fn-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) y (arg xs 1)]
     (cond
@@ -458,11 +468,12 @@
       (= op "count")
       (let [f (ty/method x "count")]
         (if (!= f 0) (inv/one f x)
-          (let [cnt (col/count x)] (cond (= cnt -2) v/FAIL
+          (let [cnt (if (only-iterable? x) -1 (col/count x))] (cond (= cnt -2) v/FAIL
               (or (< cnt 0) (not (col/countable? x))) (col/unsupported! "java.lang.UnsupportedOperationException" "count not supported on this type: " (col/simple-name x))
               :else (v/small cnt)))))
       (= op "vector") (vec/from xs)
-      (and (= op "vec") (!= 0 (reducible-method x true))) (reduce-values (reg/core "conj") (vec/empty) x)
+      (and (= op "vec") (!= 0 (reducible-method x true))) ; The vector has the items that were added, whatever the reduction answers.
+      (let [t (col/transient! (vec/empty)) r (reduce-values (reg/core "conj!") t x)] (if (= r v/FAIL) r (col/persistent! t)))
       (and (= op "vec") (!= x 0) (not (col/seqable? x)) (not (v/is? x v/BUFFER)) (= 0 (ty/method x "seq")))
       (arrays/unconvertible! x)
       (= op "vec") (if (v/is? x v/VECTOR) (if (= 0 (v/meta x)) x (v/with-meta x 0))
@@ -583,10 +594,17 @@
               (set! stack (if (or (= acc v/FAIL) (v/is? acc v/REDUCED)) 0 (v/c stack))))
             acc))))
 (defn reduce-values [(f u64) (init u64) (coll u64)] (-> u64)
+  (let [method (reducible-method coll (!= init v/ABSENT)) t (v/tag coll)
+        own (cond (!= 0 method) method
+                  (or (= t v/VECTOR) (= t v/LIST) (= t v/RANGE) (= t v/REAL-RANGE) (= t v/ITERATE) (= t v/CYCLE)) 0
+                  :else (ty/reducer coll 0))]
+    (cond (= 0 own) (reduce-natively f init coll)
+          (= init v/ABSENT) (inv/two own coll f)
+          :else (inv/three own coll f init))))
+;;; reduce for what has no method of its own for it.
+(defn reduce-natively [(f u64) (init u64) (coll u64)] (-> u64)
   (block :done
-    (let [method (reducible-method coll (!= init v/ABSENT)) t (v/tag coll)]
-      (when (!= 0 method)
-        (return-from :done (if (= init v/ABSENT) (inv/two method coll f) (inv/three method coll f init))))
+    (let [t (v/tag coll)]
       (when (or (= t v/TREE-SEQ) (and (col/dict? coll) (!= 0 (v/c coll))))
         (return-from :done (tree/reduce coll f init false
                               (and (!= f 0) (= f (v/at (load (link/entries)) link/ROOTS))))))
@@ -686,9 +704,14 @@
   (block :done
     (when (and (col/array-map? coll) (not (v/is? init v/REDUCED))) (return-from :done (reduce-pairs f init (v/a coll) (v/length coll))))
     (let [m coll method (ty/method coll "kvreduce")
-          (mut acc) init]
+          own (ty/reducer coll 1)]
       (when (!= method 0) (return-from :done (inv/three method coll f init)))
       (when (v/implements? coll "clojure.lang.IKVReduce") (return-from :done (col/abstract! coll "kvreduce" 2)))
+      (when (and (!= own 0) (not (v/is? m v/MAP)) (not (vec/vector? m))) (return-from :done (inv/three own coll f init)))
+      (reduce-kv-natively f init coll))))
+(defn reduce-kv-natively [(f u64) (init u64) (coll u64)] (-> u64)
+  (block :done
+    (let [m coll (mut acc) init]
       (cond
         (and (v/is? m v/MAP) (!= 0 (v/c m)))
         (if (v/is? init v/REDUCED) (v/a init) (tree/reduce m f init true false))
@@ -707,7 +730,7 @@
           (while (!= s 0)
             (when (= s v/FAIL) (return-from :done v/FAIL))
             (let [entry (col/first-of s)]
-              (unless (col/map-entry? entry) (return-from :done (v/type-error! "Expected map entry")))
+              (unless (col/map-entry? entry) (return-from :done (err/cast-error! entry "java.util.Map$Entry")))
               (set! acc (inv/three f acc (col/nth entry 0 0) (col/nth entry 1 0)))
               (when (= acc v/FAIL) (return-from :done v/FAIL))
               (when (v/is? acc v/REDUCED) (return-from :done (v/a acc)))
@@ -716,6 +739,13 @@
   (cond (= n 3) (reduce-values (load argv) (load (index argv 1)) (load (index argv 2)))
         (= n 2) (reduce-values (load argv) v/ABSENT (load (index argv 1)))
         :else (v/arity! n "reduce")))
+;;; (reduce-natively f coll), (reduce-natively f init coll) and
+;;; (reduce-kv-natively f init coll): the defaults of the protocols.
+(defn natively-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (cond (= n 2) (reduce-natively (load argv) v/ABSENT (load (index argv 1)))
+        (!= n 3) (v/arity! n (opname self))
+        (= (opname self) "reduce-natively") (reduce-natively (load argv) (load (index argv 1)) (load (index argv 2)))
+        :else (reduce-kv-natively (load argv) (load (index argv 1)) (load (index argv 2)))))
 (defn reduce-kv-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 3) (reduce-kv (load argv) (load (index argv 1)) (load (index argv 2))) (v/arity! n "reduce-kv")))
 (defn named-value-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -760,14 +790,19 @@
               (err/cast-error! y "clojure.lang.IPersistentMap")
               (!= 0 m) (inv/two m x y)
               (or (not (v/ptr? x)) (= t v/INSTANCE) (= t v/STR) (= t v/KEY) (numeric? x) (= t v/VAR) (= t v/ENTRY))
-              (v/type-error! "Value cannot carry metadata")
+              (err/cast-error! x "clojure.lang.IObj")
               (= y (v/meta x)) x
               (and (= t v/LAZY) (= v/FAIL (col/seq x))) v/FAIL
               :else (v/with-meta x y)))
-      (= op "var-get") (if (= t v/VAR) (reg/read-var x) (v/type-error! "Expected Var"))
-      (= op "var-set") (if (= t v/VAR) (reg/set-binding! x y) (v/type-error! "Expected Var"))
+      (= op "var-get") (cond (= t v/VAR) (reg/read-var x) (= x 0) (v/error! "java.lang.NullPointerException" "Cannot read the value of nil, which is not a Var")
+                                 :else (err/cast-error! x "clojure.lang.Var"))
+      (= op "var-set") (if (= t v/VAR) (reg/set-binding! x y) (err/cast-error! x "clojure.lang.Var"))
       (= op "push-binding1!") (reg/push-frame! (col/assoc (col/map-new) x y))
-      (= op "ex-info") (if (or (= y 0) (v/is? y v/MAP)) (v/make v/ERROR err/CAUSE-SET (v/intern "clojure.lang.ExceptionInfo") x (if (= y 0) (col/map-new) y) (arg xs 2)) (v/illegal! "ExceptionInfo requires non-nil data"))
+      (= op "ex-info")
+      (cond (and (!= x 0) (not (v/is? x v/STR))) (err/cast-error! x "java.lang.String")
+            (and (!= 0 (arg xs 2)) (not (err/error? (arg xs 2)))) (err/cast-error! (arg xs 2) "java.lang.Throwable")
+            (not (or (= y 0) (v/is? y v/MAP) (ty/isa? (ty/of y) "clojure.lang.IPersistentMap"))) (err/cast-error! y "clojure.lang.IPersistentMap")
+            :else (v/make v/ERROR err/CAUSE-SET (v/intern "clojure.lang.ExceptionInfo") x (if (= y 0) (col/map-new) y) (arg xs 2)))
       (= op "throwable") (v/make v/ERROR 0 x y 0 (arg xs 2))
       (= op "condition-message") (if (v/is? x v/ERROR) (v/b x) 0)
       (= op "ref-get")
@@ -791,16 +826,21 @@
           (let [vr (reg/find-var (v/string x) (v/string y))]
             (if (or (= 0 vr) (= v/UNBOUND (v/a vr))) 0 vr))
           (reg/resolve (reg/active) x))
+      (and (!= t v/SYM) (or (= op "resolve") (= op "create-ns"))) (err/cast-error! x "clojure.lang.Symbol")
+      (= op "cast-error") (err/cast-error! x (v/string y))
       (= op "resolve") (reg/resolve (reg/active) x)
       (= op "create-ns") (reg/ensure-ns (v/string x))
-      (= op "find-ns") (v/lookup (load (reg/namespaces)) (v/string x))
+      (= op "find-ns") (reg/space-named (v/string x))
       (= op "name") (cond (= t v/STR) x (or (= t v/SYM) (= t v/KEY)) (v/c x)
-                          :else (v/type-error! "Expected Named or string"))
-      (= op "namespace") (if (or (= t v/SYM) (= t v/KEY)) (v/b x) (v/type-error! "Expected Named"))
+                          (= x 0) (nil-named! "getName")
+                          :else (err/cast-error! x "clojure.lang.Named"))
+      (= op "namespace") (if (or (= t v/SYM) (= t v/KEY)) (v/b x) (if (= x 0) (nil-named! "getNamespace") (err/cast-error! x "clojure.lang.Named")))
       (= op "getenv")
       (let [p (c/getenv (p/cast (ptr i8) (data (v/string x))))]
         (if (= (p/cast u64 p) 0) 0 (v/text (str/from-cstr p))))
       :else (panic "unknown reference operation {}" op))))
+(defn nil-named! [(method String)] (-> u64)
+  (v/error! "java.lang.NullPointerException" (v/string (v/join (v/string (v/join "Cannot invoke \"clojure.lang.Named." method)) "()\" because \"x\" is null"))))
 (defn references :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (references-as (opname self) self n argv))
 (defn fallback :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -902,8 +942,9 @@
   (bind/parallel-core! "find-keyword" (fnptr-of find-keyword)) (bind/parallel-core! "rest" (fnptr-of rest-op)) (bind/parallel-core! "vector" (fnptr-of vector-op))
   (bind/parallel-core! "make-lazy-seq" (fnptr-of lazy-op)) (bind/parallel-core! "apply" (fnptr-of apply-op))
   (bind/parallel-core! "dissoc" (fnptr-of dissoc-op))
+  (bind/parallel-host! "reduce-natively reduce-kv-natively" (fnptr-of natively-op))
   (bind/parallel-core! "reduce-kv" (fnptr-of reduce-kv-op)) (bind/parallel-core! "reduce" (fnptr-of reduce-op))
   (install-references!)
   (bind/parallel-core! "resolve find-var create-ns find-ns" (fnptr-of references))
-  (bind/parallel-host! "condition-message throwable push-binding1!" (fnptr-of references))
+  (bind/parallel-host! "condition-message throwable cast-error push-binding1!" (fnptr-of references))
   (bind/parallel-host! "getenv find-var" (fnptr-of references)))

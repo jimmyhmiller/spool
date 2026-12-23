@@ -21,6 +21,7 @@
 (import "clj.enums" :as en)
 (import "clj.objects" :as obj)
 (import "clj.types" :as ty)
+(import "clj.throwable" :as err)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
 (import "clj.vector" :as vec)
@@ -102,7 +103,7 @@
     (let [ps (col/pairs bindings)]
       (for [i (range 0 (v/length bindings))]
         (let [vr (v/at ps (* 2 i))]
-          (unless (v/is? vr v/VAR) (return-from :done (v/type-error! "Expected a Var")))
+          (unless (v/is? vr v/VAR) (return-from :done (err/cast-error! vr "clojure.lang.Var")))
           (when (= 0 (& (v/length vr) reg/DYNAMIC))
             (return-from :done (v/raise! (v/two v/ERROR (v/text "java.lang.IllegalStateException") (v/join "Can't dynamically bind non-dynamic var: " (v/string (v/d vr)))))))
           (when (= v/FAIL (validate-ref! vr (v/at ps (+ 1 (* 2 i))))) (return-from :done v/FAIL)))))
@@ -292,7 +293,7 @@
 (defn write! [(r u64) (op String) (f u64) (args (slice u64))] (-> u64)
   (let [tx (load (txn))]
     (cond (= 0 tx) (illegal-state! "No transaction running")
-          (not (v/is? r v/REF)) (v/type-error! "Expected a Ref")
+          (not (v/is? r v/REF)) (err/cast-error! r "clojure.lang.Ref")
           :else
           (let [e (entry! tx r)]
             (cond (= e v/FAIL) v/FAIL
@@ -445,7 +446,7 @@
           (if (and (= res v/FAIL) (= "java.util.concurrent.TimeoutException" (v/string (v/a (load (v/pending))))))
               (do (v/take-error!) (get args 1)) res)))
       (and (!= 0 (len args)) (not (ty/isa? (ty/of x) "clojure.lang.IBlockingDeref")))
-      (v/type-error! "Expected clojure.lang.IBlockingDeref")
+      (err/cast-error! x "java.util.concurrent.Future")
       (= t v/VAR) (reg/read-var x)
       (= t v/REF) (read-ref x)
       (or (= t v/REDUCED) (= t v/ATOM) (= t v/VOLATILE) (= t v/AGENT)) (v/a x)
@@ -454,20 +455,20 @@
       (!= 0 (ty/method x "deref"))
       (let [iface (if (= 0 (len args)) "clojure.lang.IDeref" "clojure.lang.IBlockingDeref")]
         (if (ty/isa? (ty/of x) iface) (ty/call x (ty/method x "deref") args)
-            (v/type-error! (v/string (v/join "Expected " iface)))))
-      :else (v/type-error! "Expected IDeref"))))
+            (err/cast-error! x iface)))
+      :else (err/cast-error! x "java.util.concurrent.Future"))))
 ; Save and restore roots using the runtime directly. Even nth, inc, count,
 ; and alter-var-root itself may be temporarily bound to arbitrary code.
 ; Keep unwinding through watch failures so all affected Vars are restored.
 (defn with-redefs! [(m u64) (f u64)] (-> u64)
   (block :done
     (when (= 0 m) (return-from :done (inv/zero f)))
-    (unless (v/is? m v/MAP) (return-from :done (v/type-error! "Expected a binding map")))
+    (unless (v/is? m v/MAP) (return-from :done (err/cast-error! m "clojure.lang.IPersistentMap")))
     (let [n (v/length m) kv (col/pairs m) saved (v/slots n)
           (mut i) 0 (mut err) v/NIL (mut result) v/NIL]
       (for [j (range 0 n)]
         (let [var (v/at kv (* 2 j))]
-          (unless (v/is? var v/VAR) (return-from :done (v/type-error! "Expected Var")))
+          (unless (v/is? var v/VAR) (return-from :done (err/cast-error! var "clojure.lang.Var")))
           (v/put! saved j (v/a var))))
       (while (and (< i n) (= err 0))
         (let [k (* 2 i)]
@@ -497,7 +498,7 @@
       (cond (or (= t v/ITERATE) (= t v/CYCLE)) (v/boolean (!= v/ABSENT (v/a x))) (or (= t v/DELAY) (= t v/LAZY)) (v/boolean (>= (v/length x) 2))
             (= t v/ATOM) v/TRUE
             (!= 0 (ty/method x "isRealized")) (inv/one (ty/method x "isRealized") x)
-            :else (v/type-error! (v/string (v/join "realized? not supported on: " (ty/cls-name (ty/of x))))))
+            :else (err/cast-error! x "clojure.lang.IPending"))
       (= nm "ref?") (v/boolean (= t v/REF))
       (= nm "__thread-bound?") (v/boolean (!= 0 (reg/frame x)))
       (= nm "atom") (make-ref v/ATOM x args)
@@ -506,7 +507,7 @@
       (= x 0) (null!)
       (or (= nm "ref-min-history") (= nm "ref-max-history") (= nm "ref-history-count"))
       (cond (or (> n 2) (and (= nm "ref-history-count") (!= n 1))) (v/arity! n nm)
-            (!= t v/REF) (v/type-error! "Expected a Ref")
+            (!= t v/REF) (err/cast-error! x "clojure.lang.Ref")
             (= nm "ref-history-count") (v/integer (v/length (v/d x)))
             (= n 1) (if (= nm "ref-min-history") (v/a (v/d x)) (v/b (v/d x)))
             (not (v/is? y v/LONG)) (v/type-error! "Expected integer history")
@@ -519,25 +520,30 @@
       (and (= nm "alter-meta!") (!= 0 (ty/method x "alterMeta")))
       (if (< n 2) (v/arity! n nm)
         (obj/invoke x "alterMeta" [y (if (= n 2) 0 (col/list-of (subslice xs 2 n)))]))
-      (and (not (iref? x)) (!= t v/NS)) (v/type-error! "Expected a reference")
+      (and (not (iref? x)) (!= t v/NS)) (err/cast-error! x (cond (or (= nm "reset-meta!") (= nm "alter-meta!")) "clojure.lang.IReference" (= nm "alter-var-root") "clojure.lang.Var"
+                                                                (or (= nm "add-watch") (= nm "remove-watch") (= nm "set-validator!") (= nm "get-validator")) "clojure.lang.IRef"
+                                                                :else "clojure.lang.IAtom"))
       (or (= nm "reset-meta!") (= nm "alter-meta!") (= nm "alter-var-root"))
       (cond (< n 2) (v/arity! n nm)
             (= nm "alter-var-root")
-            (if (!= t v/VAR) (v/type-error! "Expected Var")
+            (if (!= t v/VAR) (err/cast-error! x "clojure.lang.Var")
                 (let [val (transform y (if (= v/UNBOUND (v/a x)) (v/one v/UNBOUND-VAR x) (v/a x)) (subslice xs 2 n))]
                   (if (= val v/FAIL) val (reg/set-root! x val))))
             :else
             (let [val (if (= nm "reset-meta!") y (transform y (v/meta x) (subslice xs 2 n)))]
               (cond (= val v/FAIL) v/FAIL
                     (and (!= val 0) (not (v/is? val v/MAP))) (v/type-error! "Metadata must be a map")
-                    :else (do (v/set-meta! x val) val))))
-      (= t v/NS) (v/type-error! "Expected IRef")
+                    :else (do (v/set-meta! x val)
+                              (when (= t v/VAR)
+                                (reg/flags! x reg/PRIVATE (if (v/truth? (col/field-of val "private")) reg/PRIVATE 0)) (reg/touch! x))
+                              val))))
+      (= t v/NS) (err/cast-error! x "clojure.lang.IRef")
       (= nm "add-watch") (if (= n 3) (method x "addWatch" args) (v/arity! n nm))
       (= nm "remove-watch") (if (= n 2) (method x "removeWatch" args) (v/arity! n nm))
       (= nm "set-validator!") (if (= n 2) (method x "setValidator" args) (v/arity! n nm))
       (= nm "get-validator") (if (= n 1) (method x "getValidator" args) (v/arity! n nm))
       (= t v/ATOM) (atomic! x nm args)
-      :else (v/type-error! "Expected Atom"))))
+      :else (err/cast-error! x "clojure.lang.IAtom"))))
 ; The common forms of the most used operations, without a name dispatch.
 (defn new-atom :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (cond (= n 1) (v/one v/ATOM (load argv)) (= n 0) (v/arity! n "atom")
@@ -560,7 +566,7 @@
   (if (!= n 2) (v/arity! n "vreset!")
     (let [x (load argv) val (load (index argv 1))]
       (cond (v/is? x v/VOLATILE) (do (v/put-a! x val) val)
-            (= x 0) (null!) :else (v/type-error! "Expected volatile")))))
+            (= x 0) (null!) :else (err/cast-error! x "clojure.lang.Volatile")))))
 ; The JVM keeps the monitor of a reference while it computes a new root or
 ; new metadata, so that the function sees every earlier change and runs once.
 (defn exclusive-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)

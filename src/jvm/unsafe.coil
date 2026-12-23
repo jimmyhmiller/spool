@@ -1,0 +1,182 @@
+;;; sun.misc.Unsafe, for libraries that read arrays, fields and native memory
+;;; with it. An offset in an array counts bytes from BASE, as in Java, so that
+;;; the numbers that libraries have written out hold here too. The offset of a
+;;; field is that of its word. Unlike Java's, an access outside an array is
+;;; refused, as there is no telling what it would hit.
+(module jvm.unsafe)
+(import "jvm.loader" :as l)
+(import "jvm.values" :as val)
+(import "clj.value" :as v)
+(import "clj.heap" :as gc)
+(import "clj.types" :as ty)
+(import "clj.jvm-install" :as jvm)
+(import "clj.objects" :as obj)
+(import "clj.throwable" :as err)
+(import "clj.unbox" :as ub)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as c)
+(extern malloc :cc (cc/NativeCc::C) [u64] (-> (ptr i8)))
+(extern realloc :cc (cc/NativeCc::C) [(ptr i8) u64] (-> (ptr i8)))
+(extern getpagesize :cc (cc/NativeCc::C) [] (-> i32))
+(extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+
+(const BASE 16)
+(defn bytes-of [(type String)] (-> i64)
+  (cond (or (= type "Byte") (= type "Boolean")) 1 (or (= type "Short") (= type "Char")) 2
+        (or (= type "Int") (= type "Float")) 4 :else 8))
+(defn owner [(x u64)] (-> u64)
+  (cond (v/is? x v/CLASS) (l/loaded (ty/cls-name x)) (v/object? x) (l/owner-of x) :else 0))
+;;; The words of an object: the fields of an instance, the static fields of a
+;;; class, which stands for them, or the elements of an array of references.
+(defn words [(x u64)] (-> u64)
+  (cond (v/is? x v/CLASS) (v/a (.statics (l/class (owner x)))) (v/is? x v/ARRAY) (v/a x) :else x))
+(defn word-index [(x u64) (offset i64)] (-> i64)
+  (/ (if (v/is? x v/ARRAY) (- offset BASE) offset) 8))
+;;; Whether what is at OFFSET is a whole word of its own.
+(defn worded? [(x u64)] (-> bool) (and (!= x 0) (not (v/packed? x))))
+(defn within? [(x u64) (offset i64) (size i64)] (-> bool)
+  (cond (= x 0) true
+        (v/packed? x) (let [at (- offset BASE)] (and (>= at 0) (<= (+ at size) (* (v/length x) (v/stride (v/c x))))))
+        (v/is? x v/ARRAY) (let [i (word-index x offset)] (and (>= offset BASE) (< i (v/length x)) (= 0 (& offset 7))))
+        :else (and (!= 0 (owner x)) (>= offset 0) (= 0 (& offset 7)))))
+(defn address [(x u64) (offset i64)] (-> u64)
+  (if (= x 0) (p/cast u64 offset) (+ (v/a x) (cast u64 (- offset BASE)))))
+(defn refuse! [(x u64) (offset i64)] (-> u64)
+  (if (or (= x 0) (v/is? x v/ARRAY) (!= 0 (owner x)))
+      (v/error! "java.lang.IndexOutOfBoundsException" "Unsafe access outside the object")
+      (v/error! "java.lang.UnsupportedOperationException"
+                (v/string (v/join "Unsafe access to the fields of a class of the runtime: " (ty/cls-name (ty/of x)))))))
+;;; A number in memory, with its sign, and back.
+(defn load-bits [(at u64) (size i64)] (-> u64)
+  (cond (= size 1) (p/cast u64 (cast i64 (load (p/cast (ptr i8) at))))
+        (= size 2) (p/cast u64 (cast i64 (load (p/cast (ptr i16) at))))
+        (= size 4) (p/cast u64 (cast i64 (load (p/cast (ptr i32) at))))
+        :else (load (p/cast (ptr u64) at))))
+(defn store-bits! [(at u64) (size i64) (bits u64)] (-> void)
+  (cond (= size 1) (store! (p/cast (ptr i8) at) (p/cast i8 (p/cast i64 bits)))
+        (= size 2) (store! (p/cast (ptr i16) at) (p/cast i16 (p/cast i64 bits)))
+        (= size 4) (store! (p/cast (ptr i32) at) (p/cast i32 (p/cast i64 bits)))
+        :else (store! (p/cast (ptr u64) at) bits)))
+(defn descriptor [(type String)] (-> String)
+  (cond (= type "Byte") "B" (= type "Short") "S" (= type "Int") "I" (= type "Long") "J" (= type "Char") "C"
+        (= type "Float") "F" (= type "Double") "D" (= type "Boolean") "Z" :else "Ljava/lang/Object;"))
+(defn java-type [(type String)] (-> String)
+  (cond (= type "Byte") "byte" (= type "Short") "short" (= type "Int") "int" (= type "Long") "long" (= type "Char") "char"
+        (= type "Float") "float" (= type "Double") "double" (= type "Boolean") "boolean" :else "java.lang.Object"))
+;;; An element of an array of values is a value, in a field it is the bits.
+(defn decode [(type String) (word u64) (boxed bool)] (-> u64)
+  (cond (or boxed (utf/ends? (descriptor type) ";")) word
+        (= type "Boolean") (v/boolean (!= 0 (& word 255)))
+        (= type "Char") (v/character (p/cast i64 (& word 65535)))
+        :else (val/field-value (v/intern (descriptor type)) word)))
+(defn encode [(type String) (x u64) (boxed bool)] (-> u64)
+  (if (or boxed (utf/ends? (descriptor type) ";")) x
+    (let [t (java-type type) y (if (and (v/is? x v/LONG) (!= type "Float") (!= type "Double")) x (val/input t (jvm/checked t x)))]
+      (cond (= y v/FAIL) y
+            (= type "Int") (p/cast u64 (cast i64 (p/cast i32 (v/number y))))
+            :else (val/field-bits (v/intern (descriptor type)) (val/narrow t y))))))
+(defn read [(type String) (x u64) (offset i64)] (-> u64)
+  (cond (not (within? x offset (bytes-of type))) (refuse! x offset)
+        (worded? x) (decode type (gc/acquire (index (v/raw (words x)) (word-index x offset))) (v/is? x v/ARRAY))
+        (= 8 (bytes-of type)) (decode type (load-bits (address x offset) 8) false)
+        :else (decode type (load-bits (address x offset) (bytes-of type)) false)))
+(defn write! [(type String) (x u64) (offset i64) (value u64)] (-> u64)
+  (if (not (within? x offset (bytes-of type))) (refuse! x offset)
+    (let [bits (encode type value (and (worded? x) (v/is? x v/ARRAY)))]
+      (cond (= bits v/FAIL) bits
+            (worded? x) (do (v/put! (words x) (word-index x offset) bits) 0)
+            :else (do (store-bits! (address x offset) (bytes-of type) bits) 0)))))
+;;; Replace what is there if it still is a certain value.
+(defn swap! [(type String) (x u64) (offset i64) (old u64) (new u64)] (-> u64)
+  (let [boxed (and (worded? x) (v/is? x v/ARRAY)) from (encode type old boxed) to (encode type new boxed) size (bytes-of type)]
+    (cond (not (within? x offset size)) (refuse! x offset)
+          (or (= from v/FAIL) (= to v/FAIL)) v/FAIL
+          (worded? x) (v/boolean (v/swap-at! (words x) (word-index x offset) from to))
+          (= size 8) (v/boolean (= (p/cast i64 from) (atomic/cas (p/cast (ptr i64) (address x offset)) (p/cast i64 from) (p/cast i64 to))))
+          :else
+          ; Half of a word: the other half is written back as it was.
+          (let [at (address x offset) shift (* 8 (& at 7)) cell (p/cast (ptr i64) (& at (: 0xfffffffffffffff8 u64))) mask (<< (: 0xffffffff u64) shift)
+                (mut result) v/FALSE]
+            (while true
+              (let [all (atomic/read cell) next (| (& (p/cast u64 all) (p/ixor mask (: 0xffffffffffffffff u64))) (<< (& to 0xffffffff) shift))]
+                (when (!= (& (p/cast u64 all) mask) (<< (& from 0xffffffff) shift)) (break))
+                (when (= all (atomic/cas cell all (p/cast i64 next))) (set! result v/TRUE) (break))))
+            result))))
+;;; getAndAdd and getAndSet.
+(defn update! [(type String) (x u64) (offset i64) (value u64) (add bool)] (-> u64)
+  (block :done
+    (while true
+      (let [old (read type x offset)
+            new (cond (= old v/FAIL) old add (v/integer (p/iadd (v/number old) (v/number value))) :else value)
+            done (if (= new v/FAIL) new (swap! type x offset old new))]
+        (cond (= done v/FAIL) (return-from :done done) (= done v/TRUE) (return-from :done old) :else (do))))
+    0))
+(defn field [(f u64) (static bool)] (-> u64)
+  (block :done
+    (when (= f 0) (return-from :done (ub/npe! "field")))
+    (let [cl (obj/invoke f "getDeclaringClass" []) name (if (= cl v/FAIL) cl (obj/invoke f "getName" []))]
+      (when (= name v/FAIL) (return-from :done name))
+      (let [own (l/loaded (ty/cls-name cl)) cell (if (= own 0) 0 (l/find-own own (v/string name) "" false))]
+        (cond (= cell 0) (v/error! "java.lang.UnsupportedOperationException"
+                           (v/string (v/join "Unsafe access to the fields of a class of the runtime: " (ty/cls-name cl))))
+              (and static (= v/FAIL (l/initialize! own))) v/FAIL
+              :else (v/small (* 8 (.slot (l/info cell)))))))))
+(defn array-scale [(cl u64)] (-> i64)
+  (let [name (ty/cls-name cl)]
+    (cond (= name "[B") 1 (or (= name "[S") (= name "[C")) 2 (or (= name "[I") (= name "[F")) 4 :else 8)))
+(defn type-in [(name String) (from i64)] (-> String)
+  (block :found
+    (for [type ["Byte" "Short" "Int" "Long" "Char" "Float" "Double" "Boolean" "Object" "Reference"]]
+      (when (and (<= (+ from (len type)) (len name)) (= type (sub name from (+ from (len type))))) (return-from :found type)))
+    ""))
+(defn copy! [(from u64) (at i64) (to u64) (into i64) (n i64)] (-> u64)
+  (cond (or (worded? from) (worded? to)) (v/illegal! "copyMemory needs arrays of numbers or addresses")
+        (not (within? from at n)) (refuse! from at) (not (within? to into n)) (refuse! to into)
+        :else (do (c/memmove (p/cast (ptr i8) (address to into)) (p/cast (ptr i8) (address from at)) n) 0)))
+(defn memory! [(x u64)] (-> u64)
+  (if (= x 0) (v/error! "java.lang.OutOfMemoryError" "Unable to allocate native memory") (v/integer (p/cast i64 x))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) name (opname self) x (arg xs 1) y (arg xs 2) z (arg xs 3) w (arg xs 4)
+        at (if (v/is? y v/LONG) (v/number y) 0)]
+    (cond (or (utf/starts? name "getAndAdd") (utf/starts? name "getAndSet"))
+          (update! (type-in name 9) x at z (utf/starts? name "getAndAdd"))
+          (utf/starts? name "compareAndSwap") (swap! (type-in name 14) x at z w)
+          (utf/starts? name "putOrdered") (write! (type-in name 10) x at z)
+          (and (utf/starts? name "get") (!= "" (type-in name 3)))
+          (if (= n 2) (read (type-in name 3) 0 (v/number x)) (read (type-in name 3) x at))
+          (and (utf/starts? name "put") (!= "" (type-in name 3)))
+          (if (= n 3) (write! (type-in name 3) 0 (v/number x) y) (write! (type-in name 3) x at z))
+          (= name "arrayBaseOffset") (v/small BASE)
+          (= name "arrayIndexScale") (v/small (array-scale x))
+          (= name "objectFieldOffset") (field x false)
+          (= name "staticFieldOffset") (field x true)
+          (= name "staticFieldBase") (obj/invoke x "getDeclaringClass" [])
+          (= name "allocateInstance")
+          (let [own (if (v/is? x v/CLASS) (l/resolve (ty/cls-name x)) 0)]
+            (cond (= own v/FAIL) own
+                  (= own 0) (v/error! "java.lang.UnsupportedOperationException" "allocateInstance needs a class of a library")
+                  (= v/FAIL (l/initialize! own)) v/FAIL :else (l/new-object own)))
+          (= name "allocateMemory") (memory! (p/cast u64 (malloc (p/cast u64 (max-size (v/number x))))))
+          (= name "reallocateMemory") (memory! (p/cast u64 (realloc (p/cast (ptr i8) (v/number x)) (p/cast u64 (max-size (v/number y))))))
+          (= name "freeMemory") (do (free (p/cast (ptr i8) (v/number x))) 0)
+          (= name "copyMemory")
+          (if (= n 4) (copy! 0 (v/number x) 0 at (v/number z)) (copy! x at z (v/number w) (v/number (arg xs 5))))
+          (= name "setMemory")
+          (let [far (= n 5) into (if far x 0) from (if far at (v/number x)) size (if far (v/number z) at) byte (v/number (if far w z))]
+            (cond (worded? into) (v/illegal! "setMemory needs an array of numbers or an address")
+                  (not (within? into from size)) (refuse! into from)
+                  :else (do (c/memset (p/cast (ptr i8) (address into from)) (cast i32 (& byte 255)) size) 0)))
+          (= name "pageSize") (v/small (cast i64 (getpagesize))) (= name "addressSize") (v/small 8)
+          (utf/ends? name "Fence") (let [(mut cell) 0] (atomic/xchg (mut cell) 1) 0)
+          (= name "throwException") (v/raise! x)
+          :else (v/error! "java.lang.UnsupportedOperationException" name))))
+(defn max-size [(n i64)] (-> i64) (if (< n 1) 1 n))
+(defn new :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (obj/parallel "sun.misc.Unsafe" v/TRUE
+    "getByte getShort getInt getLong getChar getFloat getDouble getBoolean getObject putByte putShort putInt putLong putChar putFloat putDouble putBoolean putObject getByteVolatile getShortVolatile getIntVolatile getLongVolatile getCharVolatile getFloatVolatile getDoubleVolatile getBooleanVolatile getObjectVolatile putByteVolatile putShortVolatile putIntVolatile putLongVolatile putCharVolatile putFloatVolatile putDoubleVolatile putBooleanVolatile putObjectVolatile putOrderedInt putOrderedLong putOrderedObject compareAndSwapInt compareAndSwapLong compareAndSwapObject getAndAddInt getAndAddLong getAndSetInt getAndSetLong getAndSetObject arrayBaseOffset arrayIndexScale objectFieldOffset staticFieldOffset staticFieldBase allocateInstance allocateMemory reallocateMemory freeMemory copyMemory setMemory pageSize addressSize loadFence storeFence fullFence throwException"
+    (bind/address (fnptr-of op))))
+(defn init! [] (-> void) (bind/parallel-host! "unsafe" (fnptr-of new)))

@@ -26,7 +26,8 @@
   be ignored. A value with no JSON form throws, as it does in jsonista."
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [spool.json.failures :as failures])
   (:import (com.fasterxml.jackson.databind ObjectMapper)
            (java.io ByteArrayInputStream File InputStream InputStreamReader
                     IOException OutputStream OutputStreamWriter PushbackReader
@@ -39,7 +40,7 @@
 
 ;; A mapper is its options. Declaring ObjectMapper makes (instance? ObjectMapper
 ;; m) true for it, under the name jsonista's callers import.
-(deftype SpoolObjectMapper [options] ObjectMapper)
+(deftype SpoolObjectMapper [options] ^:spool/extends ObjectMapper)
 
 (def ^:private java-collection-module-marker ::java-collection-module)
 
@@ -133,6 +134,8 @@
     (if java?
       (ArrayList. ^java.util.Collection (mapv #(build % kf java?) v))
       (mapv #(build % kf java?) v))
+    ;; Jackson has no BigInt.
+    (instance? clojure.lang.BigInt v) (biginteger v)
     :else v))
 
 (defn- read-json
@@ -141,8 +144,7 @@
   [^Reader rdr options]
   (let [v (try
             (json/read (PushbackReader. rdr 64) :eof-error? true :bigdec (boolean (:bigdecimals options)))
-            (catch IOException e (throw e))
-            (catch Exception e (throw (IOException. (ex-message e) e))))]
+            (catch Exception e (throw (failures/of-stream e))))]
     (build v (key-fn (:decode-key-fn options)) (:java-collections options))))
 
 (defn- read-closing
@@ -180,8 +182,7 @@
                        :else false)]
           (try
             (spool.host/json-parse-string this kf true nil true true false)
-            (catch IOException e (throw e))
-            (catch Exception e (throw (IOException. (ex-message e) e))))))))
+            (catch Exception e (throw (failures/of-text this true e))))))))
 
   Reader
   (-read-value [this mapper]
@@ -267,7 +268,7 @@
         (if (= n "java.time.ZonedDateTime") (str/replace s #"\[[^\]]*\]$" "") s)))))
 
 (defn- unencodable [x]
-  (IOException. (str "No serializer found for class " (.getName ^Class (class x))
+  (failures/undefined (str "No serializer found for class " (.getName ^Class (class x))
                      " (jsonista.core on spool writes Clojure data, java.util collections,"
                      " Java arrays, dates and java.time values)")))
 
@@ -303,10 +304,10 @@
                   (:order-by-keys opts)
                   (#(try (doall (sort-by key %))
                          (catch ClassCastException e
-                           (throw (IOException. (str "Cannot order map entries by key: " (ex-message e)) e))))))
+                           (throw (failures/unmappable (str "Cannot order map entries by key: " (ex-message e)) e))))))
         n (inc level)]
     (when (some #(nil? (key %)) entries)
-      (throw (IOException. "Null key for a Map not allowed in JSON")))
+      (throw (failures/unmappable "Null key for a Map not allowed in JSON (use a converting NullKeySerializer?)")))
     (.write w "{")
     (if (empty? entries)
       (when pretty? (.write w " "))

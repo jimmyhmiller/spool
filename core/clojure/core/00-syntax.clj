@@ -22,7 +22,7 @@
   (fn* zero? [x]
     (if (number? x)
       (= x 0)
-      (throw (ClassCastException. (str "zero? requires a number, got: " x))))))
+      (spool.host/cast-error x "java.lang.Number"))))
 
 ;; pos? checks number? explicitly: this tier is recompiled by the staged pass,
 ;; where a bare (> x 0) emits the native op that happily orders strings
@@ -31,7 +31,7 @@
   (fn* pos? [x]
     (if (number? x)
       (> x 0)
-      (throw (ClassCastException. (str "pos? requires a number, got: " x))))))
+      (spool.host/cast-error x "java.lang.Number"))))
 
 ;; Canonical every?: short-circuits on the first falsey result, so infinite
 ;; seqs with an early counterexample terminate. Expressed over reduce+reduced so a
@@ -175,7 +175,7 @@
           (= head :refer-clojure) (conj acc `(refer-clojure ~@args))
           (= head :refer)   (conj acc `(refer ~@args))
           (= head :load)    (conj acc `(load ~@args))
-          (= head :gen-class) acc
+          (= head :gen-class) (conj acc `(gen-class :name ~nm :impl-ns ~nm :main true ~@(rest clause)))
           :else (ns-bad-clause nm clause "unknown reference clause")))
       (ns-bad-clause nm clause "not a reference clause"))))
 
@@ -928,7 +928,7 @@
 ;; no clause matched and no default — Clojure throws
 ;; IllegalArgumentException here (catchable by class).
 (defn- case-no-match [g]
-  `(throw (new IllegalArgumentException (str "No matching clause: " ~g))))
+  (with-meta `(throw (new IllegalArgumentException (str "No matching clause: " ~g))) {:spool/no-clause true}))
 
 ;; [constant->index map, bodies]: clause i's constants map to i; the
 ;; default (or the no-match throw) is the last body, the lookup's
@@ -1123,6 +1123,8 @@
 ;; to compile. [nil nil] is that group.
 (defmacro for [bindings body]
   (comprehension-assert-args &form bindings)
+  ;; The reference pops an empty stack of groups here.
+  (when (keyword? (first bindings)) (throw (IllegalStateException. "Can't pop empty vector")))
   (let [groups (for-parse-groups (if (seq bindings) bindings [nil nil]) 0 [])]
     `(let [iter# ~(for-step-fn groups body 0)]
        (iter# ~(nth (nth groups 0) 1)))))
@@ -1195,9 +1197,12 @@
 ;; reference's (do ~@body) is.
 (defmacro doseq [bindings & body]
   (comprehension-assert-args &form bindings)
-  (if (seq bindings)
-    `(do ~(doseq-group (for-parse-groups bindings 0 []) 0 body) nil)
-    `(do ~@body)))
+  ;; Modifiers can come first, where there is no element to skip yet.
+  (let [r (for-scan bindings 0 nil nil []) i (nth r 0) mods (nth r 3)
+        walk (if (< i (count bindings))
+               `(do ~(doseq-group (for-parse-groups bindings i []) 0 body) nil)
+               `(do ~@body))]
+    (comprehension-chain mods walk nil nil)))
 
 ;; when-let must live in this (early) tier, not 30-macros with its if-let/if-some/
 ;; when-some siblings: 20-coll uses it (not-empty), and 20-coll loads before 30. The

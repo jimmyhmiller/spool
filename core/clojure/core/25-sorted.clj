@@ -252,7 +252,7 @@
 
 (defn- assert-sorted [sc]
   (when-not (sorted? sc)
-    (throw (ClassCastException. (str "subseq/rsubseq require a sorted collection: " (class sc))))))
+    (spool.host/cast-error sc "clojure.lang.Sorted")))
 
 (defn subseq
   ([sc test k]

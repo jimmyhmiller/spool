@@ -2,6 +2,7 @@
 ;;; programs initialize both at launch, never at image generation time.
 (module clj.system)
 (import "clj.scheduler" :as sched)
+(import "clj.throwable" :as err)
 (import "clj.platform" :as plat)
 (import "coil.libc" :as c)
 (import "clj.maps" :as maps)
@@ -14,8 +15,13 @@
 (import "clj.heap" :as gc)
 (import "clj.numeric" :as num)
 (import "clj.utf" :as utf)
+(import "clj.registry" :as reg)
+(import "clj.invoke" :as inv)
+(import "clj.providers" :as prov)
+(import "coil.cc" :as cc)
 (import "clj.namespace" :as ns)
-(import "clj.bind" :use [arg])
+(import "clj.bind" :as bind :use [arg])
+(import "coil.time" :as time)
 (import "coil.os" :as os)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [from-cstr])
@@ -66,7 +72,7 @@
   (and (= (len s) 4) (= 116 (| 32 (get s 0))) (= 114 (| 32 (get s 1)))
        (= 117 (| 32 (get s 2))) (= 101 (| 32 (get s 3)))))
 (defn number [(cl String) (key u64) (default u64)] (-> u64)
-  (cond (and (!= 0 key) (not (v/is? key v/STR))) (v/type-error! "Expected String")
+  (cond (and (!= 0 key) (not (v/is? key v/STR))) (err/cast-error! key "java.lang.String")
         (and (!= 0 default) (not (v/is? default v/LONG))) (v/illegal! "argument type mismatch")
         :else (let [s (v/string (property key 0))]
                 (if (= cl "Boolean") (v/boolean (yes? s))
@@ -74,10 +80,18 @@
                       (if (and (v/is? x v/LONG) (or (= cl "Long")
                                 (and (>= (v/number x) -2147483648) (<= (v/number x) 2147483647))))
                           x default))))))
+(extern isatty :cc (cc/NativeCc::C) [i32] (-> i32))
+; There is no console without a terminal on both sides, as before Java 22.
+(defn console [] (-> u64)
+  (cond (or (= 0 (isatty 0)) (= 0 (isatty 1))) 0
+        (= v/FAIL (prov/install! "java.io.Console")) v/FAIL
+        :else (inv/zero (reg/value (reg/find-var "spool.java.console" "console")))))
 (defn op [(nm String) (args (slice u64))] (-> u64)
   (let [x (arg args 0) y (arg args 1)]
     (cond (= nm "exit") (if (v/is? x v/LONG) (shutdown/exit! (p/cast i32 (v/number x))) (v/type-error! "Expected exit code"))
           (= nm "lineSeparator") (v/text "\n")
+          (= nm "console") (console)
+          (= nm "getSecurityManager") 0 ; Java has none since version 24.
           (= nm "getProperties")
           (let [m (load (properties)) key (v/intern "java.class.path")]
             (when (= v/ABSENT (maps/lookup m key v/ABSENT)) (put! m "java.class.path" (class-path))) m)
@@ -86,18 +100,26 @@
           (and (= nm "getenv") (v/is? x v/STR)) (col/lookup (environ) x 0)
           (or (= nm "getenv") (= nm "getProperty") (= nm "setProperty") (= nm "clearProperty"))
           (cond (or (= x 0) (and (= nm "setProperty") (= y 0))) (v/error! "java.lang.NullPointerException" "key can't be null")
-                (or (not (v/is? x v/STR)) (and (!= y 0) (not (v/is? y v/STR)))) (v/type-error! "Expected String")
+                (or (not (v/is? x v/STR)) (and (!= y 0) (not (v/is? y v/STR)))) (err/cast-error! (if (v/is? x v/STR) y x) "java.lang.String")
                 (= (len (v/string x)) 0) (v/illegal! "key can't be empty")
                 (= nm "getProperty") (property x y)
                 :else (set-property! x y))
           :else v/ABSENT)))
 (defn init! [] (-> void)
-  (gc/root! (env)) (gc/root! (properties)) (defaults!))
+  (gc/root! (env)) (gc/root! (properties)) (defaults!)
+  (let [t (time/SystemTime::now)] (store! (started) (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
+  (bind/parallel-host! "started-millis" (fnptr-of started-op)))
+;;; When the program began, in milliseconds since 1970.
+(defn started [] (-> (ptr i64)) (p/alloc-static i64))
+(defn started-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 0) (v/arity! n "started-millis") (v/integer (load (started)))))
 (defn defaults! [] (-> void)
   (let [m (maps/construct "Properties" [])]
   (put! m "file.separator" (v/text "/")) (put! m "path.separator" (v/text ":"))
   (put! m "line.separator" (v/text "\n")) (put! m "file.encoding" (v/text "UTF-8"))
   (put! m "os.name" (v/text plat/JAVA-NAME)) (put! m "os.arch" (v/text plat/JAVA-MACHINE))
+  (let [(mut buffer) (zeroed (array i8 1024)) found (plat/os-version! (p/cast (ptr i8) (mut buffer)))]
+    (when (!= 0 (p/cast i64 found)) (put! m "os.version" (v/text (from-cstr found)))))
   (put! m "java.version" (v/join JAVA ".0.0")) (put! m "java.specification.version" (v/text JAVA))
   (put! m "java.runtime.version" (v/join JAVA ".0.0-spool")) (put! m "java.runtime.name" (v/text "Spool"))
   (put! m "java.vendor" (v/text "Spool")) (put! m "java.vm.name" (v/text "Spool"))

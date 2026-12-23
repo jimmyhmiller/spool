@@ -17,6 +17,8 @@
 (def ^:private linux? (= "Linux" (System/getProperty "os.name")))
 (def ^:private termios-size (if linux? 60 72))
 (def ^:private oflag-offset (if linux? 4 8))
+(def ^:private lflag-offset (if linux? 12 24))
+(def ^:private ECHO 8)
 (def ^:private OPOST 1)
 (def ^:private ONLCR (if linux? 4 2))
 (def ^:private TCSANOW 0)
@@ -116,6 +118,20 @@
   nil)
 
 (defn cooked! "Return to the settings from before `raw!`." [] (restore!) nil)
+
+(defn without-echo
+  "The value of (f), while the terminal does not show what is typed. The new line that
+  ends the input isn't shown either, so one is written."
+  [f]
+  (ffi/with-alloc [old termios-size]
+    (if-not (zero? (c-tcgetattr 0 old)) (f)
+      (ffi/with-alloc [p termios-size]
+        (c-tcgetattr 0 p)
+        (ffi/write p (if linux? :uint32 :uint64) (bit-and-not (ffi/read p (if linux? :uint32 :uint64) lflag-offset) ECHO) lflag-offset)
+        (c-tcsetattr 0 TCSADRAIN p)
+        (try (f)
+             (finally (c-tcsetattr 0 TCSADRAIN old)
+                      (.append ^java.lang.Appendable *out* "\n") (.flush *out*)))))))
 
 (defn pause! "Stop the process as ^Z does, until the shell continues it." [] (c-raise SIGTSTP) nil)
 

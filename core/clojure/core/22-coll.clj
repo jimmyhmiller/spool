@@ -278,7 +278,7 @@
 ;; num: Clojure casts to java.lang.Number; spool just checks. A cast lets nil
 ;; through, so this does too.
 (defn num [x]
-  (if (or (nil? x) (number? x)) x (throw (ClassCastException. (str "num requires a number, got: " x)))))
+  (if (or (nil? x) (number? x)) x (spool.host/cast-error x "java.lang.Number")))
 
 ;; == numeric equality: 1-arity is trivially true without inspecting the value
 ;; (Clojure's shape); 2+ args must be numbers, as Numbers.equiv throws.
@@ -287,7 +287,7 @@
   ([x y]
    (if (and (number? x) (number? y))
      (= x y)
-     (throw (ClassCastException. (str "Cannot cast to number: " (if (number? x) y x))))))
+     (spool.host/cast-error (if (number? x) y x) "java.lang.Number")))
   ([x y & more]
    (if (== x y)
      (apply == y more)
@@ -318,7 +318,7 @@
 (defn parse-boolean [s]
   (if (string? s)
     (cond (= s "true") true (= s "false") false :else nil)
-    (throw (IllegalArgumentException. (str "parse-boolean requires a string, got: " s)))))
+    (throw (IllegalArgumentException. (str "Expected string, got " (if (nil? s) "nil" (.getName (class s))))))))
 
 (defn newline [] (__append "\n") nil)
 
@@ -372,8 +372,6 @@
 ;; ((deref undelivered) is nil rather than a hang).
 (defn promise [] (atom nil))
 (defn deliver [p v] (reset! p v) p)
-
-(defn bean [x] (if (map? x) x {}))
 
 (defn uri? [x] false)
 

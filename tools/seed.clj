@@ -15,7 +15,7 @@
   "Namespaces and their sources in the order in which they load."
   (concat
    (for [part ["00-syntax" "00-kernel" "10-seq" "20-coll" "21-coll" "22-coll" "25-sorted" "30-macros"
-               "40-lazy" "native" "50-io" "60-gvec"]]
+               "40-lazy" "native" "50-io" "60-gvec" "65-proxies"]]
      ["clojure.core" "core/" (str "clojure/core/" part ".clj")])
    (for [lib ["string" "walk" "template" "edn" "set" "pprint" "repl" "main"]]
      [(str "clojure." lib) "stdlib/" (str "clojure/" lib ".clj")])
@@ -128,6 +128,13 @@
     (unsigned! 1) (text! space) (text! path) (encode! node)
     (swap! written inc)))
 
+;; A later ns form can refer to what was private in the Spool that runs this.
+;; A def without a value keeps the one that the Var has.
+(defn published! [home form]
+  (when (and (head? form #{"def" "defn"}) (symbol? (second form)) (not (:private (meta (second form))))
+             (:private (meta (get (ns-interns home) (second form)))))
+    (eval (list 'def (second form)))))
+
 (defn file! [[space root path]]
   (let [reader (clojure.lang.LineNumberingPushbackReader. (io/reader (str root path)))
         home (create-ns (symbol space))]
@@ -144,7 +151,8 @@
                       (unit! space path (list 'clojure.core/reset-meta! (list 'clojure.core/create-ns (list 'quote (symbol space)))
                                               (list 'quote m)))))
                 (and (head? form #{"set!"}) (head? (list (second form)) #{"*unchecked-math*" "*warn-on-reflection*"})) (eval form)
-                :else (do (when (and (head? form #{"defmacro"}) (not (ns-resolve home (second form)))) (eval form))
+                :else (do (published! home form)
+                          (when (and (head? form #{"defmacro"}) (not (ns-resolve home (second form)))) (eval form))
                           (unit! space path (built form))))
               (catch Throwable t
                 (throw (ex-info (str path ":" (:line (meta form)) ": " (ex-message t)) {:form form} t))))

@@ -57,12 +57,26 @@
             (return-from :done x))
           (set! at (.parent (l/class at)))))
       (v/error! "java.lang.VerifyError" "Invalid enum initialization"))))
+; What a class of a library asks of a class that the program does not have
+; ends with the error of the JVM. Libraries look for optional ones like that. A
+; class of Java itself that is missing here is a gap, and the error says so.
+(defn absent? [(name String)] (-> bool)
+  (block :done
+    (for [prefix ["java." "javax." "jdk." "sun." "com.sun." "clojure."]] (when (utf/starts? name prefix) (return-from :done false)))
+    (and (= 0 (prov/provider-of name)) (= 0 (prov/by-name (load (prov/statics)) name)))))
+(defn linked [(name String) (result u64)] (-> u64)
+  (let [e (if (= result v/FAIL) (load (v/pending)) 0)]
+    (if (and (v/is? e v/ERROR) (= "java.lang.UnsupportedOperationException" (v/string (v/a e))) (absent? name))
+      (let [(mut b) (utf/builder)]
+        (for [c name] (push! (mut b) (if (= c 46) (: 47 u8) c)))
+        (v/error! "java.lang.NoClassDefFoundError" (v/string (v/finish! (mut b)))))
+      result)))
 (defn construct [(name String) (receiver u64) (args (slice u64))] (-> u64)
   (let [owner (l/owner-of receiver)]
     (cond (and (= owner 0) (>= (val/wrapper name) 0) (= 1 (len args)))
           (let [n (host/static name "valueOf" args)]
             (if (= n v/FAIL) n (val/box (val/wrapper name) (v/number n) false)))
-          (= owner 0) (host/construct name args)
+          (= owner 0) (linked name (host/construct name args))
           (and (= name "java.lang.Object") (= (len args) 0)) receiver
           ; Number() delegates to Object() and declares no instance
           ; fields. Its subclasses supply all four numeric conversions.
@@ -75,13 +89,16 @@
                                  (streams/wrap true streams/FILTER name (get args 0) 1)
                                  (and (= name "java.io.FilterOutputStream") (= 1 (len args)))
                                  (streams/wrap false streams/FILTER name (get args 0) 1)
+                                 (proxy/filter? name) (proxy/filtered name args)
+                                 ; One without an instance of its own.
+                                 (or (proxy/stateful? (ty/named name)) (and (= 0 (prov/find-constructor name)) (proxy/abstract? (ty/named name)))) 0
                                  :else (host/construct name args))]
                   (if (= base v/FAIL) v/FAIL
                     (do (v/put-b! receiver (v/two v/BOX base (ty/named name)))
                         (when (or (= name "java.lang.ref.WeakReference") (= name "java.lang.ref.SoftReference")
                                   (= name "java.lang.ref.PhantomReference"))
                           (refs/owner! base receiver))
-                        receiver))))))
+                        (if (proxy/stateful? (ty/named name)) (proxy/prepared! receiver (v/b receiver) args) receiver)))))))
 ; An invokespecial which reaches Object must bypass the override on x.
 ; Object.toString itself makes a virtual call to hashCode.
 (defn object-method [(x u64) (name String) (args (slice u64))] (-> u64)
@@ -96,7 +113,7 @@
   (let [owner (v/string (.owner r)) name (v/string (.name r)) sig (.sig r)
         xs (if (.convert sig) (v/view (val/args-out (.params sig) args)) args)]
     (if (= name "<init>") (construct owner x xs)
-      (let [result (cond (= op 184) (host/static owner name xs)
+      (let [result (cond (= op 184) (linked owner (host/static owner name xs))
                          (and (= name "clone") (v/is? x v/ARRAY)) (ar/clone x)
                          ; A class can also call the protected method on
                          ; this, or another instance, without super.
@@ -315,9 +332,11 @@
                  (or (and (= name "in") (v/is? base v/BYTE-IN) (= "Ljava/io/InputStream;" (v/string (.desc r))))
                      (and (= name "out") (v/is? base v/BYTE-OUT) (= "Ljava/io/OutputStream;" (v/string (.desc r))))))
             (if write (do (v/put-c! base (get args 1)) 0) (v/c base))
+            (and (= cell 0) (= owner 0) (proxy/filter? cl) (= name (if (= cl "java.io.FilterReader") "in" "out")))
+            (if write (do (v/put-a! (v/proxy-box x) (get args 1)) 0) base)
             (and (= owner 0) (not write))
             (let [took (sched/take!) now (ty/epoch)
-                  result (if static (host/static cl name []) (host/member x name []))]
+                  result (if static (linked cl (host/static cl name [])) (host/member x name []))]
               (when (and static (> (v/length (.desc r)) 1))
                 (remember-static! site cl name result now))
               (sched/drop! took) (val/input (v/string (.result (.sig r))) result))

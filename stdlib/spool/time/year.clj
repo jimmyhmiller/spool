@@ -34,7 +34,9 @@
    "plusYears"  (fn [y n] (year (+ (year-val y) (u/->long n))))
    "minusYears" (fn [y n] (year (- (year-val y) (u/->long n))))
    "atMonth"    (fn [y m] (year-month (year-val y) (e/month-num m)))
-   "atDay"      (fn [y doy] (l/local-date (+ (days-from-civil (year-val y) 1 1) (dec (u/->long doy)))))
+   "atDay"      (fn [y doy] (l/of-year-day (year-val y) (u/->long doy)))
+   "atMonthDay" (fn [y md] (.atYear ^java.time.MonthDay md (year-val y)))
+   "isValidMonthDay" (fn [y md] (.isValidYear ^java.time.MonthDay md (year-val y)))
    "isBefore"   (fn [y o] (< (year-val y) (year-val o)))
    "isAfter"    (fn [y o] (> (year-val y) (year-val o)))
    "compareTo"  compare
@@ -81,10 +83,10 @@
     [m d]))
 
 (statics! ["Year" "java.time.Year"]
-  {"of"    (fn [y] (year (u/->long y)))
-   "now"   (fn [& args] (year (first (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000)))))
+  {"of"    (fn [y] (year (e/check-valid "YEAR" (u/->long y))))
+   "now"   (fn [] (year (first (civil-from-days (u/floor-div (impl/local-millis) 86400000)))))
    "isLeap" (fn [y] (u/leap? (u/->long y)))
-   "parse" (fn [s & _] (year (parse-year (str s))))
+   "parse" (fn ([s] (year (parse-year (impl/text-of s)))) ([s f] (impl/parse-with f s #(java.time.Year/from %))))
    "MIN_VALUE" -999999999
    "MAX_VALUE" 999999999})
 
@@ -132,8 +134,8 @@
    "plusYears"     (fn [x n] (year-month (+ (ym-year x) (u/->long n)) (ym-month x)))
    "minusYears"    (fn [x n] (year-month (- (ym-year x) (u/->long n)) (ym-month x)))
    "withYear"      (fn [x v] (year-month (u/->long v) (ym-month x)))
-   "withMonth"     (fn [x v] (year-month (ym-year x) (u/->long v)))
-   "atDay"         (fn [x d] (l/local-date (days-from-civil (ym-year x) (ym-month x) (u/->long d))))
+   "withMonth"     (fn [x v] (year-month (ym-year x) (e/check-valid "MONTH_OF_YEAR" (u/->long v))))
+   "atDay"         (fn [x d] (let [d (u/->long d)] (u/check-date (ym-year x) (ym-month x) d) (l/local-date (days-from-civil (ym-year x) (ym-month x) d))))
    "atEndOfMonth"  (fn [x] (l/local-date (days-from-civil (ym-year x) (ym-month x) (u/len-of-month (ym-year x) (ym-month x)))))
    "isValidDay"    (fn [x d] (let [dd (u/->long d)] (and (>= dd 1) (<= dd (u/len-of-month (ym-year x) (ym-month x))))))
    "isBefore"      (fn [x o] (neg? (ym-cmp x o)))
@@ -144,9 +146,9 @@
    "toString"      ym->string})
 
 (statics! ["YearMonth" "java.time.YearMonth"]
-  {"of"    (fn [y m] (year-month (u/->long y) (e/month-num m)))
-   "now"   (fn [& args] (let [[y m _] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (year-month y m)))
-   "parse" (fn [s & _] (let [[y m] (parse-year-month (str s))] (year-month y m)))})
+  {"of"    (fn [y m] (year-month (e/check-valid "YEAR" (u/->long y)) (e/check-valid "MONTH_OF_YEAR" (e/month-num m))))
+   "now"   (fn [] (let [[y m _] (civil-from-days (u/floor-div (impl/local-millis) 86400000))] (year-month y m)))
+   "parse" (fn ([s] (let [[y m] (parse-year-month (impl/text-of s))] (year-month y m))) ([s f] (impl/parse-with f s #(java.time.YearMonth/from %))))})
 
 ;; --- MonthDay ----------------------------------------------------------------
 
@@ -165,13 +167,19 @@
 
 (__register-class-methods! :spool.time/month-day
   {"getMonthValue" md-month "getDayOfMonth" md-day "getMonth" (fn [x] (e/month (md-month x)))
-   "atYear" (fn [x y] (l/local-date (days-from-civil (u/->long y) (md-month x) (md-day x))))
+   "atYear" (fn [x y] (l/local-date (days-from-civil (u/->long y) (md-month x) (min (md-day x) (u/len-of-month (u/->long y) (md-month x))))))
+   "withMonth" (fn [x v] (let [m (e/check-valid "MONTH_OF_YEAR" (u/->long v))] (month-day m (min (md-day x) (u/len-of-month 2000 m)))))
+   "withDayOfMonth" (fn [x v] (java.time.MonthDay/of (md-month x) (u/->long v)))
+   "isBefore" (fn [x o] (neg? (compare x o))) "isAfter" (fn [x o] (pos? (compare x o)))
    "isValidYear" (fn [x y] (<= (md-day x) (u/len-of-month (u/->long y) (md-month x))))
    "compareTo" compare
    "equals" (fn [x o] (boolean (and (impl/jt? o) (md? o) (= (md-month x) (md-month o)) (= (md-day x) (md-day o)))))
    "hashCode" (fn [x] (+ (* (md-month x) 100) (md-day x))) "toString" md->string})
 
 (statics! ["MonthDay" "java.time.MonthDay"]
-  {"of" (fn [m d] (month-day (e/month-num m) (u/->long d)))
-   "parse" (fn [s & _] (let [[m d] (parse-month-day (str s))] (month-day m d)))
-   "now" (fn [& args] (let [[_ m dd] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (month-day m dd)))})
+  {"of" (fn [m d] (let [m (e/check-valid "MONTH_OF_YEAR" (e/month-num m)) d (e/check-valid "DAY_OF_MONTH" (u/->long d))]
+                    (when (> d (u/len-of-month 2000 m))
+                      (throw (spool.host/throwable "java.time.DateTimeException" (str "Illegal value for DayOfMonth field, value " d " is not valid for month " (nth u/month-names (dec m))))))
+                    (month-day m d)))
+   "parse" (fn ([s] (let [[m d] (parse-month-day (impl/text-of s))] (month-day m d))) ([s f] (impl/parse-with f s #(java.time.MonthDay/from %))))
+   "now" (fn [] (let [[_ m dd] (civil-from-days (u/floor-div (impl/local-millis) 86400000))] (month-day m dd)))})

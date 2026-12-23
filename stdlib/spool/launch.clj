@@ -40,7 +40,7 @@
         (str/starts-with? arg "-M") [(-> opts (update :aliases into (parse-aliases arg)) (assoc :main? true)) (next args)]
         (or (str/starts-with? arg "-X") (= "-T" arg) (str/starts-with? arg "-T:"))
         [(-> opts (update :aliases into (parse-aliases arg)) (assoc :exec? true :tool? (str/starts-with? arg "-T"))) (next args)]
-        (str/starts-with? arg "-T") (unsupported! (str arg ", which names an installed tool,"))
+        (str/starts-with? arg "-T") [(assoc opts :exec? true :tool? true :tool (subs arg 2)) (next args)]
         (str/starts-with? arg "-S") (unsupported! arg)
         :else [opts args]))))
 
@@ -75,8 +75,8 @@
     (pr-str (select-keys argmap [:exec-fn :exec-args :ns-default :ns-aliases]))))
 
 (defn -main [& args]
-  (let [[{:keys [aliases extra repro? cp report main? force? exec? tool?]} command] (parse args)
-        resolved (plain-paths (deps/resolve-project "." aliases extra {:repro? repro? :cp cp :force? force? :tool? tool? :trace? (= :tree report)}))]
+  (let [[{:keys [aliases extra repro? cp report main? force? exec? tool? tool]} command] (parse args)
+        resolved (plain-paths (deps/resolve-project "." aliases extra {:repro? repro? :cp cp :force? force? :tool? tool? :tool tool :trace? (= :tree report)}))]
     (case report
       :path (println (str/join ":" (:roots resolved)))
       :tree (run! println (deps/dep-tree-lines (:trace resolved)))

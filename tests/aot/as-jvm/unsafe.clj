@@ -1,0 +1,27 @@
+; sun.misc.Unsafe on arrays and native memory, recorded with the JVM.
+(def ^sun.misc.Unsafe u (.get (doto (.getDeclaredField sun.misc.Unsafe "theUnsafe") (.setAccessible true)) nil))
+(println (class u) sun.misc.Unsafe/ARRAY_BYTE_BASE_OFFSET sun.misc.Unsafe/ARRAY_LONG_INDEX_SCALE
+         (.arrayBaseOffset u (Class/forName "[I")) (.arrayIndexScale u (Class/forName "[I")) (.addressSize u))
+(let [b (byte-array 16) i (int-array 4) l (long-array 2) d (double-array 2) f (float-array 2) c (char-array 2) s (short-array 2)]
+  (.putLong u b 16 0x1122334455667788)
+  (.putInt u b (long 25) (int -2))
+  (.putByte u b (long 31) (byte -1))
+  (println (vec b) (.getLong u b 16) (.getInt u b 25) (.getShort u b 25) (.getByte u b 31) (int (.getChar u b 25)))
+  (.putInt u i 20 (int 7))
+  (println (vec i) (.compareAndSwapInt u i 20 (int 7) (int -8)) (.compareAndSwapInt u i 20 (int 7) (int 9)) (vec i)
+           (.getAndAddInt u i 28 (int 5)) (.getAndSetInt u i 28 (int -1)) (vec i))
+  (.putLongVolatile u l 24 Long/MIN_VALUE)
+  (println (vec l) (.getAndAddLong u l 24 1) (.getLongVolatile u l 24) (.compareAndSwapLong u l 16 0 3) (vec l))
+  (.putDouble u d 16 1.5) (.putFloat u f 20 (float 2.5)) (.putChar u c 18 \x) (.putShort u s 16 (short -3))
+  (println (vec d) (.getDouble u d 16) (vec f) (.getFloat u f 20) (.getChar u c 18) (vec s) (.getLong u d 16))
+  (.copyMemory u b 16 l 16 8)
+  (println (vec l)))
+(let [at (.allocateMemory u 32)]
+  (.setMemory u at 32 (byte 1))
+  (println (.getInt u at) (.getLong u (+ at 8)))
+  (.putByte u (+ at 1) (byte 0)) (.putDouble u (+ at 8) 0.5)
+  (println (.getInt u at) (.getDouble u (+ at 8)))
+  (let [b (byte-array 4)] (.copyMemory u nil at b 16 4) (println (vec b)))
+  (.copyMemory u at (+ at 16) 4) (println (.getInt u (+ at 16)))
+  (.freeMemory u at))
+(println (try (.throwException u (java.io.IOException. "io")) (catch java.io.IOException e (ex-message e))))

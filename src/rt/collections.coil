@@ -516,7 +516,8 @@
 (defn duplicate! [(k u64)] (-> u64)
   (let [s (if (= k 0) (v/intern "null") (inv/one (reg/core "str") k))]
     (if (= s v/FAIL) s (v/illegal! (v/string (v/join "Duplicate key: " (v/string s)))))))
-(defn field! [(m u64) (k String) (x u64)] (-> u64) (assoc m (v/kw k) x))
+;;; Map M, or a new one for nil as the metadata of a Var can be, with a keyword.
+(defn field! [(m u64) (k String) (x u64)] (-> u64) (assoc (if (= m 0) (map-new) m) (v/kw k) x))
 
 ;;; Sequences are persistent. A lazy sequence caches the result of its
 ;;; producer, not the traversal position of any particular consumer.
@@ -657,6 +658,9 @@
             (queue-like q (- (v/length q) 1) s (v/b q))))))
 (defn endless? [(s u64)] (-> bool)
   (or (v/is? s v/ITERATE) (v/is? s v/CYCLE) (and (v/is? s v/ITER) (= 0 (v/length s)))))
+;;; A call of a method without arguments, by the module of host calls.
+(defstruct Member [(run (fnptr (cc/NativeCc::C) [u64 String] u64))])
+(defn member-of [] (-> (ptr Member)) (p/alloc-static Member))
 ;;; rest can return a pending cell. The first request for its contents
 ;;; computes and caches the element, dropping the previous reference.
 ;;; Threads can do this at the same time. The element is written once. A
@@ -696,6 +700,8 @@
         (and (v/object-tag? t) (v/implements? val "java.util.Map") (!= 0 (v/object-method val "entrySet")))
         (seq (inv/one (v/object-method val "entrySet") val))
         (= t v/SET) (dict-seq val 1)
+        ; The other values with an iterator, such as a Path.
+        (= t v/PATH) (let [f (.run (member-of)) it (f val "iterator")] (if (= it v/FAIL) it (seq (iterator-seq it))))
         :else (unsupported! "java.lang.IllegalArgumentException" "Don't know how to create ISeq from: " (ty/cls-name (ty/of val)))))))
 ; An exception about the class of a value that an operation is not for.
 (defn unsupported! [(class String) (msg String) (name String)] (-> u64)
@@ -743,7 +749,10 @@
                 (v/is? x v/SET) (v/at data 0)
                 :else (vec/entry (v/at data 0) (v/at data 1))))
         (vec/vector? x) (vec/get-or x 0 0)
+        (own-seq? x) (first-of x)
         :else (first-of (seq x))))
+; A sequence of a library answers for itself, whatever its seq is.
+(defn own-seq? [(x u64)] (-> bool) (and (v/object? x) (v/implements? x "clojure.lang.ISeq")))
 ;;; The sequences that can go on forever without a call of any function.
 ;;; Their steps see that the thread is to stop.
 (defn steps-natively? [(t i64)] (-> bool) (or (= t v/REAL-RANGE) (= t v/RANGE) (= t v/CYCLE) (= t v/ITERATE) (= t v/ITER)))
@@ -799,12 +808,13 @@
         (and (v/is? x v/NODE-SEQ) (= 0 (v/d x))) (flat-seq (- (v/length x) 1) (v/c x) (v/b x))
         (walking? x) (tail-of x)
         (v/is? x v/LIST) (if (> (v/length x) 1) (v/b x) 0)
+        (own-seq? x) (next-of x)
         :else (next-of (seq x))))
 ; A nonempty sequence whose rest is one too, or nil.
 (defn walking? :inline (Always) [(x u64)] (-> bool) (or (v/is? x v/SEQ) (v/is? x v/NODE-SEQ)))
 (defn rest [(x u64)] (-> u64)
   (if (and (v/is? x v/LIST) (= 0 (v/length x))) x
-      (let [v (tail-of (seq x))] (if (= v 0) (empty-list) v))))
+      (let [v (tail-of (if (own-seq? x) x (seq x)))] (if (= v 0) (empty-list) v))))
 (defn count [(x u64)] (-> i64)
   (cond (= x 0) 0
     (and (v/object? x) (map-entry? x)) 2
@@ -871,7 +881,7 @@
         (vec/vector? x) (vec/get-or x i d)
         (and (v/is? x v/TRANSIENT) (vec/vector? (v/a x))) (transient-get x i d)
         (v/flavor? x v/JENTRY) (cond (= i 0) (v/a (v/d x)) (= i 1) (inv/one (v/object-method x "getValue") x) :else d)
-        (and (v/object? x) (map-entry? x))
+        (and (or (v/object? x) (v/is? x v/RECORD)) (map-entry? x))
         (cond (= i 0) (inv/one (v/object-method x "getKey") x)
               (= i 1) (inv/one (v/object-method x "getValue") x) :else d)
         (or (v/is? x v/ARRAY) (v/is? x v/BUFFER)) (if (< i (v/length x)) (v/item x i) d)
@@ -1008,9 +1018,15 @@
 ;;; default, or with the one without it.
 (defn ask :inline (Always) [(x u64) (key u64) (d u64) (given bool)] (-> u64)
   (let [m (v/object-method x "valAt")]
-    (cond (= m 0) (unasked x d given) given (inv/three m x key d) :else (inv/two m x key))))
-(defn unasked :inline (Never) [(x u64) (d u64) (given bool)] (-> u64)
-  (if (v/implements? x "clojure.lang.ILookup") (abstract! x "valAt" (if given 2 1)) d))
+    (cond (= m 0) (unasked x key d given) given (inv/three m x key d) :else (inv/two m x key))))
+;;; One without that is asked as a java.util.Map, if it is one.
+(defn unasked :inline (Never) [(x u64) (key u64) (d u64) (given bool)] (-> u64)
+  (let [get (if (v/implements? x "java.util.Map") (v/object-method x "get") 0)]
+    (cond (v/implements? x "clojure.lang.ILookup") (abstract! x "valAt" (if given 2 1))
+          (= get 0) d
+          (not given) (inv/two get x key)
+          :else (let [has (v/object-method x "containsKey") r (if (= has 0) v/FALSE (inv/two has x key))]
+                  (cond (= r v/FAIL) r (= r v/TRUE) (inv/two get x key) :else d)))))
 ;;; As get-key, where the code gives the default itself. For get-key, nil is
 ;;; what a lookup without a default has.
 (defn get-or :inline (Always) [(x u64) (key u64) (d u64)] (-> u64)
@@ -1236,6 +1252,25 @@
        (and (= v/JVIEW (v/length x)) (!= 2 (v/length (v/d x)))))))
 (defn snapshot [(x u64)] (-> u64)
   (if (java-dict? x) (inv/one (v/object-method x "snapshot") x) x))
+;;; Whether our map or set equals an object that is a map or set as well, which
+;;; it finds out with the methods of java.util, as APersistentMap.equiv does.
+(defn dict-equals-object? [(x u64) (y u64)] (-> bool)
+  (block :done
+    (let [set (v/is? x v/SET) kind (if set (v/implements? y "java.util.Set") (v/implements? y "java.util.Map"))
+          size (v/object-method y "size") has (v/object-method y (if set "contains" "containsKey"))
+          get (if set 0 (v/object-method y "get")) ps (pairs x)]
+      (when (or (not kind) (= size 0) (= has 0) (and (not set) (= get 0))) (return-from :done false))
+      (when (and (not set) (v/implements? y "clojure.lang.IPersistentMap") (not (v/implements? y "clojure.lang.MapEquivalence")))
+        (return-from :done false))
+      (when (v/too-deep?) (return-from :done false))
+      (unless (equal? (v/small (v/length x)) (inv/one size y)) (return-from :done false))
+      (for [i (range 0 (v/length x))]
+        (let [k (v/at ps (* i 2))]
+          (unless (= v/TRUE (inv/two has y k)) (return-from :done false))
+          (unless set
+            (let [other (inv/two get y k)]
+              (when (or (= other v/FAIL) (not (equal? (v/at ps (+ 1 (* i 2))) other))) (return-from :done false)))))))
+    true))
 ;;; Equality where at least one side is an object: its own method decides, or
 ;;; the collection that it stands for.
 (defn object-equal? [(x u64) (y u64)] (-> bool)
@@ -1246,9 +1281,11 @@
           (or (java-dict? x) (java-dict? y)) (equal? (snapshot x) (snapshot y))
           (and (or (sequential? x) (v/flavor? x v/JLIST)) (or (sequential? y) (v/flavor? y v/JLIST))) (seq-equal? x y)
           (and own (!= 0 (v/object-method x "equiv"))) (= v/TRUE (inv/two (v/object-method x "equiv") x y))
+          (and (dict? x) (v/object? y)) (dict-equals-object? x y)
+          (and own (dict? y) (not (v/implements? x "clojure.lang.IPersistentCollection"))) (dict-equals-object? y x)
           ; A collection is also asked about what is on its left, unless that
           ; is one itself.
-          (and (v/object? y) (!= x 0) (not (sequential? x)) (not (dict? x)) (not (and own (v/implements? x "clojure.lang.IPersistentCollection")))
+          (and (v/object? y) (!= x 0) (not (sequential? x)) (not (and own (v/implements? x "clojure.lang.IPersistentCollection")))
                (v/implements? y "clojure.lang.IPersistentCollection") (!= 0 (v/object-method y "equiv"))) (= v/TRUE (inv/two (v/object-method y "equiv") y x))
           (and own (!= 0 (v/object-method x "equals"))) (= v/TRUE (inv/two (v/object-method x "equals") x y))
           (num/number? x) (num/equal? x y)
@@ -1267,7 +1304,8 @@
               (and (= tx v/STR) (= ty v/STR)) (v/same-text? (v/string x) (v/string y))
               (and (or (= tx v/KEY) (= tx v/SYM)) (not (v/object-tag? ty)))
               (and (= tx ty) (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
-              (and (plain? x) (or (not (v/object-tag? ty)) (= 0 (v/flavor y))) (not (v/implements? x "clojure.lang.Sequential")))
+              (and (plain? x) (or (not (v/object-tag? ty)) (= 0 (v/flavor y)))
+                   (not (or (v/implements? x "clojure.lang.Sequential") (v/implements? x "java.util.Map") (v/implements? x "java.util.Collection"))))
               (let [equiv (v/object-method x "equiv") f (if (= 0 equiv) (v/object-method x "equals") equiv)]
                 (and (!= f 0) (= v/TRUE (inv/two f x y))))
               (and (= tx v/IDENTITY-KEY) (= ty v/IDENTITY-KEY)) (= (v/a x) (v/a y))
@@ -1284,7 +1322,8 @@
               (or (= tx v/FILE) (= tx v/PATH)) (and (= (v/b x) (v/b y)) (= (v/string (v/a x)) (v/string (v/a y))))
               (or (= tx v/URI) (= tx v/URL)) (= (v/string (v/b x)) (v/string (v/b y)))
               (= tx v/UUID) (and (= (v/b x) (v/b y)) (= (v/c x) (v/c y)))
-              (= tx v/INSTANT) (= (v/length x) (v/length y))
+              (= tx v/INSTANT) (v/same-date? x y)
+              (= tx v/CALENDAR) (v/same-time? x y)
               (= tx v/ZONE) (= (v/a x) (v/a y))
               (= tx v/RECORD) (record-equal? x y)
               (dict? x) (dict-equal? x y)

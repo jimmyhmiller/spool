@@ -14,13 +14,14 @@
 (import "clj.scheduler" :as sched)
 (import "clj.bind" :as bind)
 (import "clj.java-members" :as data)
+(import "clj.throwable" :as err)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.string" :use [format!])
 
 ; A class of Java and not a function, a type or an interface of a program.
 (defn java? [(s String)] (-> bool)
-  (or (utf/starts? s "java.") (utf/starts? s "javax.") (utf/starts? s "sun.") (utf/starts? s "jdk.")))
+  (or (utf/starts? s "java.") (utf/starts? s "javax.") (utf/starts? s "sun.") (utf/starts? s "jdk.") (utf/starts? s "org.xml.sax.")))
 ;;; The names of the classes of Java that exist here, as a vector.
 (defn known-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (!= n 0) (v/arity! n "known-classes")
@@ -53,6 +54,43 @@
       (gc/publish! (index) all) (sched/drop! took)))
   (let [own (v/lookup (load (ty/lines)) cl) x (if (= own 0) (v/lookup (load (index)) cl) 0)]
     (if (= x 0) (if (= own 0) "" (v/string own)) (sub (data/table) (v/length x) (+ (v/length x) (v/number (v/a x)))))))
+;;; The classes of Clojure 1.12 itself. Any other one in its package comes from a
+;;; library: clj-tuple, for one, has a vector of its own there.
+(const CLOJURE
+  "AFn AFunction AMapEntry APersistentMap APersistentSet APersistentVector ARef AReference ASeq ATransientMap
+   ATransientSet Agent ArityException ArrayChunk ArrayIter ArraySeq Associative Atom BigInt Binding Box
+   ChunkBuffer ChunkedCons Compile Compiler Cons Counted Cycle Delay DynamicClassLoader EdnReader
+   EnumerationSeq ExceptionInfo Fn FnInvokers FnLoaderThunk IAtom IAtom2 IBlockingDeref IChunk IChunkedSeq
+   IDeref IDrop IEditableCollection IExceptionInfo IFn IHashEq IKVReduce IKeywordLookup ILookup ILookupSite
+   ILookupThunk IMapEntry IMapIterable IMeta IObj IPending IPersistentCollection IPersistentList IPersistentMap
+   IPersistentSet IPersistentStack IPersistentVector IProxy IRecord IReduce IReduceInit IRef IReference ISeq
+   ITransientAssociative ITransientAssociative2 ITransientCollection ITransientMap ITransientSet
+   ITransientVector IType Indexed IndexedSeq Intrinsics Iterate IteratorSeq Keyword KeywordLookupSite
+   LazilyPersistentVector LazySeq LineNumberingPushbackReader LispReader LockingTransaction LongRange MapEntry
+   MapEquivalence MethodImplCache MultiFn Murmur3 Named Namespace Numbers Obj PersistentArrayMap
+   PersistentHashMap PersistentHashSet PersistentList PersistentQueue PersistentStructMap PersistentTreeMap
+   PersistentTreeSet PersistentVector ProxyHandler RT Range Ratio ReaderConditional RecordIterator Reduced Ref
+   Reflector Repeat Repl RestFn Reversible Script SeqEnumeration SeqIterator Seqable Sequential Settable Sorted
+   StringSeq Symbol TaggedLiteral TransactionalHashMap TransformerIterator Tuple Util Var Volatile
+   WarnBoxedMath XMLHandler")
+(defn clojure-names [] (-> (ptr u64)) (p/alloc-static u64))
+(defn clojure? [(cl String)] (-> bool)
+  (block :done
+    (unless (utf/starts? cl "clojure.lang.") (return-from :done false))
+    (when (= 0 (load (clojure-names)))
+      (let [took (sched/take!) all (v/table)]
+        (for [name (split CLOJURE " ")] (when (!= "" name) (v/add! all (v/intern (trim name)) v/TRUE) (do)))
+        (gc/publish! (clojure-names) all) (sched/drop! took)))
+    (let [dollar (utf/find-byte cl 36 13 (len cl))]
+      (!= 0 (v/lookup (load (clojure-names)) (sub cl 13 dollar))))))
+;;; The modifiers of a class of the table, or -1.
+(defn class-modifiers [(cl String)] (-> i64)
+  (block :found
+    (let [text (line cl)]
+      (when (= text "") (return-from :found (if (>= (utf/search (data/abstract) (v/string (v/join (v/string (v/join " " cl)) " ")) 0 false) 0) 1025 -1)))
+      (for [part (split text "|")]
+        (when (and (!= part "") (or (= 73 (get part 0)) (= 67 (get part 0)))) (return-from :found (.modifiers (parse part)))))
+      1)))
 ;;; The methods that an instance of an interface has, with those of the
 ;;; interfaces that it extends, as name/n for n parameters. One that has a
 ;;; body in the interface ends with a question mark. Nothing for a class or an
@@ -101,25 +139,47 @@
     (when (!= rest "") (for [x (split rest ",")] (v/append! params (v/intern x)) (do)))
     (Member :kind (get s 0) :modifiers mods :name (sub s (+ a 1) b) :type (sub s (+ b 1) c) :params (vec/from-buffer params))))
 (defn init! [] (-> void)
-  (gc/root! (index))
+  (gc/root! (index)) (gc/root! (clojure-names))
   (install-refusals!)
   (bind/host! "known-classes" (fnptr-of known-op)))
 ;;; Why the compiler refuses a call of a static method or a constructor of a
 ;;; class of Java with N arguments, or nil. The table has what this runtime
 ;;; implements itself, so that a class or a method that is not in it is left
-;;; to the call, which knows whether somebody else provides it. KIND is new or
-;;; static.
+;;; to the call, which knows whether somebody else provides it. KIND is new,
+;;; static, or value for a member that is not called.
 (defn refusal-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (!= n 4) (v/arity! n "member-refusal")
     (let [cls (v/string (load argv)) name (v/string (load (p/index argv 1))) count (v/number (load (p/index argv 2)))
           new (= "new" (v/string (load (p/index argv 3)))) (mut b) (utf/builder)]
-      (cond (or (= "" (line cls)) (!= 0 (prov/static-cell cls name)) (and new (!= 0 (prov/constructor cls)))) 0
+      (cond (= "value" (v/string (load (p/index argv 3)))) (value-refusal cls name)
+            (or (= "" (line cls)) (!= 0 (prov/static-cell cls name)) (and new (!= 0 (prov/constructor cls)))) 0
             ; Every enum has these, with one argument more in java.lang.Enum.
             (or (= name "values") (= name "valueOf")) 0
-            (!= 1 (matches cls name (if new 75 9) count)) 0
+            (let [found (matches cls name (if new 75 9) count)]
+              (not (or (= found 1) (and (= found 0) (not new) (absent? cls name))))) 0
             new (do (format! (mut b) "No matching ctor found for class {}" cls) (v/finish! (mut b)))
             :else (do (format! (mut b) "No matching method {} found taking {} args for class {}" name count cls)
                       (v/finish! (mut b)))))))
+;;; The same for a member that is a value, as Math/PI or Long/parseLong, for which
+;;; the number of arguments is not known.
+(defn value-refusal [(cls String) (name String)] (-> u64)
+  (let [new (= name "new") (mut b) (utf/builder)]
+    (cond (or (= "" (line cls)) (and new (or (!= "" (interface-methods cls)) (!= 0 (prov/constructor cls)))) (and (not new) (!= 0 (prov/static-cell cls name)))) 0
+          (or (= name "values") (= name "valueOf")) 0
+          (if new (or (!= 0 (matches cls "" 75 0)) (= "java.lang.Object" cls)) (or (!= 0 (matches cls name 9 0)) (not (absent? cls name)))) 0
+          new (do (format! (mut b) "Error - no matches found for constructor in class {}" cls) (v/finish! (mut b)))
+          :else (do (format! (mut b) "Error - no matches found for static method {} in class {}" name cls) (v/finish! (mut b))))))
+; Whether the JVM has no static member by this name either, neither in the class
+; nor above it. The table names those that this runtime lacks in an entry N.
+(defn absent? [(cls String) (name String)] (-> bool)
+  (block :done
+    (for [part (split (line cls) "|")]
+      (when (and (!= part "") (= 78 (get part 0)))
+        (let [names (.params (parse part))]
+          (for [i (range 0 (v/length names))]
+            (when (= name (v/string (vec/nth names i))) (return-from :done false)))
+          (return-from :done true))))
+    false))
 ; 0 if a class has no such member, 1 if it has none with that many parameters
 ; and 2 otherwise. WHAT is K for constructors, 9 for static members, of which
 ; a field fits any number, and 1 for the others.
@@ -133,4 +193,20 @@
             (when (or (= k 70) (= count (v/length (.params m)))) (return-from :done 2))
             (set! found 1))))
       found)))
-(defn install-refusals! [] (-> void) (bind/parallel-host! "interface-methods" (fnptr-of interface-op)) (bind/parallel-host! "member-refusal" (fnptr-of refusal-op)))
+;;; Whether an interface has one method without a body, beside those of every object.
+(defn functional? [(cls String)] (-> bool)
+  (let [(mut n) 0]
+    (for [part (split (interface-methods cls) " ")]
+      (unless (or (= part "") (utf/ends? part "?") (= part "equals/1") (= part "hashCode/0") (= part "toString/0")) (set! n (+ n 1))))
+    (= n 1)))
+;;; The receiver X of (Class/.method x), which is no instance of the class: refused as
+;;; the JVM does. Nil is left to the call. All integers are of one class here, and a function
+;;; is not wrapped where it is passed as a functional interface.
+(defn receiver-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 2) (v/arity! n "receiver")
+    (let [cls (v/string (load argv)) x (load (p/index argv 1))]
+      (if (or (= x 0)
+              (and (num/number? x) (or (= cls "java.lang.Integer") (= cls "java.lang.Short") (= cls "java.lang.Byte")))
+              (and (functional? cls) (ty/isa? (ty/of x) "clojure.lang.IFn")))
+          x (err/cast-error! x cls)))))
+(defn install-refusals! [] (-> void) (bind/parallel-host! "receiver" (fnptr-of receiver-op)) (bind/parallel-host! "interface-methods" (fnptr-of interface-op)) (bind/parallel-host! "member-refusal" (fnptr-of refusal-op)))

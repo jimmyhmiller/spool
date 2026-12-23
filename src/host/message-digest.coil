@@ -2,6 +2,7 @@
 ;;; algorithm name, so that the GC never scans it for pointers.
 (module clj.message-digest)
 (import "clj.digests" :as dig)
+(import "clj.throwable" :as err)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
 (import "clj.utf" :as utf)
@@ -33,6 +34,14 @@
           (= 0 n) (v/error! "java.security.NoSuchAlgorithmException" (v/string (v/join (v/string name) " MessageDigest not available")))
           :else (let [s (v/make v/BOX n name (gc/allocate dig/CONTEXT-SIZE true) 0 0)]
                   (if (= (reset! s) v/FAIL) v/FAIL (instance s))))))
+;;; How long this takes says nothing about where two digests differ.
+(defn same [(x u64) (y u64)] (-> u64)
+  (cond (= x y) v/TRUE (or (= x 0) (= y 0)) v/FALSE
+        (or (not (bs/array? x)) (not (bs/array? y))) (err/cast-error! (if (bs/array? x) y x) "[B")
+        (!= (v/length x) (v/length y)) v/FALSE
+        :else (let [(mut all) (: 0 u8)]
+                (for [i (range 0 (v/length x))] (set! all (| all (^ (load (index (bs/ptr-of x) i)) (load (index (bs/ptr-of y) i))))))
+                (v/boolean (= all 0)))))
 (defn update! [(s u64) (x u64)] (-> u64)
   (cond (= x 0) (ub/npe! "input")
         (bs/array? x) (add! s (bs/ptr-of x) (cast u32 (v/length x)))
@@ -47,7 +56,7 @@
 (defn span! [(s u64) (x u64) (offset u64) (count u64) (write bool)] (-> u64)
   (block :done
     (when (= x 0) (return-from :done (v/illegal! "No input buffer given")))
-    (unless (bs/array? x) (return-from :done (v/type-error! "Expected byte[]")))
+    (unless (bs/array? x) (return-from :done (err/cast-error! x "[B")))
     (let [a (ub/integer offset true) b (ub/integer count true)]
       (when (or (= a v/FAIL) (= b v/FAIL)) (return-from :done v/FAIL))
       (let [off (v/number a) n (v/number b)]
@@ -73,3 +82,40 @@
               (v/set-length! out (v/length s))
               (bs/to-array (digest! s (bs/ptr-of out) out))))
           :else (js/bad-call! x name (- n 1)))))
+; The outer digest of an HMAC, of the inner one in AT.
+(defn outer! [(k i64) (at u64) (outer u64) (out (ptr u8))] (-> void)
+  (dig/finish! at k out) (v/move-bytes! at outer dig/CONTEXT-SIZE) (dig/add! at k out (cast u32 k)) (dig/finish! at k out) (do))
+;;; PBKDF2 of RFC 8018 with the HMAC of a digest: the states after the two
+;;; padded keys are made once, and every round begins with copies of them.
+(defn derive! [(k i64) (password u64) (salt u64) (rounds i64) (out (ptr u8)) (size i64)] (-> void)
+  (let [width (if (> k 32) 128 64) (mut inner) (zeroed (array u64 26)) (mut outer) (zeroed (array u64 26)) (mut now) (zeroed (array u64 26))
+        in (p/cast u64 (p/cast (ptr u64) (mut inner))) ex (p/cast u64 (p/cast (ptr u64) (mut outer))) at (p/cast u64 (p/cast (ptr u64) (mut now)))
+        (mut key) (zeroed (array u8 128)) (mut sum) (zeroed (array u8 64)) u (p/cast (ptr u8) (mut sum)) keys (p/cast (ptr u8) (mut key))]
+    (if (> (v/length password) width) (dig/digest! k (bs/ptr-of password) (cast u32 (v/length password)) keys)
+        (for [i (range 0 (v/length password))] (store! (index keys i) (load (index (bs/ptr-of password) i)))))
+    (for [i (range 0 width)] (store! (index keys i) (^ (load (index keys i)) 0x36)))
+    (dig/start! in k) (dig/add! in k keys (cast u32 width))
+    (for [i (range 0 width)] (store! (index keys i) (^ (load (index keys i)) 0x6a)))
+    (dig/start! ex k) (dig/add! ex k keys (cast u32 width))
+    (for [block (range 0 (/ (+ size k -1) k))]
+      (let [from (* block k) n (if (< (- size from) k) (- size from) k) number (+ block 1)
+            (mut tail) (: [(p/cast u8 (& 255 (>> number 24))) (p/cast u8 (& 255 (>> number 16))) (p/cast u8 (& 255 (>> number 8))) (p/cast u8 (& 255 number))] (array u8 4))]
+        (v/move-bytes! at in dig/CONTEXT-SIZE)
+        (dig/add! at k (bs/ptr-of salt) (cast u32 (v/length salt))) (dig/add! at k (p/cast (ptr u8) (mut tail)) 4)
+        (outer! k at ex u)
+        (for [i (range 0 n)] (store! (index out (+ from i)) (load (index u i))))
+        (for [round (range 1 rounds)]
+          (v/move-bytes! at in dig/CONTEXT-SIZE) (dig/add! at k u (cast u32 k))
+          (outer! k at ex u)
+          (for [i (range 0 n)] (store! (index out (+ from i)) (^ (load (index out (+ from i))) (load (index u i))))))))))
+(defn md-size [(name u64)] (-> i64) (size (v/string name)))
+(defn pbkdf2-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [args (slice::new argv n) password (arg args 1) salt (arg args 2) rounds (arg args 3) size (arg args 4)]
+    (if (not (and (= n 5) (v/is? (arg args 0) v/STR) (!= password 0) (bs/array? password) (!= salt 0) (bs/array? salt) (v/is? rounds v/LONG) (v/is? size v/LONG)
+                  (> (v/number rounds) 0) (>= (v/number size) 0) (!= 0 (md-size (arg args 0)))))
+        (v/illegal! "pbkdf2 takes the name of a digest, the bytes of a password and a salt, the number of rounds and that of the bytes")
+        (let [k (md-size (arg args 0)) out (bs/buffer (v/number size))]
+          (v/set-length! out (v/number size))
+          (derive! k password salt (v/number rounds) (bs/ptr-of out) (v/number size))
+          (bs/to-array out)))))
+(defn init! [] (-> void) (bind/host! "pbkdf2" (fnptr-of pbkdf2-op)))

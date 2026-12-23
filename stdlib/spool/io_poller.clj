@@ -756,3 +756,139 @@
      (<= (remaining-ms deadline) 0) :timeout
      (spool.host/fiber?) (wait-fiber-until fd filt deadline)
      :else (wait-thread fd filt deadline))))
+
+;; -- sets of descriptors --------------------------------------------------------
+;; What a Selector waits on: a kqueue or an epoll of its own, whose registrations
+;; stay until they are changed and report readiness for as long as it lasts. A
+;; mask says which directions are of interest or ready: READABLE, WRITABLE, both.
+;; Another thread ends a wait by writing to the set's wake descriptor.
+(def readable 1)
+(def writable 2)
+(def ^:private EV-DELETE 2)
+(def ^:private EPOLL-DEL 2)
+(def ^:private EPOLLET 0x80000000)
+(def ^:private F-SETFD 2)
+(ffi/defcfn c-pipe "pipe" [:pointer] :int)
+(ffi/defcfn c-read "read" [:int :pointer :size_t] :ssize_t)
+(ffi/defcfn c-epoll-ctl-op "epoll_ctl" [:int :int :int :pointer] :int {:capture-native-error true})
+(def ^:private set-events 512)
+
+(defn- need-fd! [fd what]
+  (when (neg? fd) (throw (java.io.IOException. (native/error-message (errno)))))
+  fd)
+
+(defn- set-control! [set op fd mask]
+  (let [ev (ffi/alloc EPOLL-EVENT-SIZE)]
+    (try
+      (ffi/write ev :uint mask)
+      (ffi/write ev :uint fd EPOLL-DATA-OFFSET)
+      (ffi/write ev :uint 0 (+ EPOLL-DATA-OFFSET 4))
+      (c-epoll-ctl-op (:fd set) op fd ev)
+      (finally (ffi/free ev)))))
+
+(defn- set-change! [set fd filt flags]
+  (let [ev (ffi/alloc KEVENT-SIZE)]
+    (try
+      (kevent-put! ev 0 fd filt flags)
+      (c-kevent-change (:fd set) ev 1 ffi/null 0 ffi/null)
+      (finally (ffi/free ev)))))
+
+(defn open-set
+  "A new, empty set of descriptors to wait for."
+  []
+  (when windows?
+    (throw (UnsupportedOperationException. "A selector needs kqueue or epoll, which Windows does not have")))
+  (if macos?
+    (let [ends (ffi/alloc 8)]
+      (try
+        (need-fd! (c-pipe ends) "pipe")
+        (let [r (ffi/read ends :int 0) w (ffi/read ends :int 4)
+              set {:fd (c-kqueue) :listen r :wake w :events (ffi/alloc (* set-events KEVENT-SIZE))}]
+          (doseq [fd [r w]]
+            (c-fcntl fd F-SETFD 1)
+            (c-fcntl fd F-SETFL (bit-or (c-fcntl fd F-GETFL 0) O-NONBLOCK)))
+          (need-fd! (:fd set) "kqueue")
+          (set-change! set r EVFILT-READ (bit-or EV-ADD EV-CLEAR))
+          set)
+        (finally (ffi/free ends))))
+    (let [ep (need-fd! (c-epoll-create1 EFD-CLOEXEC) "epoll")
+          efd (c-eventfd 0 (bit-or EFD-NONBLOCK EFD-CLOEXEC))
+          set {:fd ep :listen efd :wake efd :events (ffi/alloc (* set-events EPOLL-EVENT-SIZE))}]
+      (need-fd! efd "eventfd")
+      (set-control! set EPOLL-ADD efd (bit-or EPOLLIN EPOLLET))
+      set)))
+
+(defn watch!
+  "Change what SET waits for on FD from the mask OLD to the mask NEW. A
+  descriptor that is closed leaves every set by itself."
+  [set fd old new]
+  (when (not= old new)
+    (let [[r e]
+          (if macos?
+            (reduce (fn [answer [bit filt]]
+                      (let [was (pos? (bit-and old bit)) is (pos? (bit-and new bit))]
+                        (if (= was is)
+                          answer
+                          (let [[r _ :as change] (set-change! set fd filt (if is EV-ADD EV-DELETE))]
+                            (if (and is (neg? r)) (reduced change) answer)))))
+                    [0 0] [[readable EVFILT-READ] [writable EVFILT-WRITE]])
+            (let [mask (bit-or (if (pos? (bit-and new readable)) EPOLLIN 0)
+                               (if (pos? (bit-and new writable)) EPOLLOUT 0))]
+              (cond (zero? new) (do (set-control! set EPOLL-DEL fd 0) [0 0])
+                    (zero? old) (set-control! set EPOLL-ADD fd mask)
+                    :else (set-control! set EPOLL-MOD fd mask))))]
+      (when (neg? r) (throw (java.io.IOException. (str (native/error-message e)))))))
+  nil)
+
+(defn- drain! [fd]
+  (when macos?
+    (ffi/with-alloc [b 512]
+      (while (= 512 (c-read fd b 512))))))
+
+(defn- set-poll [{:keys [fd events]} ms]
+  (if macos?
+    (if (nil? ms)
+      (c-kevent fd ffi/null 0 events set-events ffi/null)
+      (ffi/with-alloc [ts 16]
+        (let [ns (ceil-long (* (max 0 ms) 1000000))]
+          (ffi/write ts :int64 (quot ns 1000000000) 0)
+          (ffi/write ts :int64 (rem ns 1000000000) 8))
+        (c-kevent fd ffi/null 0 events set-events ts)))
+    (c-epoll-wait fd events set-events (if (nil? ms) -1 (min (ceil-long (max 0 ms)) 2147483647)))))
+
+(defn wait-set
+  "Wait until a descriptor of SET is ready, the set is woken or the DEADLINE has
+  passed, nil for none, and answer a map from each descriptor that is ready to the
+  mask of its directions. A fiber leaves its thread meanwhile."
+  [set deadline]
+  (if (and (spool.host/fiber?) (not (and deadline (<= (remaining-ms deadline) 0))))
+    (do (wait-ready (:fd set) :read deadline)
+        (recur set (clock-ms)))
+    (let [n (set-poll set (when deadline (remaining-ms deadline)))
+          buf (:events set)]
+      ;; a signal ends the call without an answer
+      (if (and (neg? n) (or (nil? deadline) (pos? (remaining-ms deadline))))
+        (recur set deadline)
+        (loop [i 0 ready {}]
+        (if (< i n)
+          (let [fd (ev-fd buf i)]
+            (if (= fd (:listen set))
+              (do (drain! fd) (recur (inc i) ready))
+              (recur (inc i)
+                     (assoc ready fd (reduce (fn [m f] (bit-or m (if (= f :read) readable writable)))
+                                             (get ready fd 0) (ev-filts buf i))))))
+          ready))))))
+
+(defn wake-set!
+  "End the wait for SET that is under way, or else the next one."
+  [set]
+  (ffi/with-alloc [b 8]
+    (ffi/write b :int64 1)
+    (c-write (:wake set) b 8))
+  nil)
+
+(defn close-set! [set]
+  (forget! (:fd set))
+  (doseq [fd (distinct (map set [:fd :listen :wake]))] (c-close fd))
+  (ffi/free (:events set))
+  nil)

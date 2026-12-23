@@ -402,7 +402,7 @@
           :else (- x))))
 
 (defn NaN? [x]
-  (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))
+  (if (number? x) (not (== x x)) (spool.host/cast-error x "java.lang.Number")))
 
 ;; No distinct host object / undefined types on Spool.
 (defn object? [x] false)
@@ -434,18 +434,17 @@
   (let [bs (get-thread-bindings)]
     (fn [& args] (apply with-bindings* bs f args))))
 
+;; Private in the reference too, but libraries that submit to executors of their
+;; own reach for it.
+(defn- binding-conveyor-fn [f] (bound-fn* f))
+
 (defn thread-bound? [& vars]
   (every? (fn [v] (__thread-bound? v)) vars))
 
 ;; key/val of a non-entry: the reference casts to Map$Entry, so nil is a
 ;; NullPointerException and anything else a ClassCastException.
 (defn- entry-cast-throw [e]
-  (throw (if (nil? e)
-           ;; Named, not empty: an empty message reports as
-           ;; "Unhandled exception (NullPointerException): " and stops, leaving
-           ;; out the one fact the reader needs.
-           (NullPointerException. "nil where a java.util.Map$Entry is required")
-           (ClassCastException. (str "class " (.getName (class e)) " cannot be cast to class java.util.Map$Entry")))))
+  (spool.host/cast-error e "java.util.Map$Entry"))
 (defn key [e] (if (map-entry? e) (nth e 0) (entry-cast-throw e)))
 (defn val [e] (if (map-entry? e) (nth e 1) (entry-cast-throw e)))
 
@@ -624,7 +623,7 @@
     (atom? x) true
     ;; name the class, never the value — an error message must not render an
     ;; arbitrary (possibly infinite) argument.
-    :else (throw (ClassCastException. (str "realized? not supported on: " (class x))))))
+    :else (spool.host/cast-error x "clojure.lang.IPending")))
 
 (defn force [x] (if (delay? x) (deref x) x))
 
@@ -641,7 +640,7 @@
     (seq? coll)
       (if (nil? (seq coll)) (throw (IllegalStateException. "Can't pop empty list"))
         (rest coll))
-    :else (throw (ClassCastException. (str "pop not supported on: " coll)))))
+    :else (spool.host/cast-error coll "clojure.lang.IPersistentStack")))
 
 ;; doall/dorun: realization boundaries. dorun walks (optionally at most n
 ;; steps); doall walks then returns coll.

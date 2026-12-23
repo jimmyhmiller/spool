@@ -61,17 +61,18 @@
 (defn field [v k] (host/ref-get v k))
 (defn type-of [v] (and (host/table? v) (host/ref-get v type-key)))
 
-(defn clock-millis
-  "Current epoch millis honoring a Clock argument (system/fixed/offset/tick), or
-  the wall clock for nil / a non-clock. tick's `now`/`today` pass *clock* here."
-  [c]
-  (if (and (host/table? c) (= :spool.time/clock (host/ref-get c type-key)))
-    (case (field c :kind)
-      :fixed (field c :ms)
-      :offset (+ (clock-millis (field c :base)) (field c :ms))
-      :tick (let [m (clock-millis (field c :base)) dm (field c :ms)] (if (pos? dm) (* (quot m dm) dm) m))
-      (System/currentTimeMillis))
-    (System/currentTimeMillis)))
+(defn local-millis
+  "Milliseconds of now by the clock of the default time zone, from 1970."
+  []
+  (let [ms (System/currentTimeMillis)] (+ ms (.getOffset (java.util.TimeZone/getDefault) ms))))
+
+(defn text-of [x] (when (nil? x) (throw (NullPointerException. "text"))) (str x))
+(defn parse-with
+  "What FROM makes of a text that a DateTimeFormatter parsed."
+  [formatter text from]
+  (when (nil? formatter) (throw (NullPointerException. "formatter")))
+  (.parse ^java.time.format.DateTimeFormatter formatter ^CharSequence text
+          (reify java.time.temporal.TemporalQuery (queryFrom [_ t] (from t)))))
 
 ;; java.time's compareTo answers the first field difference, a magnitude, not
 ;; its sign: LocalDate's is the year difference, then the month's, then the
@@ -122,13 +123,8 @@
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b] (boolean (and (same-type? a b) ((:eq (spec-of a)) a b)))))
   (__register-hash! jt? (fn [v] ((:hash (spec-of v)) v)))
-  ;; java.time values have no reader literal, so pr renders the same as str
-  ;; (time-literals layers #time/… readable printing on top separately).
+  ;; There is no reader literal for them, so pr shows them as it shows any object.
   (__register-str! jt? (fn [v] ((:str (spec-of v)) v)))
-  ;; an enum constant (:enum? in its spec) prints as the JVM's #object form,
-  ;; which the enum model renders over its str
-  (__register-pr!  (fn [v] (and (jt? v) (not (:enum? (spec-of v)))))
-                   (fn [v] ((:str (spec-of v)) v)))
   (__register-compare!
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b]

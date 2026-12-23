@@ -10,9 +10,9 @@
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
                                method-instance-overload-entry method-sig-registered?
-                               member-refusal]]
+                               member-refusal hinted-overload]]
             [spool.analyzer.diagnostics :refer [analysis-error analysis-error-iae current-form-position]]
-            [spool.ir :refer [invoke const coerce-node]]))
+            [spool.ir :refer [invoke const coerce-node local let-node if-node var-ref]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
 ;; The reference compiler gives a loop local the JVM type of its init, and a local
@@ -56,7 +56,7 @@
 ;; var's :tag
 (defn- invoke-jvm-class [f]
   (when (= :var (:op f))
-    (let [tag (some-> (find-var (symbol (str (:ns f)) (str (:name f)))) meta :tag)]
+    (let [tag (some-> (spool.host/find-var (str (:ns f)) (str (:name f))) meta :tag)]
       (cond (nil? tag) "Object"
             ;; the reference evaluates a tag written in a metadata
             ;; map, so core's are classes: (defn not {:tag Boolean})
@@ -238,6 +238,28 @@
   (when cls
     (when-let [msg (member-refusal cls member n kind)]
       (analysis-error-iae :analyze/no-matching-member msg (refusal-symbol head)))))
+;; A null has no type when the program runs, so that a hint alone can say which
+;; overload of a Java class such an argument is for: (Library/show ^String x).
+(defn overload-guard
+  "The node of a call: what CALL makes of the target and the arguments. If a type of an
+  argument selects another overload than a null, one that calls that overload when an
+  argument is nil. CLS is the class, NAME the method or <init>, and TARGET the object,
+  or nil for a static method. FRESH makes a name for a local."
+  [ctx cls name target args env fresh call]
+  (let [types (when (and cls (seq args)) (mapv #(or (node-jclass ctx % env) (jvm-type ctx % env)) args))
+        params (when (and types (every? string? types) (some #(not= "null" %) types))
+                 (hinted-overload cls name (and (nil? target) (not= "<init>" name)) types))]
+    (if (nil? params) (call target args)
+      (let [named (mapv (fn [node] (if (#{:local :const} (:op node)) [nil node] (let [n (fresh)] [[n node] (local n)])))
+                        (if target (into [target] args) args))
+            nodes (mapv second named) target' (when target (first nodes)) args' (if target (subvec nodes 1) nodes)
+            nullable (keep-indexed (fn [i node] (when (and (not= :const (:op node)) (not (jvm-prims (nth types i)))) node)) args')
+            exact (invoke (var-ref "spool.host" "call-overload")
+                          (into [(const cls) (const (if target (str "." name) name)) (const params) (or target' (const nil))] args'))
+            plain (call target' args')
+            node (if (some #(and (= :const (:op %)) (nil? (:val %))) args') exact
+                   (reduce (fn [else a] (if-node (invoke (var-ref "clojure.core" "nil?") [a]) exact else)) plain nullable))]
+        (let-node (vec (keep first named)) node)))))
 ;; HEAD is the call's head form (or "."), named by a refusal.
 (defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
@@ -289,7 +311,7 @@
           (when (vector? args)
             (let [fixed (count (take-while (fn [p] (not= '& p)) args))]
               (when (if (= fixed (count args)) (= n fixed) (>= n fixed)) (:tag (meta args))))))
-        (:arglists (meta (find-var (symbol (str (:ns f)) (str (:name f))))))))
+        (:arglists (meta (spool.host/find-var (str (:ns f)) (str (:name f)))))))
 ;; The function of a call, which a defn has as a local in its own body, as its var.
 (defn- invoked [ctx node env]
   (let [f (:fn node)]
@@ -540,7 +562,7 @@
                                               (if (nil? t) :object t))))))]
     (if (= t :object) nil t)))
 (defn- var-ref-jtype [ctx node]
-  (let [v (find-var (symbol (str (:ns node)) (str (:name node))))
+  (let [v (spool.host/find-var (str (:ns node)) (str (:name node)))
         tag (some-> v meta :tag)]
     (cond (nil? v) :unknown
           ;; the compiler puts the value of a constant in its place
@@ -570,7 +592,10 @@
       :host-call (memo :jt node #(host-call-jtype ctx node env))
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
-      (:loop :try :fn :throw) nil
+      (:loop :try :fn) nil
+      ;; CaseExpr takes no notice of the throw that it adds for no clause.
+      :throw (when (:no-clause node) :recur)
+      :regex "java.util.regex.Pattern"
       (:vector :set :map :quote :bigdec :host-new) (node-jclass ctx node env)
       :unknown)))
 ;; The classes a static call no overload fits reflects on, a primitive as its

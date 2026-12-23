@@ -16,12 +16,14 @@
 (import "clj.objects" :as obj)
 (import "clj.collections" :as col)
 (import "clj.types" :as ty)
+(import "clj.utf" :as utf)
 (import "clj.throwable" :as err)
 (import "clj.bind" :as bind :use [arg opname])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 
 (const TASK "java.util.concurrent.ForkJoinTask")
+(const METHODS "fork join invoke run quietlyJoin quietlyInvoke get getRawResult isCompletedNormally isCompletedAbnormally getException complete completeExceptionally tryUnfork reinitialize cancel isCancelled isDone state resultNow exceptionNow toString")
 (defn task? [(x u64)] (-> bool) (and (!= x 0) (ty/isa? (ty/of x) TASK)))
 (defn compute :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (obj/invoke (v/c self) "compute" []))
@@ -38,6 +40,24 @@
   (task/run! x)
   (while (not (task/done? x))
     (th/await-when! x sched/FOREVER (not (task/done? x)))))
+;;; What ForkJoinTask.adapt makes of a function. A checked exception of it
+;;; comes in a RuntimeException.
+(defn call :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [r (obj/invoke (v/c self) (opname self) [])]
+    (if (!= r v/FAIL) r
+      (let [e (v/take-error!) cl (ty/of e)]
+        (v/raise! (if (or (ty/isa? cl "java.lang.RuntimeException") (ty/isa? cl "java.lang.Error")) e (task/execution-error "java.lang.RuntimeException" e)))))))
+(defn adapt [(args (slice u64))] (-> u64)
+  (let [f (arg args 0) callable (and (= 1 (len args)) (ty/isa? (ty/of f) "java.util.concurrent.Callable"))
+        name (if callable "java.util.concurrent.ForkJoinTask$AdaptedCallable" "java.util.concurrent.ForkJoinTask$AdaptedRunnable")]
+    (cond (or (= 0 (len args)) (> (len args) 2)) (v/illegal! "No matching method adapt found taking that number of args for class java.util.concurrent.ForkJoinTask")
+          (= f 0) (th/exception! "java.lang.NullPointerException")
+          (and (not callable) (not (ty/isa? (ty/of f) "java.lang.Runnable"))) (err/cast-error! f "java.lang.Runnable")
+          :else (let [s (p/cast (ptr task/Task) (gc/allocate (sizeof task/Task) false))]
+                  (set! (.function s) (bind/parallel (bind/address (fnptr-of call)) (if callable "call" "run") f))
+                  (set! (.runnable s) (not callable)) (set! (.supplied s) (arg args 1)) (set! (.status s) task/PENDING)
+                  (obj/parallel name (p/cast u64 s) METHODS (bind/address (fnptr-of method)))))))
+(defn adapted? [(x u64)] (-> bool) (utf/starts? (ty/cls-name (ty/of x)) "java.util.concurrent.ForkJoinTask$"))
 ;;; The result of a finished task. Errors are the original ones.
 (defn outcome [(x u64)] (-> u64)
   (if (= task/ERROR (task/status x)) (v/raise! (.error (task/state x))) (task/outcome x)))
@@ -78,11 +98,12 @@
           (= nm "complete") (do (when (task/settle! s) (task/ready! x task/SUCCESS a 0)) 0)
           (= nm "completeExceptionally") (do (when (task/settle! s) (task/ready! x task/ERROR 0 a)) 0)
           (= nm "tryUnfork") (unfork! x)
-          (= nm "reinitialize") (do (reset! x (ty/isa? (ty/of x) "java.util.concurrent.RecursiveTask")) 0)
+          (= nm "reinitialize") (do (if (adapted? x) (do (set! (.value s) 0) (set! (.error s) 0) (set! (.runner s) 0) (set! (.status s) task/PENDING)) (reset! x (ty/isa? (ty/of x) "java.util.concurrent.RecursiveTask"))) 0)
+          (= nm "run") (do (finish! x) (if (= task/ERROR (task/status x)) (outcome x) 0))
           :else (task/member x nm (subslice-after xs)))))
 (defn subslice-after [(xs (slice u64))] (-> (slice u64)) (slice::new (index (data xs) 1) (- (len xs) 1)))
 (defn install-task! [(cl u64)] (-> void)
-  (obj/extend! cl "fork join invoke quietlyJoin quietlyInvoke get getRawResult isCompletedNormally isCompletedAbnormally getException complete completeExceptionally tryUnfork reinitialize cancel isCancelled isDone state resultNow exceptionNow toString"
+  (obj/extend! cl METHODS
     (bind/address (fnptr-of method)) obj/NOTHING))
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (cond (not (or (= cl "ForkJoinTask") (= cl "RecursiveTask") (= cl "RecursiveAction"))) v/ABSENT
@@ -90,6 +111,7 @@
         (let [a (arg args 0)]
           (if (or (!= 1 (len args)) (task? a)) (all! args)
             (let [items (col/collect a)] (if (or (= items v/FAIL) (= v/FAIL (all! (v/view items)))) v/FAIL a))))
+        (and (= nm "adapt") (= cl "ForkJoinTask")) (adapt args)
         (= nm "inForkJoinPool") (v/boolean (in-pool?))
         (= nm "getPool") (if (in-pool?) (own-pool) 0)
         :else v/ABSENT))
@@ -110,5 +132,7 @@
   (let [cl (ty/named "java.util.concurrent.ForkJoinPool")]
     (for [name (split "invoke submit execute" " ")] (obj/quicken! cl name (bind/address (fnptr-of pool-op)))))
   (obj/parents! TASK "java.util.concurrent.Future java.io.Serializable")
+  (for [name (split "java.util.concurrent.ForkJoinTask$AdaptedCallable java.util.concurrent.ForkJoinTask$AdaptedRunnable" " ")]
+    (obj/parents! name "java.util.concurrent.ForkJoinTask java.util.concurrent.RunnableFuture java.lang.Runnable java.util.concurrent.Future java.io.Serializable"))
   (for [name (split "java.util.concurrent.RecursiveTask java.util.concurrent.RecursiveAction" " ")]
     (obj/parents! name "java.util.concurrent.ForkJoinTask java.util.concurrent.Future java.io.Serializable")))

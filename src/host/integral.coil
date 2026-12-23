@@ -3,6 +3,8 @@
 ;;; and the full unsigned long range are exact.
 (module clj.integral)
 (import "clj.big" :as b :use [Big])
+(import "clj.throwable" :as err)
+(import "clj.big-integer" :as bi)
 (import "clj.system" :as sys)
 (import "clj.value" :as v)
 (import "clj.unicode" :as uc)
@@ -79,7 +81,7 @@
     (cond (= radix v/FAIL) v/FAIL
           (= x 0) (cond decode (ub/npe! "Cannot invoke \"String.isEmpty()\" because \"nm\" is null")
                         ranged (ub/npe! "null") :else (format-error! "Cannot parse null string"))
-          (and (not ranged) (not (v/is? x v/STR))) (v/type-error! "Expected String")
+          (and (not ranged) (not (v/is? x v/STR))) (err/cast-error! x "java.lang.String")
           ranged
           (let [start (ub/integer (arg xs 1) true) end (ub/integer (arg xs 2) true) text (pr/string x)]
             (cond (or (= start v/FAIL) (= end v/FAIL) (= text v/FAIL)) v/FAIL
@@ -143,6 +145,7 @@
   (let [n (len xs) bits (width cl) x (arg xs 0) y (arg xs 1)]
     (cond (= cl "BigInteger")
           (cond (and (= op "valueOf") (= n 1)) (as-big-integer (ub/integer x false))
+                (= op "probablePrime") (bi/drawn true xs)
                 (= op "ZERO") (as-big-integer (v/small 0))
                 (= op "ONE") (as-big-integer (v/small 1))
                 (= op "TWO") (as-big-integer (v/small 2))
@@ -154,13 +157,13 @@
           (= op "SIZE") (v/small bits) (= op "BYTES") (v/small (/ bits 8))
           (= n 0) v/ABSENT
           (or (= op "getInteger") (= op "getLong"))
-          (cond (and (!= 0 x) (not (v/is? x v/STR))) (v/type-error! "Expected string")
+          (cond (and (!= 0 x) (not (v/is? x v/STR))) (err/cast-error! x "java.lang.String")
                 (and (!= 0 y) (not (v/is? y v/LONG))) (ub/no-match! op n)
                 :else (let [raw (sys/property x 0)]
                   (if (= raw 0) y
                       (let [r (parse (v/string raw) 10 bits false true false)]
                         (if (= r v/FAIL) (do (v/take-error!) y) r)))))
-          (or (utf/starts? op "parse") (= op "decode")
+          (or (= op "parseLong") (= op "parseInt") (= op "parseShort") (= op "parseByte") (= op "parseUnsignedLong") (= op "parseUnsignedInt") (= op "decode")
               (and (= op "valueOf") (or (v/is? x v/STR) (= 0 x) (= n 2)))) (parse-args bits op xs)
           (and (= op "valueOf") (= entry "valueOf(reflect)") (not (v/is? x v/LONG))) (ub/no-match! op n)
           :else
@@ -206,7 +209,7 @@
       (let [r (num/parse-int (if (utf/ascii? x) s (v/string (v/finish! (mut out)))) base false)]
         (if (= r 0) (number-error! s base) r)))))
 (defn big-integer [(args (slice u64))] (-> u64)
-  (as-big-integer (parse-big-integer args)))
+  (let [r (bi/drawn false args)] (if (= r v/ABSENT) (as-big-integer (parse-big-integer args)) r)))
 (defn parse-big-integer [(args (slice u64))] (-> u64)
   (let [x (arg args 0) y (arg args 1) n (len args) signed (v/is? x v/ARRAY)
         a (if signed x y) i (if signed 1 2)]
@@ -229,6 +232,9 @@
               shr (Big :neg false :mag (b/shift-right (.mag value) (- 0 n)))]
           (num/integer (if (.neg a) (b/sub (b/negate shr) one) shr) false))))
 (defn extended [(x u64) (name String) (args (slice u64))] (-> u64)
+  (let [r (if (bi/java? x) (bi/member x name args) v/ABSENT)] (if (= r v/ABSENT) (shared x name args) r)))
+; What a BigInteger has in common with other numbers.
+(defn shared [(x u64) (name String) (args (slice u64))] (-> u64)
   (let [n (len args) y (arg args 0)]
     (cond (and (= n 0) (v/is? x v/RATIO) (= name "numerator")) (as-big-integer (v/a x))
           (and (= n 0) (v/is? x v/RATIO) (= name "denominator")) (as-big-integer (v/b x))

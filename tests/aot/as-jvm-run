@@ -1,0 +1,42 @@
+#!/bin/sh
+# Programs that print what the ones in as-jvm/*.out are, which a JVM has printed:
+# tests/aot/as-jvm-run COMPILER [NAME...]
+# The one for PostgreSQL needs its programs, on PATH or in PG_BIN, and is left out without them.
+set -eu
+compiler=$1; shift
+cd "$(dirname "$0")/as-jvm"
+work=$(mktemp -d) server=
+trap '[ -z "$server" ] || "$pg/pg_ctl" -D "$work/data" -m immediate stop > /dev/null; rm -rf "$work"' EXIT
+TZ=America/New_York SPOOL_NO_USER_DEPS=1; export TZ SPOOL_NO_USER_DEPS
+
+start_postgres() {
+  pg=${PG_BIN:-$(dirname "$(command -v initdb || echo /none/initdb)")}
+  for place in /opt/homebrew/opt/postgresql@17/bin /usr/lib/postgresql/*/bin; do [ -x "$pg/initdb" ] || pg=$place; done
+  [ -x "$pg/initdb" ] || return 1
+  # The messages of other versions are not the same.
+  case $("$pg/postgres" --version) in *" 17."*) ;; *) return 1 ;; esac
+  echo secret > "$work/password"
+  "$pg/initdb" -D "$work/data" -U spool --pwfile="$work/password" -A scram-sha-256 -E UTF8 --locale=C > "$work/log" 2>&1 || { cat "$work/log" >&2; exit 1; }
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout "$work/data/server.key" -out "$work/data/server.crt" 2> /dev/null
+  chmod 600 "$work/data/server.key"
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("localhost", 0)); print(s.getsockname()[1])')
+  printf "port = %s\nlisten_addresses = 'localhost'\nunix_socket_directories = ''\nssl = on\nfsync = off\n" "$port" >> "$work/data/postgresql.conf"
+  printf 'host all md5user all md5\nhost all plain all password\nhost all trusted all trust\nhost all all all scram-sha-256\n' > "$work/data/pg_hba.conf"
+  "$pg/pg_ctl" -D "$work/data" -l "$work/log" -w start > /dev/null || { cat "$work/log" >&2; exit 1; }
+  server=yes
+  PGPASSWORD=secret "$pg/psql" -q -h localhost -p "$port" -U spool postgres -c "create database t" -c "set password_encryption = 'md5'; create user md5user password 'pw'" \
+    -c "create user plain password 'pw'; create user trusted" 2> "$work/psql" || { cat "$work/psql" >&2; exit 1; }
+  POSTGRES="jdbc:postgresql://localhost:$port/t?user=spool&password=secret"; export POSTGRES
+}
+
+for name in ${*:-deftype-star overloads mutable-fields private-vars boot-namespaces publish big-integer doseq-modifiers coll-reduce extenders receivers members gen-class cheshire mistakes xml names crypto keys certificates ssl https-clients changes idn exceptions selector filter-streams unsafe dash-fields zone-names jmx sqlite postgres}; do
+  if [ $name = postgres ] && ! start_postgres; then echo "PostgreSQL 17 is not installed, so its driver is not tested" >&2; continue; fi
+  "$compiler" ./$name.clj > "$work/$name" 2>&1 || true
+  diff -a $name.out "$work/$name" >&2 || { echo "Failed: $name" >&2; exit 1; }
+  if [ $name != xml ]; then
+    "$compiler" build ./$name.clj -o "$work/program" > "$work/build" 2>&1 || { cat "$work/build" >&2; exit 1; }
+    "$work/program" > "$work/$name" 2>&1 || true
+    diff -a $name.out "$work/$name" >&2 || { echo "Failed: $name as an executable" >&2; exit 1; }
+  fi
+done
+echo "As the JVM OK"

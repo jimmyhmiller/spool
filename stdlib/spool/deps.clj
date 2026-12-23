@@ -31,6 +31,7 @@
             [grenadine.pom :as grenadine.pom]
             [grenadine.require-deps :as required]
             [grenadine.version :as grenadine.version]
+            [grenadine.xml :as grenadine.xml]
             [spool.deps.edn :as dedn]
             [spool.deps.declarations :as decl]
             [spool.deps.ext :as ext]
@@ -39,6 +40,7 @@
             [spool.deps.cp :as scp]
             [spool.deps.library :as library :refer [info-roots manifest-info read-edn]]
             [spool.deps.path :refer [abspath canonical-path]]
+            [spool.deps.settings :as settings]
             [spool.main.natives :as natives]
             [spool.deps.io :refer [getenv home-dir file-exists? mkdirs! rm-f mv! tmp-dir warn warn-once
                                   sanitize offline?]]
@@ -163,22 +165,29 @@
        (when grenadine-override (abspath base grenadine-override))
        (str (or home ".") "/.m2/repository"))))
 
-(def ^:private default-mvn-repos
+(def ^:private standard-repos
   ;; in the order of tools.deps, so that a name on Clojars can't hide one of Central
-  ["https://repo1.maven.org/maven2" "https://repo.clojars.org"])
+  [["central" "https://repo1.maven.org/maven2"] ["clojars" "https://repo.clojars.org"]])
+(def ^:private default-mvn-repos (mapv second standard-repos))
+;; The names of the repositories by their addresses. ~/.m2/settings.xml has their
+;; passwords and mirrors by name.
+(def ^:private repo-names (atom (into {} (map (fn [[id url]] [url id])) standard-repos)))
 
 (def ^:private ^:dynamic *mvn-repos*
   "Repository base URLs consulted in order, bound by resolve-project from the
   merged deps.edn's :mvn/repos ({\"name\" {:url \"…\"}}, the tools.deps key) —
-  defaults first, then custom repos sorted by name for a deterministic order."
+  Central and Clojars first, then custom repos sorted by name for a deterministic
+  order. A repository named \"central\" or \"clojars\" replaces that one."
   default-mvn-repos)
 
 (defn- mvn-repo-urls [edn]
-  (into default-mvn-repos
-        (keep (fn [[_name m]] (let [u (:url m)]
-                                (when (and u (not-any? #(= % u) default-mvn-repos))
-                                  (str/replace u #"/+$" ""))))
-              (sort-by key (:mvn/repos edn)))))
+  (let [given (:mvn/repos edn)
+        repos (for [[id url] (concat (map (fn [[id url]] [id (if (contains? given id) (:url (get given id)) url)]) standard-repos)
+                                     (map (fn [[id m]] [id (:url m)]) (sort-by key (apply dissoc given (map first standard-repos)))))
+                    :when url]
+                [id (str/replace url #"/+$" "")])]
+    (swap! repo-names into (map (fn [[id url]] [url id])) repos)
+    (vec (distinct (map second repos)))))
 
 (defn- mvn-group [coord] (or (namespace coord) (name coord)))
 
@@ -187,14 +196,25 @@
   (str (str/replace group "." "/") "/" artifact "/" version "/"
        artifact "-" version extension))
 
-;; A repository can be a folder, with a URL like file:///srv/maven.
+;; Fetch URL, a file of one of the repositories, into the file TARGET. A
+;; repository can be a folder, with a URL like file:///srv/maven, and can have a
+;; mirror and a password in the settings of Maven.
 (defn- fetch* [url target]
-  (if-not (str/starts-with? url "file:")
-    (http/fetch* url target)
-    (let [file (java.io.File. (java.net.URI. url))]
-      (if (.exists file)
-        (do (io/copy file (java.io.File. ^String target)) {:outcome :ok})
-        {:outcome :not-found}))))
+  (let [[base id] (first (filter (fn [[base _]] (str/starts-with? url (str base "/"))) @repo-names))
+        {to :url :keys [username] :as server} (when base (settings/route id base))
+        url (if base (str to (subs url (count base))) url)]
+    (if-not (str/starts-with? url "file:")
+      (let [r (http/fetch* url target (when username server))]
+        (if (and (#{401 403} (:status r)) base)
+          (assoc r :error (str "HTTP " (:status r)
+                               (if username
+                                 (str " for the user " username)
+                                 (str ". A repository that asks for a password needs a server with the id " (:id server) " in " (settings/path)))))
+          r))
+      (let [file (java.io.File. (java.net.URI. url))]
+        (if (.exists file)
+          (do (io/copy file (java.io.File. ^String target)) {:outcome :ok})
+          {:outcome :not-found})))))
 
 ;; What a repository says of a file, which it has beside it as FILE.sha1.
 (defn- sha1-of [path]
@@ -202,12 +222,79 @@
                         (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String path))))]
     (apply str (map #(format "%02x" %) digest))))
 
+(def ^:private ^:dynamic *procure-memo* nil)
+(defn- memoized [k f]
+  (if *procure-memo*
+    (if-let [e (find @*procure-memo* k)]
+      (val e)
+      (let [v (f)] (swap! *procure-memo* assoc k v) v))
+    (f)))
+
+;; --- snapshots -----------------------------------------------------------------
+;; What a repository has as 1.0-SNAPSHOT changes. It is asked once a day, or with
+;; -Sforce, whether it has a newer one than the file here, and keeps each under
+;; the time when it was made. A file beside ours is as old as the last question.
+(def ^:private ^:dynamic *force* false)
+(def ^:private printing (Object.))
+(def ^:private day-ms 86400000)
+(defn- snapshot? [path] (str/includes? path "-SNAPSHOT/"))
+(defn- modified [path] (.lastModified (java.io.File. ^String path)))
+(defn- asked [target] (str target ".spool-asked"))
+(defonce ^:private asked-now (atom #{}))        ; those that this process has asked about
+
+(defn- have?
+  "Whether the file TARGET is here, and is not a snapshot to ask about again."
+  [target]
+  (and (file-exists? target)
+       (or (not (snapshot? target)) (offline?) (contains? @asked-now target)
+           (and (not *force*)
+                (< (- (System/currentTimeMillis) (max (modified target) (modified (asked target)))) day-ms)))))
+
+(declare fetch-text)
+(defn- snapshot-metadata
+  "What REPO says of the version in the folder FOLDER of a snapshot: when it was
+  :updated, in milliseconds, and the :names of its files by extension. Nil if it
+  does not have that version."
+  [repo folder]
+  (memoized [:snapshot repo folder]
+    (fn []
+      (when-let [text (fetch-text (str repo "/" folder "/maven-metadata.xml"))]
+        (let [root (grenadine.xml/parse text)
+              children (fn [node tag] (filter #(and (map? %) (= tag (:tag %))) (:content node)))
+              child (fn [node tag] (first (children node tag)))
+              content (fn [node] (when node (str/trim (apply str (filter string? (:content node))))))
+              versioning (child root :versioning)
+              artifact (content (child root :artifactId))
+              version (content (child root :version))
+              snapshot (child versioning :snapshot)
+              updated (content (child versioning :lastUpdated))
+              ;; repositories from before Maven 3 have one name for all files
+              stamp (when-let [t (content (child snapshot :timestamp))]
+                      (str (str/replace version #"SNAPSHOT$" "") t "-" (content (child snapshot :buildNumber))))
+              listed (for [v (children (child versioning :snapshotVersions) :snapshotVersion)
+                           :when (nil? (child v :classifier))]
+                       [(content (child v :extension)) (content (child v :value))])]
+          {:updated (if (re-matches #"\d{14}" (or updated ""))
+                      (.getTime (.parse (doto (java.text.SimpleDateFormat. "yyyyMMddHHmmss") (.setTimeZone (java.util.TimeZone/getTimeZone "UTC"))) updated))
+                      Long/MAX_VALUE)
+           :names (into {} (map (fn [[extension value]] [extension (str artifact "-" value "." extension)]))
+                        (or (seq listed) (when stamp [["jar" stamp] ["pom" stamp]])))})))))
+
+(defn- remote-path
+  "The path in REPO of the file whose path here is RELATIVE."
+  [repo relative]
+  (if-not (snapshot? relative)
+    relative
+    (let [at (str/last-index-of relative "/") folder (subs relative 0 at)
+          named (get (:names (snapshot-metadata repo folder)) (subs relative (inc (str/last-index-of relative "."))))]
+      (if named (str folder "/" named) relative))))
+
 (defn- download!
   "Fetch the file RELATIVE of the repository at REPO into TARGET, and check it
   against its SHA-1 if the repository has one. TARGET appears only when the whole
   file is there. Returns what http/fetch* does."
   [repo relative target]
-  (let [url (str repo "/" relative)
+  (let [url (str repo "/" (remote-path repo relative))
         part (str target ".part-" (System/nanoTime) "-" (rand-int 100000))
         part-sum (str part ".sha1")]
     (mkdirs! (subs target 0 (str/last-index-of target "/")))
@@ -235,13 +322,29 @@
              (when (:status r) (str "HTTP " (:status r)))
              (name (:outcome r))))))
 
-(def ^:private printing (Object.))
+(defn- refresh!
+  "Fetch the snapshot TARGET, which is here, again if a repository has a newer one.
+  One that was made here stays while it is the newest."
+  [relative target]
+  (let [folder (subs relative 0 (str/last-index-of relative "/"))]
+    (doseq [repo *mvn-repos*
+            :let [{:keys [updated]} (try (snapshot-metadata repo folder)
+                                         (catch clojure.lang.ExceptionInfo e (warn "Kept " target ": " (ex-message e)) nil))]
+            :when (and updated (> updated (modified target)))]
+      (let [r (download! repo relative target)]
+        (if (= :ok (:outcome r))
+          (when (str/ends-with? relative ".jar") (locking printing (warn "Downloaded: " relative " from " repo)))
+          (warn "Kept " target ": " (or (repo-failure repo r) "the repository does not have it"))))))
+  (swap! asked-now conj target)
+  (spit (asked target) "")
+  {:path target})
 
 (defn- fetch-now
   "What fetch-from-repos answers, in this thread."
   [relative target]
   (cond
-    (file-exists? target) {:path target}
+    (have? target) {:path target}
+    (file-exists? target) (refresh! relative target)
     (offline?) {:reason (str "not in the local Maven repository: there is no " target ", and SPOOL_OFFLINE is set")}
     :else
     ;; A repository that failed has not said that it lacks the file.
@@ -273,11 +376,23 @@
 (defn- prefetch!
   "Begin to fetch RELATIVE into TARGET, unless it is there or on its way."
   [relative target]
-  (when (and *in-flight* (not (contains? @*in-flight* target)) (not (file-exists? target)))
+  (when (and *in-flight* (not (contains? @*in-flight* target)) (not (have? target)))
     (swap! *in-flight* assoc target
            (future (.acquire ^java.util.concurrent.Semaphore transfers)
                    (try (fetch-now relative target)
                         (finally (.release ^java.util.concurrent.Semaphore transfers)))))))
+
+(defn- fetch-text
+  "The text at URL, or nil if there is none."
+  [url]
+  (let [target (str (tmp-dir) "/spool-mvn-meta-" (System/nanoTime) "-" (rand-int 100000) ".xml")
+        r (fetch* url target)]
+    (try
+      (case (:outcome r)
+        :ok (slurp target)
+        :not-found nil
+        (throw (ex-info (str "Cannot fetch " (repo-failure url r)) {:type :spool.deps/not-fetched :url url})))
+      (finally (rm-f target)))))
 
 (defn- mvn-http-host
   "The host map grenadine.repo asks for: a GET that answers a text."
@@ -287,14 +402,7 @@
      (when (offline?)
        (throw (ex-info (str "Cannot ask " url " for versions: SPOOL_OFFLINE is set. Name an exact :mvn/version.")
                        {:type :spool.deps/offline :url url})))
-     (let [target (str (tmp-dir) "/spool-mvn-meta-" (System/nanoTime) "-" (rand-int 100000) ".xml")
-           r (fetch* url target)]
-       (try
-         (case (:outcome r)
-           :ok {:status 200 :body (slurp target)}
-           :not-found {:status 404}
-           (throw (ex-info (str "Cannot fetch " (repo-failure url r)) {:type :spool.deps/not-fetched :url url})))
-         (finally (rm-f target)))))
+     (if-let [text (fetch-text url)] {:status 200 :body text} {:status 404}))
    :bytes->utf8 identity})
 
 (defn- pom-text
@@ -363,7 +471,7 @@
   whole archive) — the expansion reports every one and aborts at its end."
   [coord version]
   (let [[relative jar] (jar-place coord version)]
-    (if (file-exists? jar)
+    (if (have? jar)
       (do (when-not (getenv "SPOOL_MVNLIBS") (info "using " relative " from the local Maven repository"))
           (archive-or-note! jar coord version))
       (let [{:keys [path reason]} (fetch-from-repos relative jar)]
@@ -464,13 +572,6 @@
 ;; over spool's procurement (ensure-maven / ensure-git / local dirs). Procurement
 ;; is memoized per resolution (*procure-memo*).
 
-(def ^:private ^:dynamic *procure-memo* nil)
-(defn- memoized [k f]
-  (if *procure-memo*
-    (if-let [e (find @*procure-memo* k)]
-      (val e)
-      (let [v (f)] (swap! *procure-memo* assoc k v) v))
-    (f)))
 
 ;; Class files are executable inputs. Follow their dependencies by default.
 (def ^:private ^:dynamic *jvm-deps* true)
@@ -979,9 +1080,9 @@
       (when (file-exists? f)
         (when-let [cached (edn/read-string (slurp f))]
           (when (= (:material cached) material)
-            (if (every? file-exists? (cached-paths (:value cached)))
+            (if (every? have? (cached-paths (:value cached)))
               (:value cached)
-              (do (info "cpcache miss (a cached path no longer exists)")
+              (do (info "cpcache miss (a cached path no longer exists, or is a snapshot to ask about again)")
                   (rm-f f)                         ; stale — don't re-strike
                   nil)))))
       (catch :default _ nil))))
@@ -1051,13 +1152,13 @@
           k (cpcache-file-key material)]
       (if-let [cached (when-not (:force? opts) (cpcache-hit? project-dir k material))]
         (do (info "cpcache hit") cached)
-        (let [r (resolve-deps deps project-dir opts)]
+        (let [r (binding [*force* (boolean (:force? opts))] (resolve-deps deps project-dir opts))]
           (info "cpcache miss")
           (if (resolution-empty? r)
             (info "cpcache not written (nothing resolved)")
             (cpcache-write! project-dir k material r))
           r)))
-    (resolve-deps deps project-dir opts)))
+    (binding [*force* (boolean (:force? opts))] (resolve-deps deps project-dir opts))))
 
 ;; --- dependency tree --------------------------------------------------------
 ;; The trace is a flat log of expansion decisions in traversal order; the tree is
@@ -1214,6 +1315,67 @@
   [path]
   (some-> (read-edn path) dedn/canonicalize))
 
+;; Installed tools. As the Clojure CLI has it, each is a file of its name in the
+;; folder tools beside the user's deps.edn, with the library and its coordinate,
+;; and the tool's own deps.edn says under :tools/usage where its functions are.
+(defn- tools-dir [] (str/replace (user-deps-path) #"deps\.edn$" "tools"))
+
+(defn- tool-file [tool]
+  (when-not (re-matches #"[^/\\]+" (str tool)) (throw (ex-info (str "Not a name for a tool: " tool) {:tool tool})))
+  (str (tools-dir) "/" tool ".edn"))
+
+(defn installed-tools
+  "The names of the installed tools, in order."
+  []
+  (sort (keep #(second (re-matches #"([^.].*)\.edn" %)) (spool.host/list-dir (tools-dir)))))
+
+(defn installed-tool
+  "The :lib and the :coord of the tool named TOOL, or nil if there is none."
+  [tool]
+  (read-edn (tool-file tool)))
+
+(defn save-tool! [tool lib coord]
+  (let [file (tool-file tool)]
+    (mkdirs! (tools-dir))
+    (spit file (binding [*print-namespace-maps* false *print-length* nil *print-level* nil]
+                 (str (pr-str {:lib lib :coord coord}) "\n")))))
+
+(defn forget-tool!
+  "Remove the tool named TOOL. Answers whether there was one."
+  [tool]
+  (let [file (tool-file tool)]
+    (and (file-exists? file) (boolean (rm-f file)))))
+
+(defn- jar-usage [root]
+  (when (and (str/ends-with? root ".jar") (some #{"deps.edn"} (spool.host/zip-entry-names root)))
+    (:tools/usage (edn/read-string (slurp (jar-path root "deps.edn"))))))
+
+(defn tool-usage
+  "Download the library of a tool, unless it is there, and answer its
+  :tools/usage. EDN has the Maven repositories."
+  [edn lib coord]
+  (binding [*mvn-local-repo* (:mvn/local-repo edn)
+            *mvn-repos* (mvn-repo-urls edn)
+            *unresolvable* (atom [])]
+    (let [{:keys [root] :as info} (ext/coord-info lib coord)]
+      (fail-unresolvable!)
+      (or (:tools/usage (:edn info)) (when root (jar-usage root)) {}))))
+
+(defn user-edn
+  "The deps.edn of the user, or an empty map."
+  []
+  (or (read-deps-file (user-deps-path)) {}))
+
+(defn- tool-args
+  "What -Tname stands for, as the alias of a tool would say it."
+  [edn tool]
+  (if (= "tools" tool)
+    {:replace-deps {} :replace-paths ["."] :ns-default 'spool.tools}
+    (if-let [{:keys [lib coord]} (installed-tool tool)]
+      (merge {:replace-deps {lib coord} :replace-paths ["."]}
+             (select-keys (tool-usage edn lib coord) [:ns-default :ns-aliases]))
+      (throw (ex-info (str "Unknown tool: " tool) {:tool tool})))))
+
 ;; bb.edn — babashka's project file, read for the same :paths / :deps / :tasks
 ;; keys deps.edn carries. Two shapes, and which one a project has decides how
 ;; far bb.edn reaches:
@@ -1289,6 +1451,11 @@
                  ", which names no library the project or its dependencies declare"))
     kept))
 
+;; What the deps.edn of the Clojure CLI's installation has for every project.
+(def ^:private root-edn
+  '{:aliases {:deps {:replace-paths [] :replace-deps {} :ns-default spool.deps.api :ns-aliases {help spool.deps.help}}
+              :test {:extra-paths ["test"]}}})
+
 (defn- read-project-edns
   "The project files resolve-project reads, merged: {:edn the merged deps.edn
   chain, :bb-edn the project's bb.edn, :bb-extra the bb.edn whose paths/deps
@@ -1307,7 +1474,7 @@
                    (try (read-deps-file (user-deps-path))
                         (catch :default e (warn (ex-message e)) nil)))
         local-edn (read-local-edn project-dir repro?)]
-    {:edn (dedn/merge-edns [user-edn project-edn (dissoc local-edn :spool/native)
+    {:edn (dedn/merge-edns [root-edn user-edn project-edn (dissoc local-edn :spool/native)
                             (some-> extra-edn dedn/canonicalize)])
      :local-natives (local-natives project-dir local-edn)
      :bb-edn bb-edn
@@ -1500,9 +1667,10 @@
   ([project-dir] (resolve-project project-dir []))
   ([project-dir alias-kws] (resolve-project project-dir alias-kws nil))
   ([project-dir alias-kws extra-edn] (resolve-project project-dir alias-kws extra-edn nil))
-  ([project-dir alias-kws extra-edn {:keys [tool? repro? trace? graph? cp tasks? force?]}]
+  ([project-dir alias-kws extra-edn {:keys [tool? tool repro? trace? graph? cp tasks? force?]}]
    (let [{:keys [edn bb-extra] :as edns} (read-project-edns project-dir extra-edn repro? tasks?)
-         argmap (dedn/combine-aliases edn alias-kws)
+         argmap (cond-> (dedn/combine-aliases edn alias-kws)
+                  tool (dedn/merge-alias-maps (tool-args edn tool)))
          _ (warn-undeclared-aliases! edn alias-kws)
          project-paths (project-paths-for edn argmap bb-extra tool?)
          project-roots (map #(abspath project-dir %) project-paths)
@@ -1684,6 +1852,56 @@
                           (catch clojure.lang.ExceptionInfo e
                             (when-not (= :grenadine.repo/version-not-found (:type (ex-data e))) (throw e))))]
     {:mvn/version version}))
+
+(defn project-edn
+  "The deps.edn of the project in DIR merged with that of the user."
+  [dir]
+  (:edn (read-project-edns dir nil false false)))
+
+(defn alias-sources
+  "The aliases of the project in DIR to the files that have them: :root, :user
+  and :project."
+  [dir]
+  (reduce (fn [m [source edn]] (reduce #(update %1 %2 (fnil conj []) source) m (keys (:aliases edn))))
+          {} [[:root root-edn]
+              [:user (when-not (getenv "SPOOL_NO_USER_DEPS") (read-deps-file (user-deps-path)))]
+              [:project (merge-with merge (read-deps-file (str dir "/deps.edn")) (read-local-edn dir false))]]))
+
+(defn coord-summary
+  "A library and its version, tag, commit or folder."
+  [lib {:keys [git/tag git/sha mvn/version local/root]}]
+  (str lib " " (or version tag (some-> sha (subs 0 7)) root)))
+
+(defn located
+  "COORD of the library LIB with the whole commit of its tag, or the whole path of
+  its folder."
+  [lib coord]
+  (let [{:keys [git/tag git/sha git/url local/root]} coord]
+    (cond
+      root (assoc coord :local/root (canonical-path (abspath "." root)))
+      (or tag sha)
+      (let [url (or url (git/infer-git-url lib)
+                    (throw (ex-info (str "Git library " lib " has no :git/url, and its name does not tell one") {:lib lib :coord coord})))]
+        (assoc coord :git/sha
+               (if sha
+                 (git/resolve-git-sha lib url coord)
+                 (or (git/tag-sha url tag)
+                     (throw (ex-info (str "Tag " tag " not found in " url) {:lib lib :coord coord}))))))
+      :else coord)))
+
+(defn versions-of
+  "The coordinates of LIB that the repositories of EDN have, and that its git
+  repository has tags for if its name tells where that is, the oldest first."
+  [edn lib]
+  (let [by-version (fn [version-of xs] (sort-by version-of grenadine.version/compare-versions xs))
+        path (str (str/replace (mvn-group lib) "." "/") "/" (name lib) "/maven-metadata.xml")
+        found (set (mapcat (fn [repo] (some->> (fetch-text (str repo "/" path)) (re-seq #"<version>\s*([^<\s]+)\s*</version>") (map second)))
+                           (mvn-repo-urls edn)))
+        url (git/infer-git-url lib)]
+    (concat (map (fn [v] {:mvn/version v}) (by-version identity found))
+            (when url
+              (map (fn [[tag sha]] {:git/tag tag :git/sha (subs sha 0 7)})
+                   (by-version #(str/replace (first %) #"^v" "") (git/release-tags url)))))))
 
 (defn add-deps
   "Resolve an inline deps map and add the resulting source roots to the loader,

@@ -190,6 +190,38 @@ str-or-pattern."
   `(doseq [v# (dir-fn '~nsname)]
      (println v#)))
 
+(defn- form-at
+  "The text of the form that begins at a line of what READER reads."
+  [^java.io.Reader reader line cljc?]
+  (with-open [rdr (java.io.LineNumberReader. reader)]
+    (dotimes [_ (dec line)] (.readLine rdr))
+    (let [text (StringBuilder.)
+          pbr (proxy [java.io.PushbackReader] [rdr]
+                (read [] (let [i (proxy-super read)]
+                           (.append text (char i))
+                           i)))]
+      (if (= :unknown *read-eval*)
+        (throw (IllegalStateException. "Unable to read source while *read-eval* is :unknown."))
+        (read (if cljc? {:read-cond :allow} {}) (java.io.PushbackReader. pbr)))
+      (str text))))
+
+(defn- coil-at
+  "The text of the definition in Coil that has a line. The next one, or its comment, ends it."
+  [^java.io.Reader reader line]
+  (with-open [rdr (java.io.BufferedReader. reader)]
+    (let [begins? #(re-find #"^[(;]" %)
+          [before after] (split-at line (line-seq rdr))
+          [start & more] (concat (drop (or (last (keep-indexed (fn [i s] (when (begins? s) i)) before)) 0) before) after)]
+      (.trim ^String (apply str (interpose "\n" (cons start (take-while (complement begins?) more))))))))
+
+(defn- found-source
+  "The source of a var of clojure.core, or of one without a file. Metadata in clojure.core has the
+  lines of Clojure's own core.clj, so the place of the definition here is looked for."
+  [v]
+  (when-let [{:keys [^String file line]} ((requiring-resolve 'spool.ide.symbols/place) v)]
+    (let [reader (java.io.InputStreamReader. (.openStream (java.net.URL. file)))]
+      (if (.endsWith file ".coil") (coil-at reader line) (form-at reader line false)))))
+
 (defn source-fn
   "Returns a string of the source code for the given symbol, if it can
   find it.  This requires that the symbol resolve to a Var defined in
@@ -200,20 +232,11 @@ str-or-pattern."
   Example: (source-fn 'filter)"
   [x]
   (when-let [v (resolve x)]
-    (when-let [filepath (:file (meta v))]
-      (when-let [strm (.getResourceAsStream (clojure.lang.RT/baseLoader) filepath)]
-        (with-open [rdr (java.io.LineNumberReader. (java.io.InputStreamReader. strm))]
-          (dotimes [_ (dec (:line (meta v)))] (.readLine rdr))
-          (let [text (StringBuilder.)
-                pbr (proxy [java.io.PushbackReader] [rdr]
-                      (read [] (let [i (proxy-super read)]
-                                 (.append text (char i))
-                                 i)))
-                read-opts (if (.endsWith ^String filepath "cljc") {:read-cond :allow} {})]
-            (if (= :unknown *read-eval*)
-              (throw (IllegalStateException. "Unable to read source while *read-eval* is :unknown."))
-              (read read-opts (java.io.PushbackReader. pbr)))
-            (str text)))))))
+    (if (and (var? v) (or (= 'clojure.core (ns-name (:ns (meta v)))) (nil? (:file (meta v)))))
+      (found-source v)
+      (when-let [filepath (:file (meta v))]
+        (when-let [strm (.getResourceAsStream (clojure.lang.RT/baseLoader) filepath)]
+          (form-at (java.io.InputStreamReader. strm) (:line (meta v)) (.endsWith ^String filepath "cljc")))))))
 
 (defmacro source
   "Prints the source code for the given symbol, if it can find it.

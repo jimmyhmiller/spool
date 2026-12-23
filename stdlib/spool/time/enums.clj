@@ -25,36 +25,52 @@
                   (.split nm "_"))))
 
 ;; ---- localized names -----------------------------------------------------------
-;; Month / DayOfWeek .getDisplayName(TextStyle, Locale) and ChronoField
-;; .getDisplayName(Locale), from the :date-names and :field-names extension
-;; points: core carries ROOT, jolt-lang/time the other locales (RFC 0008). A
-;; Locale renders as its id. A provider without narrow forms gets the format
-;; name's first letter, which is CLDR's narrow form in every locale measured;
-;; one without standalone forms gets the format forms.
-(defn- locale-id [l]
-  (when (nil? l) (throw (spool.host/throwable "java.lang.NullPointerException" "locale")))
-  ;; the data's key is the BCP-47-style id (language-Script-COUNTRY-variant); a
-  ;; Locale prints the JDK's toString (en_US, zh_TW_#Hant)
-  (let [s (str l) h (.indexOf s "_#")
-        base (if (neg? h) s (subs s 0 h))
-        script (if (neg? h) "" (subs s (+ h 2)))
-        [lang & more] (str/split base #"_" -1)]
-    (str/join "-" (remove empty? (concat [lang script] more)))))
-(defn- text-name [kind i style l]
-  (when (nil? style) (throw (spool.host/throwable "java.lang.NullPointerException" "style")))
-  (let [id (locale-id l)
-        d (spool.host/extension-value :date-names id)
-        st (str style)
-        standalone? (.endsWith st "_STANDALONE")
-        k (fn [suffix] (keyword (str (name kind) suffix)))
-        pick (fn [ks] (some (fn [key] (let [v (get d key)] (when v (nth v i nil)))) ks))]
-    (cond
-      (.startsWith st "FULL") (pick (if standalone? [(k "-standalone") kind] [kind]))
-      (.startsWith st "SHORT") (pick (if standalone? [(k "-short-standalone") (k "-short")] [(k "-short")]))
-      :else (or (pick [(k "-narrow")])
-                (if (and (= id "") (= kind :months))
-                  (str (inc i))
-                  (let [full (pick [kind])] (.toUpperCase (subs full 0 1))))))))
+;; The names of a locale come from the date formats of ICU: a date that has the value is
+;; written with a pattern of one field.
+(def ^:private names (atom {}))
+(defn- given [what x] (when (nil? x) (throw (NullPointerException. what))) x)
+(defn localized
+  "What a pattern of a date format writes for a time of UTC, in milliseconds, in a locale."
+  [pattern ms locale]
+  (let [root (= "" (str (given "locale" locale)))
+        ;; Java's locale without a language has the short names of English, and numbers for narrow months.
+        [pattern locale letters] (if-not root [pattern locale nil]
+                                   (case pattern ("MMMMM" "LLLLL") ["M" locale nil] ("EEEEE" "ccccc") ["EEE" locale 1] "cccc" ["ccc" locale nil]
+                                         ("QQQQ" "qqqq") ["QQQ" locale nil] ("B" "BBBB" "BBBBB") ["a" locale nil] [pattern locale nil]))
+        ;; It is only noon at 12:00, which the host looks at if the pattern has minutes.
+        period (str/starts-with? pattern "B") pattern (if period (str pattern "'|'mm") pattern)
+        key [pattern ms letters (str locale)]]
+    (or (get @names key)
+        (let [f (java.text.SimpleDateFormat. ^String pattern ^java.util.Locale locale)]
+          (.setTimeZone f (java.util.TimeZone/getTimeZone "UTC"))
+          (let [s (.format f (java.util.Date. (long ms))) s (cond letters (subs s 0 letters) period (subs s 0 (str/index-of s "|")) :else s)] (swap! names assoc key s) s)))))
+(def style-pattern
+  "The pattern of a locale for a date, a time or both, by the numbers of their styles: 0 is
+  full, 3 is short, and -1 is none."
+  (memoize
+    (fn [date time locale]
+      (let [of #(spool.host/date-pattern locale %1 %2)]
+        (if (or (neg? date) (neg? time)) (of date time)
+            ;; What a locale has between them: before it is the short date, and after it the short time.
+            (let [both (of 3 3) d (of 3 -1) t (of -1 3) i (str/index-of both d) j (str/index-of both t)]
+              (if-not (and i j) (of date time)
+                      (let [[first-at first-text first-style] (if (< i j) [i d (of date -1)] [j t (of -1 time)])
+                            [second-at second-text second-style] (if (< i j) [j t (of -1 time)] [i d (of date -1)])]
+                        (str (subs both 0 first-at) first-style (subs both (+ first-at (count first-text)) second-at) second-style
+                             (subs both (+ second-at (count second-text))))))))))))
+(defn style-kind
+  "[:full or :short or :narrow, and whether the name stands alone] of a TextStyle."
+  [style]
+  (let [s (str (given "style" style))]
+    [(cond (str/starts-with? s "FULL") :full (str/starts-with? s "SHORT") :short :else :narrow) (str/ends-with? s "STANDALONE")]))
+(defn- text-name
+  "The name of the month or the day of the week that is I days or months after the first."
+  [kind i style locale]
+  (let [[size alone] (style-kind style)
+        n (case size :full 4 :short 3 :narrow 5)
+        ;; 2018 began with a Monday.
+        [letter day] (if (= kind :months) [(if alone "L" "M") (impl/days-from-civil 2018 (inc i) 1)] [(if alone "c" "E") (+ 17532 i)])]
+    (localized (apply str (repeat n letter)) (* 86400000 day) locale)))
 
 ;; ---- Month ------------------------------------------------------------------
 
@@ -207,10 +223,7 @@
    "toString"  cf-display
    "ordinal"   (fn [f] (u/chrono-field-index (cf-name f)))
    "compareTo" compare
-   ;; CLDR names some fields per locale (DAY_OF_WEEK, MONTH_OF_YEAR, …); the
-   ;; rest are their toString in every locale
-   "getDisplayName" (fn [f l] (get (:names (spool.host/extension-value :field-names (locale-id l)))
-                                   (cf-name f) (cf-display f)))
+   "getDisplayName" (fn [f l] (given "locale" l) (cf-display f))
    "isDateBased" (fn [f] (contains? u/date-based-fields (cf-name f)))
    "isTimeBased" (fn [f] (not (or (contains? u/date-based-fields (cf-name f))
                                   (contains? #{"INSTANT_SECONDS" "OFFSET_SECONDS"} (cf-name f)))))
@@ -225,23 +238,60 @@
 (defn value-range [smin lmin smax lmax]
   (impl/value :spool.time/value-range {:smin smin :lmin lmin :smax smax :lmax lmax}))
 
+(defn- range-string [r]
+  (let [[a b c d] (map #(impl/field r %) [:smin :lmin :smax :lmax])]
+    (str a (when (not= a b) (str "/" b)) " - " c (when (not= c d) (str "/" d)))))
+(defn- valid? [r v] (<= (impl/field r :smin) v (impl/field r :lmax)))
+(defn- invalid-value [r v field]
+  (spool.host/throwable "java.time.DateTimeException" (str "Invalid value" (when field (str " for " field)) " (valid values " (range-string r) "): " v)))
+
+;; Each field's range, and the units that it counts and counts within.
+(def ^:private field-facts
+  (let [month (* 12 999999999)]
+    {"NANO_OF_SECOND" [0 999999999 "NANOS" "SECONDS"] "NANO_OF_DAY" [0 86399999999999 "NANOS" "DAYS"]
+     "MICRO_OF_SECOND" [0 999999 "MICROS" "SECONDS"] "MICRO_OF_DAY" [0 86399999999 "MICROS" "DAYS"]
+     "MILLI_OF_SECOND" [0 999 "MILLIS" "SECONDS"] "MILLI_OF_DAY" [0 86399999 "MILLIS" "DAYS"]
+     "SECOND_OF_MINUTE" [0 59 "SECONDS" "MINUTES"] "SECOND_OF_DAY" [0 86399 "SECONDS" "DAYS"]
+     "MINUTE_OF_HOUR" [0 59 "MINUTES" "HOURS"] "MINUTE_OF_DAY" [0 1439 "MINUTES" "DAYS"]
+     "HOUR_OF_AMPM" [0 11 "HOURS" "HALF_DAYS"] "CLOCK_HOUR_OF_AMPM" [1 12 "HOURS" "HALF_DAYS"]
+     "HOUR_OF_DAY" [0 23 "HOURS" "DAYS"] "CLOCK_HOUR_OF_DAY" [1 24 "HOURS" "DAYS"] "AMPM_OF_DAY" [0 1 "HALF_DAYS" "DAYS"]
+     "DAY_OF_WEEK" [1 7 "DAYS" "WEEKS"] "ALIGNED_DAY_OF_WEEK_IN_MONTH" [1 7 "DAYS" "WEEKS"] "ALIGNED_DAY_OF_WEEK_IN_YEAR" [1 7 "DAYS" "WEEKS"]
+     "DAY_OF_MONTH" [1 [28 31] "DAYS" "MONTHS"] "DAY_OF_YEAR" [1 [365 366] "DAYS" "YEARS"] "EPOCH_DAY" [-365243219162 365241780471 "DAYS" "FOREVER"]
+     "ALIGNED_WEEK_OF_MONTH" [1 [4 5] "WEEKS" "MONTHS"] "ALIGNED_WEEK_OF_YEAR" [1 53 "WEEKS" "YEARS"]
+     "MONTH_OF_YEAR" [1 12 "MONTHS" "YEARS"] "PROLEPTIC_MONTH" [(- month) (+ month 11) "MONTHS" "FOREVER"]
+     "YEAR_OF_ERA" [1 [999999999 1000000000] "YEARS" "FOREVER"] "YEAR" [-999999999 999999999 "YEARS" "FOREVER"] "ERA" [0 1 "ERAS" "FOREVER"]
+     "INSTANT_SECONDS" [Long/MIN_VALUE Long/MAX_VALUE "SECONDS" "FOREVER"] "OFFSET_SECONDS" [-64800 64800 "SECONDS" "FOREVER"]}))
+(def ^:private field-ranges
+  (into {} (map (fn [[f [low high]]] (let [[small large] (if (vector? high) high [high high])] [f (value-range low low small large)]))) field-facts))
+(defn field-range "The range of a field, by the name of its constant." [f] (get field-ranges f))
+(defn check-valid "V, a valid value of the field with that name, or the exception of Java." [f v]
+  (let [r (field-range f)] (if (valid? r v) v (throw (invalid-value r v (chrono-field f))))))
+
+(__register-class-methods! :spool.time/chrono-field
+  {"range" #(field-range (cf-name %))
+   "checkValidValue" #(check-valid (cf-name %1) (u/->long %2)) "checkValidIntValue" #(check-valid (cf-name %1) (u/->long %2))
+   "getBaseUnit" #(chrono-unit (nth (field-facts (cf-name %)) 2)) "getRangeUnit" #(chrono-unit (nth (field-facts (cf-name %)) 3))})
+
 (impl/register-type! :spool.time/value-range
-  {:eq   (fn [a b] (and (= (impl/field a :lmin) (impl/field b :lmin))
-                        (= (impl/field a :lmax) (impl/field b :lmax))))
-   :hash (fn [r] (hash [(impl/field r :lmin) (impl/field r :lmax)]))
-   :str  (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))
+  {:eq   (fn [a b] (every? #(= (impl/field a %) (impl/field b %)) [:smin :lmin :smax :lmax]))
+   :hash (fn [r] (hash (mapv #(impl/field r %) [:smin :lmin :smax :lmax])))
+   :str  range-string
    :cmp  nil
    :classes #{"java.time.temporal.ValueRange" "ValueRange" "java.io.Serializable" "Serializable"}})
 
 (__register-class-methods! :spool.time/value-range
-  {"getMinimum" (fn [r] (impl/field r :lmin))
+  {"getMinimum" (fn [r] (impl/field r :smin))
    "getLargestMinimum" (fn [r] (impl/field r :lmin))
    "getSmallestMaximum" (fn [r] (impl/field r :smax))
    "getMaximum" (fn [r] (impl/field r :lmax))
    "isFixed" (fn [r] (and (= (impl/field r :smin) (impl/field r :lmin))
                           (= (impl/field r :smax) (impl/field r :lmax))))
-   "isValidValue" (fn [r v] (let [x (u/->long v)] (and (>= x (impl/field r :lmin)) (<= x (impl/field r :lmax)))))
-   "toString" (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))})
+   "isIntValue" (fn [r] (and (<= Integer/MIN_VALUE (impl/field r :smin)) (<= (impl/field r :lmax) Integer/MAX_VALUE)))
+   "isValidIntValue" (fn [r v] (and (<= Integer/MIN_VALUE (impl/field r :smin)) (<= (impl/field r :lmax) Integer/MAX_VALUE) (valid? r v)))
+   "isValidValue" (fn [r v] (valid? r (u/->long v)))
+   "checkValidValue" (fn [r v f] (if (valid? r v) v (throw (invalid-value r v f))))
+   "checkValidIntValue" (fn [r v f] (if (valid? r v) v (throw (invalid-value r v f))))
+   "toString" range-string})
 
 (statics! ["ValueRange" "java.time.temporal.ValueRange"]
   {"of" (fn ([mn mx] (value-range (u/->long mn) (u/->long mn) (u/->long mx) (u/->long mx)))

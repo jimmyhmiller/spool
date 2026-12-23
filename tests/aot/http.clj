@@ -1,0 +1,52 @@
+;; URLs of http, against the server of http-server.py, whose port is the argument.
+(ns http
+  (:require [clojure.java.io :as io] [clojure.string :as str])
+  (:import (java.net HttpURLConnection URL)))
+(def port (or (first *command-line-args*) (System/getenv "HTTP_PORT")))
+(defn at [path] (str "http://127.0.0.1:" port path))
+(defn message [f] (try (f) (catch Throwable e [(class e) (ex-message e)])))
+(defn open ^HttpURLConnection [path] (.openConnection (URL. (at path))))
+(defmacro check [expected actual] `(let [e# ~expected a# ~actual] (when-not (= e# a#) (println "FAILED" '~actual "\n  expected" (pr-str e#) "\n  actual  " (pr-str a#)))))
+
+(check "héllo" (slurp (at "/hello")))
+(check "héllo" (slurp (URL. (at "/hello"))))
+(check ["héllo"] (with-open [r (io/reader (at "/hello"))] (vec (line-seq r))))
+(check "héllo" (slurp (.openStream (URL. (at "/hello")))))
+(check (str "one" (apply str (repeat 5000 "two")) "three") (slurp (at "/chunked")))
+(check "to the end" (slurp (at "/until-close")))
+(check "" (slurp (at "/204")))
+(check [java.io.FileNotFoundException (at "/none")] (message #(slurp (at "/none"))))
+(check [java.io.IOException (str "Server returned HTTP response code: 500 for URL: " (at "/500"))] (message #(slurp (at "/500"))))
+(check "GET /echo/moved null null|" (str/replace (slurp (at "/moved")) "None" "null"))
+(check [java.net.ProtocolException "Server redirected too many times (20)"]
+       (update (message #(slurp (at "/loop"))) 1 #(re-find #"Server redirected too many times.*?\(20\)" (str (str/replace % #"\s+" " ")))))
+(check java.net.ConnectException (first (message #(slurp "http://127.0.0.1:1/"))))
+(check java.net.UnknownHostException (first (message #(slurp "http://no-such-host.invalid/"))))
+
+(let [c (open "/hello")]
+  (check true (instance? HttpURLConnection c))
+  (check [200 "OK" 6 "text/plain; charset=utf-8" "2" 784903526000 nil 7]
+         [(.getResponseCode c) (.getResponseMessage c) (.getContentLength c) (.getContentType c) (.getHeaderField c "x-a")
+          (.getLastModified c) (.getHeaderField c "none") (.getHeaderFieldInt c "none" 7)])
+  (check "HTTP/1.1 200 OK" (.getHeaderField c 0))
+  (check nil (.getHeaderFieldKey c 0))
+  (check #{"1" "2"} (set (get (.getHeaderFields c) "X-A")))
+  (check ["HTTP/1.1 200 OK"] (get (.getHeaderFields c) nil))
+  (check nil (.getErrorStream c))
+  (check IllegalStateException (first (message #(.setRequestProperty c "a" "b"))))
+  (check "héllo" (slurp (.getInputStream c))))
+(let [c (doto (open "/500") .getResponseCode)] (check [500 "broken"] [(.getResponseCode c) (slurp (.getErrorStream c))]))
+(let [c (doto (open "/echo") (.setDoOutput true) (.setRequestProperty "X-T" "old") (.setRequestProperty "x-t" "a"))]
+  (with-open [o (.getOutputStream c)] (io/copy "the body" o))
+  (check "POST /echo a None|the body" (slurp (.getInputStream c)))
+  (check "POST" (.getRequestMethod c)))
+(doseq [m ["PUT" "DELETE"]]
+  (check (str m " /echo None None|") (slurp (.getInputStream (doto (open "/echo") (.setRequestMethod m))))))
+(check [200 ""] (let [c (doto (open "/hello") (.setRequestMethod "HEAD"))] [(.getResponseCode c) (slurp (.getInputStream c))]))
+(check [java.net.ProtocolException "Invalid HTTP method: BREW"] (message #(.setRequestMethod (open "/") "BREW")))
+(check java.net.ProtocolException (first (message #(.getOutputStream (open "/")))))
+(check [302 "echo/moved"] (let [c (doto (open "/moved") (.setInstanceFollowRedirects false))] [(.getResponseCode c) (.getHeaderField c "location")]))
+(let [c (doto (open "/slow") (.setReadTimeout 200))] (check [java.net.SocketTimeoutException "Read timed out"] (message #(.getResponseCode c))))
+(check IllegalArgumentException (first (message #(.setRequestProperty (open "/") "a" "b\r\nc: d"))))
+(println "HTTP OK")
+(shutdown-agents)

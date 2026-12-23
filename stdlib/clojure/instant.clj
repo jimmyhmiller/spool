@@ -190,3 +190,13 @@
   this var as the value for the 'inst key. The timezone offset will be used to
   convert into UTC."
   (partial parse-timestamp (validated construct-timestamp)))
+
+;; Older versions of Fipp format with these, though they are private.
+(defn- utc-formats [pattern]
+  (ThreadLocal/withInitial
+    (reify java.util.function.Supplier
+      (get [_]
+        (doto (java.text.SimpleDateFormat. ^String pattern)
+          (.setTimeZone (java.util.TimeZone/getTimeZone "GMT")))))))
+(def ^:private thread-local-utc-date-format (utc-formats "yyyy-MM-dd'T'HH:mm:ss.SSS-00:00"))
+(def ^:private thread-local-utc-timestamp-format (utc-formats "yyyy-MM-dd'T'HH:mm:ss"))

@@ -26,6 +26,27 @@
         (show "tests" (lambda () (nrepl-dict-get (cider-nrepl-send-sync-request (list "op" "test" "ns" "user" "session" (cider-nrepl-eval-session))) "summary")))
         (show "error" (lambda () (nrepl-dict-get (cider-nrepl-sync-request:eval "(/ 1 0)") "err")))
         (show "state" (lambda () (with-current-buffer (cider-current-repl) (nrepl-dict-get-in cider-repl-ns-cache '("user" "interns")))))
+;; What C-c C-p shows, for a width, for a limit on the size, and as a comment.
+        (cl-flet ((printed (form columns &optional quota)
+                    (let ((cider-print-fn 'pprint) (cider-print-quota quota) (parts nil) (done nil) (n 0))
+                      (cider-nrepl-request:eval form
+                        (lambda (r) (when (nrepl-dict-get r "value") (push (nrepl-dict-get r "value") parts))
+                          (when (member "nrepl.middleware.print/truncated" (nrepl-dict-get r "status")) (push 'cut parts))
+                          (when (member "done" (nrepl-dict-get r "status")) (setq done t)))
+                        "user" nil nil (seq-mapcat #'identity (cider--nrepl-print-request-map columns)))
+                      (while (and (not done) (< n 50)) (accept-process-output nil 0.05) (setq n (1+ n)))
+                      (reverse parts))))
+          (show "pprint" (lambda () (printed "{:name \"Ada\" :langs [:clojure :coil] :born 1815}" 30)))
+          (show "pprint wide" (lambda () (printed "{:name \"Ada\" :langs [:clojure :coil] :born 1815}" 100)))
+          (show "pprint cut" (lambda () (printed "(range 1000)" 80 20)))
+          (show "comment" (lambda ()
+                            (let ((file (make-temp-file "/tmp/printed" nil ".clj")))
+                              (with-current-buffer (find-file-noselect file)
+                                (cider-mode 1) (insert "(zipmap (range 7) (repeat :long-enough-to-wrap))")
+                                (cider-pprint-eval-last-sexp-to-comment)
+                                (dotimes (_ 10) (accept-process-output nil 0.05))
+                                (prog1 (buffer-substring-no-properties (point-min) (point-max))
+                                  (set-buffer-modified-p nil) (delete-file file)))))))
 ;; Step through a function as C-u C-M-x does, and note where point is.
         (show "debugger"
               (lambda ()

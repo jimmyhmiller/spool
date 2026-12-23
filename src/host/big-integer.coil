@@ -1,0 +1,221 @@
+;;; The methods of java.math.BigInteger, and its numbers from a Random. These
+;;; draw from it as Java does, so that a seed gives the same numbers.
+(module clj.big-integer)
+(import "clj.value" :as v)
+(import "clj.big" :as b :use [Big])
+(import "clj.numeric" :as num)
+(import "clj.decimal" :as dc)
+(import "clj.arrays" :as arr)
+(import "clj.unbox" :as ub)
+(import "clj.throwable" :as err)
+(import "clj.random" :as rnd)
+(import "clj.bind" :use [arg])
+(import "clj.utf" :as utf)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min])
+
+(defn made [(a Big)] (-> u64) (let [x (num/integer a true)] (v/set-length! x 1) x))
+(defn small [(n i64)] (-> Big) (b/from-i64 n))
+(defn remainder [(a Big) (m Big)] (-> Big) (let [(mut r) (small 0) q (b/quotient a m (mut r))] r))
+(defn modulo [(a Big) (m Big)] (-> Big) (let [r (remainder a m)] (if (.neg r) (b/add r m) r)))
+(defn power-of-two [(i i64)] (-> Big) (b/ash (small 1) i))
+(defn bit? [(a Big) (i i64)] (-> bool)
+  ; Of a negative number, the bits of -a - 1 are the opposite ones.
+  (if (.neg a) (not (b/bit-set? (.mag (b/bit-not a)) i)) (b/bit-set? (.mag a) i)))
+(defn bits [(a Big)] (-> i64) (b/bit-length (if (.neg a) (.mag (b/bit-not a)) (.mag a))))
+(defn lowest [(a Big)] (-> i64)
+  (block :found
+    (for [i (range 0 (len (.mag a)))]
+      (let [w (get (.mag a) i)] (when (!= w 0) (return-from :found (+ (* 64 i) (p/cast i64 (p/ctz w)))))))
+    -1))
+(defn power [(a Big) (n i64)] (-> u64)
+  (let [size (b/bit-length (.mag a))]
+    (cond (< n 0) (num/arithmetic! "Negative exponent")
+          (= n 0) (made (small 1))
+          (<= size 1) (made (if (and (.neg a) (= 0 (& n 1))) (b/negate a) a))
+          (> (- size 1) (/ 2147483647 n)) (num/arithmetic! "BigInteger would overflow supported range")
+          :else (let [(mut base) a (mut out) (small 1) (mut i) n]
+                  (while (> i 0)
+                    (when (!= 0 (& i 1)) (set! out (b/mul out base)))
+                    (set! i (>> i 1))
+                    (when (> i 0) (set! base (b/mul base base))))
+                  (made out)))))
+; For a not negative and e not negative.
+(defn mod-power [(a Big) (e Big) (m Big)] (-> Big)
+  (let [(mut out) (modulo (small 1) m) base (modulo a m) n (b/bit-length (.mag e))]
+    (for [i (range 0 n)]
+      (set! out (remainder (b/mul out out) m))
+      (when (b/bit-set? (.mag e) (- (- n 1) i)) (set! out (remainder (b/mul out base) m))))
+    out))
+;;; The inverse of A modulo M, or 0 if there is none, which is no inverse
+;;; except for 1.
+(defn inverse [(a Big) (m Big)] (-> Big)
+  (let [(mut r0) m (mut r1) (modulo a m) (mut t0) (small 0) (mut t1) (small 1)]
+    (while (not (b/zero? r1))
+      (let [(mut r) (small 0) q (b/quotient r0 r1 (mut r)) t (b/sub t0 (b/mul q t1))]
+        (set! r0 r1) (set! r1 r) (set! t0 t1) (set! t1 t)))
+    (if (= 0 (b/cmp r0 (small 1))) (modulo t0 m) (small 0))))
+
+;;; ---- numbers from a Random ----
+(defn random-bits [(n i64) (state u64)] (-> Big)
+  (let [size (/ (+ n 7) 8) (mut out) (small 0) (mut word) (: 0 u64)]
+    (for [i (range 0 size)]
+      (when (= 0 (% i 4)) (set! word (rnd/next32! state)))
+      (let [byte (& word 255) kept (if (= i 0) (& byte (- (<< (: 1 u64) (p/cast u64 (- 8 (- (* 8 size) n)))) 1)) byte)]
+        (set! out (b/add (b/ash out 8) (b/from-u64 kept))) (set! word (>> word 8))))
+    out))
+(defn strong-round? [(n Big) (state u64)] (-> bool)
+  (block :done
+    (let [less (b/sub n (small 1)) a (lowest less) m (b/ash less (- 0 a)) one (small 1) (mut base) one]
+      (while (or (<= (b/cmp base one) 0) (>= (b/cmp base n) 0)) (set! base (random-bits (b/bit-length (.mag n)) state)))
+      (let [(mut z) (mod-power base m n) (mut j) 0]
+        (when (= 0 (b/cmp z one)) (return-from :done true))
+        (while (!= 0 (b/cmp z less))
+          (set! j (+ j 1))
+          (when (= j a) (return-from :done false))
+          (set! z (remainder (b/mul z z) n))
+          (when (= 0 (b/cmp z one)) (return-from :done false)))
+        true))))
+;;; Miller and Rabin's test. As many rounds as in Java draw from STATE. Where
+;;; Java adds a test by Lucas, up to 40 rounds in all have bases of our own.
+(defn prime? [(n Big) (certainty i64) (state u64)] (-> bool)
+  (block :done
+    (let [size (b/bit-length (.mag n)) wanted (/ (+ 1 (min certainty 2147483646)) 2)
+          first (cond (< size 100) 50 (< size 256) 27 (< size 512) 15 (< size 768) 8 (< size 1024) 4 :else 2)]
+      (for [i (range 0 (min wanted first))] (unless (strong-round? n state) (return-from :done false)))
+      (when (>= size 100)
+        (let [own (rnd/system)] (for [i (range first (min wanted 40))] (unless (strong-round? n own) (return-from :done false)))))
+      true)))
+(defn small-factor? [(n Big) (last i64)] (-> bool)
+  (block :found
+    (for [d (range 3 (+ 1 last))]
+      (when (!= 0 (% d 2))
+        (let [(mut r) (: 0 u64) q (b/mag-divmod-limb (.mag n) (p/cast u64 d) (mut r))]
+          (when (= r 0) (return-from :found (!= 0 (b/cmp n (small d))))))))
+    false))
+(defn probable? [(a Big) (certainty i64)] (-> bool)
+  (let [n (dc/absolute a)]
+    (cond (<= certainty 0) true
+          (= 0 (b/cmp n (small 2))) true
+          (or (b/even? n) (= 0 (b/cmp n (small 1))) (small-factor? n 211)) false
+          :else (prime? n certainty (rnd/system)))))
+(defn next-prime [(a Big)] (-> Big)
+  (if (< (b/cmp a (small 2)) 0) (small 2)
+    (let [(mut n) (b/add a (small (if (b/even? a) 1 2)))]
+      (while (not (probable? n 100)) (set! n (b/add n (small 2)))) n)))
+(defn small-prime [(n i64) (certainty i64) (state u64)] (-> Big)
+  (let [(mut found) (small 0) words (/ (+ n 31) 32) high (<< (: 1 u64) (p/cast u64 (& (+ n 31) 31)))]
+    (while (b/zero? found)
+      (let [(mut c) (small 0)]
+        (for [i (range 0 words)]
+          (let [r (rnd/next32! state)
+                w (if (= i 0) (| high (& r (- (<< high 1) 1))) r)]
+            (set! c (b/add (b/ash c 32) (b/from-u64 w)))))
+        (when (and (> n 2) (b/even? c)) (set! c (b/add c (small 1))))
+        (when (or (< n 4) (and (not (and (> n 6) (small-factor? c 41))) (prime? c certainty state))) (set! found c))))
+    found))
+(defn large-prime [(n i64) (certainty i64) (state u64)] (-> Big)
+  (let [reach (small (* 128 (/ n 20))) top (power-of-two (- n 1)) (mut found) (small 0) (mut from) found]
+    (while (b/zero? found)
+      (when (!= n (b/bit-length (.mag from)))
+        (set! from (b/bit-op 1 (random-bits n state) top))
+        (unless (b/even? from) (set! from (b/sub from (small 1)))))
+      (let [to (b/add from reach) (mut c) (b/add from (small 1))]
+        (while (and (b/zero? found) (< (b/cmp c to) 0))
+          (if (and (not (small-factor? c 1000)) (prime? c certainty state)) (set! found c)
+              (set! c (b/add c (small 2)))))
+        (set! from to)
+        (when (!= n (b/bit-length (.mag found))) (set! found (small 0)))))
+    found))
+(defn random-prime [(n i64) (certainty i64) (state u64)] (-> u64)
+  (cond (< n 2) (num/arithmetic! "bitLength < 2")
+        (< n 95) (made (small-prime n certainty state))
+        :else (made (large-prime n certainty state))))
+;;; new BigInteger(bits, random), new BigInteger(bits, certainty, random) and
+;;; BigInteger.probablePrime(bits, random), or v/ABSENT for other arguments.
+(defn drawn [(prime bool) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args) state (if (or (= n 2) (= n 3)) (rnd/state (arg args (- n 1))) 0)]
+      (when (or (= state 0) (not (num/int? (arg args 0)))) (return-from :done v/ABSENT))
+      (let [size (ub/integer (arg args 0) true) certainty (if (= n 3) (ub/integer (arg args 1) true) (v/small 100))]
+        (cond (or (= size v/FAIL) (= certainty v/FAIL)) v/FAIL
+              (or prime (= n 3)) (random-prime (v/number size) (v/number certainty) state)
+              (< (v/number size) 0) (v/illegal! "numBits must be non-negative")
+              :else (made (random-bits (v/number size) state)))))))
+
+;;; ---- methods ----
+(defn bytes [(a Big)] (-> u64)
+  (let [n (+ 1 (/ (bits a) 8)) out (arr/allocate (v/intern "[B") n (v/small 0)) mag (if (.neg a) (.mag (b/bit-not a)) (.mag a))]
+    (when (!= out v/FAIL)
+      (for [i (range 0 n)]
+        (let [limb (/ i 8) w (if (< limb (len mag)) (get mag limb) 0) byte (>> w (p/cast u64 (* 8 (% i 8))))]
+          (v/put-item! out (- (- n 1) i) (v/small (p/cast i64 (p/cast i8 (if (.neg a) (^ byte 255) byte))))))))
+    out))
+(defn exact [(a Big) (kind String) (size i64)] (-> u64)
+  (if (>= (bits a) size) (num/arithmetic! (v/string (v/join (v/string (v/join "BigInteger out of " kind)) " range")))
+      (v/integer (b/to-i64 a))))
+(defn pair [(x Big) (y Big)] (-> u64)
+  (let [out (arr/allocate (v/intern "[Ljava.math.BigInteger;") 2 0)]
+    (when (!= out v/FAIL) (v/put-item! out 0 (made x)) (v/put-item! out 1 (made y)))
+    out))
+(defn alone [(x u64) (a Big) (nm String)] (-> u64)
+  (cond (= nm "not") (made (b/bit-not a))
+        (= nm "bitCount") (v/small (b/bit-count (if (.neg a) (b/bit-not a) a)))
+        (= nm "getLowestSetBit") (v/small (lowest a))
+        (= nm "toByteArray") (bytes a)
+        (= nm "longValueExact") (exact a "long" 64) (= nm "intValueExact") (exact a "int" 32)
+        (= nm "shortValueExact") (exact a "short" 16) (= nm "byteValueExact") (exact a "byte" 8)
+        (= nm "nextProbablePrime")
+        (if (.neg a) (num/arithmetic! (v/string (v/join "start < 0: " (v/string (num/radix-text x 10))))) (made (next-prime a)))
+        (or (= nm "sqrt") (= nm "sqrtAndRemainder"))
+        (if (.neg a) (num/arithmetic! "Negative BigInteger")
+            (let [r (if (b/zero? a) a (dc/isqrt a))] (if (= nm "sqrt") (made r) (pair r (b/sub a (b/mul r r))))))
+        :else v/ABSENT))
+(defn with-int [(a Big) (nm String) (n i64)] (-> u64)
+  (cond (= nm "pow") (power a n)
+        (= nm "isProbablePrime") (v/boolean (probable? a n))
+        (< n 0) (num/arithmetic! "Negative bit address")
+        (= nm "testBit") (v/boolean (bit? a n))
+        (= nm "setBit") (made (b/bit-op 1 a (power-of-two n)))
+        (= nm "flipBit") (made (b/bit-op 2 a (power-of-two n)))
+        :else (made (if (bit? a n) (b/bit-op 2 a (power-of-two n)) a))))
+(defn with-integer [(x u64) (a Big) (nm String) (y u64)] (-> u64)
+  (let [d (num/big y)]
+    (cond (= nm "add") (made (b/add a d)) (= nm "subtract") (made (b/sub a d))
+          (or (= nm "multiply") (= nm "parallelMultiply")) (made (b/mul a d))
+          (= nm "and") (made (b/bit-op 0 a d)) (= nm "or") (made (b/bit-op 1 a d)) (= nm "xor") (made (b/bit-op 2 a d))
+          (= nm "andNot") (made (b/bit-op 0 a (b/bit-not d)))
+          (= nm "gcd") (made (b/gcd a d))
+          (= nm "min") (if (< (b/cmp a d) 0) x y) (= nm "max") (if (> (b/cmp a d) 0) x y)
+          (or (= nm "mod") (= nm "modInverse"))
+          (cond (or (.neg d) (b/zero? d)) (num/arithmetic! "BigInteger: modulus not positive")
+                (= nm "mod") (made (modulo a d))
+                :else (let [r (inverse a d)]
+                        (if (and (b/zero? r) (!= 0 (b/cmp d (small 1)))) (num/arithmetic! "BigInteger not invertible.") (made r))))
+          (b/zero? d) (num/arithmetic! "BigInteger divide by zero")
+          :else (let [(mut r) (small 0) q (b/quotient a d (mut r))]
+                  (cond (= nm "divide") (made q) (= nm "remainder") (made r) :else (pair q r))))))
+(defn mod-pow [(a Big) (e Big) (m Big)] (-> u64)
+  (cond (or (.neg m) (b/zero? m)) (num/arithmetic! "BigInteger: modulus not positive")
+        (not (.neg e)) (made (mod-power a e m))
+        :else (let [r (inverse a m)]
+                (if (and (b/zero? r) (!= 0 (b/cmp m (small 1)))) (num/arithmetic! "BigInteger not invertible.")
+                    (made (mod-power r (b/negate e) m))))))
+(defn one-of? [(names String) (nm String)] (-> bool)
+  (block :found (for [name (split names " ")] (when (= name nm) (return-from :found true))) false))
+(defn java? [(x u64)] (-> bool) (and (v/is? x v/BIGINT) (= 1 (v/length x))))
+(defn operand! [(x u64)] (-> u64)
+  (cond (java? x) x
+        (= x 0) (ub/npe! "Cannot read field \"signum\" because \"val\" is null")
+        :else (err/reflect-error! x "java.math.BigInteger")))
+;;; What the method NM of the BigInteger X returns, or v/ABSENT.
+(defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  (let [n (len args) a (num/big x) y (arg args 0) z (arg args 1)]
+    (cond (= n 0) (alone x a nm)
+          (and (= n 1) (one-of? "pow isProbablePrime testBit setBit flipBit clearBit" nm))
+          (let [k (ub/integer y true)] (if (= k v/FAIL) k (with-int a nm (v/number k))))
+          (and (= n 1) (one-of? "add subtract multiply parallelMultiply divide remainder divideAndRemainder mod modInverse gcd min max and or xor andNot" nm))
+          (if (= v/FAIL (operand! y)) v/FAIL (with-integer x a nm y))
+          (and (= n 2) (= nm "modPow"))
+          (if (or (= v/FAIL (operand! y)) (= v/FAIL (operand! z))) v/FAIL (mod-pow a (num/big y) (num/big z)))
+          :else v/ABSENT)))

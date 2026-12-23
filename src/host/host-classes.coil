@@ -6,6 +6,7 @@
 (import "clj.types" :as ty)
 (import "clj.tables" :as tab)
 (import "clj.providers" :as prov)
+(import "clj.supplements" :as sup)
 (import "clj.enums" :as enums)
 (import "clj.locale" :as locale)
 (import "clj.calendar" :as cal)
@@ -319,7 +320,9 @@
 
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2)
-        need (cond (= nm "extension-epoch") 0
+        need (cond (or (= nm "extension-epoch") (= nm "now-nanos")) 0
+                   (= nm "week-rules") 1
+                   (= nm "date-pattern") 3
                    (or (= nm "set-instant-ctor!") (= nm "set-default-zone-provider!")) 1
                    (or (= nm "register-class-provider!") (= nm "__register-class!") (= nm "register-extension!")) 3 :else 2)]
     (cond
@@ -354,16 +357,23 @@
       (= nm "tz-offset-seconds")
       (if (not (v/is? y v/LONG)) (v/type-error! "Expected seconds of the epoch")
         (let [r (cal/seconds-east (v/string (pr/string x)) (v/number y))] (if (= r v/ABSENT) 0 r)))
+      (= nm "now-nanos") (v/integer (cal/now-nanos))
+      (= nm "date-pattern")
+      (let [loc (locale/of x)]
+        (cond (= loc v/FAIL) loc
+              (or (not (v/is? y v/LONG)) (not (v/is? z v/LONG))) (v/type-error! "Expected styles of a date and a time")
+              :else (cal/style-pattern loc (v/number y) (v/number z))))
+      (= nm "week-rules") (let [loc (locale/of x)] (if (= loc v/FAIL) loc (v/small (cal/week-rules loc))))
       (= nm "extension-epoch") (v/small (load (point-epoch)))
       :else (panic "unknown class operation {}" nm))))
 (defn init! [] (-> void)
   (gc/root! (extensions)) (store! (extensions) (v/table))
   (gc/root! (instant-maker))
   (gc/root! (points)) (store! (points) (v/table)) (builtin-points!)
-  (prov/init!)
+  (prov/init!) (sup/init!)
   (bind/parallel-host! "tagged-table" (fnptr-of table-op))
   (bind/parallel-host! "table?" (fnptr-of table-test))
   (bind/parallel-host! "ref-get" (fnptr-of get-op))
   (bind/parallel-host! "ref-put!" (fnptr-of put-op))
   (bind/parallel-core! "__register-class-methods! __register-class-statics! __register-class-ctor! __register-eq! __register-hash! __register-str! __register-pr! __register-compare! __register-class!" (fnptr-of op))
-  (bind/parallel-host! "register-enum! register-class-provider! extend-class! register-extension-point! refine-extension! register-extension! extension-value extension-has? extension-epoch catvec set-instant-ctor! set-default-zone-provider! tz-offset-seconds" (fnptr-of op)))
+  (bind/parallel-host! "register-enum! register-class-provider! extend-class! register-extension-point! refine-extension! register-extension! extension-value extension-has? extension-epoch catvec set-instant-ctor! set-default-zone-provider! tz-offset-seconds now-nanos date-pattern week-rules" (fnptr-of op)))

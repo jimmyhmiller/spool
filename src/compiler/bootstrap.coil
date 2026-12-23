@@ -40,6 +40,7 @@
 (import "clj.lower" :as lower)
 (import "jvm.runtime" :as bytecode)
 (import "jvm.methods" :as jmethods)
+(import "jvm.unsafe" :as unsafe)
 (import "jvm.lower" :as jlower)
 (import "jvm.rules" :as jrules)
 (import "clj.cir" :as e)
@@ -66,20 +67,26 @@
 (import "clj.shutdown" :as shutdown)
 (import "coil.libc" :as c)
 
-;;; An error in the source is told as clj does, by clojure.main.
+;;; An exception that ends a program is told by a namespace of the library. An
+;;; executable without it, or a failure in it, leaves the words of the exception.
 (defn explained! [(ex u64)] (-> bool)
-  (if (!= "clojure.lang.Compiler$CompilerException" (v/string (v/a ex))) false
-    (let [var (reg/find-var "clojure.main" "err->msg") text (if (= var 0) 0 (inv/one (reg/value var) ex))]
+  (block :done
+    (when (and (= 0 (reg/find-var "spool.uncaught" "text")) (!= 0 (image/bundled "spool.uncaught")))
+      (when (= v/FAIL (ns/ensure-lib! (v/symbol "" "spool.uncaught") false)) (v/take-error!)))
+    (let [var (reg/find-var "spool.uncaught" "text") text (if (= var 0) 0 (inv/one (reg/value var) ex))]
       (when (= text v/FAIL) (v/take-error!))
-      (if (v/is? text v/STR) (do (eprint "{}" (v/string text)) true) false))))
+      (if (v/is? text v/STR) (do (eprintln "{}" (v/string text)) true) false))))
+(defn plain! [(ex u64)] (-> void)
+  (let [base (v/base ex) name (if (v/is? ex v/ERROR) (v/string (v/a ex)) (ty/cls-name (ty/of ex)))]
+    (if (v/is? base v/ERROR)
+        (do (eprintln "{}: {}" name (v/string (v/b base)))
+            (when (!= 0 (v/c base)) (eprintln "{}" (pr/text (v/c base))))
+            (when (!= 0 (v/d base)) (eprintln "cause {}" (pr/text (v/d base)))))
+        (eprintln "{}" (pr/text ex)))))
 (defn failure! [(i i64) (ns u64) (name u64)] (-> never)
   (let [ex (v/take-error!)]
     (when (>= i 0) (eprintln "bootstrap error in form {} {}/{}" i (v/string ns) (v/string name)))
-    (if (v/is? ex v/ERROR)
-        (unless (and (< i 0) (explained! ex)) (eprintln "{}: {}" (v/string (v/a ex)) (v/string (v/b ex)))
-            (when (!= 0 (v/c ex)) (eprintln "{}" (pr/text (v/c ex))))
-            (when (!= 0 (v/d ex)) (eprintln "cause {}" (pr/text (v/d ex)))))
-        (eprintln "uncaught value kind {}" (v/tag ex)))
+    (unless (and (< i 0) (explained! ex)) (plain! ex))
     (shutdown/exit! 1)))
 (link/guard instantiate lit/instantiate)
 (link/guard eval-site diag/eval-site)
@@ -114,7 +121,7 @@
   (link/install! link/EVAL-SITE (fnptr-of eval-site)) (e/init!)
   (core/init!) (ty/init!) (sig/init! host-data) (refs/init!) (host/init!) (arrays/init!) (seq/init!) (pr/init!) (rx/init!) (strings/init!) (nums/init!) (ev/init!) (order/init!) (ns/init!) (tags/init!))
 (defn java! [] (-> void)
-  (bytecode/init!)
+  (bytecode/init!) (unsafe/init!)
   (store! (jmethods/trace) (= "1" (ns/environment "SPOOL_TRACE_JAVA"))))
 (defn compiler! [] (-> void)
   (let [error (jrules/init! (ns/environment "SPOOL_JAVA_RULES")
@@ -127,7 +134,8 @@
   (lower/init!)
   (java!)
   (set! (.run (jmethods/compiler)) (fnptr-of jlower/compile!))
-  (set! (.run (ev/compiler)) (fnptr-of lower/compile!)))
+  (set! (.run (ev/compiler)) (fnptr-of lower/compile!))
+  (store! (prov/closed) false))
 (defn compile-kernel! [] (-> u64)
   (let [(mut input) (wire/seed (wire/file (v/string (ns/home "bootstrap/spool.ir")))) entries (v/buffer 6000)
         previous (load (image/recording)) (mut plan) (zeroed aot/Plan)]

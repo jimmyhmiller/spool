@@ -157,7 +157,7 @@
         (line-start-undo! line-start)
         nil)
       (-at-line-start? [_] (nth @line-start 0))
-      java.io.Reader
+      ^:spool/extends java.io.Reader
       (read [this] (-read-char this))
       (read [this buf] (read-chars this more? buf 0 (alength buf)))
       (read [this buf off len] (read-chars this more? buf off len))
@@ -292,7 +292,7 @@
       (line-start-undo! stdin-line-start)
       nil)
     (-at-line-start? [_] (nth @stdin-line-start 0))
-    java.io.Reader
+    ^:spool/extends java.io.Reader
     (read [this] (-read-char this))
     (read [this buf] (read-chars this stdin-more? buf 0 (alength buf)))
     (read [this buf off len] (read-chars this stdin-more? buf off len))
@@ -699,9 +699,15 @@
   "The same for the signatures of definterface."
   [sigs]
   (interface-line (map (fn [[nm params]] [nm (map (comp :tag meta) params) (:tag (meta nm))]) sigs) []))
-;; Not compiling ahead of time, the JVM's gen-class does nothing, and spool never
-;; compiles to classes.
-(defmacro gen-class [& options] nil)
+;; The class exists from now on, and an executable makes it when it starts.
+(defmacro gen-class [& options]
+  (let [{:keys [impl-ns] :as options} (apply hash-map options)]
+    (when (some #(contains? options %) [:extends :implements :init :constructors :post-init :methods :factory :state :exposes :exposes-methods])
+      (require 'spool.gen-class)
+      (when-let [data ((resolve 'spool.gen-class/options) (or impl-ns (ns-name *ns*)) options)]
+        ((resolve 'spool.gen-class/define!) data)
+        `(do (require 'spool.gen-class)
+             ((resolve 'spool.gen-class/define!) '~data))))))
 (defmacro gen-interface [& options]
   (let [{:keys [name extends methods]} (apply hash-map options)
         parents (mapv #'clojure.core/interface-type extends)]
@@ -1004,3 +1010,15 @@
    "runtimeException" (fn ([message] (RuntimeException. ^String message))
                           ([message cause] (RuntimeException. ^String message ^Throwable cause)))
    "sneakyThrow" (fn [e] (throw (or e (NullPointerException.))))})
+
+;; Private in the reference too, which prints references with it. CIDER's
+;; inspector calls it.
+(defn- deref-as-map [o]
+  (let [pending (and (instance? clojure.lang.IPending o) (not (realized? o)))
+        [ex value] (when-not pending
+                     (try [false (deref o)] (catch Throwable e [true e])))]
+    {:status (cond
+               (or ex (and (instance? clojure.lang.Agent o) (agent-error o))) :failed
+               pending :pending
+               :else :ready)
+     :val value}))

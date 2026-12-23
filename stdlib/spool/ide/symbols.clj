@@ -37,20 +37,43 @@
                 ^File f (sort (.listFiles (io/file (System/getProperty "java.home") "src" part)))
                 :when (str/ends-with? (str f) ".coil")
                 :let [lines (with-open [r (io/reader f)] (vec (line-seq r)))
-                      registered (for [line lines :when (str/includes? line "core! \"")
-                                       [_ names function] (re-seq #"core! \"([^\"]+)\" \(fnptr-of ([^\s()]+)\)" line)
-                                       n (str/split names #" ")]
-                                   [n function])]
+                      registered (concat
+                                   (for [line lines :when (str/includes? line "core! \"")
+                                         [_ names function] (re-seq #"core! \"([^\"]+)\" \(fnptr-of ([^\s()]+)\)" line)
+                                         n (str/split names #" ")]
+                                     [n function])
+                                   ;; A function that is compiled once for each of its names.
+                                   (for [line lines :when (str/starts-with? line "(bind/each-name ")
+                                         :let [[_ function names] (re-find #"\"clojure.core\" \S+ (\S+) (.*)\)" line)] :when names
+                                         [_ n] (re-seq #"\"([^\"]+)\"" names)]
+                                     [n function]))]
                 :when (seq registered)
                 :let [number (fn [test] (some (fn [[i line]] (when (test line) (inc i))) (map-indexed vector lines)))
                       begins (into {} (for [function (distinct (map second registered))]
-                                        [function (number #(str/starts-with? % (str "(defn " function " ")))]))
+                                        [function (number #(or (str/starts-with? % (str "(defn " function " ")) (str/includes? % (str "(blank! " function " "))))]))
                       compared (fn [n] (number #(and (str/includes? % (str " \"" n "\")")) (re-find #"\(= (op|name|nm) " %))))
                       shared (frequencies (map second registered))]
                 [n function] registered
                 :let [line (or (when (< 1 (shared function)) (compared n)) (begins function))]
                 :when line]
             [n {:file (str (.toURI f)) :line line :column 1}]))))
+
+;; Other namespaces with functions in Coil, whose vars have no :file.
+(def ^:private native-files
+  '{clojure.java.io ["host/java-io.coil"] clojure.math ["host/clj-math.coil"]
+    clojure.core.async ["rt/ports.coil" "rt/fibers.coil" "rt/async-dispatch.coil" "rt/async.coil"]})
+(defn- native-place [ns-sym n]
+  (let [named (re-pattern (str "\"([^\"]* )?" (java.util.regex.Pattern/quote n) "( [^\"]*)?\""))
+        lines-of (fn [^File f] (with-open [r (io/reader f)] (vec (line-seq r))))
+        files (for [f (native-files ns-sym) :let [f (io/file (System/getProperty "java.home") "src" f)] :when (.isFile f)] [f (lines-of f)])]
+    (some (fn [test]
+            (some (fn [[^File f lines]]
+                    (some (fn [[i line]] (when (test line) {:file (str (.toURI f)) :line (inc i) :column 1})) (map-indexed vector lines)))
+                  files))
+          ;; Where the name is told from others, else its definition, else where it is registered.
+          [#(and (str/includes? % (str " \"" n "\")")) (re-find #"\(= (op|name|nm) " %))
+           #(str/starts-with? % (str "(defn " n " "))
+           #(and (str/starts-with? (str/triml %) "(") (re-find named %))])))
 
 (defn file-url
   "The URL of a source file as metadata names it, or nil if there is none."
@@ -66,7 +89,9 @@
   [v]
   (let [{:keys [file line column ns name]} (meta v)]
     (if (= 'clojure.core (some-> ns ns-name)) (or (get @core-places (str name)) (get @native-places (str name)))
-        (when-let [url (file-url file)] {:file url :line (or line 1) :column (or column 1)}))))
+        (if-let [url (file-url file)]
+          {:file url :line (or line 1) :column (or column 1)}
+          (when (and ns (not file)) (native-place (ns-name ns) (str name)))))))
 
 (defn namespace-file
   "The URL of the source of a namespace, or nil."

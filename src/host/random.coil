@@ -2,6 +2,8 @@
 ;;; with an odd stride per stream. SecureRandom reads the OS CSPRNG.
 (module clj.random)
 (import "clj.value" :as v)
+(import "clj.throwable" :as err)
+(import "clj.types" :as ty)
 (import "clj.entropy" :as entropy)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.objects" :as obj)
@@ -109,9 +111,7 @@
 ;;; that calls it. It starts with a seed from the operating system.
 (defn shared [] (-> (ptr u64)) (p/alloc-static u64))
 (defn local-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [t (th/self)]
-    (when (= 0 (.random t)) (set! (.random t) (v/make v/BOX SPLIT (entropy/word!) STRIDE 0 0)))
-    (if (= (opname f) "setSeed") (obj/unsupported!) (draw-with! (.random t) (opname f) (slice::new argv n)))))
+  (if (= (opname f) "setSeed") (obj/unsupported!) (draw-with! (system) (opname f) (slice::new argv n))))
 (const STRIDE (: 0x9e3779b97f4a7c15 u64))
 (defn draw-with! [(s u64) (op String) (args (slice u64))] (-> u64)
   (block :done
@@ -122,7 +122,7 @@
         (= op "nextBoolean") (if (= n 1) (v/boolean (!= 0 (>> (next32! s) 31))) (v/arity! (- n 1) op))
         (= op "nextGaussian") (if (= n 1) (gaussian! s) (v/arity! (- n 1) op))
         (or (> n 3) (and (or (= op "setSeed") (= op "generateSeed")) (!= n 2))) (v/arity! (- n 1) op)
-        (or (and (> n 1) (not (num/number? a))) (and (> n 2) (not (num/number? b)))) (v/type-error! "Expected number")
+        (or (and (> n 1) (not (num/number? a))) (and (> n 2) (not (num/number? b)))) (err/cast-error! (if (num/number? a) b a) "java.lang.Number")
         (= op "setSeed") (do (v/put-a! s (seed (p/cast u64 (limit a true)))) (v/put-c! s 0) 0)
         (= op "generateSeed")
         (let [count (num/int-value a)]
@@ -153,6 +153,17 @@
   (if (and (= cl "SecureRandom") (or (= nm "getInstanceStrong") (= nm "getInstance")))
     (create SECURE 0 0)
     (if (and (= cl "ThreadLocalRandom") (= nm "current")) (load (shared)) v/ABSENT)))
+;;; What a java.util.Random draws from, or 0 if X is none, and what the
+;;; generator of this thread does.
+(defn system [] (-> u64)
+  (let [t (th/self)]
+    (when (= 0 (.random t)) (set! (.random t) (v/make v/BOX SPLIT (entropy/word!) STRIDE 0 0)))
+    (.random t)))
+(defn state [(x u64)] (-> u64)
+  (let [name (if (= x 0) "" (ty/cls-name (ty/of x)))]
+    (cond (= x (load (shared))) (system)
+          (or (= name "java.util.Random") (= name "java.security.SecureRandom")) (v/d x)
+          :else 0)))
 (defn init! [] (-> void)
   (obj/parents! "java.util.concurrent.ThreadLocalRandom" "java.util.Random java.io.Serializable java.util.random.RandomGenerator")
   (gc/root! (shared))

@@ -9,6 +9,7 @@
 ;;; stream does not wait for a thread that reads from it.
 (module clj.streams)
 (import "clj.scheduler" :as sched)
+(import "clj.throwable" :as err)
 (import "clj.objects" :as obj)
 (import "clj.paths" :as paths)
 (import "clj.value" :as v)
@@ -145,7 +146,7 @@
 (defn open! [(file u64) (write bool) (append bool)] (-> u64)
   (open-sized! file write append -1))
 (defn memory-in [(arr u64) (off i64) (len i64)] (-> u64)
-  (cond (= 0 arr) (null!) (not (bs/array? arr)) (v/type-error! "Expected byte array")
+  (cond (= 0 arr) (null!) (not (bs/array? arr)) (err/cast-error! arr "[B")
         (or (< off 0) (> off (v/length arr)) (< len 0)) (bs/bounds!)
         :else (let [x (instance v/BYTE-IN MEMORY "java.io.ByteArrayInputStream" arr) s (state x)]
                 (set! (.pos s) off) (set! (.mark s) off) (set! (.bytes s) arr)
@@ -200,6 +201,9 @@
       (= cl "FileInputStream") (open! x false false)
       (= cl "FileOutputStream") (open! x true (v/truth? y))
       (= cl "DataInputStream") (wrap true FILTER "java.io.DataInputStream" x 1)
+      ; What a subclass passes on to the stream that it got.
+      (= cl "FilterInputStream") (wrap true FILTER "java.io.FilterInputStream" x 1)
+      (= cl "FilterOutputStream") (wrap false FILTER "java.io.FilterOutputStream" x 1)
       (= cl "DataOutputStream") (wrap false FILTER "java.io.DataOutputStream" x 1)
       :else v/ABSENT)))
 (defn transform [(tag i64) (name String) (parent u64) (ops u64) (private u64)] (-> u64)
@@ -568,7 +572,7 @@
       (bs/copy-short! arr off buf i n))
     (v/set-length! buf (+ i n)) (set! (.written s) (+ n (.written s)))))
 (defn write-array! [(x u64) (arr u64) (off i64) (n i64)] (-> u64)
-  (cond (not (bs/array? arr)) (v/type-error! "Expected a byte array")
+  (cond (not (bs/array? arr)) (err/cast-error! arr "[B")
         (not (bs/valid? (v/length arr) off n)) (bs/range! (v/length arr) off n)
         ; With room for the bytes, memory takes them without a safepoint.
         (room? x n)
@@ -606,7 +610,7 @@
 (defn fill-array! [(x u64) (arr u64) (off i64) (n i64) (multiple bool)] (-> u64)
   (block :done
     (when (= arr 0) (return-from :done (null!)))
-    (unless (bs/array? arr) (return-from :done (v/type-error! "Expected byte array")))
+    (unless (bs/array? arr) (return-from :done (err/cast-error! arr "[B")))
     (unless (bs/valid? (v/length arr) off n) (return-from :done (bs/range! (v/length arr) off n)))
     ; In-memory sources can drain straight into the target byte array.
     ; Use memmove even if the stream is backed by that same array.
@@ -707,7 +711,7 @@
           (cond (= more v/FAIL) more (= more v/FALSE) 0
                 :else (let [next (obj/invoke en "nextElement" [])]
                         (cond (= next v/FAIL) v/FAIL (= next 0) (null!)
-                              (not (in? next)) (v/type-error! "Expected InputStream")
+                              (not (in? next)) (err/cast-error! next "java.io.InputStream")
                               :else (do (v/put-c! x next) next))))))))
 (defn sequence-input [(xs (slice u64))] (-> u64)
   (let [source (if (= 1 (len xs)) (arg xs 0)

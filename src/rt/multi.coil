@@ -1,6 +1,8 @@
 (module clj.multi)
 (import "coil.string" :use [format!])
 (import "clj.value" :as v)
+(import "clj.throwable" :as err)
+(import "clj.types" :as ty)
 (import "clj.bind" :as bind :use [opname arg])
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
@@ -131,17 +133,22 @@
       (and (= n 2) (= name "preferMethod")) (prefer! x k (get args 1))
       (and (= n 2) (= name "addMethod")) (define-method! x k (get args 1))
       :else v/ABSENT)))
+(defn new [(name u64) (dispatch u64) (default u64) (hierarchy u64)] (-> u64)
+  (cond (not (v/is? name v/STR)) (err/cast-error! name "java.lang.String")
+        (not (ty/isa? (ty/of hierarchy) "clojure.lang.IRef")) (err/cast-error! hierarchy "clojure.lang.IRef")
+        :else (v/make v/MULTI 0 dispatch (col/map-new) (col/map-new) (v/make v/BOX 0 default hierarchy (v/symbol "" (v/string name)) 0))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [name (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1) z (arg xs 2) here (arg xs 3)]
     (cond
       (= name "defmulti-setup")
       (let [ns (if (= 0 (v/b x)) (reg/active) (v/string (v/b x))) var (reg/declare! ns (v/string (v/c x)))
             opts (col/from-pairs (subslice xs 2 n) false)]
-        (cond (= opts v/FAIL) v/FAIL (v/is? (v/a var) v/MULTI) (v/a var)
-              :else (changing var (if (v/is? (v/a var) v/MULTI) (v/a var) (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
+        ; The Var, or nil if it already has a multimethod, which stays.
+        (cond (= opts v/FAIL) v/FAIL (v/is? (v/a var) v/MULTI) v/NIL
+              :else (changing var (if (v/is? (v/a var) v/MULTI) v/NIL (let [def (col/lookup opts (v/kw "default") (v/kw "default"))
                           desc (v/make v/BOX 0 def (col/lookup opts (v/kw "hierarchy") (reg/find-var "clojure.core" "global-hierarchy")) (v/c x) 0)
                           mf (v/make v/MULTI 0 y (col/map-new) (col/map-new) desc)]
-                      (v/put-a! var mf) (reg/touch! var) mf)))))
+                      (v/put-a! var mf) (reg/touch! var) var)))))
       (= name "defmethod-setup")
       (let [mf (reg/value (reg/resolve (if (= here 0) (reg/active) (v/string here)) x))]
         (if (v/is? mf v/MULTI)
@@ -150,7 +157,7 @@
                 (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (p/cast (ptr i8) then))] (f mf z)))
               r)
             (v/illegal! (v/string (v/join "No such multimethod " (v/string x))))))
-      (not (v/is? x v/MULTI)) (v/type-error! "Expected MultiFn")
+      (not (v/is? x v/MULTI)) (err/cast-error! x "clojure.lang.MultiFn")
       (= name "get-method-setup") (method x y)
       (= name "methods-setup") (v/b x)
       (= name "prefers-setup") (v/c x)

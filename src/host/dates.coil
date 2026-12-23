@@ -4,11 +4,20 @@
 (import "clj.value" :as v)
 (import "clj.locale" :as locale)
 (import "clj.bind" :as bind :use [opname arg])
+(import "clj.numeric" :as num)
 (import "clj.types" :as ty)
+(import "clj.vector" :as vec)
 (import "clj.registry" :as reg)
 (import "clj.invoke" :as inv)
+(import "clj.providers" :as prov)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
+
+;;; What the formats extend, which the table of the host's classes lacks. The
+;;; class above comes first, as a class takes over the supers of its parents.
+(defn formats! [] (-> void)
+  (ty/bases! (ty/named "java.text.DateFormat") (vec/from [(v/intern "java.text.Format")]))
+  (ty/bases! (ty/named "java.text.SimpleDateFormat") (vec/from [(v/intern "java.text.DateFormat")])))
 
 (defn set-fields! [(x u64) (args (slice u64))] (-> u64)
   (block :done
@@ -36,11 +45,12 @@
         (if (or (< ns 0) (> ns 999999999)) (v/illegal! "nanos > 999999999 or < 0")
             (let [d (cal/stamp (+ (cal/get-ms c) (/ ns 1000000)) name)]
               (when ts (v/put-c! d (v/small ns))) d))))))
-; The c word has the pattern for ICU together with the locale, or 0.
+; The c word has the pattern for ICU together with the locale, or 0, and the
+; date at which the 100 years begin that a year of two digits is in, or 0.
 (defn apply-pattern! [(f u64) (pattern u64) (loc u64)] (-> u64)
-  (if (not (v/is? pattern v/STR)) (v/type-error! "Expected date pattern")
+  (if (not (v/is? pattern v/STR)) (err/cast-error! pattern "java.lang.String")
       (let [fmt (cal/sdf-pattern (v/string pattern) (!= loc 0))]
-        (if (= v/FAIL fmt) fmt (do (v/put-a! f pattern) (v/put-c! f (v/two v/BOX fmt loc)) 0)))))
+        (if (= v/FAIL fmt) fmt (do (v/put-a! f pattern) (v/put-c! f (v/make v/BOX 0 fmt loc (if (= 0 (v/c f)) 0 (v/c (v/c f))) 0)) 0)))))
 (defn make [(name String) (args (slice u64))] (-> u64)
   (let [cl (ty/bare name) x (arg args 0) n (len args)]
     (cond
@@ -61,10 +71,14 @@
         (cond (> n 2) (v/arity! n "SimpleDateFormat") (= loc v/FAIL) loc
               (= v/FAIL (apply-pattern! obj (if (= 0 n) (v/intern "M/d/yy, h:mm a") x) loc)) v/FAIL :else obj))
       :else v/ABSENT)))
+;;; The other constants of Calendar, each with its value.
+(const CONSTANTS "SUNDAY 1 MONDAY 2 TUESDAY 3 WEDNESDAY 4 THURSDAY 5 FRIDAY 6 SATURDAY 7 JANUARY 0 FEBRUARY 1 MARCH 2 APRIL 3 MAY 4 JUNE 5 JULY 6 AUGUST 7 SEPTEMBER 8 OCTOBER 9 NOVEMBER 10 DECEMBER 11 UNDECIMBER 12 AM 0 PM 1 DATE 5 FIELD_COUNT 17 BC 0 AD 1 ALL_STYLES 0 SHORT 1 LONG 2 SHORT_FORMAT 1 LONG_FORMAT 2 NARROW_FORMAT 4 SHORT_STANDALONE 32769 LONG_STANDALONE 32770 NARROW_STANDALONE 32772")
 (defn static [(cl String) (nm String) (args (slice u64))] (-> u64)
   (let [y (arg args 0)]
     (cond
       (and (= cl "TimeZone") (= nm "getTimeZone")) (cal/zone (v/string y))
+      (and (= cl "TimeZone") (= nm "SHORT")) (v/small 0)
+      (and (= cl "TimeZone") (= nm "LONG")) (v/small 1)
       (and (= cl "TimeZone") (= nm "getDefault")) (v/clone (cal/default-zone))
       (and (= cl "TimeZone") (= nm "setDefault"))
       (cond (= 0 y) (do (cal/reset-zone!) 0)
@@ -76,8 +90,20 @@
                     (let [fields ["ERA" "YEAR" "MONTH" "WEEK_OF_YEAR" "WEEK_OF_MONTH" "DAY_OF_MONTH" "DAY_OF_YEAR"
                                   "DAY_OF_WEEK" "DAY_OF_WEEK_IN_MONTH" "AM_PM" "HOUR" "HOUR_OF_DAY" "MINUTE"
                                   "SECOND" "MILLISECOND" "ZONE_OFFSET" "DST_OFFSET"]]
-                      (for [i (range 0 (len fields))] (when (= nm (get fields i)) (return-from :found (v/small i))))) v/ABSENT))
+                      (for [i (range 0 (len fields))] (when (= nm (get fields i)) (return-from :found (v/small i))))
+                      (let [(mut last) ""]
+                        (for [w (split CONSTANTS " ")]
+                          (when (= last nm) (return-from :found (num/parse-int w 10 false)))
+                          (set! last w))))
+                    v/ABSENT))
       :else v/ABSENT)))
+;;; What the classes of java.sql have to do with java.time is a library.
+(defn from-library [(class String) (nm String) (x u64)] (-> u64)
+  (let [name (v/string (v/qualified class nm)) cell (prov/find-static "spool.sql.Dates" name)]
+    (cond (= cell v/FAIL) cell (= cell 0) v/ABSENT :else (prov/call cell "spool.sql.Dates" name [x]))))
+(defn sql-static [(class String) (nm String) (args (slice u64))] (-> u64)
+  (if (and (= 1 (len args)) (or (= nm "valueOf") (= nm "from")) (or (= class "java.sql.Timestamp") (= class "java.sql.Date") (= class "java.sql.Time")))
+      (from-library class nm (get args 0)) v/ABSENT))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) y (arg args 0)]
     (cond
@@ -94,10 +120,18 @@
             (= nm "applyPattern") (apply-pattern! x y (v/b (v/c x)))
             (= nm "setLenient") (do (v/put-d! x (v/boolean (v/truth? y))) 0)
             (= nm "isLenient") (v/d x)
-            (= nm "parse")
-            (if (not (v/is? y v/STR)) (v/type-error! "Expected a date string")
+            (= nm "set2DigitYearStart")
+            (if (v/is? y v/INSTANT) (do (v/put-c! (v/c x) (cal/stamp (cal/get-ms y) "java.util.Date")) 0) (v/type-error! "Expected a date"))
+            (= nm "get2DigitYearStart")
+            (if (!= 0 (v/c (v/c x))) (v/c (v/c x))
+                (let [c (v/make v/CALENDAR (cal/now) (v/b x) 0 v/TRUE 0)]
+                  (cal/set!field c 1 (- (cal/part (cal/now) (v/b x) 1) 80)) (cal/stamp (cal/get-ms c) "java.util.Date")))
+            (= nm "clone") (let [copy (v/clone x)] (v/put-c! copy (v/clone (v/c x))) copy)
+            (= nm "getCalendar") (v/make v/CALENDAR (cal/now) (v/b x) 0 v/TRUE 0)
+            (or (= nm "parse") (= nm "parseObject"))
+            (if (not (v/is? y v/STR)) (err/cast-error! y "java.lang.String")
               (let [(mut pos) (: 0 i32)
-                    result (cal/parse-sdf (v/string (v/a x)) (v/b x) (v/string y) (v/truth? (v/d x)) (mut pos) (v/b (v/c x)))]
+                    result (cal/parse-sdf (v/string (v/a x)) (v/b x) (v/string y) (v/truth? (v/d x)) (mut pos) (v/b (v/c x)) (v/c (v/c x)))]
                 (if (= result 0)
                     (let [msg (v/join (v/string (v/join "Unparseable date: \"" (v/string y))) "\"")]
                       (v/raise! (err/parse-exception msg (v/small (p/cast i64 pos))))) result)))
@@ -117,12 +151,17 @@
             (and (= nm "get") (v/is? y v/LONG)) (v/integer (cal/part (cal/get-ms x) (v/a x) (v/number y)))
             (= nm "getTimeInMillis") (v/integer (cal/get-ms x))
             (= nm "getTime") (cal/stamp (cal/get-ms x) "java.util.Date")
+            (and (v/is? y v/CALENDAR) (or (= nm "compareTo") (= nm "before") (= nm "after")))
+            (let [m (cal/get-ms x) o (cal/get-ms y)]
+              (cond (= nm "before") (v/boolean (< m o)) (= nm "after") (v/boolean (> m o))
+                    :else (v/small (cond (< m o) -1 (= m o) 0 :else 1))))
             (or (and (= nm "setTimeInMillis") (v/is? y v/LONG)) (and (= nm "setTime") (v/is? y v/INSTANT)))
             (do (v/put-b! x 0) (v/put-c! x v/TRUE) (v/set-length! x (cal/get-ms y)) 0)
             :else v/ABSENT)
       (= t v/INSTANT)
       (let [ms (v/length x)]
         (cond (= nm "getTime") (v/integer ms)
+              (and (= 0 (len args)) (or (= nm "toLocalDateTime") (= nm "toLocalDate") (= nm "toLocalTime"))) (from-library (v/string (v/b x)) nm x)
               (= nm "getNanos") (v/c x)
               (= nm "getHours") (v/integer (cal/part ms 0 11))
               (= nm "getMinutes") (v/integer (cal/part ms 0 12))
@@ -138,9 +177,9 @@
               (let [ns (v/number y)]
                 (if (or (< ns 0) (> ns 999999999)) (v/illegal! "nanos > 999999999 or < 0")
                     (do (v/put-a! x 0) (v/put-c! x y) (v/set-length! x (+ (- ms (cal/offset ms)) (/ ns 1000000))) 0)))
-              (and (= nm "before") (v/is? y v/INSTANT)) (v/boolean (< ms (v/length y)))
-              (and (= nm "after") (v/is? y v/INSTANT)) (v/boolean (> ms (v/length y)))
-              (and (= nm "compareTo") (v/is? y v/INSTANT)) (v/small (cond (< ms (v/length y)) -1 (= ms (v/length y)) 0 :else 1))
+              (and (= nm "before") (v/is? y v/INSTANT)) (v/boolean (if (v/timestamp? y) (< (v/date-compare x y) 0) (< ms (v/length y))))
+              (and (= nm "after") (v/is? y v/INSTANT)) (v/boolean (if (v/timestamp? y) (> (v/date-compare x y) 0) (> ms (v/length y))))
+              (and (= nm "compareTo") (v/is? y v/INSTANT)) (v/small (v/date-compare x y))
               :else v/ABSENT))
       :else v/ABSENT)))
 ;;; The answers for the runtime's own dates. The functions that these replace
@@ -150,7 +189,8 @@
     (cond (or (!= n 1) (not (v/is? x v/INSTANT))) (inv/apply (v/c f) (slice::new argv n))
           (= (opname f) "inst?") v/TRUE
           :else (v/integer (v/length x)))))
-(defn install! [] (-> void)
+(defn install! [] (-> void) (formats!)
+  (set! (.ms (v/dates)) (fnptr-of cal/ms-of))
   (for [name ["inst?" "inst-ms" "inst-ms*"]]
     (let [old (reg/core name)]
       (bind/parallel-core! name (fnptr-of op)) (v/put-c! (reg/core name) old) (do))))

@@ -160,7 +160,12 @@
                                 (form-list? test) (form-elements test)
                                 :else [test]))
                         (partition-all 2 clauses))]
-      (when (and (seq tests) (every? #(and (integer? %) (<= -2147483648 % 2147483647)) tests))
+      (cond
+        (empty? tests) nil
+        (every? #(and (integer? %) (<= -2147483648 % 2147483647)) tests)
         (let [t (type-of)]
           (when-not (or (keyword? t) (#{"int" "long" "short" "byte" "char" "double" "float" "boolean"} t))
-            (positioned! "Performance" "case has int tests, but tested expression is not primitive.")))))))
+            (positioned! "Performance" "case has int tests, but tested expression is not primitive.")))
+        (and (not-every? keyword? tests) (not= (count tests) (count (set (map hash tests)))))
+        (positioned! "Performance"
+                     "hash collision of some case test constants; if selected, those entries will be tested sequentially.")))))

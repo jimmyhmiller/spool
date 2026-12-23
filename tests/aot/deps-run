@@ -93,7 +93,7 @@ expect_error "/m2/org/shapes/absent/3.1/absent-3.1.jar" "$compiler" -M:jar:main
 expect_error "0123456789012345678901234567890123456789 is in no local cache" "$compiler" -M:git:main
 expect_error "at tag v1 (0123456) is in no local cache" "$compiler" -M:tag:main
 expect_error "Local lib org.shapes/folder not found: ./../absent" "$compiler" -M:folder:main
-expect_error "-Tname, which names an installed tool, is not supported" "$compiler" -Tname f
+expect_error "Unknown tool: name" "$compiler" -Tname f
 expect "true" "$compiler" -A:native -m native
 (cd ../tagged && expect "5" "$compiler" -m marked && build build -m marked -o "$work/marked")
 build -A:native build -m native -o "$work/native-app"
@@ -112,6 +112,22 @@ expect "#:a{b #:mvn{:version 1}}" "$compiler" -e "(do (require 'spool.deps.decla
   (let [d (fn [g] (str \"<dependency><groupId>\" g \"</groupId><artifactId>b</artifactId><version>1</version></dependency>\"))]
     (str \"<project><!--\" (d \"comment\") \"--><dependencyManagement>\" (d \"managed\") \"</dependencyManagement><dependencies>\" (d \"a\")
          \"</dependencies><build><plugins>\" (d \"plugin\") \"</plugins></build><profiles>\" (d \"profile\") \"</profiles></project>\")))))"
+# Providers of a service, which files on the source roots name.
+mkdir -p "$work/service/src/META-INF/services"; cd "$work/service"; echo '{}' >deps.edn
+cat >src/svc.clj <<'END'
+(ns svc (:import (java.util ServiceConfigurationError ServiceLoader)))
+(definterface Greeter (greet []))
+(deftype A [] Greeter (greet [_] "a"))
+(deftype B [] Greeter (greet [_] "b"))
+(println (mapv #(.greet ^svc.Greeter %) (ServiceLoader/load svc.Greeter))
+         (.greet ^svc.Greeter (.get (.findFirst (ServiceLoader/load svc.Greeter))))
+         (seq (ServiceLoader/load java.util.function.Supplier)))
+(println (try (doall (seq (ServiceLoader/load Comparable))) (catch ServiceConfigurationError e (ex-message e))))
+END
+printf '# greeters\nsvc.A\nsvc.B # two\nsvc.A\n' >src/META-INF/services/svc.Greeter
+echo svc.A >src/META-INF/services/java.lang.Comparable
+expect "[a b] a nil
+java.lang.Comparable: Provider svc.A not a subtype" "$compiler" -e "(require 'svc)"
 # Functions that take a map.
 mkdir -p "$work/exec/src" "$work/exec/tool"; cd "$work/exec"
 cat >deps.edn <<'END'
@@ -127,6 +143,33 @@ expect "{:e 5}" "$compiler" -X job/show :e 5
 expect "{:e 5}" "$compiler" -X:names show :e 5
 expect "{:e 5}" "$compiler" -X:names j/show '{:e 5}'
 expect "{:v 1} false" "$compiler" -T:build jar :v 1
+# An installed tool, whose own deps.edn says where its functions are.
+export CLJ_CONFIG="$work/config"; mkdir -p "$work/tool/src/tool" "$work/config"
+echo '{:tools/usage {:ns-default tool.main :ns-aliases {o tool.other}}}' >"$work/tool/deps.edn"
+echo '(ns tool.main (:require [clojure.java.io :as io])) (defn hello [m] (prn m (some? (io/resource "job.clj"))))' >"$work/tool/src/tool/main.clj"
+echo '(ns tool.other) (defn hello [m] (prn :other m))' >"$work/tool/src/tool/other.clj"
+expect "hi: Installed org.shapes/tool $(cd "$work/tool" && pwd -P)" "$compiler" -Ttools install org.shapes/tool '{:local/root "../tool"}' :as hi
+expect "{:a 1} false" "$compiler" -Thi hello :a 1
+expect ":other {:a 1}" "$compiler" -Thi o/hello :a 1
+expect "TOOL  LIB              TYPE    VERSION
+hi    org.shapes/tool  :local  $(cd "$work/tool" && pwd -P)" "$compiler" -Ttools list
+expect "Tool removed" "$compiler" -Ttools remove :tool hi
+expect "Tool not found or could not be removed" "$compiler" -Ttools remove :tool hi
+expect_error "Local lib org.shapes/none not found" "$compiler" -Ttools install org.shapes/none '{:local/root "../none"}' :as none
+# What -X:deps tells about a project.
+expect "aliases
+find-versions
+git-resolve-tags
+list
+tree" "$compiler" -X:deps help/dir
+expect ":deps (root)
+:test (root)
+:build (project)
+:names (project)
+:x (project)" "$compiler" -X:deps aliases
+expect "No unresolved tags found." "$compiler" -X:deps git-resolve-tags
+expect_error "Either :lib or :tool must be provided" "$compiler" -X:deps find-versions
+unset CLJ_CONFIG
 expect_error "Key is missing value: :a" "$compiler" -X:x :a
 expect_error "No function found" "$compiler" -X
 expect_error "Function not found: job/none" "$compiler" -X job/none
@@ -156,6 +199,12 @@ expect "9 m2" env SPOOL_OFFLINE=1 "$compiler" -Sforce -A:area -e "(do (require '
 expect_error "SPOOL_OFFLINE is set" env SPOOL_OFFLINE=1 "$compiler" -A:git -e 1
 "$compiler" -P -A:git >fetched 2>&1 </dev/null; grep -q "Cloning" fetched
 expect "42" env SPOOL_OFFLINE=1 "$compiler" -Sforce -A:git -e "(do (require 'tagged-lib) (println tagged-lib/answer))"
+# A tool from git: its tag is enough, and the newest one is the greatest version.
+export CLJ_CONFIG="$work/config"
+expect "tagged: Installed org.shapes/tagged v1" "$compiler" -Ttools install org.shapes/tagged "{:git/url \"file://$work/source\" :git/tag \"v1\"}" :as tagged
+grep -q "$commit" "$work/config/tools/tagged.edn"
+expect_error "Tag v9 not found in file://$work/source" "$compiler" -Ttools install org.shapes/tagged "{:git/url \"file://$work/source\" :git/tag \"v9\"}" :as tagged
+unset CLJ_CONFIG
 # At the REPL.
 cat >"$work/add.clj" <<END
 (require '[clojure.repl.deps :as d] '[clojure.java.basis :as b])
@@ -174,6 +223,30 @@ expect '"add-libs is only available at the REPL"
 nil
 [org.shapes/tagged] "1.0" {}
 "No version found for lib org.shapes/none"' "$compiler" -Sforce "$work/add.clj"
+# A snapshot is asked about once a day, and the one made here stays while it is the newest.
+mkdir -p "$work/snapshot/lib" "$work/remote/org/shapes/snap/1.0-SNAPSHOT"
+publish() { # the time in the name, the value, the time in the metadata
+  (cd "$work/snapshot"; echo "(ns lib.core) (def x $2)" >lib/core.clj; rm -f lib.jar; zip -qr lib.jar lib)
+  at="$work/remote/org/shapes/snap/1.0-SNAPSHOT"; cp "$work/snapshot/lib.jar" "$at/snap-1.0-$1-$2.jar"
+  echo '<project><modelVersion>4.0.0</modelVersion><groupId>org.shapes</groupId><artifactId>snap</artifactId><version>1.0-SNAPSHOT</version></project>' >"$at/snap-1.0-$1-$2.pom"
+  files=''; for kind in jar pom; do files="$files<snapshotVersion><extension>$kind</extension><value>1.0-$1-$2</value></snapshotVersion>"; done
+  echo "<metadata><groupId>org.shapes</groupId><artifactId>snap</artifactId><version>1.0-SNAPSHOT</version><versioning><lastUpdated>$3</lastUpdated><snapshotVersions><snapshotVersion><classifier>sources</classifier><extension>jar</extension><value>none</value></snapshotVersion>$files</snapshotVersions></versioning></metadata>" >"$at/maven-metadata.xml"
+}
+snap() { answer=$1; shift; "$compiler" "$@" -M -e "(do (require 'lib.core) (println lib.core/x))" >out 2>err </dev/null; [ "$(cat out)" = "$answer" ] || { echo "Failed: snapshot $answer"; cat out err; exit 1; }; }
+older() { find "$work/cache/org/shapes/snap" -type f -exec touch -t "$1" {} +; }
+back=$PWD; mkdir -p "$work/snap-app"; cd "$work/snap-app"
+cat >deps.edn <<END
+{:mvn/repos {"central" {:url "file://$work/none"} "clojars" {:url "file://$work/none"} "own" {:url "file://$work/remote"}} :deps {org.shapes/snap {:mvn/version "1.0-SNAPSHOT"}}}
+END
+publish 20200101.000000 1 20200101000000; snap 1
+publish 20300101.000000 2 20300101000000; snap 1; snap 2 -Sforce
+publish 20300101.000000 3 20300101000001; older 202001010000; snap 3
+publish 20190101.000000 4 20190101000000; older 202001010000; snap 3; grep -q Downloaded err && exit 1
+expect "org.shapes/snap 1.0-SNAPSHOT" "$compiler" -X:deps list
+at="$work/remote/org/shapes/snap"; echo '<metadata><versioning><versions><version>1.10</version><version>1.9</version><version>1.0-SNAPSHOT</version></versions></versioning></metadata>' >"$at/maven-metadata.xml"
+expect '{:mvn/version "1.9"}
+{:mvn/version "1.10"}' "$compiler" -X:deps find-versions :lib org.shapes/snap :n 2
+cd "$back"
 # A file that isn't what its repository says it is.
 rm -rf "$work/cache"; echo 0123456789012345678901234567890123456789 >"$work/remote/org/shapes/units/1.0/units-1.0.jar.sha1"
 expect_error "the SHA-1 of file://$work/remote/org/shapes/units/1.0/units-1.0.jar is not 0123456789012345678901234567890123456789" "$compiler" -Sforce -A:area -e 1

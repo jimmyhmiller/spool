@@ -153,6 +153,26 @@
   (assert (.contains (shown (tool "inspect-pop")) "showing page: 2 of 4")))
 (assert (.contains (shown (first (ev "[{:x 1 :y 2} {:x 3}]" :inspect "true"))) "●normal table"))
 (assert (.contains (shown (tool "inspect-toggle-view-mode")) "| # | :x |  :y |"))
+(assert (.contains (shown (first (ev "[1 2 6 \"\"]" :inspect "true"))) "Contents"))
+(let [t (shown (tool "inspect-display-analytics"))]
+  (assert (.contains t "java.lang.Long: 3 (75.0%)")) (assert (.contains t "numbers: from 1 to 6, 3.00 on average")))
+(assert (not (.contains (shown (tool "inspect-display-analytics")) "Analytics")))
+(check "[1 2 6 \"\"]" (:value (tool "inspect-print-current-value")))
+
+;; ClojureDocs, from a file: nothing is downloaded.
+(let [cache (java.nio.file.Files/createTempDirectory "spool-docs" (make-array java.nio.file.attribute.FileAttribute 0))
+      docs (str cache "/docs.edn")]
+  (spit docs "{:clojure.core/reduce {:name \"reduce\" :examples [\"(reduce + [1])\"] :notes nil :see-alsos [:clojure.core/reductions]}}")
+  (alter-var-root (requiring-resolve 'spool.ide.clojuredocs/cache-file) (fn [_] (fn [] (java.io.File. (str cache "/cache.edn")))))
+  (check ["ok" "done"] (vec (:status (tool "clojuredocs-refresh-cache" :export-edn-url docs))))
+  (check {:name "reduce" :examples ["(reduce + [1])"] :see-alsos ["clojure.core/reductions"]} (:clojuredocs (tool "clojuredocs-lookup" :sym "reduce")))
+  (assert (contains? (set (:status (tool "clojuredocs-lookup" :sym "shout"))) "no-doc")))
+
+;; Where things are, in Clojure or in Coil.
+(doseq [[sym file] '{clojure.core/map ".clj" clojure.core/inc "numbers.coil" clojure.core/cons "core.coil" clojure.java.io/copy "java-io.coil" clojure.set/union "set.clj"}
+        :let [_ (requiring-resolve sym) i (tool "info" :sym (str sym) :ns "user")]]
+  (assert (.endsWith (str (:file i)) file) [sym i])
+  (assert (.startsWith ^String ((requiring-resolve 'clojure.repl/source-fn) sym) "(def") sym))
 (doseq [code ["nil" "\"text\"" "(atom {:a 1})" "#'str" "*ns*" "String" "(ex-info \"no\" {:a 1})" "(int-array 3)" "#{1 2}" "(iterate inc 1)" "(promise)" "1/2" "(java.util.ArrayList. [1 2])"]]
   (assert (seq (inspected (first (ev code :inspect "true")))) code))
 ;; Tracing.

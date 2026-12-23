@@ -3,6 +3,7 @@
 ;;; a base instance with independent constructor state.
 (module clj.proxy)
 (import "clj.heap" :as gc)
+(import "clj.throwable" :as err)
 (import "clj.scheduler" :as sched)
 (import "clj.timers" :as timers)
 (import "clj.fork-join" :as fj)
@@ -171,6 +172,53 @@
                     (and (= name "set") (= v/FAIL (bridge/member it "set" [b]))) v/FAIL
                     (and (= name "remove") (= v/FAIL (bridge/member it "remove" []))) v/FAIL
                     :else old))))))))
+;;; The methods that base-methods! registered for a class, or 0. The table of a
+;;; class can also have methods of the runtime, which only its own objects take.
+(defn bases [] (-> (ptr u64)) (p/alloc-static u64))
+(defn base-table [(name String)] (-> u64) (v/lookup (load (bases)) name))
+(defn abstract? [(cl u64)] (-> bool) (or (!= 0 (base-table (ty/cls-name cl))) (!= 0 (& 1024 (ty/modifiers cl)))))
+;;; What a constructor of the superclass got, for its methods that are written
+;;; in Clojure. The box of the proxy keeps it.
+(defn arguments [(x u64)] (-> u64) (let [box (v/proxy-box x)] (if (= box 0) 0 (v/meta box))))
+(defn prepared! [(x u64) (box u64) (args (slice u64))] (-> u64)
+  (v/set-meta! box (vec/from args))
+  (let [f (v/lookup (base-table (ty/cls-name (v/b box))) "<init>")] (if (= f 0) x (if (= v/FAIL (ty/call x f args)) v/FAIL x))))
+;;; Whether the superclass has its state there, instead of in an instance of its own.
+(defn stateful? [(parent u64)] (-> bool)
+  (let [table (base-table (ty/cls-name parent))] (and (!= 0 table) (!= 0 (v/lookup table "<init>")))))
+;;; The readers and writers that only pass on what they get.
+(defn filter? [(name String)] (-> bool) (or (= name "java.io.FilterReader") (= name "java.io.FilterWriter")))
+(defn filtered [(name String) (args (slice u64))] (-> u64)
+  (let [x (arg args 0) target (if (= name "java.io.FilterReader") "java.io.Reader" "java.io.Writer")]
+    (cond (!= 1 (len args)) (v/arity! (len args) name)
+          (or (= x 0) (not (ty/isa? (ty/of x) target))) (err/cast-error! x target)
+          :else x)))
+(defn nameless! [(name String)] (-> u64) (v/raise! (v/two v/ERROR (v/intern name) 0)))
+(defn queue [(x u64) (name String) (args (slice u64))] (-> u64)
+  (block :done
+    (let [n (len args)]
+      (cond
+        (and (= name "add") (= n 1))
+        (let [r (obj/invoke x "offer" args)]
+          (cond (= r v/FAIL) r (v/truth? r) v/TRUE :else (v/error! "java.lang.IllegalStateException" "Queue full")))
+        (or (and (= name "remove") (= n 0)) (and (= name "element") (= n 0)))
+        (let [r (obj/invoke x (if (= name "remove") "poll" "peek") [])]
+          (if (= r 0) (obj/exhausted!) r))
+        (and (= name "clear") (= n 0))
+        (let [(mut r) (obj/invoke x "poll" [])]
+          (while (and (!= r 0) (!= r v/FAIL)) (set! r (obj/invoke x "poll" [])))
+          r)
+        (and (= name "addAll") (= n 1))
+        (let [(mut changed) v/FALSE all (get args 0)]
+          (when (= all 0) (return-from :done (nameless! "java.lang.NullPointerException")))
+          (when (= all x) (return-from :done (nameless! "java.lang.IllegalArgumentException")))
+          (let [items (col/collect all)]
+            (when (= items v/FAIL) (return-from :done items))
+            (for [item (v/view items)]
+              (when (= v/FAIL (obj/invoke x "add" [item])) (return-from :done v/FAIL))
+              (set! changed v/TRUE)))
+          changed)
+        :else (abstract-collection x "AbstractCollection" name args)))))
 (defn abstract-list? [(kind String)] (-> bool)
   (or (= kind "AbstractList") (= kind "AbstractSequentialList")))
 (defn abstract-collection [(x u64) (kind String) (name String) (args (slice u64))] (-> u64)
@@ -211,6 +259,17 @@
 (defn call [(x u64) (name String) (xs (slice u64))] (-> u64)
   (let [f (v/override x name) args (subslice xs 1 (len xs))]
     (if (= f 0) (linked-super-call x name args) (ty/call x f args))))
+;;; A method that can be protected, for base-methods! that call what others implement.
+(defn implementation [(x u64) (name String) (args (slice u64))] (-> u64)
+  (if (or (= 0 (v/java-owner x)) (!= 0 (v/override x name))) (obj/invoke x name args)
+    (let [all (v/buffer (+ 1 (len args)))]
+      (v/append! all x) (for [a args] (v/append! all a))
+      (let [r (bytecode/request bytecode/SUPER (ty/cls-name (v/class-of x)) name (v/view all))]
+        (if (= r v/ABSENT) (v/error! "java.lang.AbstractMethodError" (v/string (v/join (ty/cls-name (v/class-of x)) (v/string (v/join "." name))))) r)))))
+(defn implementation-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n)]
+    (if (not (and (>= n 2) (v/is? (arg xs 1) v/STR))) (v/illegal! "Expected an object, the name of a method and its arguments")
+      (implementation (arg xs 0) (v/string (arg xs 1)) (subslice xs 2 n)))))
 (defn super-call [(x u64) (name String) (args (slice u64))] (-> u64)
   (let [delegate (v/base x) parent (v/b (v/proxy-box x)) kind (ty/bare (ty/cls-name parent))]
     (cond
@@ -219,7 +278,11 @@
       (or (= kind "Reader") (= kind "Writer") (= kind "InputStream") (= kind "OutputStream")) (abstract-io x kind name args)
       (or (abstract-list? kind) (= kind "AbstractMap") (= kind "AbstractSet") (= kind "AbstractCollection"))
       (abstract-collection x kind name args)
-      :else (missing! name))))
+      (= kind "AbstractQueue") (queue x name args)
+      :else (let [f (v/lookup (v/b parent) name)]
+              (cond (!= f 0) (ty/call x f args)
+                    (of-object? name (len args)) (object-call x name args)
+                    :else (missing! name))))))
 (defn forward :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0) name (opname f)]
     (if (and (v/is? (v/base x) v/ERROR) (= name "toString"))
@@ -236,7 +299,7 @@
         (= name "TimerTask") (timers/init-task! x)
         (= name "RecursiveTask") (fj/init-task! x true) (= name "RecursiveAction") (fj/init-task! x false)
         (abstract-list? name) (v/set-length! x v/JLIST) (= name "AbstractMap") (v/set-length! x v/JMAP)
-        (= name "AbstractSet") (v/set-length! x v/JSET) (= name "AbstractCollection") (v/set-length! x v/JCOLLECTION)
+        (= name "AbstractSet") (v/set-length! x v/JSET) (or (= name "AbstractCollection") (= name "AbstractQueue")) (v/set-length! x v/JCOLLECTION)
         :else (do)))
 ; The methods of the superclass. Those of a user's type can change later.
 (defn inherit! [(cl u64) (name String) (base u64)] (-> void)
@@ -246,8 +309,11 @@
       (let [took (sched/take!)]
         (provide! cl name base) (v/set-length! entry size) (v/put-b! entry source)
         (sched/drop! took)))))
+; An interface and Object have no superclass.
+(defn inherits? [(parent u64)] (-> bool) (and (!= parent 0) (!= 0 (v/length (v/b parent)))))
 (defn provide! [(cl u64) (name String) (base u64)] (-> void)
   (cond
+    (and (= base 0) (inherits? (reflect/super cl))) (ty/methods! cl (v/b (reflect/super cl)))
     (v/object? base)
     (let [tab (v/rows-of (v/b (v/class-of base))) own (v/rows-of (v/b cl)) all (v/table)]
       (for [t [own tab]]
@@ -271,10 +337,11 @@
           (= name "OutputStream") (install! cl "write flush close")
           (= name "Reader") (install! cl "read ready mark markSupported reset close skip transferTo")
           :else (install! cl "write append flush close"))
-    (or (abstract-list? name) (= name "AbstractSet") (= name "AbstractCollection") (= name "AbstractMap"))
+    (or (abstract-list? name) (= name "AbstractSet") (= name "AbstractCollection") (= name "AbstractQueue") (= name "AbstractMap"))
     (do (install! cl "seq size count isEmpty contains containsAll iterator toString toArray add clear remove hashCode forEach")
         (cond (abstract-list? name) (install! cl "get set addAll indexOf lastIndexOf subList listIterator")
               (= name "AbstractSet") (install! cl "snapshot valAt")
+              (= name "AbstractQueue") (install! cl "addAll element")
               (= name "AbstractMap") (install! cl "entrySet keySet values get put containsKey containsValue valAt snapshot")
               :else (do)))
     :else (do)))
@@ -327,9 +394,20 @@
       (= x 0) 0
       :else (do (replace! x (cond (= name "init-proxy") (if (= y 0) (col/map-new) y)
                                   (= y 0) (v/c (v/proxy-box x)) :else (merged (v/c (v/proxy-box x)) y))) x))))
+; get-proxy-class and construct-proxy: the class, and an instance without
+; methods, which init-proxy gives it.
+(defn class-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) new (= (opname self) "construct-proxy")]
+    (block :done
+      (when (and new (= n 0)) (return-from :done (v/arity! n "construct-proxy")))
+      (for [x (if new (subslice xs 0 1) xs)] (unless (v/is? x v/CLASS) (return-from :done (err/cast-error! x "java.lang.Class"))))
+      (cond (not new) (proxy-class (v/a (load (reg/current))) (vec/from xs))
+            (ty/isa? (get xs 0) "clojure.lang.IProxy") (construct (get xs 0) (col/map-new) (vec/from (subslice xs 1 n)))
+            :else (v/illegal! "construct-proxy takes a class of get-proxy-class")))))
 ; The core functions of these names do nothing.
 (defn install-mappings! [] (-> void)
-  (bind/parallel-core! "proxy-mappings init-proxy update-proxy proxy-call-with-super" (fnptr-of mappings-op)))
+  (bind/parallel-core! "proxy-mappings init-proxy update-proxy proxy-call-with-super" (fnptr-of mappings-op))
+  (bind/parallel-core! "get-proxy-class construct-proxy" (fnptr-of class-op)))
 (defn make-linked [(cl u64) (parent u64) (methods u64) (args u64)] (-> u64)
   (let [faces (v/buffer 4) all (v/buffer (+ 2 (v/length args)))]
     (let [bases (v/lookup (load (ty/direct)) (ty/cls-name cl))]
@@ -342,20 +420,28 @@
       (unless (= x v/FAIL) (link-methods! x (named-methods methods) (override methods)))
       x)))
 (defn make [(ns u64) (methods u64) (ctor u64) (names u64)] (-> u64)
+  (construct (proxy-class ns names) methods ctor))
+(defn construct [(cl u64) (methods u64) (ctor u64)] (-> u64)
   (block :done
-    (let [cl (proxy-class ns names) parent (reflect/super cl) nm (ty/cls-name parent)
+    (let [parent (reflect/super cl) nm (ty/cls-name parent)
           args (col/collect ctor)]
+      (when (!= 0 (& 16 (ty/modifiers parent)))
+        (return-from :done (v/error! "java.lang.IncompatibleClassChangeError"
+          (v/string (v/join (v/string (v/join (v/string (v/join "class " (ty/cls-name cl))) " cannot inherit from final class ")) nm)))))
       (when (= v/FAIL args) (return-from :done args))
       (when (v/compact? parent) (return-from :done (make-linked cl parent methods args)))
       ; This loads what provides the class.
       (when (= v/FAIL (prov/find-constructor nm)) (return-from :done v/FAIL))
-      (let [base (if (and (= 0 (& 1024 (ty/modifiers parent))) (!= nm "java.lang.Object")
+      (let [base (cond (filter? nm) (filtered nm (v/view args))
+                       (stateful? parent) 0
+                       (and (or (= 0 (& 1024 (ty/modifiers parent))) (!= 0 (prov/constructor nm))) (!= nm "java.lang.Object")
                           (or (!= 0 (sig/constructor-mask nm)) (!= 0 (v/d parent)) (!= 0 (prov/constructor nm))))
-                     (bridge/construct parent (v/view args)) 0)]
+                       (bridge/construct parent (v/view args))
+                       :else 0)]
         (when (= base v/FAIL) (return-from :done v/FAIL))
         (let [x (v/make v/OBJECT 0 cl (v/make v/BOX 0 base parent (named-methods methods) 0) (override methods) 0)]
           (inherit! cl (ty/bare nm) base) (adopt! x (ty/bare nm) base)
-          x)))))
+          (if (stateful? parent) (prepared! x (v/b x) (v/view args)) x))))))
 ;;; A Java class that a namespace of ours supplies: its name, and the names
 ;;; of its superclass and interfaces. Its instances are proxies to which it
 ;;; gives the class.
@@ -365,7 +451,7 @@
     (cond (= bases v/FAIL) bases
           (or (not good) (= 0 (v/length bases))) (v/illegal! "A class needs a name and the names of its superclass and interfaces")
           :else (let [took (sched/take!) cl (ty/named (v/string name))]
-                  (when (= 0 (v/lookup (load (ty/direct)) (v/string name))) (ty/bases! cl (vec/from-buffer bases)))
+                  (when (or (= 0 (v/lookup (load (ty/direct)) (v/string name))) (!= 0 (v/lookup (load (ty/from-java)) (v/string name)))) (ty/bases! cl (vec/from-buffer bases)))
                   (sched/drop! took) cl))))
 (defn classify-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) cl (arg xs 0) x (arg xs 1)]
@@ -386,8 +472,33 @@
       :else (make (if site x (v/a (load (reg/current)))) (if site y x) (arg xs (- start 1))
                   (if (and (= n (+ start 1)) (vec/vector? (arg xs start))) (arg xs start)
                       (vec/from (subslice xs start n)))))))
+;;; The methods that an abstract class of clojure.lang gives its proxies. They
+;;; are functions of the proxy and the arguments, in 65-proxies.clj.
+(defn base-methods-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [name (arg (slice::new argv n) 0) methods (arg (slice::new argv n) 1)]
+    (if (not (and (= n 2) (v/is? name v/STR) (v/is? methods v/MAP))) (v/illegal! "Expected the name of a class and a map of its methods")
+      (let [took (sched/take!) table (v/table) pairs (col/pairs methods)]
+        (for [i (range 0 (v/length methods))]
+          (v/fill! table (v/intern (v/string (v/at pairs (* 2 i)))) (v/at pairs (+ 1 (* 2 i)))) (do))
+        (ty/methods! (ty/named (v/string name)) table)
+        (v/add! (load (bases)) (v/intern (v/string name)) table)
+        (sched/drop! took) 0))))
+(defn arguments-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (= n 1) (arguments (load argv)) (v/arity! n "proxy-arguments")))
+;;; What an <init> of base-methods! makes of the arguments, such as an atom, to be
+;;; what proxy-arguments answers from then on.
+(defn keep-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) x (arg xs 0) box (v/proxy-box x)]
+    (cond (!= n 2) (v/arity! n "proxy-state!")
+          (= box 0) (v/illegal! "Expected an object whose superclass is written in Clojure")
+          :else (do (v/set-meta! box (arg xs 1)) (arg xs 1)))))
 (defn init! [] (-> void)
+  (bind/parallel-host! "proxy-arguments" (fnptr-of arguments-op))
+  (bind/parallel-host! "proxy-state!" (fnptr-of keep-op))
+  (bind/parallel-host! "call-implementation" (fnptr-of implementation-op))
+  (bind/parallel-host! "base-methods!" (fnptr-of base-methods-op))
   (gc/root! (known)) (store! (known) (v/table))
+  (gc/root! (bases)) (store! (bases) (v/table))
   (gc/root! (recent)) (store! (recent) (v/slots RECENT))
   (bind/parallel-host! "make-proxy-in proxy-super-call" (fnptr-of op))
   (bind/parallel-host! "declare-class!" (fnptr-of declare-op)) (bind/parallel-host! "classify-proxy!" (fnptr-of classify-op))

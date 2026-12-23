@@ -131,6 +131,22 @@
           (spit cache (str commit " " (or obj "-")))
           resolved))))
 
+(defn tag-sha
+  "The commit that TAG of the repository at URL names, or nil if it has none."
+  [url tag]
+  (first (parse-tag-refs (ls-remote-tag url tag) tag)))
+
+(defn release-tags
+  "The tags of the repository at URL that are plain versions, as v1.2 and 1.2.3,
+  each with its commit. There are none if there is no such repository."
+  [url]
+  (let [out (try (ls-remote-tag url "*")
+                 (catch clojure.lang.ExceptionInfo e
+                   (when-not (= 128 (:exit (ex-data e))) (throw e))))]
+    ;; an annotated tag comes twice, and its commit is that of the second
+    (into {} (keep #(when-let [[_ sha tag] (re-find #"^(\w+)\trefs/tags/(v?\d+(?:\.\d+)*)(?:\^\{\})?$" %)] [tag sha]))
+          (str/split-lines (or out "")))))
+
 (defn resolve-git-sha
   "The full commit sha a git coordinate pins: a full :git/sha as-is; with a
   :git/tag, a short (prefix) sha is completed from the tag's commit and a full
@@ -253,32 +269,3 @@
 ;; and similarly for GitLab, Bitbucket, and Sourcehut. spool honors the same
 ;; convention so a deps.edn copied from a tools.deps project resolves unchanged.
 ;; See https://clojure.org/reference/deps_edn#deps_git.
-(def ^:private git-url-hosts
-  ;; [namespace-prefix  url-prefix  url-suffix] — the URL is
-  ;; url-prefix + OWNER + "/" + REPO + url-suffix, where OWNER is the coordinate
-  ;; namespace with its host prefix stripped and REPO is the coordinate name.
-  [["io.github."    "https://github.com/"    ".git"]
-   ["com.github."   "https://github.com/"    ".git"]
-   ["io.gitlab."    "https://gitlab.com/"    ".git"]
-   ["com.gitlab."   "https://gitlab.com/"    ".git"]
-   ["io.bitbucket."  "https://bitbucket.org/" ".git"]
-   ["org.bitbucket." "https://bitbucket.org/" ".git"]
-   ;; Sourcehut lib names carry the leading ~ in the owner, e.g. ht.sr.~owner/repo,
-   ;; so stripping "ht.sr." leaves "~owner" and no .git suffix is used.
-   ["ht.sr."        "https://git.sr.ht/"     ""]])
-
-(defn infer-git-url
-  "The git clone URL a coordinate's lib name implies via the tools.deps host
-  convention (io.github.OWNER/REPO -> https://github.com/OWNER/REPO.git), or nil
-  when the namespace names no known host."
-  [coord]
-  (when-let [ns (namespace coord)]
-    (some (fn [[prefix url-prefix url-suffix]]
-            (when (str/starts-with? ns prefix)
-              (str url-prefix (subs ns (count prefix)) "/" (name coord) url-suffix)))
-          git-url-hosts)))
-
-;; sh-out* rather than sh: this asks a question whose "no" arrives as both a
-;; non-zero exit and a message on stderr, which is captured, not printed.
-(defn git-ancestor? [dir a b]
-  (zero? (:exit (sh-out* ["git" "-C" dir "merge-base" "--is-ancestor" a b]))))

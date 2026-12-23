@@ -1,0 +1,12 @@
+(require 'gen.klass)
+(import '(gen klass Failure Items))
+(defmacro t [& forms]
+  `(do ~@(map (fn [f] `(println '~f "=>" (try (pr-str ~f) (catch Throwable e# (pr-str (class e#) (ex-message e#)))))) forms)))
+(def k (klass. "a"))
+(t (.hello k "b") (.hello (klass. "a" 2) "c") (klass/make 1) (str (klass/create "x")) (str k)
+   (.run ^Runnable k) (.call ^Callable k) (.call k) (class k) (instance? klass k) (instance? Runnable k)
+   (.missing k) (.equals k k) (= k (klass. "a")) (klass/main (into-array String ["a" "b"]))
+   (let [th (Thread. ^Runnable k)] (.start th) (.join th))
+   (.data (Failure. 5)) (try (throw (Failure. 5)) (catch Failure e [(ex-message e) (.data e)]))
+   (try (throw (Failure. 6)) (catch Exception e (ex-message e))) (instance? Throwable (Failure. nil))
+   (vec (Items. 1 2)) (.contains (Items. 1 2) 2) (.indexOf (Items. :a :b) :b) (count (Items. 1 2)) (first (Items. 1 2)) (= [1 2] (Items. 1 2)))

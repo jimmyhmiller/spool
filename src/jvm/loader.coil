@@ -102,9 +102,10 @@
         (let [member (lookup face nm descriptor method)]
           (when (and (!= member 0) (not (cf/has? (v/length member) cf/ABSTRACT))) (return-from :done member))))
       (if method 0 (lookup (.parent c) nm descriptor false)))))
-(defn inherit! [(table u64) (cl u64)] (-> void)
-  (when (!= cl 0)
-    (let [source (v/b cl)]
+(defn inherit! [(table u64) (cl u64)] (-> void) (when (!= cl 0) (inherit-table! table (v/b cl))))
+(defn inherit-table! [(table u64) (source u64)] (-> void)
+  (when (!= source 0)
+    (do
       (for [i (range 0 (v/rows source))]
         (let [k (v/item source (* i 2))]
           (when (!= k 0) (v/add! table k (v/item source (+ 1 (* i 2)))) (do)))))))
@@ -113,6 +114,8 @@
 (defn abstract-base? [(name String)] (-> bool)
   (or (= name "java.util.AbstractCollection") (= name "java.util.AbstractMap")
       (= name "java.util.AbstractSet") (= name "java.util.AbstractList") (= name "java.util.AbstractSequentialList")
+      (= name "java.util.AbstractQueue") (= name "java.util.TimerTask")
+      (= name "java.util.concurrent.RecursiveTask") (= name "java.util.concurrent.RecursiveAction")
       (= name "java.io.InputStream") (= name "java.io.OutputStream")
       (= name "java.io.Reader") (= name "java.io.Writer")))
 ; The words before the first field. Subclasses have the same header.
@@ -149,6 +152,10 @@
         (when (abstract-base? (v/string (.parent f)))
           (proxy/provide! cl (ty/bare (v/string (.parent f))) 0)
           (inherit! methods cl))
+        ; What a namespace of ours gives those who extend a class of Java.
+        (when (and (= 0 parent) (!= 0 (.parent f)))
+          (when (= v/FAIL (prov/find-constructor (v/string (.parent f)))) (return-from :done v/FAIL))
+          (inherit-table! methods (proxy/base-table (v/string (.parent f)))))
         (when (ty/isa? cl "java.util.Map")
           (for [method (split (maps/defaults) " ")]
             (unless (and (= method "remove") (!= 0 (v/lookup methods method)))
@@ -212,7 +219,7 @@
     (unless (bridge/candidate? name) (return-from :done 0))
     (let [cached (loaded name)]
       (when (!= cached 0) (return-from :done cached)))
-    (when (or (not (valid-name? name)) (native/native? name) (!= 0 (prov/provider-of name))
+    (when (or (not (valid-name? name)) (native/native? name) (and (!= 0 (prov/provider-of name)) (not (utf/starts? name "com.fasterxml.jackson.")))
               (!= 0 (decl/group name))) (return-from :done 0))
     (let [cl (v/lookup (load (ty/classes)) name)]
       (when (and (!= 0 cl) (!= 0 (v/d cl))) (return-from :done 0)))
@@ -228,6 +235,15 @@
         (store! (load-stack) (v/two v/BOX (.name (cf/file parsed)) stack))
         (let [owner (prepare! raw (cf/file parsed))]
           (store! (load-stack) stack) owner)))))
+;;; Make a class of bytes that the program has, as ClassLoader.defineClass.
+(defn define! [(name String) (bytes u64)] (-> u64)
+  (let [took (sched/take!) found (resolve! name)
+        owner (cond (= found v/FAIL) found
+                    (!= found 0) (v/error! "java.lang.LinkageError" (v/string (v/join "duplicate class definition for name: " name)))
+                    :else
+                    (let [raw (gc/allocate (sizeof Class) false) parsed (cf/parse bytes name)]
+                      (if (= parsed v/FAIL) parsed (prepare! raw (cf/file parsed)))))]
+    (sched/drop! took) owner))
 (defn resolve [(name String)] (-> u64)
   (if (not (bridge/candidate? name)) 0
     (let [existing (loaded name)]

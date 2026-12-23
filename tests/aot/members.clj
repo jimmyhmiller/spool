@@ -88,7 +88,7 @@
 ; Constant fields
 (defn constants [] [java.math.RoundingMode/HALF_UP java.util.concurrent.TimeUnit/SECONDS (.name java.math.RoundingMode/HALF_UP)])
 (check true (and (= (constants) (constants)) (= "HALF_UP" (peek (constants)))))
-(check UnsupportedOperationException (failure #(deref (delay java.math.RoundingMode/NOPE))))
+(check clojure.lang.Compiler$CompilerException (failure #(eval 'java.math.RoundingMode/NOPE)))
 
 ; The symbol of a keyword
 (defn sym [k] (.sym ^clojure.lang.Keyword k))
@@ -107,4 +107,35 @@
   (check [1 3 5 6 nil 4] (mapv m [(str \a) (str "a" "b") (str) (str "a" \c) "b" (symbol "a")])))(let [m {'a 1 :a 2 'b/a 3 "a" 4 'c 5}]
   (check [1 3 5 nil nil] (mapv m [(symbol "a") (symbol "b" "a") (symbol nil "c") 'b 'a/b]))
   (check [[nil "a"] ["b" "a"] ["" "a"] [nil "/"] ["b" "/"]] (mapv (fn [s] (let [k (keyword s)] [(namespace k) (name k)])) ["a" "b/a" "/a" "/" "b//"])))
+; Metadata that is nil
+(def bare 1)
+(reset-meta! #'bare nil)
+(check nil (:doc (meta #'bare)))
+(.setMacro #'bare)
+(check true (:macro (meta #'bare)))
+(check true (var? (eval '(defmacro one [] 1))))
+(check [true nil] [(var? (eval '(defmulti two :k))) (eval '(defmulti two :k))])
+;; What is refused, with the words of the JVM
+(defn says [form] (try (eval form) (catch Throwable e (let [e (or (ex-cause e) e)] [(symbol (.getSimpleName (class e))) (second (re-find #"^(.*?)( \(|$)" (ex-message e)))]))))
+(doseq [[form wanted]
+        '{(+ "a" 1) [ClassCastException "class java.lang.String cannot be cast to class java.lang.Number"]
+          (< 1 :a) [ClassCastException "class clojure.lang.Keyword cannot be cast to class java.lang.Number"]
+          (conj 1 2) [ClassCastException "class java.lang.Long cannot be cast to class clojure.lang.IPersistentCollection"]
+          (swap! 1 inc) [ClassCastException "class java.lang.Long cannot be cast to class clojure.lang.IAtom"]
+          (deref 1) [ClassCastException "class java.lang.Long cannot be cast to class java.util.concurrent.Future"]
+          (in-ns 1) [ClassCastException "class java.lang.Long cannot be cast to class clojure.lang.Symbol"]
+          (create-ns "a") [ClassCastException "class java.lang.String cannot be cast to class clojure.lang.Symbol"]
+          (resolve 1) [ClassCastException "class java.lang.Long cannot be cast to class clojure.lang.Symbol"]
+          (sorted-map-by 1 2 3) [ClassCastException "class java.lang.Long cannot be cast to class java.util.Comparator"]
+          (ex-info 1 {}) [ClassCastException "class java.lang.Long cannot be cast to class java.lang.String"]
+          (aset (int-array 1) 0 "a") [IllegalArgumentException "No matching method aset found taking 3 args"]
+          (aset (int-array 1) 0 1.5) [IllegalArgumentException "No matching method aset found taking 3 args"]
+          (int-array "a") [ClassCastException "class java.lang.Character cannot be cast to class java.lang.Number"]
+          (parse-long 1) [IllegalArgumentException "Expected string, got java.lang.Long"]
+          (even? 1.5) [IllegalArgumentException "Argument must be an integer: 1.5"]
+          (new Unheard) [IllegalArgumentException "Unable to resolve classname: Unheard"]
+          (Unheard.) [IllegalArgumentException "Unable to resolve classname: Unheard"]
+          (new) [RuntimeException "wrong number of arguments, expecting:"]}]
+  (check wanted (says form)))
+(check 5 (eval '(let [] (deftype Local1 [a]) (.a (Local1. 5)))))
 (println "Members OK")

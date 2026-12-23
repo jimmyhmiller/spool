@@ -1,0 +1,49 @@
+#!/bin/sh
+# HTTP against a server in Python: tests/aot/http-run COMPILER
+set -eu
+compiler=$1
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+  -keyout "$work/key" -out "$work/certificate" 2> "$work/openssl" || { cat "$work/openssl"; exit 1; }
+python3 http-server.py "$work/port" & plain=$!
+REPOSITORY=$work/repository OTHER_PORT_FILE=$work/other-port; export REPOSITORY OTHER_PORT_FILE
+python3 http-server.py "$work/tls-port" "$work/certificate" "$work/key" & tls=$!
+python3 http-server.py "$work/other-port" "$work/certificate" "$work/key" & other=$!
+trap 'kill $plain $tls $other; wait $plain $tls $other 2>/dev/null || true; rm -rf "$work"' EXIT
+i=0; while [ ! -s "$work/port" ] || [ ! -s "$work/tls-port" ] || [ ! -s "$work/other-port" ]; do
+  i=$((i+1)); [ $i -lt 100 ] || { echo "The server did not start" >&2; exit 1; }; sleep 0.1
+done
+HTTP_PORT=$(cat "$work/port"); HTTPS_PORT=$(cat "$work/tls-port")
+SPOOL_NO_USER_DEPS=1; SSL_CERT_FILE=$work/certificate
+export HTTP_PORT HTTPS_PORT SPOOL_NO_USER_DEPS SSL_CERT_FILE
+expect() {
+  expected=$1; shift
+  "$@" > "$work/out" 2>&1 || true
+  [ "$(cat "$work/out")" = "$expected" ] || { echo "Failed: $*" >&2; cat "$work/out" >&2; exit 1; }
+}
+for test in http:"HTTP OK" http-client:"HTTP client OK" http-java-client:"java.net.http OK" https:"HTTPS OK"; do
+  name=${test%%:*} expected=${test#*:}
+  expect "$expected" "$compiler" ./$name.clj
+  "$compiler" build ./$name.clj -o "$work/$name" > "$work/build" 2>&1 || { cat "$work/build"; exit 1; }
+  expect "$expected" "$work/$name"
+done
+# A Maven repository with a password, which ~/.m2/settings.xml has for its name.
+at=$REPOSITORY/org/shapes/locked/1.0; mkdir -p "$at" "$work/lib" "$work/app/home/.m2"
+echo '(ns locked) (def x 42)' > "$work/lib/locked.clj"; (cd "$work/lib"; zip -qr "$at/locked-1.0.jar" locked.clj)
+echo '<project><modelVersion>4.0.0</modelVersion><groupId>org.shapes</groupId><artifactId>locked</artifactId><version>1.0</version></project>' > "$at/locked-1.0.pom"
+echo "{:mvn/repos {\"central\" nil \"clojars\" nil \"ours\" {:url \"https://localhost:$HTTPS_PORT/locked\"}} :deps {org.shapes/locked {:mvn/version \"1.0\"}}}" > "$work/app/deps.edn"
+locked() { (cd "$work/app"; env -u SPOOL_OFFLINE HOME="$work/app/home" SPOOL_MAVEN_REPOSITORY="$work/app/$1" "$compiler" -e "(do (require 'locked) (println locked/x))" > "$work/out" 2>&1 </dev/null) || true; grep -q "$2" "$work/out" || { echo "Failed: $2" >&2; cat "$work/out" >&2; exit 1; }; }
+locked m0 'HTTP 401. A repository that asks for a password needs a server with the id ours in .*/.m2/settings.xml'
+settings() { echo "<settings><servers><server><id>$1</id><username>jo</username><password>pä ss</password></server></servers>$2</settings>" > "$work/app/home/.m2/settings.xml"; }
+settings ours ''; locked m1 '^42$'
+settings theirs "<mirrors><mirror><id>theirs</id><url>https://localhost:$HTTPS_PORT/locked/</url><mirrorOf>*</mirrorOf></mirror></mirrors>"
+sed 's/localhost:[0-9]*/localhost:1/' "$work/app/deps.edn" > "$work/app/edn"; mv "$work/app/edn" "$work/app/deps.edn"; locked m2 '^42$'
+SSL_CERT_FILE=/dev/null; REFUSED=1; export REFUSED
+expect "HTTPS OK" "$compiler" ./https.clj
+# A program without an address has no HTTP in it, and says so.
+echo '(println (try (slurp (first *command-line-args*)) (catch Throwable e (subs (ex-message e) 0 27))))' > "$work/none.clj"
+"$compiler" build --no-jit "$work/none.clj" -o "$work/none" > "$work/build" 2>&1 || { cat "$work/build"; exit 1; }
+cd "$work"
+expect "This executable has no HTTP" "$work/none" "http://127.0.0.1:$HTTP_PORT/hello"
+echo "HTTP OK"

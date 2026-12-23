@@ -65,21 +65,30 @@
 ;; keeps them out of the way of any name the method's class symbol could use.
 (defn- qm-params [n] (mapv #(symbol (str "p" % "__qm")) (range n)))
 
+(declare parameter-form)
 ;; `Class/new` and `Class/.method` in VALUE position (Clojure 1.12 method values)
 ;; are fns. With :param-tags (^[long String] Foo/.bar) the arity is known, so the
 ;; fn calls the member directly; without them the fn is variadic and reaches the
 ;; member reflectively, which is what the JVM compiles an unresolved method value
 ;; to. The forms are analyzed like any written fn.
-(defn method-value-form [cname mname ptags]
+(defn receiver-form
+  "The form for X where it has to be an instance of the class that is named CLS."
+  [cls x]
+  (let [t (symbol "receiver__qm")]
+    (list 'let* [t x]
+          (list 'if (list (symbol "clojure.core" "instance?") (symbol cls) t) t (list (symbol "spool.host" "receiver") cls t)))))
+;; CLS is the class that CNAME names, or nil if it is not known here.
+(defn method-value-form [cname mname ptags cls]
   (let [csym (symbol cname)
         ctor? (= mname "new")
+        receiver (fn [t] (if cls (receiver-form cls t) t))
         n (when (vector? ptags) (count ptags))]
     (if n
       (let [ps (qm-params n)]
         (if ctor?
-          (list 'fn* ps (apply list 'new csym ps))
+          (list 'fn* ps (apply list 'new csym (map parameter-form ps ptags)))
           (let [t (symbol "target__qm")]
-            (list 'fn* (into [t] ps) (apply list '. t (symbol (subs mname 1)) ps)))))
+            (list 'fn* (into [t] ps) (apply list '. (receiver t) (symbol (subs mname 1)) (map parameter-form ps ptags))))))
       (let [a (symbol "args__qm")]
         (if ctor?
           (list 'fn* ['& a]
@@ -88,7 +97,23 @@
           (let [t (symbol "target__qm")]
             (list 'fn* [t '& a]
                   (list (symbol "clojure.lang.Reflector" "invokeInstanceMethod")
-                        t (subs mname 1) (list (symbol "clojure.core" "to-array") a)))))))))
+                        (receiver t) (subs mname 1) (list (symbol "clojure.core" "to-array") a)))))))))
+
+;; A method value (^[double _] Class/method): its parameters by the tags. One that
+;; is a primitive is cast to it, as the JVM's thunk does, which also selects the
+;; overload, and one that is a class is a hint.
+(defn casts-parameter? [tag]
+  (and (symbol? tag) (contains? #{"long" "int" "short" "byte" "char" "float" "double" "boolean"} (name tag)) (nil? (namespace tag))))
+(defn selects-overload? [tag] (and (symbol? tag) (nil? (namespace tag)) (not= '_ tag)))
+(defn parameter-form [p tag]
+  (cond (casts-parameter? tag) (list (symbol "clojure.core" (name tag)) p)
+        (not (selects-overload? tag)) p
+        (nil? p) (with-meta (list (symbol "clojure.core" "identity") nil) {:tag tag})
+        (form-sym? p) (vary-meta p assoc :tag tag)
+        :else p))
+(defn static-value-form [cname mname ptags]
+  (let [ps (qm-params (count ptags))]
+    (list 'fn* ps (apply list (symbol cname mname) (map parameter-form ps ptags)))))
 
 ;; The namespace half of a qualified, non-var `ns/nm` that the host-static and
 ;; ctor arms may take as a class: `ns` itself, or, where a miss stays late-bound,

@@ -5,6 +5,7 @@
             [clojure.repl]
             [clojure.string :as str]
             [clojure.walk :as walk]
+            [spool.ide.clojuredocs :as clojuredocs]
             [spool.ide.errors :as errors]
             [spool.ide.format :as formatter]
             [spool.ide.inspect :as inspect]
@@ -23,6 +24,11 @@
         (coll? x) (mapv sendable x)
         (nil? x) []
         :else (str x)))
+
+(defn- as-text
+  "Data of ClojureDocs with its keywords as strings, without the colon."
+  [x]
+  (cond (map? x) (into {} (for [[k v] x :when (some? v)] [k (as-text v)])) (coll? x) (mapv as-text x) (keyword? x) (subs (str x) 1) (nil? x) [] :else x))
 
 (defmacro defop
   "An op under its name with cider/ in front, and under the older one without."
@@ -246,6 +252,13 @@
                                         (repeatedly #(clojure.edn/read {:eof ::end :default tagged-literal} r)))]
                       (layout/layout x 0 width)))}))
 
+;; -- ClojureDocs ------------------------------------------------------------------
+
+(defop "clojuredocs-lookup" "The examples and notes of a symbol. The first time downloads them." [{:keys [ns] :as msg}]
+  (if-let [doc (clojuredocs/lookup (or ns "user") (sym-of msg))] {:clojuredocs (as-text doc)} {:status ["no-doc"]}))
+(defop "clojuredocs-refresh-cache" "Download what ClojureDocs has now." [{:keys [export-edn-url]}]
+  (clojuredocs/update! (or export-edn-url clojuredocs/default-url)) {:status ["ok"]})
+
 ;; -- the inspector ----------------------------------------------------------------
 
 (defn- inspector-options [msg]
@@ -271,6 +284,9 @@
 (nrepl/defop ["cider/inspect-refresh" "inspect-refresh" "inspect-set-page-size" "inspect-set-max-atom-length"
               "inspect-set-max-coll-size" "inspect-set-max-nested-depth"]
   "Show with other limits." [msg] (step! msg inspect/refresh (inspector-options msg)))
+(defop "inspect-display-analytics" "Show statistics of what is in a collection, or no longer." [msg] (step! msg inspect/toggle-analytics))
+(defop "inspect-print-current-value" "Reply with the value itself." [msg]
+  (nrepl/print-value! msg (:subject (:inspector @(:state (:session msg))))) {})
 (defop "inspect-def-current-value" "Give the value a name." [{:keys [ns var-name] :as msg}]
   (step! msg (fn [i] (intern (symbols/the-namespace ns) (symbol var-name) (:subject i)) i)))
 (defop "inspect-tap-current-value" "" [msg] (step! msg (fn [i] (tap> (:subject i)) i)))

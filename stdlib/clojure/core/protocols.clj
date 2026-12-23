@@ -1,13 +1,10 @@
 ;; The reduce/datafy extension points core exposes as protocols. spool implements
-;; reduce natively over its own collections, so these exist for the libraries that
-;; EXTEND them to their own types (and for the ones that merely :refer a name, as
-;; instaparse does with IKVReduce) — not as the path core's own reduce takes.
+;; reduce natively over its own collections. A type that extends CollReduce or
+;; IKVReduce has reduce and reduce-kv use what it extends them with. The defaults
+;; here, for nil and Object, are the native reduce, which does not ask again.
 ;;
 ;; Datafiable and Navigable are :extend-via-metadata, as in the reference: a value
 ;; can carry its own datafy/nav under the method symbol in its metadata.
-;;
-;; reduce and reduce-kv consult these before their native paths when the value's
-;; type extends one, so a type that participates gets its own implementation.
 (ns clojure.core.protocols)
 
 (defprotocol CollReduce
@@ -24,6 +21,16 @@
   "Protocol for key/value collections that can implement reduce-kv themselves.
   Called by clojure.core/reduce-kv."
   (kv-reduce [amap f init]))
+
+(let [reduced (fn ([coll f] (spool.host/reduce-natively f coll))
+                  ([coll f val] (spool.host/reduce-natively f val coll)))
+      reduced-kv (fn [coll f init] (spool.host/reduce-kv-natively f init coll))]
+  (spool.host/reduce-defaults! reduced reduced-kv)
+  (doseq [type [nil Object]]
+    (extend type
+      CollReduce {:coll-reduce reduced}
+      InternalReduce {:internal-reduce reduced}
+      IKVReduce {:kv-reduce reduced-kv})))
 
 (defprotocol Datafiable
   :extend-via-metadata true

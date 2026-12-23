@@ -6,6 +6,7 @@
 (import "clj.core" :as core)
 (import "clj.host-classes" :as ext)
 (import "clj.providers" :as prov)
+(import "clj.supplements" :as sup)
 (import "clj.locale" :as locale)
 (import "clj.tables" :as tab)
 (import "clj.synchronizers" :as sync)
@@ -111,6 +112,7 @@
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
 (import "clj.types" :as ty)
+(import "clj.natives" :as nat)
 (import "clj.links" :as link)
 (import "clj.multi" :as multi)
 (import "clj.invoke" :as inv)
@@ -175,13 +177,23 @@
   (let [x (arg xs 0) y (arg xs 1)]
     (cond
       (or (= short "DynamicClassLoader") (= short "URLClassLoader")) (loaders/construct short xs)
-      (= short "ExceptionInfo") (v/make v/ERROR err/CAUSE-SET (v/intern "clojure.lang.ExceptionInfo") x y (arg xs 2))
+      (= short "ExceptionInfo") (if (and (>= (len xs) 2) (<= (len xs) 3)) (inv/apply (reg/core "ex-info") xs)
+                                  (prov/missing! name (v/string (v/join "No such constructor for " name))))
+      ; Not reduced, as there.
+      (= name "clojure.lang.Ratio")
+      (cond (!= 2 (len xs)) (prov/missing! name (v/string (v/join "No such constructor for " name)))
+            (not (num/int? x)) (err/cast-error! x "java.math.BigInteger")
+            (not (num/int? y)) (err/cast-error! y "java.math.BigInteger")
+            :else (v/two v/RATIO (num/integer (num/big x) false) (num/integer (num/big y) false)))
+      (= name "clojure.lang.MultiFn") (if (= 4 (len xs)) (multi/new x y (get xs 2) (get xs 3))
+                                        (prov/missing! name (v/string (v/join "No such constructor for " name))))
       (= short "Character") (ub/char x)
       (= short "Delay") (v/one v/DELAY x)
       (= short "StackTraceElement") (err/element x y (arg xs 2) (arg xs 3))
       (or (ty/suffix? name "Exception") (ty/suffix? name "Error") (= short "Throwable") (err/sql-class? name))
       (err/construct (if (= cl 0) name (ty/cls-name cl)) xs)
       (= short "StringTokenizer") (js/tokenizer xs)
+      (ty/suffix? name "SummaryStatistics") (pipeline/construct short xs)
       (= short "RandomAccessFile") (dio/open! x y)
       (= short "File") (files/file xs)
       (= short "URI") (uri/make-uri xs)
@@ -204,6 +216,12 @@
       (or (= short "AbstractMap$SimpleEntry") (= short "AbstractMap$SimpleImmutableEntry"))
       (maps/entry name 0 (if (= 2 (len xs)) x (col/nth x 0 0)) (if (= 2 (len xs)) y (col/nth x 1 0))
                   (= short "AbstractMap$SimpleImmutableEntry"))
+      (= name "clojure.lang.PersistentArrayMap")
+      (let [items (arg xs (- (len xs) 1))]
+        (cond (= 0 (len xs)) (col/map-new)
+              (or (> (len xs) 2) (not (v/is? items v/ARRAY))) (prov/missing! name (v/string (v/join "No such constructor for " name)))
+              :else (let [m (inv/invoke (reg/core "array-map") (v/length items) (p/cast (ptr u64) (data (v/view items))))]
+                      (if (or (= m v/FAIL) (= 1 (len xs)) (= x 0)) m (v/with-meta m x)))))
       (= short "Cons") (col/cons x y)
       (= short "Object") (v/two v/OBJECT (ty/named "java.lang.Object") (col/map-new))
       (or (= short "StringBuilder") (= short "StringBuffer"))
@@ -300,6 +318,32 @@
       (inv/locked (fnptr-of static-member) f n args)))
 (defn static [(name String) (member String) (xs (slice u64))] (-> u64)
   (static-entry name member "" xs))
+;;;; The parameters of the method NAME of a Java class, or of the constructor <init>,
+;;; that the TYPES of the arguments select, if those of nulls would not select it too.
+(defn hinted-overload-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 4) (v/arity! n "hinted-overload")
+    (let [xs (slice::new argv n) r (bytecode/request bytecode/SELECT (v/string (arg xs 0)) (v/string (arg xs 1)) [(arg xs 2) (arg xs 3)])]
+      ; Whoever calls the class gets its error.
+      (cond (= r v/ABSENT) 0 (= r v/FAIL) (do (v/take-error!) 0) :else r))))
+;;; A call of that one: the class, the name, which begins with a dot if there is an
+;;; object, the parameters, the object or nil, and the arguments.
+(defn call-overload-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (< n 4) (v/arity! n "call-overload")
+    (let [xs (slice::new argv n) nm (v/string (arg xs 1)) on (utf/starts? nm ".") name (if on (sub nm 1 (len nm)) nm) x (arg xs 3) args (subslice xs 4 n) all (v/buffer (+ 2 (len args)))
+          cl (if (= x 0) (v/string (arg xs 0)) (ty/cls-name (ty/of x)))]
+      (v/append! all x) (v/append! all (arg xs 2)) (for [a args] (v/append! all a))
+      (let [r (if (and on (= x 0)) v/ABSENT (bytecode/request bytecode/EXACT cl name (v/view all)))]
+        (cond (!= r v/ABSENT) r
+              on (obj/invoke x name args)
+              :else (v/error! "java.lang.NoSuchMethodError" (v/string (v/join cl (v/string (v/join "." name))))))))))
+;; An updater of java.util.concurrent.atomic. Its field is one of a Java class.
+(defn updater [(kind String) (xs (slice u64))] (-> u64)
+  (let [reference (= kind "AtomicReferenceFieldUpdater") owner (arg xs 0) name (arg xs (if reference 2 1))]
+    (cond (!= (len xs) (if reference 3 2)) (v/arity! (len xs) "newUpdater")
+          (not (v/is? owner v/CLASS)) (err/cast-error! owner "java.lang.Class")
+          (not (v/is? name v/STR)) (err/cast-error! name "java.lang.String")
+          :else (let [r (bytecode/request bytecode/UPDATER (ty/cls-name owner) (v/string name) [(v/intern kind) (if reference (arg xs 1) 0) owner])]
+                  (if (= r v/ABSENT) (v/error! "java.lang.UnsupportedOperationException" (v/string (v/join "An updater needs a class of Java bytecode, had: " (ty/cls-name owner)))) r)))))
 (defn class-for-name [(s String) (initialize bool)] (-> u64)
   (let [old (v/lookup (load (ty/classes)) s)
         loaded (bytecode/request (if initialize bytecode/INITIALIZE bytecode/LOAD) s "" [])]
@@ -314,8 +358,9 @@
                   (utf/starts? item "[") (if (= v/FAIL (class-for-name item false)) v/FAIL (ty/named s))
                   :else (v/error! "java.lang.ClassNotFoundException" s)))
           :else (let [r (if (prov/pending? s) (prov/install! s) v/FALSE)]
-                  (cond (= r v/FAIL) r (!= 0 (v/lookup (load (ty/classes)) s)) (ty/named s)
-                        :else (v/error! "java.lang.ClassNotFoundException" s))))))
+                  (cond (= r v/FAIL) r (or (!= 0 (v/lookup (load (ty/classes)) s)) (nat/native? s)) (ty/named s)
+                        :else (let [cl (if (ty/dollar? s) (ty/class-of-function s) 0)]
+                                (if (= cl 0) (v/error! "java.lang.ClassNotFoundException" s) cl)))))))
 (defn reflect-math [(cl String) (name String) (args (slice u64))] (-> u64)
   (block :done
     (let [full (v/string (v/join "java.lang." cl)) cs (sig/candidates full name true (len args))
@@ -328,7 +373,7 @@
             (v/append! converted val)))
         (jm/call name (v/string entry) (v/view converted))))))
 (defn reflective-call [(target u64) (method u64) (args u64) (is-static bool)] (-> u64)
-  (cond (not (v/is? method v/STR)) (v/type-error! "Expected method name")
+  (cond (not (v/is? method v/STR)) (err/cast-error! method "java.lang.String")
         (and (!= 0 args) (or (not (v/is? args v/ARRAY)) (v/packed? args))) (v/type-error! "Expected Object[]")
         is-static
         (let [cl (if (v/is? target v/CLASS) (ty/cls-name target) (v/string target))]
@@ -404,7 +449,7 @@
       (= i 15) (th/static cl member xs)
       (= i 16) (archives/static cl member xs)
       (= i 17) (static-io name cl member entry xs)
-      (= i 18) (dates/static cl member xs)
+      (= i 18) (if (utf/starts? name "java.sql.") (dates/sql-static name member xs) (dates/static cl member xs))
       (= i 19) (if (= cl "System") (sys/op member xs) v/ABSENT)
       (= i 20) (nb/static cl member xs)
       (= i 21) (cond (= cl "Boolean") (boxed/boolean-op member xs)
@@ -427,7 +472,10 @@
     (let [r (bytecode/request bytecode/STATIC name member xs)]
       (when (!= r v/ABSENT) (store! which LIBRARY) (return-from :done r)))
     (for [i (range 0 (+ OWNERS 1))]
-      (let [r (static-with i name cl member entry xs)]
+      (let [r (static-with i name cl member entry xs) more (if (= r v/FAIL) (sup/static-entry name member (len xs)) 0)]
+        (when (!= more 0)
+          (let [error (v/take-error!) f (sup/function-of more)]
+            (return-from :done (cond (= f 0) (v/raise! error) (= f v/FAIL) f :else (inv/apply f xs)))))
         (when (and (= r v/FAIL) (decl/unsupported?)) (decl/observe! "static" name member (len xs)))
         (when (!= r v/ABSENT) (store! which i) (return-from :done r))))
     v/ABSENT))
@@ -468,6 +516,7 @@
   (let [x (arg xs 0) y (arg xs 1)]
     (cond
       (and (= name "java.security.MessageDigest") (= member "getInstance") (= (len xs) 1)) (md/create x)
+      (and (= name "java.security.MessageDigest") (= member "isEqual") (= (len xs) 2)) (md/same x y)
       (or (and (= cl "Long") (= member "getLong")) (and (= cl "Integer") (= member "getInteger"))
           (and (= cl "Boolean") (= member "getBoolean"))) (sys/number cl x y)
       (and (= cl "URI") (= member "create")) (uri/create-uri x)
@@ -568,7 +617,9 @@
            (or (= cl "PersistentHashSet") (= cl "PersistentHashMap") (= cl "PersistentArrayMap")))
       (crt/checked xs (= cl "PersistentHashSet"))
       (and (= cl "ClassLoader") (= member "getSystemClassLoader")) (load (th/loader))
-      (and (= cl "RT") (= member "baseLoader")) (loaders/base)
+      (and (= cl "RT") (or (= member "baseLoader") (= member "makeClassLoader"))) (loaders/base)
+      (and (= cl "RT") (= member "init") (= 0 (len xs))) 0
+      (and (utf/ends? cl "FieldUpdater") (= member "newUpdater")) (updater cl xs)
       (and (= cl "RT") (= member "iter")) (obj/seq-iterator x)
       (and (= cl "RT") (= member "DEFAULT_IMPORTS")) (load (ns/auto-imports))
       (and (= cl "RT") (= member "boundedLength"))
@@ -589,7 +640,7 @@
                                       (= cl "Character") "char" (= cl "Boolean") "boolean"
                                       (= cl "Byte") "byte" (= cl "Short") "short" :else "void"))
       (and (= cl "Reflector") (= member "invokeConstructor"))
-      (cond (not (v/is? x v/CLASS)) (v/type-error! "Expected Class")
+      (cond (not (v/is? x v/CLASS)) (err/cast-error! x "java.lang.Class")
             (= y 0) (construct (ty/cls-name x) [])
             (and (v/is? y v/ARRAY) (not (v/packed? y))) (construct (ty/cls-name x) (v/view y))
             :else (v/type-error! "Expected Object[]"))
@@ -632,7 +683,19 @@
           (and (= n 0) (= nm "getClass")) (ty/of x)
           (and (= n 1) (= nm "equals")) (v/boolean (col/equal? x y))
           :else (let [f (ext/extension x nm)] (if (= f 0) (js/bad-call! x nm n) (ty/call x f args))))))
+(defn iterator-of :cc (cc/NativeCc::C) [(x u64) (nm String)] (-> u64) (member x nm (slice::new (p/cast (ptr u64) 0) 0)))
+;;; A namespace of Clojure can have what the runtime lacks.
+(defn supplied [(x u64) (nm String) (args (slice u64)) (r u64)] (-> u64)
+  (let [more (if (= r v/FAIL) (sup/method-entry x nm (len args)) 0) error (if (= more 0) 0 (v/take-error!)) f (if (= more 0) 0 (sup/function-of more))]
+    (cond (= more 0) r
+          (= f 0) (v/raise! error)
+          (= f v/FAIL) f
+          :else (ty/call x f args))))
 (defn member [(x u64) (nm String) (args (slice u64))] (-> u64)
+  ; (.-name x) is a field, even if there is a method -name, as a protocol can have.
+  (if (and (= 0 (len args)) (utf/starts? nm "-") (or (v/is? x v/RECORD) (and (v/object? x) (!= 0 (v/d (v/class-of x)))))) (ty/field! x (v/kw (sub nm 1 (len nm))) -1 v/ABSENT)
+    (supplied x nm args (own-member x nm args))))
+(defn own-member [(x u64) (nm String) (args (slice u64))] (-> u64)
   (let [t (v/tag x) own (ty/method x nm) m (if (= own 0) (jvm/extension x nm args) own) y (arg args 0)
         date (cond (!= m 0) v/ABSENT
                    (or (= nm "wait") (= nm "notify") (= nm "notifyAll")) (monitor/member x nm args)
@@ -643,6 +706,8 @@
                    (= t v/DECIMAL) (let [r (bd/member x nm args)] (if (= r v/ABSENT) (boxed/member x nm y) r))
                    (and (num/number? x) (not (v/object-tag? t)))
                    (let [r (boxed/member x nm y)] (if (= r v/ABSENT) (ints/extended x nm args) r))
+                   ; It has any number of arguments, or an array of them.
+                   (and (= t v/STR) (= nm "formatted")) (fmt/format-args x (if (and (= 1 (len args)) (v/is? y v/ARRAY)) (v/view y) args) 0)
                    (or (= t v/STR) (= t v/STRING-BUILDER)) (js/member x nm args)
                    (and (= nm "toInstant") (= 0 (len args)) (or (= t v/INSTANT) (= t v/FILE-TIME))) (ext/to-instant x)
                    (= t v/FILE-TIME) (nos/time-member x nm y)
@@ -769,6 +834,10 @@
         (cond (= i v/FAIL) i
               (or (< (v/number i) 0) (> (v/number i) (col/count x))) (v/error! "java.lang.IndexOutOfBoundsException" (v/string (pr/string i)))
               :else (jl/cow-iterator (col/collect x) (v/number i))))
+      (and (vec/vector? x) (= nm "compareTo") (= 1 (len args))) (nums/compare x y)
+      (and (col/sequential? x) (not (v/object-tag? t)) (= nm "subList") (= 2 (len args)))
+      (let [all (if (vec/vector? x) x (inv/one (reg/core "vec") x))]
+        (if (= all v/FAIL) all (inv/three (reg/core "subvec") all y (arg args 1))))
       (and (= t v/SEQ) (= nm "index") (= 0 (len args)) (ty/isa? (ty/of x) "clojure.lang.IndexedSeq"))
       (v/small (p/cast i64 (v/b x)))
       (and (= t v/ENTRY) (or (= nm "getKey") (= nm "key"))) (vec/nth x 0)
@@ -901,7 +970,7 @@
           (when (!= r v/ABSENT) (return-from :fast r))))
       (when (or (v/is? x v/STR) (v/is? x v/STRING-BUILDER))
         (let [r (js/member x name args)]
-          (when (!= v/ABSENT r) (return-from :fast r))))
+          (when (!= v/ABSENT r) (return-from :fast (supplied x name args r)))))
       (member x name args))))
 (defn reflect-member :cc (cc/NativeCc::C) [(method u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= v/FAIL (ub/reflect-args! (load argv) method (index argv 1) (- n 1)))
@@ -1040,7 +1109,7 @@
         (if (< i 0) 0 (v/make v/BUILTIN 0 (bind/address (fnptr-of field-relay)) method (v/small i) 0))))))
 (defn user-function [(x u64) (method u64) (reflect bool)] (-> u64)
   (let [nm (v/string method) own (!= 0 (v/own-methods x))]
-    (if (special? nm) 0
+    (cond (utf/starts? nm "-") (field-function x method) (special? nm) 0 :else
       (let [f (if own (own-function x method) (v/lookup (v/b (v/class-of x)) nm))]
         (cond (= f 0) (if (or own (!= 0 (v/lookup (v/b (v/class-of x)) nm))) 0 (field-function x method))
               (not (or (v/is? f v/FN) (v/is? f v/BUILTIN))) 0
@@ -1256,9 +1325,9 @@
   (link/quick! "System.nanoTime/0" (fnptr-of quick-nanos)) (link/quick! "System.currentTimeMillis/0" (fnptr-of quick-millis))
   (link/quick! "clojure.lang.RT.nextID/0" (fnptr-of quick-id))
   (link/quick! "clojure.lang.RT.map/1" (fnptr-of quick-map)) (link/quick! "clojure.lang.RT.set/1" (fnptr-of quick-set))
-  (link/quick! "site.deref/1" (fnptr-of cache-deref)) (link/quick! "site.meta/1" (fnptr-of cache-meta)) (dio/init!) (js/init!) (nb/init!) (channels/init!) (archives/init!) (conn/init!) (th/init!) (loaders/init!) (packages/init!) (members/init!) (reflect/init!) (monitor/init!) (task/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (stamps/init!) (heaps/init!) (completion/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (proc/init!) (pool/init!) (fj/init!) (cf/init!) (ag/init!) (cm/init!)
+  (link/quick! "site.deref/1" (fnptr-of cache-deref)) (link/quick! "site.meta/1" (fnptr-of cache-meta)) (dio/init!) (js/init!) (nb/init!) (channels/init!) (archives/init!) (conn/init!) (th/init!) (loaders/init!) (packages/init!) (members/init!) (reflect/init!) (monitor/init!) (task/init!) (md/init!) (q/init!) (sync/init!) (locks/init!) (atomic/init!) (pq/init!) (stamps/init!) (heaps/init!) (completion/init!) (scanner/init!) (rng/init!) (bits/init!) (ec/init!) (jc/init!) (proc/init!) (pool/init!) (fj/init!) (cf/init!) (ag/init!) (cm/init!)
   (bind/parallel-core! "__close" (fnptr-of close-op)) (proxy/init!) (nio/init!) (pipeline/init!) (enums/init!) (maps/init!) (properties/init!) (jl/init!) (obj/init!) (sys/init!) (bd/init!)
-  (locale/init!) (cs/init!) (paths/init!) (fields/init!) (ext/init!) (jvm/init!)
+  (set! (.run (col/member-of)) (fnptr-of iterator-of)) (locale/init!) (cs/init!) (paths/init!) (fields/init!) (ext/init!) (jvm/init!)
   (gc/root! (empty-cache)) (store! (empty-cache) (v/table))
   (gc/root! (makers)) (store! (makers) (v/slots prov/SITES))
   (gc/root! (passed)) (store! (passed) (v/slots PASSED))
@@ -1270,6 +1339,8 @@
   (link/quick! "Long.parseLong/1" (fnptr-of parse-long)) (link/quick! "Long.valueOf/1" (fnptr-of long-of))
   (link/quick! "Integer.parseInt/1 Integer.valueOf/1" (fnptr-of int-of))
   (bind/parallel-host! "static-member" (fnptr-of static-member-op))
+  (bind/parallel-host! "hinted-overload" (fnptr-of hinted-overload-op))
+  (bind/parallel-host! "call-overload" (fnptr-of call-overload-op))
   (link/install! link/REFLECT-MEMBER (fnptr-of reflect-link))
   (link/install! link/STRING-METHOD (fnptr-of js/direct))
   (link/install! link/STRING-PART (fnptr-of js/substring))
@@ -1286,12 +1357,10 @@
   (link/install! link/HOST (fnptr-of host-link))
   (link/install! link/COERCE (fnptr-of coerce))
   (link/install! link/TO-LONG (fnptr-of to-long)) (link/install! link/TO-DOUBLE (fnptr-of to-double)))
-; These replace functions of the prelude that answer false, {} or nothing.
+; This replaces a function of the prelude that answers false.
 (defn late-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (if (= n 1) (load argv) 0)]
     (cond (!= n 1) (v/arity! n (opname self))
-          (= (opname self) "uri?") (v/boolean (v/is? x v/URI))
-          (or (= x 0) (v/is? x v/MAP) (v/is? x v/RECORD)) (if (= x 0) (col/map-new) x)
-          :else (bind/unimplemented! "bean cannot list the properties of a " (ty/cls-name (ty/of x))))))
+          :else (v/boolean (v/is? x v/URI)))))
 (defn install-late! [] (-> void)
-  (bind/parallel-core! "uri? bean" (fnptr-of late-op)) (proxy/install-mappings!))
+  (bind/parallel-core! "uri?" (fnptr-of late-op)) (proxy/install-mappings!))

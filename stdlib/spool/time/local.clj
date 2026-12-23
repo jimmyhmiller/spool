@@ -59,7 +59,12 @@
 
 ;; --- LocalDate ---------------------------------------------------------------
 
-(defn local-date [ed] (impl/value :spool.time/local-date {:epoch-day ed}))
+(defn- check-day [ed]
+  (when-not (<= -365243219162 ed 365241780471)
+    (u/check-field "Year" -999999999 999999999 (first (civil-from-days ed)))))
+(defn local-date [ed]
+  (check-day ed)
+  (impl/value :spool.time/local-date {:epoch-day ed}))
 (defn ld-epoch-day [d] (impl/field d :epoch-day))
 (defn ld? [d] (= :spool.time/local-date (impl/type-of d)))
 
@@ -94,13 +99,19 @@
 (defn ld-plus-years [d n]
   (let [[y m dom] (civil-from-days (ld-epoch-day d))]
     (local-date (days-from-civil (+ y n) m (min dom (u/len-of-month (+ y n) m))))))
+(defn of-year-day [y v]
+  (u/check-field "Year" -999999999 999999999 y)
+  (e/check-valid "DAY_OF_YEAR" v)
+  (when (and (= v 366) (not (u/leap? y)))
+    (throw (spool.host/throwable "java.time.DateTimeException" (str "Invalid date 'DayOfYear 366' as '" y "' is not a leap year"))))
+  (local-date (+ (days-from-civil y 1 1) (dec v))))
 (defn ld-with [d which v]
   (let [[y m dom] (civil-from-days (ld-epoch-day d))]
     (case which
-      :year  (local-date (days-from-civil v m (min dom (u/len-of-month v m))))
-      :month (local-date (days-from-civil y v (min dom (u/len-of-month y v))))
-      :day   (local-date (days-from-civil y m v))
-      :doy   (local-date (+ (days-from-civil y 1 1) (dec v))))))
+      :year  (do (u/check-field "Year" -999999999 999999999 v) (local-date (days-from-civil v m (min dom (u/len-of-month v m)))))
+      :month (do (u/check-field "MonthOfYear" 1 12 v) (local-date (days-from-civil y v (min dom (u/len-of-month y v)))))
+      :day   (do (u/check-date y m v) (local-date (days-from-civil y m v)))
+      :doy   (of-year-day y v))))
 
 ;; LocalDate.compareTo0: the year difference, then the month's, then the day's
 (defn ld-cmp [ea eb]
@@ -120,8 +131,12 @@
               "java.lang.Comparable" "Comparable"}})
 
 ;; forward decl of the LocalDateTime constructor (defined below)
-(declare local-dt lt-nano-of-day local-time)
+(declare local-dt lt-nano-of-day local-time lt?)
 
+(defn- dates-until [d end step]
+  (when-not (= 1 step) (throw (UnsupportedOperationException. "LocalDate.datesUntil with a step is not in Spool; use (iterate #(.plus % step) date)")))
+  (when (< (ld-epoch-day end) (ld-epoch-day d)) (throw (IllegalArgumentException. (str (iso-date-str (ld-epoch-day end)) " < " (iso-date-str (ld-epoch-day d))))))
+  (.stream ^java.util.Collection (mapv local-date (range (ld-epoch-day d) (ld-epoch-day end)))))
 (__register-class-methods! :spool.time/local-date
   {"getYear"        (fn [d] (first (civil-from-days (ld-epoch-day d))))
    "getMonthValue"  (fn [d] (second (civil-from-days (ld-epoch-day d))))
@@ -151,7 +166,9 @@
    "compareTo"      compare
    "equals"         (fn [d o] (boolean (and (impl/jt? o) (ld? o) (= (ld-epoch-day d) (ld-epoch-day o)))))
    "hashCode"       (fn [d] (ld-epoch-day d))
-   "atStartOfDay"   (fn [d & _] (local-dt (ld-epoch-day d) 0))
+   "atStartOfDay"   (fn [d] (local-dt (ld-epoch-day d) 0))
+   "toEpochSecond"  (fn [d t offset] (- (+ (* 86400 (ld-epoch-day d)) (quot (lt-nano-of-day t) nps)) (.getTotalSeconds offset)))
+   "datesUntil"     (fn ([d end] (dates-until d end 1)) ([d end step] (dates-until d end step)))
    "atTime"         (fn ([d t] (local-dt (ld-epoch-day d) (lt-nano-of-day t)))
                         ([d h m] (local-dt (ld-epoch-day d) (nod-of-checked h m 0 0)))
                         ([d h m s] (local-dt (ld-epoch-day d) (nod-of-checked h m s 0)))
@@ -172,16 +189,33 @@
                                       x " of type " (.getName (class x)))
                                  cause)))))
 (declare ldt? ldt-epoch-day ldt-nod)
+(defn- supports? [x f] (and (some? x) (.isSupported ^java.time.temporal.TemporalAccessor x f)))
+(def ^:private epoch-day (e/chrono-field "EPOCH_DAY"))
+(def ^:private nano-of-day (e/chrono-field "NANO_OF_DAY"))
+(defn- ld-from [x]
+  (cond (ld? x) x
+        (ldt? x) (local-date (ldt-epoch-day x))
+        (supports? x epoch-day) (local-date (.getLong ^java.time.temporal.TemporalAccessor x epoch-day))
+        :else (from-dte! "LocalDate" x)))
+(defn- lt-from [x]
+  (cond (lt? x) x
+        (ldt? x) (local-time (ldt-nod x))
+        (supports? x nano-of-day) (local-time (.getLong ^java.time.temporal.TemporalAccessor x nano-of-day))
+        :else (from-dte! "LocalTime" x)))
+(defn- ldt-from [x]
+  (cond (ldt? x) x
+        (nil? x) (from-dte! "LocalDateTime" x)
+        :else (try (local-dt (ld-epoch-day (ld-from x)) (lt-nano-of-day (lt-from x)))
+                   (catch java.time.DateTimeException e (from-dte! "LocalDateTime" x e)))))
 
 (statics! ["LocalDate" "java.time.LocalDate"]
   {"of"         ld-of-checked
    "ofEpochDay" (fn [n] (local-date (u/->long n)))
-   "ofYearDay"  (fn [y doy] (local-date (+ (days-from-civil (u/->long y) 1 1) (dec (u/->long doy)))))
-   "parse"      (fn [s & _] (local-date (parse-iso-date (str s))))
-   "from"       (fn [x] (cond (ld? x) x
-                              (ldt? x) (local-date (ldt-epoch-day x))
-                              :else (from-dte! "LocalDate" x)))
-   "now"        (fn [& args] (ld-from-ms (impl/clock-millis (first args))))
+   "ofYearDay"  (fn [y doy] (of-year-day (u/->long y) (u/->long doy)))
+   "parse"      (fn ([s] (local-date (parse-iso-date (impl/text-of s)))) ([s f] (impl/parse-with f s ld-from)))
+   "from"       ld-from
+   "now"        (fn [] (ld-from-ms (impl/local-millis)))
+   "EPOCH"      (local-date 0)
    "MIN"        (ld-of -999999999 1 1)
    "MAX"        (ld-of 999999999 12 31)})
 
@@ -193,22 +227,13 @@
 
 (defn lt-plus [t nanos] (local-time (u/floor-mod (+ (lt-nano-of-day t) nanos) npd)))
 (defn lt-with [t which v]
+  (e/check-valid (case which :hour "HOUR_OF_DAY" :minute "MINUTE_OF_HOUR" :second "SECOND_OF_MINUTE" :nano "NANO_OF_SECOND") v)
   (let [nod (lt-nano-of-day t) h (lt-hour nod) mi (lt-minute nod) s (lt-second nod) nano (lt-nano nod)]
     (case which
       :hour   (local-time (u/hmsn->nano v mi s nano))
       :minute (local-time (u/hmsn->nano h v s nano))
       :second (local-time (u/hmsn->nano h mi v nano))
       :nano   (local-time (u/hmsn->nano h mi s v)))))
-
-(def ^:private trunc-div
-  {"NANOS" 1 "MICROS" 1000 "MILLIS" 1000000 "SECONDS" u/nanos-per-sec
-   "MINUTES" (* 60 u/nanos-per-sec) "HOURS" (* 3600 u/nanos-per-sec) "DAYS" u/nanos-per-day})
-
-(defn unit-name [u]
-  (cond (and (impl/jt? u) (= :spool.time/chrono-unit (impl/type-of u))) (e/cu-name u)
-        (string? u) u
-        (keyword? u) (name u)))
-(defn lt-truncate [nod u] (let [div (get trunc-div (unit-name u) 1)] (* (quot nod div) div)))
 
 (impl/register-type! :spool.time/local-time
   {:eq   (fn [a b] (= (lt-nano-of-day a) (lt-nano-of-day b)))
@@ -240,7 +265,6 @@
    "withMinute"  (fn [t v] (lt-with t :minute (u/->long v)))
    "withSecond"  (fn [t v] (lt-with t :second (u/->long v)))
    "withNano"    (fn [t v] (lt-with t :nano (u/->long v)))
-   "truncatedTo" (fn [t u] (local-time (lt-truncate (lt-nano-of-day t) u)))
    "isBefore"    (fn [t o] (< (lt-nano-of-day t) (lt-nano-of-day o)))
    "isAfter"     (fn [t o] (> (lt-nano-of-day t) (lt-nano-of-day o)))
    "compareTo"   compare
@@ -253,13 +277,11 @@
   {"of"           (fn ([h m] (local-time (nod-of-checked h m 0 0)))
                       ([h m s] (local-time (nod-of-checked h m s 0)))
                       ([h m s nano] (local-time (nod-of-checked h m s nano))))
-   "ofNanoOfDay"  (fn [n] (local-time (u/->long n)))
-   "ofSecondOfDay" (fn [n] (local-time (* (u/->long n) nps)))
-   "parse"        (fn [s & _] (local-time (parse-iso-time (str s))))
-   "from"         (fn [x] (cond (lt? x) x
-                                (ldt? x) (local-time (ldt-nod x))
-                                :else (from-dte! "LocalTime" x)))
-   "now"          (fn [& args] (local-time (* (u/floor-mod (impl/clock-millis (first args)) 86400000) 1000000)))
+   "ofNanoOfDay"  (fn [n] (local-time (e/check-valid "NANO_OF_DAY" (u/->long n))))
+   "ofSecondOfDay" (fn [n] (local-time (* (e/check-valid "SECOND_OF_DAY" (u/->long n)) nps)))
+   "parse"        (fn ([s] (local-time (parse-iso-time (impl/text-of s)))) ([s f] (impl/parse-with f s lt-from)))
+   "from"         lt-from
+   "now"          (fn [] (local-time (* (u/floor-mod (impl/local-millis) 86400000) 1000000)))
    "MIN"          (local-time 0)
    "MAX"          (local-time (dec npd))
    "MIDNIGHT"     (local-time 0)
@@ -267,7 +289,7 @@
 
 ;; --- LocalDateTime -----------------------------------------------------------
 
-(defn local-dt [ed nod] (impl/value :spool.time/local-date-time {:epoch-day ed :nod nod}))
+(defn local-dt [ed nod] (check-day ed) (impl/value :spool.time/local-date-time {:epoch-day ed :nod nod}))
 (defn ldt-epoch-day [x] (impl/field x :epoch-day))
 (defn ldt-nod [x] (impl/field x :nod))
 (defn ldt? [x] (= :spool.time/local-date-time (impl/type-of x)))
@@ -335,7 +357,6 @@
    "withMinute"    (fn [x v] (ldt-combine (ldt-date x) (lt-with (ldt-time x) :minute (u/->long v))))
    "withSecond"    (fn [x v] (ldt-combine (ldt-date x) (lt-with (ldt-time x) :second (u/->long v))))
    "withNano"      (fn [x v] (ldt-combine (ldt-date x) (lt-with (ldt-time x) :nano (u/->long v))))
-   "truncatedTo"   (fn [x u] (ldt-combine (ldt-date x) (local-time (lt-truncate (ldt-nod x) u))))
    "isBefore"      (fn [x o] (neg? (ldt-cmp x o)))
    "isAfter"       (fn [x o] (pos? (ldt-cmp x o)))
    "isEqual"       (fn [x o] (= (ldt-key x) (ldt-key o)))
@@ -355,13 +376,8 @@
                            n (u/check-field "NanoOfSecond" 0 999999999 (u/->long nano))]
                        (u/check-field "EpochDay" -365243219162 365241780471 day)
                        (local-dt day (+ (* (u/floor-mod es 86400) nps) n))))
-   ;; the JDK's LocalDate.from then LocalTime.from, the first miss as the cause
-   "from"    (fn [x] (cond (ldt? x) x
-                           (nil? x) (from-dte! "LocalDateTime" x)
-                           :else
-                           (try (local-dt (ld-epoch-day (LocalDate/from x)) (lt-nano-of-day (LocalTime/from x)))
-                                (catch java.time.DateTimeException e (from-dte! "LocalDateTime" x e)))))
-   "parse"   (fn [s & _] (let [[ed nod] (parse-iso-date-time (str s))] (local-dt ed nod)))
-   "now"     (fn [& args] (let [ms (impl/clock-millis (first args))] (local-dt (u/floor-div ms 86400000) (* (u/floor-mod ms 86400000) 1000000))))
+   "from"    ldt-from
+   "parse"   (fn ([s] (let [[ed nod] (parse-iso-date-time (impl/text-of s))] (local-dt ed nod))) ([s f] (impl/parse-with f s ldt-from)))
+   "now"     (fn [] (let [ms (impl/local-millis)] (local-dt (u/floor-div ms 86400000) (* (u/floor-mod ms 86400000) 1000000))))
    "MIN"     (local-dt (days-from-civil -999999999 1 1) 0)
    "MAX"     (local-dt (days-from-civil 999999999 12 31) (dec npd))})

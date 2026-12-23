@@ -133,7 +133,7 @@
           (let [right (get xs i)]
             (unless (or (and (v/small? left) (v/small? right)) (and (num/number? left) (num/number? right)))
               (return-from :done (if (or (= left 0) (= right 0)) (v/error! "java.lang.NullPointerException" "Cannot compare nil")
-                                     (v/type-error! "Expected number"))))
+                                     (err/cast-error! (if (num/number? left) right left) "java.lang.Number"))))
             (when (nan? left) (return-from :done (if extremum left v/FALSE)))
             (when (nan? right) (return-from :done (if extremum right v/FALSE)))
             ; Tagged integers have the order of their values.
@@ -222,7 +222,9 @@
                         (and (= id num/MINUS) (num/float? x)) (v/floating (* -1.0 (v/as-float x)))
                         (= id num/MINUS) (calculate id mode (v/small 0) x)
                         (= id num/DIVIDE) (calculate id mode (v/small 1) x)
-                        (num/number? x) x :else (v/type-error! "Expected number"))))
+                        (or (= x 0) (num/number? x)) x
+                        ; + and * cast it with Class.cast.
+                        :else (err/reflect-error! x "java.lang.Number"))))
         (for [i (range 1 n)]
           (set! r (calculate id mode r (get xs i)))
           (when (= r v/FAIL) (return-from :done r)))
@@ -287,12 +289,12 @@
         unchecked (utf/starts? op "unchecked-") kind (if unchecked (sub op 10 (len op)) op)]
     (cond
       (= kind "boolean") (v/boolean (v/truth? x))
-      (= kind "bigdec") (as-decimal x)
+      (and (= kind "bigdec") (!= x 0)) (as-decimal x)
       (and (or (= kind "bigint") (= kind "biginteger")) (v/is? x v/STR))
       (let [r (num/parse-int (v/string x) 10 true)]
         (cond (= r 0) (v/error! "java.lang.NumberFormatException" (v/string (v/join (v/string (v/join "For input string: \"" (v/string x))) "\"")))
               (= kind "bigint") r :else (num/java-integer r)))
-      (and (v/is? x v/CHAR) (or (= kind "double") (= kind "float"))) (err/cast-error! x "java.lang.Number")
+      (and (v/is? x v/CHAR) (or (= kind "double") (= kind "float") (and unchecked (= kind "long")))) (err/cast-error! x "java.lang.Number")
       (v/is? x v/CHAR) (casts op (v/small (v/code x)))
       (= 0 x) (v/error! "java.lang.NullPointerException" "Cannot cast nil to number")
       (not (num/number? x)) (err/cast-error! x "java.lang.Number")
@@ -308,6 +310,9 @@
               (= kind "biginteger") (num/java-integer (if (v/is? n v/BIGINT) n (num/integer (num/truncated n) true)))
               :else (num/integer (num/truncated n) true)))
       :else (narrow kind x unchecked prim))))
+;;; What parse-long and parse-double say about something else than a text.
+(defn no-text! [(x u64)] (-> u64)
+  (v/illegal! (v/string (v/join "Expected string, got " (if (= x 0) "nil" (ty/cls-name (ty/of x)))))))
 (defn scalar-as :inline (Always) [(op String) (self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [xs (slice::new argv n) x (arg xs 0)]
     (cond
@@ -318,23 +323,23 @@
       (or (= op "exact?") (= op "rational-type?")) (v/boolean (num/exact? x))
       (= op "zero?") (cond (num/number? x) ; NaN is neither more nor less.
                            (v/boolean (if (num/float? x) (= 0.0 (num/real x)) (= 0 (num/cmp x (v/small 0)))))
-                           (= x 0) (v/error! "java.lang.NullPointerException" "Cannot compare nil") :else (v/type-error! "Expected number"))
+                           (= x 0) (v/error! "java.lang.NullPointerException" "Cannot compare nil") :else (err/cast-error! x "java.lang.Number"))
       (= op "parse-long")
       (if (v/is? x v/STR)
           (let [r (num/parse-int (v/string x) 10 false)] (if (v/is? r v/LONG) r 0))
-          (v/illegal! "parse-long requires a string"))
+          (no-text! x))
       (= op "rationalize")
       (cond (or (num/float? x) (v/is? x v/DECIMAL))
             (let [d (as-decimal x)]
               (cond (= d 0) (v/error! "java.lang.NumberFormatException" "Infinite or NaN")
                     (= d v/FAIL) d :else (num/ratio (num/numerator d) (num/denominator d) true)))
-            (num/number? x) x :else (v/type-error! "Expected number"))
-      (= op "parse-double") (if (v/is? x v/STR) (jm/parse (v/string x) false) (v/illegal! "parse-double requires a string"))
+            (num/number? x) x :else (err/cast-error! x "java.lang.Number"))
+      (= op "parse-double") (if (v/is? x v/STR) (jm/parse (v/string x) false) (no-text! x))
       (or (= op "even?") (= op "odd?"))
       (if (num/int? x) (v/boolean (= (= op "even?") (if (v/small? x) (= 0 (& 1 (v/number x))) (b/even? (num/big x)))))
-          (v/illegal! "Argument must be an integer"))
+          (let [s (inv/one (reg/core "str") x)] (if (= s v/FAIL) s (v/illegal! (v/string (v/join "Argument must be an integer: " (v/string s)))))))
       (or (= op "numerator") (= op "denominator"))
-      (if (v/is? x v/RATIO) (num/java-integer (if (= op "numerator") (v/a x) (v/b x))) (v/type-error! "Expected ratio"))
+      (if (v/is? x v/RATIO) (num/java-integer (if (= op "numerator") (v/a x) (v/b x))) (err/cast-error! x "clojure.lang.Ratio"))
       :else (casts op x))))
 (defn scalar :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (scalar-as (opname self) self n argv))

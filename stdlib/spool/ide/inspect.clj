@@ -96,6 +96,29 @@
                   (line (str "  Page size: " page-size ", showing page: " (inc page) " of "
                              (if n (inc (quot (dec n) page-size)) "?"))))))))
 
+;; Of a long or endless sequence only the first elements count.
+(def ^:private counted-elements 100000)
+(defn- share [n total] (str n " (" (format "%.1f" (* 100.0 (/ n total))) "%)"))
+(defn- statistics
+  "Lines about some values: their classes, and the range of numbers or the sizes of strings and collections."
+  [xs]
+  (let [n (count xs) of (fn [f title] (let [ys (filterv f xs)] (when (seq ys) [title ys])))
+        spread (fn [what ns] (str what ": from " (reduce min ns) " to " (reduce max ns) ", " (format "%.2f" (double (/ (reduce + 0.0 ns) (count ns)))) " on average"))]
+    (concat
+      (for [[c k] (sort-by (comp - val) (frequencies (map class xs)))] (str (if c (.getName ^Class c) "nil") ": " (share k n)))
+      (when-let [[_ ys] (of #(and (number? %) (not (Double/isNaN (double %)))) nil)] [(spread "numbers" ys)])
+      (when-let [[_ ys] (of string? nil)] [(spread "length of strings" (map count ys)) (str "blank strings: " (share (count (filter str/blank? ys)) (count ys)))])
+      (when-let [[_ ys] (of #(and (coll? %) (counted? %)) nil)] [(spread "size of collections" (map count ys))])
+      (when (> n 1) [(str "distinct values: " (count (set xs)))]))))
+(defn- analytics [i x]
+  (let [xs (into [] (take counted-elements) (seq x)) lines (fn [i title xs] (reduce #(line %1 (str "    " %2)) (line i (str "  " title ":")) (statistics xs)))]
+    (as-> (section i "Analytics") i
+      (line i (str "  Elements: " (count xs) (when (= (count xs) counted-elements) ", the first ones")))
+      (cond (empty? xs) i
+            (mapping? x) (-> i (lines "Keys" (mapv key xs)) (lines "Values" (mapv val xs)))
+            (every? map? xs) (reduce (fn [i k] (lines i (pr-str k) (into [] (keep #(when-let [e (find % k)] (val e))) xs))) i (take 30 (distinct (mapcat keys (take 100 xs)))))
+            :else (lines i "Values" xs)))))
+
 (defn- small [i x]
   (if (and (items? x) (some-> (size-of i x) (<= (:page-size i))))
     (if (mapping? x) (pairs i x) (numbered i x 0 false))
@@ -143,6 +166,7 @@
 
 (defn- render [{:keys [subject path] :as i}]
   (let [i (body (assoc i :rendered [] :index [] :last-page? true) subject)
+        i (if (and (:analytics i) (items? subject)) (analytics i subject) i)
         i (if (seq (meta subject)) (small (section i "Meta Information") (meta subject)) i)
         i (if (and (seq path) (every? some? path)) (line (section i "Path") (str "  " (str/join " " (map pr-str path)))) i)]
     (if (table? subject)
@@ -163,6 +187,9 @@
 (defn next-page [i] (if (:last-page? i) i (render (update i :page inc))))
 (defn previous-page [i] (if (zero? (:page i)) i (render (update i :page dec))))
 (defn toggle-view [i] (render (update i :view-mode #(if (= :table %) :normal :table))))
+(defn toggle-analytics
+  "Show statistics of what is in the collection, or leave them out again."
+  [i] (render (update i :analytics not)))
 (defn sibling
   "The value beside this one in the sequence that it is in."
   [i offset]

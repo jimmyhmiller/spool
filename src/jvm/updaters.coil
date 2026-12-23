@@ -1,0 +1,72 @@
+;;; AtomicIntegerFieldUpdater, AtomicLongFieldUpdater and
+;;; AtomicReferenceFieldUpdater, for the volatile fields of Java classes. A
+;;; field is one word, which holds a primitive value itself.
+(module jvm.updaters)
+(import "jvm.classfile" :as cf)
+(import "jvm.loader" :as l)
+(import "jvm.methods" :as method)
+(import "jvm.values" :as val)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.jvm-install" :as jvm)
+(import "clj.objects" :as obj)
+(import "clj.throwable" :as err)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.bind" :as bind :use [arg opname])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(defn new [(owner u64) (name String) (kind u64) (type u64) (cl u64)] (-> u64)
+  (let [cell (l/lookup owner name "" false) desc (if (= cell 0) 0 (.desc (l/info cell)))
+        want (cond (= (v/string kind) "AtomicIntegerFieldUpdater") "I" (= (v/string kind) "AtomicLongFieldUpdater") "J" :else "")]
+    (cond (= cell 0) (v/error! "java.lang.RuntimeException" (v/string (v/join "java.lang.NoSuchFieldException: " name)))
+          (if (= want "") (= 1 (v/length desc)) (!= want (v/string desc)))
+          (if (= want "") (v/error! "java.lang.ClassCastException" (v/string (v/join "The field is primitive: " name)))
+              (v/illegal! (if (= want "I") "Must be integer type" "Must be long type")))
+          (and (= want "") (or (not (v/is? type v/CLASS)) (!= (ty/cls-name type) (v/string (.result (.sig (l/info cell)))))))
+          (v/error! "java.lang.ClassCastException" (v/string (v/join "The field has another type: " name)))
+          (or (cf/has? (v/length cell) cf/STATIC) (not (cf/has? (v/length cell) cf/VOLATILE))) (v/illegal! "Must be volatile type")
+          :else (obj/parallel (v/string (v/join "java.util.concurrent.atomic." (v/string kind))) (v/make v/BOX (if (= want "") 0 1) cell cl 0 0)
+                  (if (= want "") "get set lazySet compareAndSet weakCompareAndSet getAndSet getAndUpdate updateAndGet getAndAccumulate accumulateAndGet"
+                      "get set lazySet compareAndSet weakCompareAndSet getAndSet getAndUpdate updateAndGet getAndAccumulate accumulateAndGet getAndAdd addAndGet getAndIncrement incrementAndGet getAndDecrement decrementAndGet")
+                  (bind/address (fnptr-of op))))))
+(defn bits [(cell u64) (x u64)] (-> u64)
+  (let [m (l/info cell) type (v/string (.result (.sig m)))]
+    (val/field-bits (.desc m) (val/narrow type x))))
+(defn checked [(cell u64) (x u64)] (-> u64)
+  (let [type (v/string (.result (.sig (l/info cell))))]
+    (if (and (ty/primitive? type) (not (v/is? x v/LONG))) (err/cast-error! x "java.lang.Number") (val/input type (jvm/checked type x)))))
+; What comes after OLD, for each kind of update.
+(defn after [(name String) (type String) (old u64) (a u64) (b u64)] (-> u64)
+  (let [by (cond (= name "getAndAdd") 2 (= name "addAndGet") 2 (or (= name "getAndIncrement") (= name "incrementAndGet")) 1
+                 (or (= name "getAndDecrement") (= name "decrementAndGet")) -1 :else 0)
+        apply (cond (= type "int") "applyAsInt" (= type "long") "applyAsLong" :else "apply")]
+    (cond (= by 2) (v/integer (p/iadd (v/number old) (v/number a)))
+          (!= by 0) (v/integer (p/iadd (v/number old) by))
+          (= name "getAndSet") a
+          (or (= name "getAndUpdate") (= name "updateAndGet")) (obj/invoke a apply [old])
+          :else (obj/invoke b apply [old a]))))
+(defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (block :done
+    (let [xs (slice::new argv n) s (v/d (arg xs 0)) cell (v/a s) name (opname self) x (arg xs 1) y (arg xs 2) z (arg xs 3)
+          m (l/info cell) slot (.slot m) type (v/string (.result (.sig m)))]
+      (when (< n 2) (return-from :done (v/arity! (- n 1) name)))
+      (unless (method/receiver? cell x) (return-from :done (err/cast-error! x (ty/cls-name (v/b s)))))
+      (cond (= name "get") (method/field-value x m)
+            (or (= name "set") (= name "lazySet"))
+            (let [new (checked cell y)] (if (= new v/FAIL) new (do (v/put! x slot (bits cell new)) 0)))
+            (or (= name "compareAndSet") (= name "weakCompareAndSet"))
+            (let [old (checked cell y) new (checked cell z)]
+              (if (or (= old v/FAIL) (= new v/FAIL)) v/FAIL
+                (v/boolean (v/swap-at! x slot (bits cell old) (bits cell new)))))
+            :else
+            ; The function can run again, as another thread can be faster.
+            (do (while true
+              (let [word (gc/acquire (index (v/raw x) slot)) old (val/field-value (.desc m) word)
+                    made (after name type old y z) new (if (= made v/FAIL) made (checked cell made))]
+                (when (= new v/FAIL) (return-from :done new))
+                (let [next (bits cell new)]
+                  (when (v/swap-at! x slot word next)
+                    (return-from :done (if (utf/starts? name "getAnd") old (val/field-value (.desc m) next)))))))
+              0)))))

@@ -5,9 +5,9 @@
   Year/YearMonth/MonthDay, and the Month/DayOfWeek/Chrono* enums. Loaded on
   first use by the Java class providers in src/compiler/namespace.coil.
 
-  Spool also supplies lazy providers for UTC instant formatters, fixed offsets
-  and locale defaults. Programs using jolt-lang/time get its full providers
-  for patterns, localized formatting, named zones and the tick API."
+  The rest of java.time is loaded the same way when it is needed: zones and
+  clocks from spool.time.zone, formatters from spool.time.format, the fields
+  of weeks and quarters from spool.time.fields."
   (:require [spool.time.enums]
             [spool.time.local]
             [spool.time.amount]

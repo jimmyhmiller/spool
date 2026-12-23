@@ -14,8 +14,7 @@
 ;; the JVM (Collections/shuffle wants a Collection).
 (defn shuffle [coll]
   ;; Collections/shuffle wants a java.util.Collection — a map is not one
-  (when (or (not (coll? coll)) (map? coll))
-    (throw (ex-info (str "shuffle requires a collection, got: " coll) {})))
+  (when (or (not (coll? coll)) (map? coll)) (cast java.util.Collection coll))
   (loop [v (vec coll) i (dec (count v))]
     (if (pos? i)
       (let [j (rand-int (inc i))
@@ -34,7 +33,7 @@
    ;; here beats silently "sorting" through coll-as-fn lookups
    (when (nil? comp) (throw (NullPointerException. "The comparator is nil")))
    (when (coll? comp)
-     (throw (new ClassCastException (str (class comp) " cannot be cast to java.util.Comparator"))))
+     (spool.host/cast-error comp "java.util.Comparator"))
    (spool.host/sort-by keyfn comp coll)))
 
 ;; parse-uuid / random-uuid live in the host (natives-misc.ss) — a uuid is a Chez

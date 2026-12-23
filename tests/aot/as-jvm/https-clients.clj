@@ -1,0 +1,66 @@
+;; HttpsURLConnection and java.net.http with a trust store, a socket factory and a
+;; verifier of the program's own, against a small server.
+(import '(java.net HttpURLConnection URI URL) '(java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers) '(java.security KeyStore)
+        '(java.security.cert X509Certificate)
+        '(javax.net.ssl HostnameVerifier HttpsURLConnection KeyManagerFactory SSLContext SSLServerSocket SSLParameters TrustManager TrustManagerFactory X509TrustManager))
+(def d (if (.exists (java.io.File. "ssl")) "ssl" "tests/aot/as-jvm/ssl"))
+(def pw (.toCharArray "secret"))
+(defmacro t [l & xs] `(println ~l (try (let [r# (do ~@xs)] (if (nil? r#) "nil" (pr-str r#))) (catch Throwable e# (str (.getName (class e#)) ": " (ex-message e#))))))
+(defn store [f] (let [k (KeyStore/getInstance "PKCS12")] (with-open [in (java.io.FileInputStream. (str d "/" f))] (.load k in pw)) k))
+(defn context [k t]
+  (doto (SSLContext/getInstance "TLS")
+    (.init (when k (.getKeyManagers (doto (KeyManagerFactory/getInstance (KeyManagerFactory/getDefaultAlgorithm)) (.init (store k) pw))))
+           (if (string? t) (.getTrustManagers (doto (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm)) (.init ^KeyStore (store t)))) t) nil)))
+(defn answer [^java.net.Socket c]
+  (try
+    (with-open [c c]
+      (let [in (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream c)))]
+        (when-let [line (.readLine in)]
+          (while (seq (.readLine in)))
+          (let [who (try (str (.getPeerPrincipal (.getSession ^javax.net.ssl.SSLSocket c))) (catch Exception _ "nobody")) body (str line " " who)]
+            (doto (.getOutputStream c) (.write (.getBytes (str "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " (count body) "\r\n\r\n" body))) (.flush))))))
+    (catch java.io.IOException _ nil)))
+(defn serve ^SSLServerSocket [keys]
+  (let [listener ^SSLServerSocket (doto (.createServerSocket (.getServerSocketFactory ^SSLContext (context keys "trust.p12")) 0 50 (java.net.InetAddress/getByName "127.0.0.1")) (.setWantClientAuth true))]
+    (doto (Thread. (fn [] (try (while true (let [c (.accept listener)] (future (answer c)))) (catch java.io.IOException _)))) (.setDaemon true) (.start))
+    listener))
+(def listener (serve "server.p12"))
+(def elsewhere (serve "elsewhere.p12"))
+(def ^:dynamic *port* (.getLocalPort ^SSLServerSocket listener))
+(defn address [host] (str "https://" host ":" *port* "/x"))
+(defn fetch [host prepare] (let [c ^HttpsURLConnection (.openConnection (URL. (address host)))] (prepare c) [(.getResponseCode c) (slurp (.getInputStream c))]))
+(def client-context ^SSLContext (context nil "trust.p12"))
+(def personal ^SSLContext (context "client.p12" "trust.p12"))
+(def trusting ^SSLContext (context nil (into-array TrustManager [(reify X509TrustManager (checkServerTrusted [_ _ _]) (checkClientTrusted [_ _ _]) (getAcceptedIssuers [_] (make-array X509Certificate 0)))])))
+(def asked (atom []))
+(defn verifier [ok] (reify HostnameVerifier (verify [_ host session] (swap! asked conj [host (.getProtocol session)]) ok)))
+
+(defn class-of [f] (try (f) (catch Throwable e (class e))))
+(t "nobody we trust" (class-of #(fetch "localhost" identity)))
+(t "own trust" (fetch "localhost" (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory client-context)))))
+(t "own certificate" (fetch "127.0.0.1" (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory personal)))))
+(t "trusts all" (fetch "localhost" (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory trusting)))))
+(t "verifier, right name" (fetch "localhost" (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory client-context)) (.setHostnameVerifier c (verifier false)))) @asked)
+(defn fetch-elsewhere [prepare] (binding [*port* (.getLocalPort ^SSLServerSocket elsewhere)] (fetch "localhost" prepare)))
+(t "other name" (fetch-elsewhere (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory client-context)))))
+(t "other name, refused" (fetch-elsewhere (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory client-context)) (.setHostnameVerifier c (verifier false)))))
+(t "other name, accepted" (fetch-elsewhere (fn [^HttpsURLConnection c] (.setSSLSocketFactory c (.getSocketFactory client-context)) (.setHostnameVerifier c (verifier true)))))
+(t "asked" (distinct @asked))
+(t "refuses nothing" (try (.setHostnameVerifier ^HttpsURLConnection (.openConnection (URL. (address "localhost"))) nil) (finally nil)))
+(defn call [f host] (let [c (.build (f (HttpClient/newBuilder)))] (let [r (.send c (.build (HttpRequest/newBuilder (URI. (address host)))) (HttpResponse$BodyHandlers/ofString))] [(.statusCode r) (.replace ^String (.body r) "HTTP/2.0" "HTTP/1.1")])))
+(t "client without" (class-of #(call identity "localhost")))
+(t "client" (call (fn [b] (.version (.sslContext b client-context) java.net.http.HttpClient$Version/HTTP_1_1)) "localhost"))
+(t "client, other name" (binding [*port* (.getLocalPort ^SSLServerSocket elsewhere)] (class-of #(call (fn [b] (.sslContext b client-context)) "localhost"))))
+(t "client with a certificate" (call (fn [b] (.version (.sslContext b personal) java.net.http.HttpClient$Version/HTTP_1_1)) "localhost"))
+(t "client that trusts all" (call (fn [b] (.version (.sslContext b trusting) java.net.http.HttpClient$Version/HTTP_1_1)) "localhost"))
+(t "parameters" (call (fn [b] (.version (.sslParameters (.sslContext b client-context) (doto (SSLParameters.) (.setProtocols (into-array String ["TLSv1.2"])))) java.net.http.HttpClient$Version/HTTP_1_1)) "localhost"))
+(HttpsURLConnection/setDefaultSSLSocketFactory (.getSocketFactory client-context))
+(t "default factory" (fetch "localhost" identity))
+(t "slurp" (slurp (address "localhost")))
+(HttpsURLConnection/setDefaultHostnameVerifier (verifier true))
+(t "default verifier" (identical? (HttpsURLConnection/getDefaultHostnameVerifier) (.getHostnameVerifier ^HttpsURLConnection (.openConnection (URL. (address "localhost"))))))
+(SSLContext/setDefault client-context)
+(t "default context" (call (fn [b] (.version b java.net.http.HttpClient$Version/HTTP_1_1)) "localhost"))
+(.close ^SSLServerSocket listener)
+(.close ^SSLServerSocket elsewhere)
+(shutdown-agents)

@@ -1,0 +1,6 @@
+(def ^:private q 1) (println (contains? (ns-publics *ns*) 'q)) (alter-meta! #'q dissoc :private) (println (contains? (ns-publics *ns*) 'q))
+(reset-meta! #'q {:private true}) (println (contains? (ns-publics *ns*) 'q) (:name (meta #'q)))
+(ns other (:refer-clojure))
+(println (try (refer 'user :only '[q]) :referred (catch IllegalAccessError e (ex-message e))))
+(alter-meta! #'user/q dissoc :private)
+(refer 'user :only '[q]) (println q)

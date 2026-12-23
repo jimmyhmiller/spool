@@ -57,6 +57,10 @@
       (and (> (len s) 1) (!= s "..") (or (utf/starts? s ".") (utf/ends? s ".")))))
 (defn macro? [(vr u64)] (-> bool)
   (and (v/is? vr v/VAR) (or (!= 0 (& (v/length vr) reg/MACRO)) (v/truth? (col/field-of (v/meta vr) "macro")))))
+;;; deftype* is a special form, so macroexpand leaves it as it is. The compiler
+;;; expands it further, with a private macro of clojure.core.
+(defn definer [(sym u64)] (-> u64)
+  (if (and (v/is? sym v/SYM) (= 0 (v/b sym)) (= "deftype*" (v/string (v/c sym)))) (reg/find-var "clojure.core" "define-type") 0))
 (defn interop [(here String) (form u64) (op u64)] (-> u64)
   (if (or (not (v/is? op v/SYM)) (!= 0 (v/b op))) form
     (let [s (v/string (v/c op)) n (len s)]
@@ -116,7 +120,7 @@
   (block :done
     (unless (col/seq? form) (return-from :done form))
     ; The head can be the Var of a macro itself.
-    (let [sym (col/first form) vr (if (v/is? sym v/VAR) sym (reg/resolve here sym))]
+    (let [sym (col/first form) own (if public 0 (definer sym)) vr (cond (!= own 0) own (v/is? sym v/VAR) sym :else (reg/resolve here sym))]
       (when (= sym v/FAIL) (return-from :done v/FAIL))
       ; A defmacro at top level has a dedicated analyzer arm. Keep
       ; macroexpand-1 available to callers asking for its expansion.
@@ -124,9 +128,9 @@
         (return-from :done form))
       ; A macro that is called def, as that of clojure.spec.alpha, does not
       ; replace the special form.
-      (when (fields/special? sym) (return-from :done form))
+      (when (and (= own 0) (fields/special? sym)) (return-from :done form))
       (unless (macro? vr) (return-from :done (if public (interop here form sym) form)))
-      (when (and (!= 0 (& (v/length vr) reg/PRIVATE)) (!= here (reg/ns-name (v/b vr))))
+      (when (and (= own 0) (!= 0 (& (v/length vr) reg/PRIVATE)) (!= here (reg/ns-name (v/b vr))))
         (let [id (v/join "var: #'" (v/string (v/d vr)))]
           (return-from :done (v/error! "java.lang.IllegalStateException" (v/string (v/join (v/string id) " is not public"))))))
       (when (= v/FAIL (conform/check! vr form)) (return-from :done (if public (diag/expansion! form (position form)) v/FAIL)))
@@ -273,7 +277,7 @@
       (= op "form-position") (position x)
       (= op "form-line") (col/field-of (v/meta x) "line")
       (= op "form-special?") (v/boolean (special? (v/string x)))
-      (= op "form-macro?") (v/boolean (macro? (reg/resolve (v/string x) y)))
+      (= op "form-macro?") (v/boolean (or (!= 0 (definer y)) (macro? (reg/resolve (v/string x) y))))
       (= op "form-expand-1") (expand-one (v/string x) y z)
       ; The reader produces expanded syntax quote forms at read time.
       (= op "form-syntax-quote-expand") y

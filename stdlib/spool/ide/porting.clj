@@ -6,7 +6,7 @@
   reached. So a library can load and still have parts that do not work.
 
   The problems are :class and :member, which are not here; :unknown-method, which
-  no class here has; :gen-class; :unchecked, where only a call tells; and :named
+  no class here has; :unchecked, where only a call tells; and :named
   for a missing class that is only imported or a hint, which does no harm."
   (:require [clojure.java.io :as io]
             [clojure.string :as str])
@@ -17,7 +17,7 @@
 
 (def ^:private advice
   [[#"^java\.awt\.|^javax\.swing\.|^javafx\." "There is no toolkit for windows. Bind one of the system with spool.ffi."]
-   [#"^java(x)?\.sql\." "Database drivers for Java can't run. Bind the C library of the database with spool.ffi, or run its client with spool.process."]
+   [#"^java(x)?\.sql\." "SQLite and PostgreSQL are built in. Another driver for Java can't run: bind the C library of the database with spool.ffi."]
    [#"^java\.net\.http\.|URLConnection$" "Use a client in Clojure over spool.socket, or run curl with spool.process."]
    [#"^sun\.misc\.Unsafe$|^jdk\.internal|^java\.lang\.foreign" "Use spool.ffi, which reads and writes memory and calls C."]
    [#"^java\.lang\.invoke\.|^java\.lang\.reflect\." "Use functions, protocols, or clojure.reflect. Fields and methods can't be looked up by reflection beyond what is implemented."]
@@ -145,7 +145,6 @@
                          (if-let [c (and (symbol? x) (class-of (str x)))]
                            (check-class line c (str "implements " x))
                            (walk x line nil)))
-                       (= 'gen-class head) (note! line nil "(gen-class ...)" :gen-class)
                        (and h (nil? (namespace head)) (re-find #"^\.[^.-]" h))
                        (let [member (subs h 1) target (second form)
                              type (cond (string? target) "java.lang.String"
@@ -172,7 +171,6 @@
                    (map? form) (run! (fn [[k v]] (walk k line nil) (walk v line nil)) form)
                    (coll? form) (run! #(walk % line nil) form))))]
     (doseq [c imported] (check-class (:line (meta nsf)) c (str "import " c)))
-    (when (some #(= :gen-class (first %)) clauses) (note! (:line (meta nsf)) nil "(:gen-class)" nil))
     (run! #(walk % nil nil) forms)
     @found))
 
@@ -249,14 +247,13 @@
 
 (defn missing?
   "Does this problem stop code that reaches it?"
-  [problem] (contains? #{:class :member :unknown-method :gen-class} (:problem problem)))
+  [problem] (contains? #{:class :member :unknown-method} (:problem problem)))
 
 (defn- describe [{:keys [problem what]}]
   (case problem
     :class (str what "  - this class is not here")
     :member (str what "  - the class is here, this member is not")
     :unknown-method (str what "  - no class here has such a method")
-    :gen-class (str what "  - there are no class files to make")
     :unchecked (str what "  - only running it tells")
     :named (str what "  - not here, but only named")))
 

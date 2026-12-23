@@ -2,6 +2,7 @@
 ;;; references already held by compiled code. Thread bindings shadow roots.
 (module clj.registry)
 (import "clj.invoke" :as inv)
+(import "clj.throwable" :as err)
 (import "clj.scheduler" :as sched)
 (import "clj.value" :as v)
 (import "clj.collections" :as coll)
@@ -9,6 +10,8 @@
 (import "coil.primitive" :as p)
 (import "coil.string" :use [StringBuilder format!])
 (import "coil.alloc" :use [malloc-allocator])
+(import "clj.utf" :as utf)
+(import "coil.cc" :as cc)
 
 (const DYNAMIC 1)
 (const MACRO 2)
@@ -159,7 +162,7 @@
 ; The Var of the namespace, which the runtime keeps when a program unmaps it.
 (defn ns-var [] (-> (ptr u64)) (p/alloc-static u64))
 (defn push-frame! [(bindings u64)] (-> u64)
-  (if (not (v/is? bindings v/MAP)) (v/type-error! "Expected map of thread bindings")
+  (if (not (v/is? bindings v/MAP)) (err/cast-error! bindings "clojure.lang.IPersistentMap")
     (if (and (!= 0 (load (binding-hook))) (= v/FAIL (inv/execute (load (binding-hook)) bindings []))) v/FAIL
     (let [val (coll/lookup bindings (load (ns-var)) 0)]
       (shadow! bindings)
@@ -172,8 +175,15 @@
     (shadow! bindings)
     (store! (stack) (v/make v/BOX 1 bindings 0 0 0))
     (store! (current) (if (v/is? val v/NS) val (v/a ns)))))
-(defn bindings [] (-> u64)
-  (let [(mut node) (load (stack)) (mut out) (coll/map-new)]
+; Go back to frames of this thread that were in effect before.
+(defn enter-frame! [(node u64)] (-> void)
+  (store! (stack) node)
+  (let [ns (load (ns-var)) (mut at) node (mut val) (: 0 u64)]
+    (while (and (!= at 0) (= val 0)) (set! val (coll/lookup (v/a at) ns 0)) (set! at (v/b at)))
+    (store! (current) (if (v/is? val v/NS) val (v/a ns)))))
+(defn bindings [] (-> u64) (bindings-from (load (stack))))
+(defn bindings-from [(from u64)] (-> u64)
+  (let [(mut node) from (mut out) (coll/map-new)]
     (while (!= 0 node)
       (let [m (v/a node) kv (coll/pairs m)]
         (for [i (range 0 (v/length m))]
@@ -300,10 +310,23 @@
     (private! "system-newline" (v/intern "\n"))
     (do)))
 
+;;; The namespaces that Clojure loads as it starts, so that programs name their
+;;; Vars without requiring them. Here each is loaded when it is first asked for.
+(defn boot? [(name String)] (-> bool)
+  (and (utf/starts? name "clojure.")
+       (or (= name "clojure.core.protocols") (= name "clojure.instant") (= name "clojure.uuid") (= name "clojure.core.server")
+           (= name "clojure.spec.alpha") (= name "clojure.spec.gen.alpha") (= name "clojure.edn") (= name "clojure.java.io")
+           (= name "clojure.string") (= name "clojure.walk") (= name "clojure.main"))))
+(defstruct Loader [(run (fnptr (cc/NativeCc::C) [u64] u64))])
+(defn loader [] (-> (ptr Loader)) (p/alloc-static Loader))
+(defn space-named [(name String)] (-> u64)
+  (let [found (v/lookup (load (namespaces)) name)]
+    (if (or (!= found 0) (not (boot? name))) found
+      (let [f (.run (loader))] (f (v/intern name))))))
 (defn resolve-ns [(here String) (name String)] (-> u64)
   (let [space (v/lookup (load (namespaces)) here)
         alias (if (= space 0) 0 (v/lookup (v/c space) name))]
-    (if (!= 0 alias) alias (v/lookup (load (namespaces)) name))))
+    (if (!= 0 alias) alias (space-named name))))
 ; The refer table's metadata contains the default visibility of core
 ; names and a sparse set of exceptions. An implicit refer never exposes
 ; a private Var from another namespace.

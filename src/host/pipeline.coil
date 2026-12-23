@@ -6,6 +6,7 @@
 ;;; can pull elements.
 (module clj.pipeline)
 (import "clj.arrayops" :as ao)
+(import "clj.throwable" :as err)
 (import "clj.spliterators" :as sp)
 (import "clj.maps" :as maps)
 (import "clj.format" :as fmt)
@@ -81,7 +82,7 @@
       (bind/address (fnptr-of stream-op)))))
 (defn from-split [(split u64) (kind i64) (parallel bool)] (-> u64)
   (cond (= split v/FAIL) v/FAIL (= split 0) (jl/npe!)
-        (not (v/flavor? split v/JSPLIT)) (v/type-error! "Expected Spliterator")
+        (not (v/flavor? split v/JSPLIT)) (err/cast-error! split "java.util.Spliterator")
         :else (let [x (stage (sp/pull split) (v/buffer 1) kind)]
                 (v/put-c! (v/d x) split) (v/put-d! (v/d x) (v/boolean parallel)) x)))
 (defn cursor [(s u64) (kind i64)] (-> u64)
@@ -117,7 +118,9 @@
   (v/append! (v/d (load argv)) (arg (slice::new argv n) 1)) 0)
 (defn generate :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [s (v/c f) op (opname f) a (v/a s) b (v/b s) c (v/c s)]
-    (cond (= op "generate") (obj/invoke a "get" [])
+    (cond (= op "generate")
+          (obj/invoke a (cond (!= 0 (ty/method a "get")) "get" (!= 0 (ty/method a "getAsInt")) "getAsInt" (!= 0 (ty/method a "getAsLong")) "getAsLong"
+                              (!= 0 (ty/method a "getAsDouble")) "getAsDouble" :else "get") [])
           (= op "iterate")
           (let [next (if (= 0 (v/length s)) a (obj/invoke (if (= c 0) b c) "apply" [a]))]
             (v/set-length! s 1) (v/put-a! s next)
@@ -252,7 +255,7 @@
         (let [kind (cond (utf/ends? nm "ToObj") 0 (utf/ends? nm "ToInt") 1
                          (utf/ends? nm "ToLong") 2 (utf/ends? nm "ToDouble") 3 :else k)]
           (when (or (= nm "skip") (= nm "limit"))
-            (unless (v/is? a v/LONG) (return-from :done (v/type-error! "Expected long")))
+            (unless (v/is? a v/LONG) (return-from :done (err/cast-error! a "java.lang.Long")))
             (when (< (v/number a) 0) (return-from :done (v/illegal! (v/string (pr/string a))))))
           (derive x (fn0 (bind/address (fnptr-of transformed)) nm (v/two v/BOX pull a)) nm a kind))
         (= nm "collect")
@@ -260,16 +263,42 @@
               (= n 2) (v/type-error! "Expected Collector") :else (v/arity! (- n 1) "collect"))
         (= nm "summaryStatistics") (statistics! pull k)
         :else (terminal nm pull k (subslice xs 1 n))))))
+;;; The classes java.util.LongSummaryStatistics and its like.
+(defn construct [(cl String) (xs (slice u64))] (-> u64)
+  (let [kind (cond (= cl "IntSummaryStatistics") 1 (= cl "LongSummaryStatistics") 2 (= cl "DoubleSummaryStatistics") 3 :else 0)]
+    (cond (= kind 0) v/ABSENT (!= 0 (len xs)) (bind/unimplemented! cl " with the values of others")
+          :else (statistics! (obj/source (col/empty-list)) kind))))
 (defn summary-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
-  (let [nm (opname self) x (load argv) cl (ty/bare (ty/cls-name (v/a x))) s (v/d x) sum (v/a s)
+  (let [nm (opname self) xs (slice::new argv n) x (load argv) cl (ty/bare (ty/cls-name (v/a x))) s (v/d x) sum (v/a s)
         count (v/length s) avg (v/floating (if (= count 0) 0.0 (/ (num/real sum) (cast f64 count))))]
     (cond (= nm "getCount") (v/integer count) (= nm "getSum") sum
           (= nm "getMin") (v/b s) (= nm "getMax") (v/c s) (= nm "getAverage") avg
+          (= nm "accept")
+          (let [y (arg xs 1)]
+            (cond (not (num/number? y)) (err/cast-error! y "java.lang.Number")
+                  (= cl "DoubleSummaryStatistics") (count! s (v/floating (num/real y))) :else (count! s y)))
+          (= nm "combine")
+          (let [y (arg xs 1)]
+            (if (not (and (v/object? y) (= (v/a y) (v/a x)))) (v/type-error! "Expected the same kind of statistics")
+              (let [o (v/d y) sum (ar/binary num/PLUS num/WRAP sum (v/a o))]
+                (if (= sum v/FAIL) sum
+                  (do (v/set-length! s (+ count (v/length o))) (v/put-a! s sum)
+                      (when (< (num/cmp (v/b o) (v/b s)) 0) (v/put-b! s (v/b o)))
+                      (when (> (num/cmp (v/c o) (v/c s)) 0) (v/put-c! s (v/c o)))
+                      0)))))
           :else (fmt/format-args
                  (v/text (if (= cl "DoubleSummaryStatistics")
                            "%s{count=%d, sum=%f, min=%f, average=%f, max=%f}"
                            "%s{count=%d, sum=%d, min=%d, average=%f, max=%d}"))
                  [(v/text cl) (v/integer count) sum (v/b s) avg (v/c s)] 0))))
+;;; Take a number into the statistics S.
+(defn count! [(s u64) (r u64)] (-> u64)
+  (let [sum (ar/binary num/PLUS num/WRAP (v/a s) r)]
+    (if (= v/FAIL sum) sum
+      (do (v/set-length! s (+ 1 (v/length s))) (v/put-a! s sum)
+          (when (< (num/cmp r (v/b s)) 0) (v/put-b! s r))
+          (when (> (num/cmp r (v/c s)) 0) (v/put-c! s r))
+          0))))
 (defn statistics! [(pull u64) (kind i64)] (-> u64)
   (block :done
     (let [double (= kind 3) int (= kind 1)
@@ -282,12 +311,8 @@
         (let [r (inv/zero pull)]
           (when (= r v/FAIL) (return-from :done r))
           (when (= r v/END) (break))
-          (let [sum (ar/binary num/PLUS num/WRAP (v/a s) r)]
-            (when (= v/FAIL sum) (return-from :done sum))
-            (v/set-length! s (+ 1 (v/length s))) (v/put-a! s sum)
-            (when (< (num/cmp r (v/b s)) 0) (v/put-b! s r))
-            (when (> (num/cmp r (v/c s)) 0) (v/put-c! s r)))))
-      (obj/parallel cls s "getCount getSum getMin getMax getAverage toString" (bind/address (fnptr-of summary-op))))))
+          (when (= v/FAIL (count! s r)) (return-from :done v/FAIL))))
+      (obj/owned cls s "getCount getSum getMin getMax getAverage toString accept combine" (bind/address (fnptr-of summary-op))))))
 (defn collector [(nm String) (args (slice u64))] (-> u64)
   (v/make v/OBJECT 0 (ty/named "java.util.stream.Collector") (col/map-new) 0
           (v/make v/BOX 0 (v/intern nm) (arg args 0) (arg args 1) (arg args 2))))

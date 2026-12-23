@@ -260,5 +260,10 @@
 (deftype Same [x] Object (equals [_ o] false) (hashCode [_] 1))
 (check "a collection on the right" [true true true false false false false true]
        [(= :any (Any. 1)) (= "any" (Any. 1)) (= 5 (Any. 1)) (= nil (Any. 1)) (= [1] (Any. 1)) (= {} (Any. 1)) (= (Same. 1) (Any. 1)) (= (Any. 1) :any)])
+;; A Var may hold a class that has the name of the Var.
+(def MapEntry clojure.lang.MapEntry)
+(assert (= #'MapEntry (resolve 'MapEntry) (get (ns-publics *ns*) 'MapEntry)))
+(deftype Own [])
+(assert (and (class? (resolve 'Own)) (not (contains? (ns-publics *ns*) 'Own))))
 (println "Types OK")
 (shutdown-agents)

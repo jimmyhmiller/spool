@@ -2,6 +2,7 @@
 ;;; and ignores hex digit case only within percent escapes.
 (module clj.address)
 (import "clj.value" :as v)
+(import "clj.throwable" :as err)
 (import "clj.paths" :as path)
 (import "clj.platform" :as plat)
 (import "clj.utf" :as utf)
@@ -85,7 +86,7 @@
   (cond (= x y) 0 (= 0 x) -1 (= 0 y) 1
         :else (utf/cmp (v/string (fold x ci)) (v/string (fold y ci)))))
 (defn compare [(x u64) (y u64)] (-> u64)
-  (if (not (v/is? y v/URI)) (v/type-error! "Expected URI")
+  (if (not (v/is? y v/URI)) (err/cast-error! y "java.net.URI")
       (let [a (address x) b (address y) (mut k) (part-cmp (.scheme a) (.scheme b) true)]
         (when (= k 0)
           (cond (!= (.opaque a) (.opaque b)) (set! k (if (.opaque a) 1 -1))
@@ -171,7 +172,7 @@
     (let [x (v/make (if url v/URL v/URI) 0 (v/text s) 0 (gc/allocate (sizeof Address) false) 0) a (address x)
           end (pos s 35 0) colon (pos s 58 0)
           scheme (< colon (min end (min (pos s 47 0) (pos s 63 0)))) off (if scheme (+ colon 1) 0)
-          ssp (sub s off end) auth (utf/starts? ssp "//")
+          ssp (sub s off end) auth (and (utf/starts? ssp "//") (not (and url (utf/starts? ssp "////"))))
           opaque (and (not url) scheme (not (utf/starts? ssp "/")))
           q (if opaque end (min end (pos s 63 off)))
           start (if auth (min q (pos s 47 (+ off 2))) off)]
@@ -180,7 +181,8 @@
       (when scheme
         (when (= colon 0) (return-from :done (illegal! s "Expected scheme name" 0)))
         (when (= v/FAIL (validate! s 0 colon "scheme name")) (return-from :done v/FAIL))
-        (set! (.scheme a) (v/text (sub s 0 colon)))
+        (set! (.scheme a) (let [given (v/text (sub s 0 colon))] (if url (fold given true) given)))
+        (when (and url (!= (sub s 0 colon) (v/string (.scheme a)))) (v/put-a! x (v/join (v/string (.scheme a)) (sub s colon (len s)))))
         (when (and url (= "jar" (v/string (.scheme a)))
                    (match (find ssp "!/") (Some [_] false) (None [] true)))
           (return-from :done (malformed! "no !/ in spec")))
@@ -306,7 +308,11 @@
                     (push-str! (mut out) (v/string (simplify (v/string (v/join parent body)) jar)))))
       (push-str! (mut out) (sub relative q (len relative)))
       (parse (v/string (v/finish! (mut out))) url false))))
+; The protocols that the JDK has a handler for.
+(defn known? [(scheme String)] (-> bool)
+  (or (= scheme "http") (= scheme "https") (= scheme "file") (= scheme "jar") (= scheme "ftp") (= scheme "mailto") (= scheme "jrt") (= scheme "jmod")))
 (defn make-url [(xs (slice u64))] (-> u64)
+ (block :done
   (let [n (len xs) a (arg xs 0) b (arg xs 1) c (arg xs 2) d (arg xs 3)
         context (and (>= n 2) (or (= a 0) (v/is? a v/URL)))
         result (cond (= n 1) (parse (v/string a) true false)
@@ -316,9 +322,12 @@
                              (when (!= b 0) (push-str! (mut s) "//") (host! (mut s) (v/string b) (num c -1)))
                              (push-str! (mut s) (v/string (if (= 3 n) c d)))
                              (parse (v/string (v/finish! (mut s))) true false)))]
+    (when (and (!= v/FAIL result) (= 0 (arg xs (if context 2 4))) (not (known? (v/string (.scheme (address result)))))
+               (not (and context (!= a 0) (!= 0 (.handler (address a))))))
+      (return-from :done (malformed! (v/string (v/join "unknown protocol: " (v/string (.scheme (address result))))))))
     (when (and (!= v/FAIL result) (!= result a))
       (set! (.handler (address result)) (if context (if (and (= 0 c) (!= a 0)) (.handler (address a)) c) (arg xs 4))))
-    result))
+    result)))
 (defn default-port [(protocol String)] (-> i64)
   (cond (= protocol "http") 80 (= protocol "https") 443 (= protocol "ftp") 21 :else -1))
 (defn member [(x u64) (nm String) (xs (slice u64))] (-> u64)

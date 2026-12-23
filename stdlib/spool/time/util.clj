@@ -29,6 +29,12 @@
 ;; an exact integer is left as-is so large counts keep arbitrary precision.
 (defn ->long [n] (if (integer? n) n (long n)))
 
+(defn exact "N, which Java has as a long." [n]
+  (if (<= Long/MIN_VALUE n Long/MAX_VALUE) n (throw (ArithmeticException. "long overflow"))))
+
+(defn exact-int "N, which Java has as an int." [n]
+  (if (<= Integer/MIN_VALUE n Integer/MAX_VALUE) n (throw (ArithmeticException. "integer overflow"))))
+
 (defn len-of-month [y m]
   (cond (= m 2) (if (leap? y) 29 28)
         (#{4 6 9 11} m) 30
@@ -97,7 +103,8 @@
 (def chrono-field-index (zipmap chrono-fields (range)))
 
 (def date-based-fields
-  #{"DAY_OF_WEEK" "DAY_OF_MONTH" "DAY_OF_YEAR" "EPOCH_DAY"
+  #{"DAY_OF_WEEK" "ALIGNED_DAY_OF_WEEK_IN_MONTH" "ALIGNED_DAY_OF_WEEK_IN_YEAR"
+    "ALIGNED_WEEK_OF_MONTH" "ALIGNED_WEEK_OF_YEAR" "DAY_OF_MONTH" "DAY_OF_YEAR" "EPOCH_DAY"
     "MONTH_OF_YEAR" "PROLEPTIC_MONTH" "YEAR_OF_ERA" "YEAR" "ERA"})
 
 ;; --- nano-of-day <-> h/m/s/nano ----------------------------------------------
@@ -149,14 +156,14 @@
 ;; The ISO formatters' parsing, as the JDK does it: every scanner reads from
 ;; index i of the whole text and answers the index past what it read, so a
 ;; failure names the index in the text the caller was given.
-(defn parse-exception [msg]
-  (spool.host/throwable "java.time.format.DateTimeParseException" msg))
-(defn parse-fail-at [text i]
-  (throw (parse-exception (str "Text '" text "' could not be parsed at index " i))))
-(defn parse-fail-unparsed [text i]
-  (throw (parse-exception (str "Text '" text "' could not be parsed, unparsed text found at index " i))))
-(defn parse-fail-resolve [text e]
-  (throw (parse-exception (str "Text '" text "' could not be parsed: " (ex-message e)))))
+(defn- unparsed
+  ([text at message] (unparsed text at message nil))
+  ([text at message cause]
+   (let [text (str text) shown (if (> (count text) 64) (str (subs text 0 64) "...") text)]
+     (throw (java.time.format.DateTimeParseException. (str "Text '" shown "' could not be parsed" message) text at cause)))))
+(defn parse-fail-at [text i] (unparsed text i (str " at index " i)))
+(defn parse-fail-unparsed [text i] (unparsed text i (str ", unparsed text found at index " i)))
+(defn parse-fail-resolve [text e] (unparsed text 0 (str ": " (ex-message e)) e))
 (defn parse-end!
   "Text past index i was not read by any field."
   [text i]
@@ -204,8 +211,8 @@
   "The JDK's resolve failure for a type built from parsed fields it rejects:
   fields is the Parsed map's text, as in {Year=2024, MonthOfYear=13}."
   [text type-name fields]
-  (throw (parse-exception (str "Text '" text "' could not be parsed: Unable to obtain " type-name
-                               " from TemporalAccessor: {" fields "},ISO of type java.time.format.Parsed"))))
+  (unparsed text 0 (str ": Unable to obtain " type-name " from TemporalAccessor: {" fields "},ISO of type java.time.format.Parsed")))
+(defn parse-refuse [text why] (unparsed text 0 (str ": " why)))
 
 (defn scan-iso-time
   "HH:mm[:ss[.fraction]] from index i: [hour minute second nano end]. With

@@ -5,6 +5,7 @@
 (import "jvm.loader" :as l)
 (import "jvm.values" :as val)
 (import "jvm.bridge" :as bridge)
+(import "jvm.updaters" :as updater)
 (import "clj.value" :as v)
 (import "clj.collections" :as col)
 (import "clj.bridge" :as host)
@@ -14,6 +15,7 @@
 (import "clj.enums" :as enums)
 (import "clj.proxy" :as proxy)
 (import "clj.maps" :as maps)
+(import "clj.vector" :as vec)
 (import "clj.unbox" :as ub)
 (import "clj.monitors" :as monitor)
 (import "clj.invoke" :as inv)
@@ -202,8 +204,47 @@
         (when (and (= s 0) (v/proxy? x) (= nm "listIterator") (= (len args) 0)
                    (= "java.util.AbstractSequentialList" (ty/cls-name (v/b (v/proxy-box x)))))
           (return-from :done (proxy/super-call x nm args)))
+        ; An overload that only the superclass has, which is one of the runtime.
+        (when (and (= s 0) (not static) (v/proxy? x)) (return-from :done (proxy/super-call x nm args)))
         (when (= s 0) (return-from :done (ub/missing! nm (len args) (l/name owner))))
         (enter-chosen s x args)))))
+;;; The methods of a name with N parameters, where the first of those with the
+;;; same ones overrides the others.
+(defn overloads! [(out u64) (owner u64) (name String) (static bool) (n i64)] (-> void)
+  (when (!= owner 0)
+    (let [c (l/class owner) group (v/lookup (.methods c) name)]
+      (when (!= group 0)
+        (for [s (v/view group)]
+          (when (and (= n (v/length (v/c s))) (compatible? s static) (cf/has? (v/length s) cf/PUBLIC) (not (cf/has? (v/length s) cf/BRIDGE)))
+            (when (= 0 (with-parameters out (v/c s))) (v/append! out s) (do)))))
+      (unless (= name "<init>")
+        (overloads! out (.parent c) name static n)
+        (unless static (for [face (v/view (.faces c))] (overloads! out face name static n)))))))
+(defn with-parameters [(all u64) (types u64)] (-> u64)
+  (block :found
+    (for [s (v/view all)] (when (col/equal? (v/c s) types) (return-from :found s)))
+    0))
+;;; The one that the types of the arguments select, or 0 if none does or several do.
+(defn fitting [(all u64) (types u64)] (-> u64)
+  (let [(mut best) (: 0 u64) (mut tied) false]
+    (for [s (v/view all)]
+      (when (sig/matches? (v/c s) types)
+        (cond (or (= best 0) (sig/narrower? (v/c s) (v/c best))) (do (set! best s) (set! tied false))
+              (not (sig/narrower? (v/c best) (v/c s))) (set! tied true)
+              :else (do))))
+    (if tied 0 best)))
+(defn select [(owner u64) (name String) (static bool) (types u64)] (-> u64)
+  (let [all (v/buffer 4) n (v/length types) (mut nulls) types]
+    (overloads! all owner name static n)
+    (if (< (v/length all) 2) 0
+      (let [best (fitting all types)]
+        (for [i (range 0 n)]
+          (unless (ty/primitive? (v/string (vec/nth types i))) (set! nulls (vec/assoc nulls i (v/intern "null")))))
+        (if (or (= best 0) (= best (fitting all nulls))) 0 (v/c best))))))
+(defn exactly [(owner u64) (x u64) (name String) (types u64) (args (slice u64))] (-> u64)
+  (let [all (v/buffer 4)]
+    (overloads! all owner name (= x 0) (len args))
+    (let [s (with-parameters all types)] (if (= s 0) v/ABSENT (enter-chosen s x args)))))
 (defn enter-chosen [(s u64) (x u64) (args (slice u64))] (-> u64)
   (let [argv (val/args-in x (v/c s) args) m (l/info s)
         r (if (= argv v/FAIL) argv (invoke s (v/view argv)))]
@@ -296,12 +337,18 @@
               result (target-result (invoke (if (= impl 0) cell impl) (v/view args)))]
           (if (and create (!= result v/FAIL)) x (boxed type result)))))))
 (defn request :cc (cc/NativeCc::C) [(action i64) (name (ptr String)) (member (ptr String)) (n i64) (argv (ptr u64))] (-> u64)
-  (let [owner (if (>= action bridge/WRITE) (l/loaded (load name)) (l/resolve (load name))) args (slice::new argv n)]
+  (let [owner (cond (= action bridge/DEFINE) (l/define! (load name) (load argv)) :else (if (and (>= action bridge/WRITE) (< action bridge/UPDATER)) (l/loaded (load name)) (l/resolve (load name)))) args (slice::new argv n)]
     (cond (= owner 0) v/ABSENT (= owner v/FAIL) owner
           (= action bridge/PROXY)
           (if (= 0 (.shape (l/class owner))) v/ABSENT
             (proxy! owner (load member) (get args 0) (get args 1) (subslice args 2 n)))
+          (= action bridge/DEFINE) (.handle (l/class owner))
           (= action bridge/EXPOSE) (do (l/expose-all! owner (get args 0)) 0)
+          (= action bridge/UPDATER) (updater/new owner (load member) (get args 0) (get args 1) (get args 2))
+          (= action bridge/SELECT) (select owner (load member) (v/truth? (get args 0)) (get args 1))
+          (= action bridge/EXACT)
+          (let [x (if (= (load member) "<init>") (allocate owner) (get args 0))]
+            (if (= x v/FAIL) x (exactly owner x (load member) (get args 1) (subslice args 2 n))))
           (= action bridge/SUPER) (super-call owner (get args 0) (load member) (subslice args 1 n))
           (>= action bridge/INVOKE) (reflected action (get args 0) (get args 1) (get args 2))
           (>= action bridge/METHODS) (describe owner action)

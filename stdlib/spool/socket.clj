@@ -27,6 +27,7 @@
   GetAdaptersAddresses walk; that is a recorded entry (jolt-lang/jolt#1107)."
   (:require [spool.ffi :as ffi]
             [spool.io-poller :as poller]
+            [spool.selector :as selector]
             [spool.socket.native :as native]
             [clojure.string :as str]))
 
@@ -336,7 +337,9 @@
                         [false nil]
                         (do (spool.host/ref-put! owner :closed? true)
                             [true (claim-release! owner)])))]
-    (when first? (drop-recv-buf! owner))
+    (when first?
+      (drop-recv-buf! owner)
+      (selector/cancel-keys! owner))
     (cond
       fd (fd-release! fd)
       first? (poller/cancel! (spool.host/ref-get owner :fd))))
@@ -698,9 +701,16 @@
 
 ;; The option's :key once it is known this socket supports it, in the JDK's order:
 ;; null first, then unsupported, and only then a closed socket.
+(defn- option-kind [self]
+  (let [tag (spool.host/ref-get self :spool/type)]
+    (case tag
+      :socket-channel :socket
+      :server-socket-channel :server-socket
+      tag)))
+
 (defn- supported-option-key [self o]
   (when (nil? o) (throw (NullPointerException.)))
-  (let [kind (spool.host/ref-get self :spool/type)
+  (let [kind (option-kind self)
         k    (spool.host/ref-get o :key)]
     (when-not (and k (contains? (spool.host/ref-get o :kinds) kind))
       (throw (UnsupportedOperationException. (str "'" o "' not supported"))))
@@ -719,7 +729,7 @@
 
 (defn- option-value [self k]
   (cond
-    (= k :reuse-address) (if (= :server-socket (spool.host/ref-get self :spool/type))
+    (= k :reuse-address) (if (= :server-socket (option-kind self))
                            (server-reuse-address? self)
                            (socket-reuse-address? self))
     (contains? #{:keep-alive :no-delay :reuse-port} k) (get-flag self k)
@@ -736,7 +746,7 @@
        self))
    "supportedOptions"
    (fn [self]
-     (let [kind (spool.host/ref-get self :spool/type)]
+     (let [kind (option-kind self)]
        (into #{} (filter #(contains? (spool.host/ref-get % :kinds) kind))
              (vals standard-socket-options))))
    "setPerformancePreferences" (fn [self connection-time latency bandwidth] nil)
@@ -1739,17 +1749,7 @@
           (and (not (spool.host/ref-get ch :any-family?))
                (= have native/af-inet)))
       (throw (java.nio.channels.UnsupportedAddressTypeException.))
-      :else
-      (let [nfd (new-fd! family)
-            old (locking ch
-                  (when-not (spool.host/ref-get ch :closed?)
-                    (let [o (spool.host/ref-get ch :fd)]
-                      (spool.host/ref-put! ch :fd nfd)
-                      (spool.host/ref-put! ch :family family)
-                      o)))]
-        (if old
-          (fd-release! old)
-          (do (native/c-close nfd) (closed-channel!)))))))
+      :else (do (ensure-family! ch family) (selector/moved! ch)))))
 
 (defn- unix-connect-fd! [owner fd path]
   (let [[sa len] (unix-sockaddr path)]
@@ -1777,28 +1777,116 @@
               :else (throw (socket-failure e))))))
       (finally (ffi/free sa)))))
 
-(defn- channel-connect! [ch addr]
-  (ensure-channel-open! ch)
-  (when (spool.host/ref-get ch :connected?)
-    (throw (java.nio.channels.AlreadyConnectedException.)))
-  (when (nil? addr) (throw (IllegalArgumentException. "Address is null")))
-  (channel-io ch
-    (cond
-      (unix-address? addr)
-      (do (channel-family! ch native/af-unix)
-          (unix-connect-fd! ch (spool.host/ref-get ch :fd) (unix-path addr))
-          (spool.host/ref-put! ch :remote-addr addr))
+;; -- non-blocking mode --
+(declare check-gather-range!)
 
-      (= :inet-socket-address (spool.host/ref-get addr :spool/type))
-      (let [inet (or (isa-addr addr) (throw (java.nio.channels.UnresolvedAddressException.)))
-            port (spool.host/ref-get addr :port)]
-        (channel-family! ch (inet-family inet))
-        (connect-fd! ch (spool.host/ref-get ch :fd) inet port nil)
-        (spool.host/ref-put! ch :remote-addr (make-isa nil inet port)))
+;; The descriptors are always non-blocking, so what the mode decides is whether an
+;; operation that can't go on waits (io-call) or says so (io-once).
+(defn- nonblocking? [ch] (boolean (spool.host/ref-get ch :nonblocking?)))
 
-      :else (throw (java.nio.channels.UnsupportedAddressTypeException.))))
+(defn- io-once
+  "Make one system call for a channel in non-blocking mode and answer its result,
+  or nil if it would have to wait."
+  [owner op]
+  (with-op owner
+    (loop []
+      (let [[r e] (op)]
+        (cond
+          (not (neg? r)) r
+          (native/eintr? e) (recur)
+          (native/eagain? e) nil
+          :else (do (raise-if-closed! owner "Socket closed")
+                    (throw (if (= e native/econnreset)
+                             (java.net.SocketException. "Connection reset")
+                             (socket-failure e)))))))))
+
+(defn- start-connect!
+  "Begin to connect and say whether that is done already."
+  [ch [sa len]]
+  (try
+    (with-op ch
+      (let [[r e] (native/c-connect (spool.host/ref-get ch :fd) sa len)]
+        (cond (zero? r) true
+              ;; an interrupted connect goes on by itself
+              (or (native/connect-pending? e) (native/eintr? e)) false
+              :else (throw (socket-failure e)))))
+    (finally (ffi/free sa))))
+
+(defn- channel-connected! [ch]
   (spool.host/ref-put! ch :connected? true)
+  (spool.host/ref-put! ch :pending? false)
   true)
+
+(defn- closing-on-failure [ch f]
+  (try (f) (catch java.io.IOException e (close-owner! ch) (throw e))))
+
+(defn- channel-connect!
+  ([ch addr] (channel-connect! ch addr nil))
+  ([ch addr deadline]
+   (ensure-channel-open! ch)
+   (when (spool.host/ref-get ch :connected?)
+     (throw (java.nio.channels.AlreadyConnectedException.)))
+   (when (spool.host/ref-get ch :pending?)
+     (throw (java.nio.channels.ConnectionPendingException.)))
+   (when (nil? addr) (throw (IllegalArgumentException. "Address is null")))
+   (let [unix? (unix-address? addr)
+         inet  (cond unix? nil
+                     (= :inet-socket-address (spool.host/ref-get addr :spool/type))
+                     (or (isa-addr addr) (throw (java.nio.channels.UnresolvedAddressException.)))
+                     :else (throw (java.nio.channels.UnsupportedAddressTypeException.)))
+         port  (when inet (spool.host/ref-get addr :port))]
+     (closing-on-failure ch
+       (fn []
+         (channel-io ch
+           (channel-family! ch (if unix? native/af-unix (inet-family inet)))
+           (spool.host/ref-put! ch :remote-addr (if unix? addr (make-isa nil inet port)))
+           (cond
+             (nonblocking? ch)
+             (if (start-connect! ch (if unix? (unix-sockaddr (unix-path addr)) (inet-sockaddr inet port)))
+               (channel-connected! ch)
+               (do (spool.host/ref-put! ch :pending? true) false))
+             unix? (do (unix-connect-fd! ch (spool.host/ref-get ch :fd) (unix-path addr))
+                       (channel-connected! ch))
+             :else (do (connect-fd! ch (spool.host/ref-get ch :fd) inet port deadline)
+                       (channel-connected! ch)))))))))
+
+(defn- channel-finish-connect! [ch]
+  (ensure-channel-open! ch)
+  (cond
+    (spool.host/ref-get ch :connected?) true
+    (not (spool.host/ref-get ch :pending?))
+    (throw (java.nio.channels.NoConnectionPendingException.))
+    :else
+    (closing-on-failure ch
+      (fn []
+        (channel-io ch
+          (with-op ch
+            (let [fd (spool.host/ref-get ch :fd)]
+              (loop []
+                (cond
+                  (not (zero? (native/poll-one fd native/pollout 0)))
+                  (let [e (native/pending-error fd)]
+                    (cond (zero? e) (channel-connected! ch)
+                          (native/connect-pending? e) false
+                          :else (throw (socket-failure e))))
+                  (nonblocking? ch) false
+                  :else (do (poller/wait-ready fd :write nil)
+                            (raise-if-closed! ch "Socket closed")
+                            (recur)))))))))))
+
+(defn- channel-bind! [ch addr]
+  (ensure-channel-open! ch)
+  (when (spool.host/ref-get ch :pending?) (throw (java.nio.channels.ConnectionPendingException.)))
+  (when (or (spool.host/ref-get ch :bound?) (spool.host/ref-get ch :connected?))
+    (throw (java.nio.channels.AlreadyBoundException.)))
+  (when (or (unix-address? addr) (= native/af-unix (spool.host/ref-get ch :family)))
+    (throw (UnsupportedOperationException. "spool binds only TCP client channels to an address")))
+  (when (and addr (not= :inet-socket-address (spool.host/ref-get addr :spool/type)))
+    (throw (java.nio.channels.UnsupportedAddressTypeException.)))
+  (when (and addr (nil? (isa-addr addr))) (throw (java.nio.channels.UnresolvedAddressException.)))
+  (socket-bind! ch addr)
+  (selector/moved! ch)
+  ch)
 
 (defn- channel-local-address [ch]
   (ensure-channel-open! ch)
@@ -1808,35 +1896,87 @@
       (when-let [a (local-inet fd)]
         (make-isa nil a (local-port fd))))))
 
-(defn- channel-read! [ch bb]
-  (ensure-channel-connected! ch)
-  (let [want (min (.remaining bb) recv-max)]
-    (if (zero? want)
-      0
-      (channel-io ch
-        (let [[buf size] (take-recv-buf! ch want)]
-          (try
-            (let [n (do-recv ch (spool.host/ref-get ch :fd) buf want)]
-              (when (pos? n)
-                (let [arr (byte-array n)]
-                  (ffi/read-into! buf :byte arr 0 0 n)
-                  (.put bb arr 0 n)))
-              n)
-            (finally (return-recv-buf! ch buf size))))))))
+(defn- channel-receive!
+  "Read up to WANT bytes into a fresh array: nil at the end of the stream, an empty
+  one if there is nothing to read yet."
+  [ch want]
+  (channel-io ch
+    (let [[buf size] (take-recv-buf! ch want)]
+      (try
+        (let [fd (spool.host/ref-get ch :fd)
+              op #(native/c-recv fd buf want 0)
+              n  (cond (spool.host/ref-get ch :in-shutdown?) -1
+                       (nonblocking? ch) (or (io-once ch op) :later)
+                       :else (io-call ch op fd :read))
+              n  (cond (spool.host/ref-get ch :in-shutdown?) -1
+                       (= 0 n) -1
+                       (= :later n) 0
+                       :else n)]
+          (when-not (neg? n)
+            (let [arr (byte-array n)]
+              (when (pos? n) (ffi/read-into! buf :byte arr 0 0 n))
+              arr)))
+        (finally (return-recv-buf! ch buf size))))))
+
+(defn- channel-read!
+  ([ch bb]
+   (ensure-channel-connected! ch)
+   (when (nil? bb) (throw (NullPointerException.)))
+   (when (.isReadOnly bb) (throw (IllegalArgumentException. "Read-only buffer")))
+   (let [want (min (.remaining bb) recv-max)]
+     (if (zero? want)
+       0
+       (if-let [arr (channel-receive! ch want)]
+         (do (.put bb arr) (alength arr))
+         -1))))
+  ([ch dsts offset length]
+   (ensure-channel-connected! ch)
+   (check-gather-range! dsts offset length)
+   (let [bbs  (take length (drop offset dsts))
+         want (reduce (fn [n bb] (min recv-max (+ n (.remaining bb)))) 0 bbs)]
+     (if (zero? want)
+       0
+       (if-let [arr (channel-receive! ch want)]
+         (loop [at 0 [bb & more] bbs]
+           (if (< at (alength arr))
+             (let [n (min (.remaining bb) (- (alength arr) at))]
+               (.put bb arr at n)
+               (recur (+ at n) more))
+             at))
+         -1)))))
+
+(defn- channel-send!
+  "One send for a channel: how many bytes went out, 0 if a channel in non-blocking
+  mode would have to wait."
+  [ch op fd]
+  (channel-io ch
+    (if (nonblocking? ch)
+      (or (io-once ch op) 0)
+      (let [sent (io-call ch op fd :write)]
+        (when-not (pos? sent) (throw (java.net.SocketException. "Broken pipe")))
+        sent))))
+
+;; A channel in non-blocking mode sends what fits. Only this much is copied for one
+;; attempt, so that a big buffer isn't copied whole for every piece that goes out.
+(def ^:private send-max (* 256 1024))
 
 (defn- channel-write-one! [ch bb]
   (ensure-channel-connected! ch)
   (when (spool.host/ref-get ch :out-shutdown?) (closed-channel!))
-  (let [n (.remaining bb)]
-    (when (pos? n)
+  (let [now? (nonblocking? ch)
+        n    (if now? (min send-max (.remaining bb)) (.remaining bb))]
+    (if (zero? n)
+      0
       (let [arr (byte-array n)
-            buf (ffi/alloc n)]
-        (.get bb arr)
-        (try
+            fd  (spool.host/ref-get ch :fd)]
+        (.get (.duplicate bb) arr)
+        (ffi/with-alloc [buf n]
           (ffi/write-array buf :byte arr 0 0 n)
-          (channel-io ch (send-fully! ch (spool.host/ref-get ch :fd) buf n))
-          (finally (ffi/free buf)))))
-    n))
+          (let [sent (if now?
+                       (channel-send! ch #(native/c-send fd buf n native/msg-nosignal) fd)
+                       (do (channel-io ch (send-fully! ch fd buf n)) n))]
+            (.position bb (+ (.position bb) sent))
+            sent))))))
 
 ;; GatheringByteChannel advances only the bytes accepted by one syscall. The
 ;; portable path coalesces a bounded prefix so temporary storage stays bounded.
@@ -1921,13 +2061,10 @@
         off-b (+ (long (.arrayOffset b)) pos-b)
         len-a (long (.remaining a))
         len-b (long (.remaining b))
-        sent (channel-io ch
-               (io-call ch
-                        #(spool.ffi/__sendmsg2-nonblocking
-                          fd arr-a off-a len-a arr-b off-b len-b native/msg-nosignal)
-                        fd :write))]
-    (when-not (pos? sent)
-      (throw (java.net.SocketException. "Broken pipe")))
+        sent (channel-send! ch
+                            #(spool.ffi/__sendmsg2-nonblocking
+                              fd arr-a off-a len-a arr-b off-b len-b native/msg-nosignal)
+                            fd)]
     (let [from-a (min sent len-a)]
       (.position a (+ pos-a from-a))
       (.position b (+ pos-b (- sent from-a))))
@@ -1953,12 +2090,7 @@
               (ffi/write-array buf :byte arr 0 0 n)
               ;; io-call waits through EAGAIN and holds the descriptor through
               ;; the operation. Partial progress is reflected in the cursors.
-              (let [sent (channel-io ch
-                           (io-call ch
-                                    #(native/c-send fd buf n native/msg-nosignal)
-                                    fd :write))]
-                (when-not (pos? sent)
-                  (throw (java.net.SocketException. "Broken pipe")))
+              (let [sent (channel-send! ch #(native/c-send fd buf n native/msg-nosignal) fd)]
                 (gather-advance! srcs offset length sent)
                 sent))))))))
 
@@ -1982,11 +2114,37 @@
   ch)
 
 (defn- configure-blocking [ch block?]
-  (ensure-channel-open! ch)
-  (when-not block?
-    (throw (UnsupportedOperationException.
-            "non-blocking mode: spool's socket channels are blocking only (there is no Selector)")))
+  (locking ch
+    (ensure-channel-open! ch)
+    (when (and block? (selector/valid-key? ch))
+      (throw (java.nio.channels.IllegalBlockingModeException.)))
+    (spool.host/ref-put! ch :nonblocking? (not block?)))
   ch)
+
+(declare channel-socket)
+
+(def ^:private selectable-channel-methods
+  {"configureBlocking" configure-blocking
+   "isBlocking"     (fn [ch] (not (nonblocking? ch)))
+   "blockingLock"   (fn [ch] ch)
+   "register"       (fn ([ch sel ops] (selector/register! ch sel ops))
+                        ([ch sel ops attachment] (selector/register! ch sel ops attachment)))
+   "keyFor"         selector/key-for
+   "isRegistered"   selector/registered?
+   "validOps"       selector/valid-ops
+   "socket"         (fn [ch] (channel-socket ch))
+   "isOpen"         (fn [ch] (not (spool.host/ref-get ch :closed?)))
+   "close"          (fn [ch] (close-owner! ch))})
+
+;; The options of a socket, asked of a channel, which says that it is closed with
+;; an exception of its own.
+(def ^:private channel-option-methods
+  (into {} (map (fn [k]
+                  (let [f (get option-accessors k)]
+                    [k (fn [ch & args]
+                         (when-not (= k "supportedOptions") (ensure-channel-open! ch))
+                         (apply f ch args))])))
+        ["getOption" "setOption" "supportedOptions"]))
 
 (defn- addr-text [a] (when a (str (if (unix-address? a) (unix-path a) a))))
 
@@ -1996,19 +2154,22 @@
              (spool.host/ref-get ch :connected?)
              (str "connected local=" (addr-text (try (channel-local-address ch) (catch Throwable _ nil)))
                   " remote=" (addr-text (spool.host/ref-get ch :remote-addr)))
+             (spool.host/ref-get ch :pending?)
+             (str "connection-pending remote=" (addr-text (spool.host/ref-get ch :remote-addr)))
              :else "unconnected")
        "]"))
 
 (def ^:private socket-channel-methods
   {"connect"        channel-connect!
-   "finishConnect"  (fn [ch] (ensure-channel-open! ch) (boolean (spool.host/ref-get ch :connected?)))
+   "finishConnect"  channel-finish-connect!
+   "bind"           channel-bind!
    "isConnected"    (fn [ch] (boolean (spool.host/ref-get ch :connected?)))
-   "isConnectionPending" (fn [_] false)
-   "isOpen"         (fn [ch] (not (spool.host/ref-get ch :closed?)))
-   "isBlocking"     (fn [_] true)
-   "configureBlocking" configure-blocking
-   "close"          (fn [ch] (close-owner! ch))
-   "read"           channel-read!
+   "isConnectionPending" (fn [ch] (boolean (spool.host/ref-get ch :pending?)))
+   "read"           (fn ([ch dst]
+                         (if (instance? java.nio.ByteBuffer dst)
+                           (channel-read! ch dst)
+                           (channel-read! ch dst 0 (alength (need-byte-buffer-array dst)))))
+                        ([ch dsts offset length] (channel-read! ch dsts offset length)))
    "write"          channel-write!
    "shutdownInput"  (fn [ch] (channel-shutdown! ch native/shut-rd :in-shutdown?))
    "shutdownOutput" (fn [ch] (channel-shutdown! ch native/shut-wr :out-shutdown?))
@@ -2074,7 +2235,7 @@
         have (spool.host/ref-get ch :family)]
     (when (and (inet6? inet) (= have native/af-inet) (not (spool.host/ref-get ch :any-family?)))
       (throw (java.nio.channels.UnsupportedAddressTypeException.)))
-    (let [[fd fam] (bind-listen! inet port backlog nil)
+    (let [[fd fam] (bind-listen! inet port backlog (spool.host/ref-get ch :options))
           old (locking ch
                 (when-not (spool.host/ref-get ch :closed?)
                   (let [o (spool.host/ref-get ch :fd)]
@@ -2103,14 +2264,18 @@
   ch)
 
 (defn- server-channel-accept [ch]
+  (when (and (spool.host/ref-get ch :closed?) (not (nonblocking? ch)))
+    ;; as the JDK's accept says it, however long ago the channel was closed
+    (throw (java.nio.channels.AsynchronousCloseException.)))
   (ensure-channel-open! ch)
   (when-not (spool.host/ref-get ch :bound?)
     (throw (java.nio.channels.NotYetBoundException.)))
   (let [[sa lenp] (native/alloc-sockaddr)
         fd  (spool.host/ref-get ch :fd)
-        fam (spool.host/ref-get ch :family)]
+        fam (spool.host/ref-get ch :family)
+        op  #(native/c-accept fd sa lenp)]
     (try
-      (let [cfd (channel-io ch (io-call ch #(native/c-accept fd sa lenp) fd :read))]
+      (when-let [cfd (channel-io ch (if (nonblocking? ch) (io-once ch op) (io-call ch op fd :read)))]
         (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
         (guard-fd! cfd)
         (doto (new-socket-channel fam cfd false)
@@ -2133,12 +2298,75 @@
                       ([ch addr] (server-channel-bind! ch addr 0))
                       ([ch addr backlog] (server-channel-bind! ch addr (int backlog))))
    "accept"         server-channel-accept
-   "close"          (fn [ch] (close-owner! ch))
-   "isOpen"         (fn [ch] (not (spool.host/ref-get ch :closed?)))
-   "isBlocking"     (fn [_] true)
-   "configureBlocking" configure-blocking
    "getLocalAddress" (fn [ch] (ensure-channel-open! ch) (spool.host/ref-get ch :local-addr))
    "toString"       server-channel->str})
+
+;; -- the Socket and the ServerSocket of a channel --
+;; Both ask the channel itself, which has the fields that the methods of a socket
+;; read: its descriptor, options and flags anyway, and the addresses once somebody
+;; wants them.
+(defn- adapted [socket]
+  (let [ch (spool.host/ref-get socket :channel) fd (spool.host/ref-get ch :fd)]
+    (when-not (or (spool.host/ref-get ch :closed?) (= native/af-unix (spool.host/ref-get ch :family)))
+      (if (= :server-socket-channel (spool.host/ref-get ch :spool/type))
+        (when-let [a (and (spool.host/ref-get ch :bound?) (nil? (spool.host/ref-get ch :bind-inet))
+                          (spool.host/ref-get ch :local-addr))]
+          (spool.host/ref-put! ch :bind-inet (isa-addr a))
+          (spool.host/ref-put! ch :port (spool.host/ref-get a :port)))
+        (when-let [a (and (spool.host/ref-get ch :connected?) (nil? (spool.host/ref-get ch :remote-inet))
+                          (spool.host/ref-get ch :remote-addr))]
+          (mark-connected! ch fd (isa-addr a) (spool.host/ref-get a :port)))))
+    ch))
+
+(defn- ensure-blocking! [ch]
+  (when (nonblocking? ch) (throw (java.nio.channels.IllegalBlockingModeException.))))
+
+(defn- adaptor-methods [methods own]
+  (merge (into {} (map (fn [[k f]] [k (fn [self & args] (apply f (adapted self) args))])) methods)
+         {"getChannel" (fn [self] (spool.host/ref-get self :channel))}
+         own))
+
+(def ^:private socket-adaptor-methods
+  (let [stream (fn [k] (let [f (get socket-methods k)]
+                         (fn [self]
+                           (let [ch (adapted self)] (ensure-blocking! ch) (f ch)))))]
+    (adaptor-methods
+     (merge socket-methods option-accessors)
+     {"getInputStream"  (stream "getInputStream")
+      "getOutputStream" (stream "getOutputStream")
+      "connect" (fn ([self addr] (.connect self addr 0))
+                    ([self addr timeout]
+                     (when (neg? timeout)
+                       (throw (IllegalArgumentException. "connect: timeout can't be negative")))
+                     (let [ch (adapted self)]
+                       (ensure-socket-open! ch)
+                       (ensure-blocking! ch)
+                       (channel-connect! ch addr (when (pos? timeout) (poller/deadline-ms timeout)))
+                       nil)))})))
+
+(def ^:private server-socket-adaptor-methods
+  (adaptor-methods
+   (merge server-socket-methods option-accessors)
+   {"bind"   (fn ([self addr] (.bind self addr 50))
+                 ([self addr backlog]
+                  (server-channel-bind! (adapted self) addr (int backlog))
+                  nil))
+    "accept" (fn [self]
+               (let [ch (adapted self)]
+                 (ensure-blocking! ch)
+                 (channel-socket (server-channel-accept ch))))}))
+
+(defn- channel-socket [ch]
+  (when (= native/af-unix (spool.host/ref-get ch :family))
+    (throw (UnsupportedOperationException. "Not supported")))
+  (locking ch
+    (or (spool.host/ref-get ch :adaptor)
+        (let [socket (if (= :server-socket-channel (spool.host/ref-get ch :spool/type))
+                       (tt :server-socket-adaptor "sun.nio.ch.ServerSocketAdaptor")
+                       (tt :socket-adaptor "sun.nio.ch.SocketAdaptor"))]
+          (spool.host/ref-put! socket :channel ch)
+          (spool.host/ref-put! ch :adaptor socket)
+          socket))))
 
 ;; -- Channels --
 (defn- socket-channel-stream [ch tag cls marker]
@@ -2204,6 +2432,10 @@
 
 (def ^:private tag->classes
   {:socket               #{"Socket" "java.net.Socket"}
+   :socket-adaptor       #{"Socket" "java.net.Socket" "sun.nio.ch.SocketAdaptor"}
+   :server-socket-adaptor #{"ServerSocket" "java.net.ServerSocket" "sun.nio.ch.ServerSocketAdaptor"}
+   :selector             #{"Selector" "java.nio.channels.Selector" "java.io.Closeable" "java.lang.AutoCloseable"}
+   :selection-key        #{"SelectionKey" "java.nio.channels.SelectionKey"}
    :socket-option        #{"SocketOption" "java.net.SocketOption"}
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
@@ -2222,13 +2454,15 @@
                            "sun.nio.ch.SocketChannelImpl"
                            "java.nio.channels.ByteChannel" "java.nio.channels.ReadableByteChannel"
                            "java.nio.channels.WritableByteChannel"
-                           "java.nio.channels.GatheringByteChannel"
+                           "java.nio.channels.GatheringByteChannel" "java.nio.channels.ScatteringByteChannel"
+                           "java.nio.channels.SelectableChannel" "java.nio.channels.spi.AbstractSelectableChannel"
                            "java.nio.channels.Channel"
                            "java.nio.channels.NetworkChannel" "java.io.Closeable"
                            "java.lang.AutoCloseable"}
    :server-socket-channel #{"ServerSocketChannel" "java.nio.channels.ServerSocketChannel"
                             "sun.nio.ch.ServerSocketChannelImpl"
                             "java.nio.channels.Channel" "java.nio.channels.NetworkChannel"
+                            "java.nio.channels.SelectableChannel" "java.nio.channels.spi.AbstractSelectableChannel"
                             "java.io.Closeable" "java.lang.AutoCloseable"}})
 
 (def ^:private tag->render
@@ -2241,6 +2475,8 @@
    :network-interface   ni->str
    :unix-address        unix-path
    :socket-channel      socket-channel->str
+   :socket-adaptor      (fn [s] (socket->str (adapted s)))
+   :server-socket-adaptor (fn [s] (server->str (adapted s)))
    :server-socket-channel server-channel->str})
 
 (def ^:private registered? (atom false))
@@ -2277,8 +2513,13 @@
     (clojure.core/__register-class-methods! :unix-address unix-address-methods)
     (clojure.core/__register-class-statics! "UnixDomainSocketAddress" unix-address-statics)
     (clojure.core/__register-class-statics! "java.net.UnixDomainSocketAddress" unix-address-statics)
-    (clojure.core/__register-class-methods! :socket-channel socket-channel-methods)
-    (clojure.core/__register-class-methods! :server-socket-channel server-socket-channel-methods)
+    (clojure.core/__register-class-methods! :socket-channel
+      (merge selectable-channel-methods channel-option-methods socket-channel-methods))
+    (clojure.core/__register-class-methods! :server-socket-channel
+      (merge selectable-channel-methods channel-option-methods server-socket-channel-methods))
+    (clojure.core/__register-class-methods! :socket-adaptor socket-adaptor-methods)
+    (clojure.core/__register-class-methods! :server-socket-adaptor server-socket-adaptor-methods)
+    (selector/register-classes!)
     (clojure.core/__register-class-statics! "SocketChannel" {"open" open-socket-channel})
     (clojure.core/__register-class-statics! "java.nio.channels.SocketChannel" {"open" open-socket-channel})
     (clojure.core/__register-class-statics! "ServerSocketChannel" {"open" open-server-channel})

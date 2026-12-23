@@ -255,6 +255,10 @@
       (reply! msg (cond-> {:value (str text) :ns (str (ns-name *ns*))}
                     cut (assoc :status ["nrepl.middleware.print/truncated"] :nrepl.middleware.print/truncated-keys ["value"]))))))
 
+(defn print-value!
+  "Reply with a value as the message asks for it to be printed, laid out if it asks for nothing."
+  [msg value] (print-reply! msg (or (printer msg) laid-out) value))
+
 (defn- send-value! [msg f value]
   (if-let [other (some #(% msg value) (vals @value-replies))]
     (do (.flush ^Writer *out*) (reply! msg other))

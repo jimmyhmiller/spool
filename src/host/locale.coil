@@ -15,12 +15,30 @@
 (import "coil.math" :use [max])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
+(extern uloc_countAvailable :cc (cc/NativeCc::C) [] (-> i32))
+(extern uloc_getAvailable :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
+(extern uloc_getISOCountries :cc (cc/NativeCc::C) [] (-> (ptr (ptr i8))))
+(extern uloc_getISOLanguages :cc (cc/NativeCc::C) [] (-> (ptr (ptr i8))))
+(extern ucurr_getName :cc (cc/NativeCc::C) [(ptr u16) (ptr i8) i32 (ptr i8) (ptr i32) (ptr i32)] (-> (ptr u16)))
+(extern ucurr_getDefaultFractionDigits :cc (cc/NativeCc::C) [(ptr u16) (ptr i32)] (-> i32))
+(extern ucurr_getNumericCode :cc (cc/NativeCc::C) [(ptr u16)] (-> i32))
+(extern ucurr_forLocale :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
 (extern uloc_forLanguageTag :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i32) (ptr i32)] (-> i32))
 (extern uloc_countAvailable :cc (cc/NativeCc::C) [] (-> i32))
 (extern uloc_getAvailable :cc (cc/NativeCc::C) [i32] (-> (ptr i8)))
 (extern uloc_getDefault :cc (cc/NativeCc::C) [] (-> (ptr i8)))
 (extern uloc_getLanguage :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i32)] (-> i32))
 (extern uloc_getCountry :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i32)] (-> i32))
+(extern uloc_getDisplayLanguage :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(extern uloc_getDisplayCountry :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(extern uloc_getDisplayScript :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(extern uloc_getDisplayVariant :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(extern uloc_getDisplayName :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) (ptr u16) i32 (ptr i32)] (-> i32))
+(extern uloc_getISO3Language :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern uloc_getISO3Country :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern unorm2_getInstance :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32 (ptr i32)] (-> (ptr i8)))
+(extern unorm2_normalize :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr u16) i32 (ptr i32)] (-> i32))
+(extern unorm2_isNormalized :cc (cc/NativeCc::C) [(ptr i8) (ptr u16) i32 (ptr i32)] (-> i8))
 (extern unum_open :cc (cc/NativeCc::C) [i32 (ptr u16) i32 (ptr i8) (ptr i8) (ptr i32)] (-> (ptr i8)))
 (extern unum_close :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
 (extern unum_getAttribute :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
@@ -59,7 +77,57 @@
 ;;; The number symbols that a library has registered, by language tag.
 (defn symbols [] (-> (ptr u64)) (p/alloc-static u64))
 (defn forget! [] (-> void) (gc/publish! (known) (v/slots SLOTS)))
-(defn init! [] (-> void) (gc/root! (known)) (gc/root! (symbols)) (forget!))
+;;; (spool.host/locale-text what name display): the name of a part of a locale in
+;;; the language of another one, or the codes of three letters. The locales have
+;;; the names of ICU.
+(defn locale-text :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) what (v/string (bind/arg xs 0)) name (c-text (bind/arg xs 1))]
+    (cond (= what "iso3-language") (v/text (c-string (uloc_getISO3Language name)))
+          (= what "iso3-country") (v/text (c-string (uloc_getISO3Country name)))
+          :else
+          (let [display (c-text (bind/arg xs 2)) (mut buf) (p/zeroed (array u16 512)) to (p/cast (ptr u16) (mut buf)) (mut status) (: 0 i32)
+                size (cond (= what "language") (uloc_getDisplayLanguage name display to 512 (mut status))
+                           (= what "country") (uloc_getDisplayCountry name display to 512 (mut status))
+                           (= what "name") (uloc_getDisplayName name display to 512 (mut status))
+                           (= what "script") (uloc_getDisplayScript name display to 512 (mut status))
+                           :else (uloc_getDisplayVariant name display to 512 (mut status)))]
+            (if (or (> status 0) (> size 512)) (v/illegal! "ICU has no name for the locale") (utf/decode to (p/cast i64 size)))))))
+;;; (spool.host/locale-names kind): the codes of the countries or languages that ICU
+;;; knows, or its names of the locales, as one text with a space after each.
+(defn locale-names :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [what (v/string (load argv)) (mut out) (utf/builder)]
+    (if (= what "locales")
+      (for [i (range 0 (p/cast i64 (uloc_countAvailable)))]
+        (push-str! (mut out) (c-string (uloc_getAvailable (p/cast i32 i)))) (push! (mut out) 32))
+      (let [all (if (= what "countries") (uloc_getISOCountries) (uloc_getISOLanguages)) (mut i) 0]
+        (while (!= 0 (p/cast i64 (load (p/index all i))))
+          (push-str! (mut out) (c-string (load (p/index all i)))) (push! (mut out) 32) (set! i (+ i 1)))))
+    (v/finish! (mut out))))
+;;; (spool.host/currency what code locale): what ICU knows about the currency with
+;;; a code, or the code of the one of a locale.
+(defn currency :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) what (v/string (bind/arg xs 0)) code (utf/encode (v/string (v/join (v/string (bind/arg xs 1)) "\0"))) name (c-text (bind/arg xs 2))
+        (mut status) (: 0 i32) (mut size) (: 0 i32) (mut choice) (: 0 i8) (mut buf) (p/zeroed (array u16 8)) to (p/cast (ptr u16) (mut buf))]
+    (cond (= what "digits") (v/small (p/cast i64 (ucurr_getDefaultFractionDigits code (mut status))))
+          (= what "number") (v/small (p/cast i64 (ucurr_getNumericCode code)))
+          (= what "of-locale") (let [k (ucurr_forLocale name to 8 (mut status))] (if (or (> status 0) (<= k 0)) 0 (utf/decode to (p/cast i64 k))))
+          :else (let [s (ucurr_getName code name (if (= what "symbol") 0 1) (mut choice) (mut size) (mut status))]
+                  (if (> status 0) (v/illegal! "ICU has no name for the currency") (utf/decode s (p/cast i64 size)))))))
+;;; (spool.host/normalize text form ask?): the text in a normal form of Unicode, or
+;;; with ask? whether it is in that form.
+(defn normalize :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [xs (slice::new argv n) text (bind/arg xs 0) form (v/string (bind/arg xs 1)) ask (v/truth? (bind/arg xs 2)) s (v/string text) (mut plain) true]
+    (for [i (range 0 (len s))] (when (>= (get s i) 128) (set! plain false)))
+    (if plain (if ask v/TRUE text)
+      (let [(mut status) (: 0 i32) how (unorm2_getInstance (p/cast (ptr i8) 0) (if (utf/starts? form "NFK") c"nfkc" c"nfc") (if (utf/ends? form "D") 1 0) (mut status))
+            size (p/cast i32 (utf/units s)) from (utf/encode s)]
+        (cond (> status 0) (v/illegal! "ICU cannot normalize text")
+              ask (let [r (unorm2_isNormalized how from size (mut status))] (if (> status 0) (v/illegal! "ICU cannot normalize the text") (v/boolean (!= 0 r))))
+              :else
+              ; No character becomes more than 18 others.
+              (let [room (p/cast i32 (+ 1 (* 18 (p/cast i64 size)))) to (p/cast (ptr u16) (gc/bytes! (* 2 (p/cast i64 room)))) m (unorm2_normalize how from size to room (mut status))]
+                (if (> status 0) (v/illegal! "ICU cannot normalize the text") (utf/decode to (p/cast i64 m)))))))))
+(defn init! [] (-> void) (bind/host! "locale-names" (fnptr-of locale-names)) (bind/host! "currency" (fnptr-of currency)) (bind/host! "locale-text" (fnptr-of locale-text)) (bind/host! "normalize" (fnptr-of normalize)) (gc/root! (known)) (gc/root! (symbols)) (forget!))
 (defn locale? [(x u64)] (-> bool) (and (tab/table? x) (= "java.util.Locale" (ty/cls-name (ty/of x)))))
 (defn c-text [(s u64)] (-> (ptr i8)) (p/cast (ptr i8) (data (v/string s))))
 ; The first character of a symbol, as DecimalFormatSymbols has only one.

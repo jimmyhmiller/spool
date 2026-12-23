@@ -1,5 +1,6 @@
-(ns spool.java.time-offset
-  "Fixed offsets and timestamp conversion, independent of any time-zone database."
+(ns spool.time.offset
+  "ZoneOffset, and what OffsetDateTime has without a database of time zones. spool.time.zone
+  has the rest."
   (:require [spool.host :as host]
             [spool.time.base]
             [spool.time.impl :as impl]
@@ -50,7 +51,7 @@
                                                (re-matches #"([+-])([0-9]{1,2})" id))]
       (let [number #(* (if (= sign "-") -1 1) (if % (Long/parseLong %) 0))]
         (components (number hour) (number minute) (number second)))
-      (invalid (str "Invalid ID for ZoneOffset: " id)))))
+      (invalid (str "Invalid ID for ZoneOffset, invalid format: " id)))))
 
 (__register-class-statics! "java.time.ZoneOffset"
   {"of" parse-offset "ofTotalSeconds" #(offset (time/->long %))
@@ -70,7 +71,7 @@
 (defn- epoch-second [x] (.toEpochSecond (date-time x) (zone x)))
 (defn- to-instant [x] (.toInstant (date-time x) (zone x)))
 (defn- stamp [x] (str (date-time x) (zone x)))
-(defn- with-offset [dt z]
+(defn with-offset [dt z]
   (when (nil? dt) (throw (NullPointerException. "dateTime")))
   (when (nil? z) (throw (NullPointerException. "offset")))
   (impl/value :spool.time/offset-date-time {:local dt :offset z}))

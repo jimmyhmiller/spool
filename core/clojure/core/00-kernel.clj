@@ -20,8 +20,7 @@
     ;; vectors (incl. spool's eager seq results): last element; lists/seqs: first.
     (vector? coll) (if (zero? (count coll)) nil (nth coll (dec (count coll))))
     (seq? coll) (first coll)
-    :else (throw (spool.host/throwable "java.lang.ClassCastException"
-                                       (str "peek not supported on: " coll)))))
+    :else (spool.host/cast-error coll "clojure.lang.IPersistentStack")))
 
 (defn subvec
   ([v start] (subvec v start (count v)))
@@ -29,8 +28,7 @@
    ;; RT.subvec reads v.count(): nil is a NullPointerException there
    (when (nil? v) (throw (spool.host/throwable "java.lang.NullPointerException" nil)))
    (when (not (vector? v))
-     (throw (spool.host/throwable "java.lang.ClassCastException"
-                                  (str "subvec requires a vector: " v))))
+     (spool.host/cast-error v "clojure.lang.IPersistentVector"))
    ;; Clojure coerces indices with (int ...): NaN -> 0, floats/ratios truncate
    ;; toward zero; non-numbers throw. Only then range-check.
    (let [coerce (fn [x]

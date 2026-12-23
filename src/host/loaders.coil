@@ -18,6 +18,7 @@
 (import "clj.scheduler" :as sched)
 (import "clj.threads" :as th)
 (import "clj.bridge" :as bridge)
+(import "jvm.bridge" :as bytecode)
 (import "clj.throwable" :as err)
 (import "clj.unbox" :as ub)
 (import "clj.java-string" :as js)
@@ -31,6 +32,7 @@
 (const URLS "java.net.URLClassLoader")
 (const DYNAMIC "clojure.lang.DynamicClassLoader")
 (const METHODS "getParent getURLs addURL getResource getResources getResourceAsStream findResource findResources loadClass close")
+(const DEFINING "getParent getURLs addURL getResource getResources getResourceAsStream findResource findResources loadClass close defineClass")
 ;;; The state is a box with the parent and a vector of urls.
 (defn parent [(x u64)] (-> u64) (v/a (v/d x)))
 (defn urls [(x u64)] (-> u64) (v/b (v/d x)))
@@ -78,15 +80,22 @@
           (when (and (!= root 0) (!= root v/FAIL)) (ns/adopt-root! root))
           (sched/drop! took)
           (if (= root v/FAIL) root 0))))
+;;; A class of the bytes of a class file, which a library has generated.
+(defn define [(name u64) (bytes u64)] (-> u64)
+  (cond (not (v/is? name v/STR)) (err/cast-error! name "java.lang.String")
+        (not (and (v/packed? bytes) (= v/A-BYTE (v/c bytes)))) (err/cast-error! bytes "[B")
+        :else (let [r (bytecode/request bytecode/DEFINE (v/string name) "" [bytes])]
+                (if (= r v/ABSENT) (v/error! "java.lang.NoClassDefFoundError" (v/string name)) r))))
 (defn op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [nm (opname self) xs (slice::new argv n) x (arg xs 0) y (arg xs 1)
-        needs (cond (or (= nm "getParent") (= nm "getURLs") (= nm "close")) 1 :else 2)]
+        needs (cond (or (= nm "getParent") (= nm "getURLs") (= nm "close")) 1 (= nm "defineClass") 4 :else 2)]
     (cond (and (!= n needs) (not (and (= nm "loadClass") (= n 3)))) (js/bad-call! x nm (- n 1))
           (= nm "getParent") (parent x)
           (= nm "getURLs") (let [n (v/length (urls x)) out (arr/allocate (v/intern "[Ljava.net.URL;") n 0)]
                              (for [i (range 0 n)] (v/put! (v/a out) i (vec/nth (urls x) i))) out)
           (= nm "addURL") (add! x y)
           (= nm "close") 0
+          (= nm "defineClass") (define y (arg xs 2))
           (= nm "loadClass") (bridge/static (ty/named "java.lang.Class") "forName" [y])
           (= y 0) (ub/npe! "name")
           (not (v/is? y v/STR)) (err/cast-error! y "java.lang.String")
@@ -105,7 +114,7 @@
             items (col/collect given)]
         (when (= items v/FAIL) (return-from :done items))
         (when (and (!= parent 0) (not (loader? parent))) (return-from :done (err/cast-error! parent "java.lang.ClassLoader")))
-        (let [x (obj/parallel (if dynamic DYNAMIC URLS) (v/two v/BOX parent (vec/empty)) METHODS (bind/address (fnptr-of op)))]
+        (let [x (obj/parallel (if dynamic DYNAMIC URLS) (v/two v/BOX parent (vec/empty)) (if dynamic DEFINING METHODS) (bind/address (fnptr-of op)))]
           (for [url (v/view items)] (when (= v/FAIL (add! x url)) (return-from :done v/FAIL)))
           x)))))
 ;;; The loader that clojure.java.io/resource and the compiler start from: the

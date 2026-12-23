@@ -537,6 +537,9 @@ ret i64 0") (do))
       (let [size (+ 4 (* 2 n)) more (duplicate items (if (= 0 items) 0 (min n (gc/words-in items))) size)]
         (put! more n v) (put-a! x more) (put-b! x (p/cast u64 size))))
     (set-length! x (+ n 1))))
+;;; The same for a buffer of which it is known that one more fits, and that no other thread has.
+(defn append-room! :inline (Always) [(x u64) (v u64)] (-> void)
+  (let [n (length x)] (put! (a x) n v) (set-length! x (+ n 1))))
 ;;; The same for N values that lie next to each other.
 (defn append-run! [(x u64) (from (ptr u64)) (n i64)] (-> void)
   (let [at (length x) end (+ at n) items (a x)]
@@ -848,10 +851,30 @@ ret i64 0") (do))
     (sched/drop! took) r))
 (defn keywords [] (-> (ptr u64)) (p/alloc-static u64))
 (defn names [] (-> (ptr u64)) (p/alloc-static u64))
+;;; A calendar works out its time when that is asked for, after changes of its
+;;; fields. How is known to the module of the dates.
+(defstruct Dates [(ms (fnptr (cc/NativeCc::C) [u64] i64))])
+(defn dates [] (-> (ptr Dates)) (p/alloc-static Dates))
+(defn calendar-ms [(x u64)] (-> i64) (let [ms (.ms (dates))] (ms x)))
+(defn same-time? [(x u64) (y u64)] (-> bool)
+  (and (= (calendar-ms x) (calendar-ms y)) (= (string (a (a x))) (string (a (a y))))))
+;;; A java.sql.Timestamp differs from others by its nanoseconds, which it has
+;;; within the second. A java.util.Date is equal to one of the same millisecond.
+(defn timestamp? [(x u64)] (-> bool) (= (string (b x)) "java.sql.Timestamp"))
+(defn same-date? [(x u64) (y u64)] (-> bool)
+  (and (= (length x) (length y))
+       (or (not (timestamp? x)) (and (timestamp? y) (= (number (c x)) (number (c y)))))))
+(defn date-compare [(x u64) (y u64)] (-> i64)
+  (let [m (length x) n (length y)
+        i (if (timestamp? x) (number (c x)) 0)
+        j (cond (not (timestamp? x)) 0 (timestamp? y) (number (c y))
+                :else (* 1000000 (% (+ 1000 (% n 1000)) 1000)))]
+    (cond (< m n) -1 (> m n) 1 (< i j) -1 (= i j) 0 :else 1)))
 ;;; Milliseconds plus a signed sub-millisecond remainder avoid overflowing
 ;;; 64 bits when representing a FileTime at nanosecond resolution.
 (defn time-compare [(x u64) (y u64)] (-> i64)
-  (cond (< (length x) (length y)) -1 (> (length x) (length y)) 1
+  (cond (is? x INSTANT) (date-compare x y)
+        (< (length x) (length y)) -1 (> (length x) (length y)) 1
         (or (not (is? x FILE-TIME)) (= (b x) (b y))) 0
         (< (p/cast i64 (b x)) (p/cast i64 (b y))) -1 :else 1))
 (defn pending [] (-> (ptr u64)) (p/alloc-thread-local u64 0))

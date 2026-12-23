@@ -20,6 +20,7 @@
 (import "coil.string" :use [StringBuilder format!])
 (import "clj.pattern" :as pat)
 (const SYNTAX "java.util.regex.PatternSyntaxException")
+(const UNPARSED "java.time.format.DateTimeParseException")
 (const NO-SUPPRESSION 1)
 (const NO-TRACE 2)
 (const CAUSE-SET 4)
@@ -36,7 +37,7 @@
 (defn sql-exception [(name String) (args (slice u64))] (-> u64)
   (let [n (len args) last (if (> n 0) (arg args (- n 1)) 0)
         batch (= name "java.sql.BatchUpdateException")
-        rooted (or (error? last) (and (= last 0) (or (> n (if batch 4 3))
+        rooted (or (error? last) (and (= last 0) (or (> n (if batch 4 2))
                      (and batch (> n 1) (v/is? (arg args (- n 2)) v/ARRAY)))))
         cause (if rooted last 0)
         m (- n (if rooted 1 0))
@@ -92,6 +93,14 @@
           (if (and (= 3 (len args)) (v/is? desc v/STR) (v/is? source v/STR) (v/is? at v/LONG))
             (pat/syntax-error (v/string desc) (v/string source) (v/number at))
             (v/illegal! "PatternSyntaxException takes a description, a pattern and an index")))
+        (= name UNPARSED)
+        (let [msg (arg args 0) text (arg args 1) at (arg args 2) cause (arg args 3)]
+          (if (and (or (= 3 (len args)) (= 4 (len args))) (or (= msg 0) (v/is? msg v/STR)) (!= text 0) (v/is? at v/LONG) (or (= cause 0) (error? cause)))
+            (let [text (pr/string text)]
+              (if (= text v/FAIL) text
+                (let [e (v/make v/ERROR CAUSE-SET (v/intern name) msg 0 cause)]
+                  (v/put-c! (state e) (v/make v/BOX (v/number at) text 0 0 0)) e)))
+            (v/illegal! "DateTimeParseException takes a message, a text, an index and, if there is one, a cause")))
         (= name "clojure.lang.ArityException")
         (let [n (arg args 0) what (arg args 1) cause (arg args 2)]
           (if (and (or (= 2 (len args)) (= 3 (len args))) (v/is? n v/LONG) (or (= what 0) (v/is? what v/STR)) (or (= cause 0) (error? cause)))
@@ -110,7 +119,11 @@
 (defn base-class? [(s String)] (-> bool) (or (utf/starts? s "java.") (utf/starts? s "[")))
 (defn loader [(s String)] (-> String)
   (if (base-class? s) "module java.base of loader 'bootstrap'" "unnamed module of loader 'app'"))
+;;; What the JVM says about a value that isn't of a class. Nil has no class.
 (defn cast-error! [(x u64) (target String)] (-> u64)
+  (if (= x 0) (v/error! "java.lang.NullPointerException" (v/string (v/join "Expected an instance of " (v/string (v/join target ", not nil")))))
+      (cast-class-error! x target)))
+(defn cast-class-error! [(x u64) (target String)] (-> u64)
   (let [s (ty/cls-name (ty/of x)) (mut out) (utf/builder)]
     (format! (mut out) "class {} cannot be cast to class {} (" s target)
     (if (= (base-class? s) (base-class? target))
@@ -234,6 +247,10 @@
           (let [fields (v/c (state x))]
             (cond (= name "getDescription") (v/a fields) (= name "getPattern") (v/b fields)
                   :else (v/small (v/length fields))))
+          (and (= UNPARSED (v/string (v/a x))) (v/is? (v/c (state x)) v/BOX) (or (= name "getParsedString") (= name "getErrorIndex")))
+          (if (= name "getErrorIndex") (v/small (v/length (v/c (state x)))) (v/a (v/c (state x))))
+          (and (= name "getNextWarning") (= "java.sql.SQLWarning" (v/string (v/a x)))) (member x "getNextException" args)
+          (and (= name "setNextWarning") (= "java.sql.SQLWarning" (v/string (v/a x)))) (member x "setNextException" args)
           (and (v/is? (v/c (state x)) v/BOX) (sql-class? (v/string (v/a x)))
                (or (= name "getSQLState") (= name "getErrorCode") (= name "getNextException")
                    (= name "setNextException") (= name "getUpdateCounts") (= name "getLargeUpdateCounts")))

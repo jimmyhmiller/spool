@@ -2,6 +2,7 @@
 ;;; code. The dynamic flag is a field, independent of the metadata map.
 (module clj.vars)
 (import "clj.core" :as core)
+(import "clj.throwable" :as err)
 (import "clj.bind" :as bind :use [arg])
 (import "clj.registry" :as reg)
 (import "clj.collections" :as col)
@@ -20,22 +21,22 @@
 (defn bound :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (block :done
     (for [x (slice::new argv n)]
-      (unless (v/is? x v/VAR) (return-from :done (v/type-error! "Expected Var")))
+      (unless (v/is? x v/VAR) (return-from :done (err/cast-error! x "clojure.lang.Var")))
       (when (= (reg/value x) v/UNBOUND) (return-from :done v/FALSE)))
     v/TRUE))
 (defn init! [] (-> void)
   (bind/parallel-core! "__local-var" (fnptr-of local-op))
   (bind/parallel-core! "bound?" (fnptr-of bound)))
 (defn find [(sym u64)] (-> u64)
-  (cond (not (v/is? sym v/SYM)) (v/type-error! "Expected Symbol")
+  (cond (not (v/is? sym v/SYM)) (err/cast-error! sym "clojure.lang.Symbol")
         (= 0 (v/b sym)) (v/illegal! "Symbol must be namespace-qualified")
-        (= 0 (v/lookup (load (reg/namespaces)) (v/string (v/b sym))))
+        (= 0 (reg/space-named (v/string (v/b sym))))
         (v/illegal! (v/string (v/join "No such namespace: " (v/string (v/b sym)))))
         :else (reg/find-var (v/string (v/b sym)) (v/string (v/c sym)))))
 (defn intern! [(ns u64) (sym u64) (args (slice u64))] (-> u64)
   (let [space (if (and (= (len args) 2) (v/is? ns v/SYM)) (reg/ensure-ns (v/string ns)) ns)]
-    (cond (not (v/is? space v/NS)) (v/type-error! "Expected Namespace")
-          (not (v/is? sym v/SYM)) (v/type-error! "Expected Symbol")
+    (cond (not (v/is? space v/NS)) (err/cast-error! space "clojure.lang.Namespace")
+          (not (v/is? sym v/SYM)) (err/cast-error! sym "clojure.lang.Symbol")
           (!= 0 (v/b sym)) (v/illegal! "Can't intern namespace-qualified symbol")
           :else (let [vr (reg/declare! (reg/ns-name space) (v/string sym))]
                   (if (and (>= (len args) 3)
@@ -49,7 +50,21 @@
           (and (= nm "getThreadBindings") (= n 0)) (reg/bindings)
           (and (= nm "pushThreadBindings") (= n 1)) (reg/push-frame! x)
           (and (= nm "popThreadBindings") (= n 0)) (reg/pop-frame!)
+          (and (= nm "getThreadBindingFrame") (= n 0)) (frame! (load (reg/stack)) (sched/owner))
+          (and (= nm "cloneThreadBindingFrame") (= n 0)) (frame! (v/two v/BOX (reg/bindings) 0) 0)
+          (and (= nm "resetThreadBindingFrame") (= n 1)) (reset-frame! x)
           :else (bind/unimplemented! "Var." nm))))
+;;; The bindings of a thread as a value, for libraries that continue somewhere
+;;; else. A frame has the thread whose own frames these are. For any other
+;;; thread, as for a clone, the bindings are conveyed, and it cannot set! them.
+(const FRAME "clojure.lang.Var$Frame")
+(defn frame! [(node u64) (owner u64)] (-> u64)
+  (v/make v/OBJECT 0 (ty/named FRAME) (col/map-new) 0 (v/two v/BOX node owner)))
+(defn reset-frame! [(x u64)] (-> u64)
+  (if (or (= x 0) (!= (ty/cls-name (ty/of x)) FRAME)) (err/cast-error! x FRAME)
+    (let [node (v/a (v/d x))]
+      (if (= (sched/owner) (v/b (v/d x))) (reg/enter-frame! node) (reg/convey! (reg/bindings-from node)))
+      0)))
 ; Lazily attach a stable TBox identity for each binding of each Var.
 ; Reads and writes share its owning frame, including after set!.
 (defn box [(x u64)] (-> u64)

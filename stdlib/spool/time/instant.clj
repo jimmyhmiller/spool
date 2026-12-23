@@ -65,7 +65,7 @@
           m (or (field (+ i 3)) (u/parse-fail-at s i))
           sec (field (+ i 6))]
       (when (> h 23)
-        (throw (u/parse-exception (str "Text '" s "' could not be parsed: Value out of range: Hour[0-23], Minute[0-59], Second[0-59]"))))
+        (u/parse-refuse s "Value out of range: Hour[0-23], Minute[0-59], Second[0-59]"))
       [(* (if (= \- (nth s i)) -1 1) (+ (* h 3600) (* m 60) (or sec 0)))
        (+ i (if sec 9 6))])))
 
@@ -81,8 +81,7 @@
         dot (+ e1 9)
         _ (when (and (number? digits) (>= digits 0))
             (cond
-              (zero? digits) (throw (u/parse-exception
-                                      (str "Text '" s "' could not be parsed: Maximum width must be from 1 to 9 inclusive but was 0")))
+              (zero? digits) (u/parse-refuse s "Maximum width must be from 1 to 9 inclusive but was 0")
               (= e2 dot) (u/parse-fail-at s dot)
               (< e2 (+ dot 1 digits)) (u/parse-fail-at s (inc dot))
               (> e2 (+ dot 1 digits)) (u/parse-fail-at s (+ dot 1 digits))))
@@ -105,11 +104,6 @@
     (when-not (<= min-nanos nanos max-nanos) (u/parse-fail-at s 0))
     nanos))
 
-(defn- unit-nanos [unit]
-  (let [nm (u/upper (if (and (impl/jt? unit) (= :spool.time/chrono-unit (impl/type-of unit)))
-                      (e/cu-name unit) (str unit)))]
-    (or (u/chrono-unit-nanos nm) (throw (ex-info (str "no nanos for unit " nm) {})))))
-
 (impl/register-type! :spool.time/instant
   {:eq   (fn [a b] (= (inst-nanos a) (inst-nanos b)))
    :hash (fn [x] (inst-nanos x))
@@ -131,7 +125,7 @@
   (merge t/generic-methods
     {"getEpochSecond" (fn [x] (u/floor-div (inst-nanos x) nps))
      "getNano"     (fn [x] (u/floor-mod (inst-nanos x) nps))
-     "toEpochMilli" (fn [x] (u/floor-div (inst-nanos x) 1000000))
+     "toEpochMilli" (fn [x] (u/exact (u/floor-div (inst-nanos x) 1000000)))
      "plusMillis"  (fn [x n] (instant (+ (inst-nanos x) (* (u/->long n) 1000000))))
      "minusMillis" (fn [x n] (instant (- (inst-nanos x) (* (u/->long n) 1000000))))
      "plusSeconds" (fn [x n] (instant (+ (inst-nanos x) (* (u/->long n) nps))))
@@ -143,17 +137,17 @@
      "compareTo"   (fn [x o] (impl/secs-nanos-cmp (inst-nanos x) (o-nanos o)))
      "equals"      (fn [x o] (= (inst-nanos x) (o-nanos o)))
      "hashCode"    (fn [x] (inst-nanos x))
-     "truncatedTo" (fn [x unit] (let [d (unit-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
+     "truncatedTo" (fn [x unit] (instant (a/truncate-nanos (inst-nanos x) unit)))
      "toString"    (fn [x] (iso-instant-str (inst-nanos x)))}))
 
+(defn host-now "Nanoseconds of the epoch." [] (spool.host/now-nanos))
 (defn- statics! [names members] (doseq [n names] (__register-class-statics! n members)))
 (statics! ["Instant" "java.time.Instant"]
-  {"now"          (fn [& args] (instant (* (impl/clock-millis (first args)) 1000000)))
+  {"now"          (fn [] (instant (host-now)))
    "ofEpochMilli" (fn [ms] (instant (* (u/->long ms) 1000000)))
    "ofEpochSecond" (fn ([s] (instant (* (u/->long s) nps)))
                        ([s nano] (instant (+ (* (u/->long s) nps) (u/->long nano)))))
-   "parse"        (fn [s] (when (nil? s) (throw (NullPointerException. "text")))
-                            (instant (parse-iso-instant (str s))))
+   "parse"        (fn [s] (instant (parse-iso-instant (impl/text-of s))))
    ;; the JDK reads INSTANT_SECONDS and NANO_OF_SECOND: a local date/time has
    ;; no instant, so it is the DateTimeException with get's miss as the cause
    "from"         (fn [t] (cond
@@ -168,11 +162,17 @@
    "MAX"          (instant max-nanos)})
 
 ;; wire Instant into the generic temporal machinery
-(t/register-plus-nanos! :spool.time/instant (fn [x nanos] (instant (+ (inst-nanos x) nanos))))
+(defn- exact [u]
+  (if (<= (u/chrono-unit-index u) (u/chrono-unit-index "DAYS")) (u/chrono-unit-nanos u) (t/unsupported-unit! u)))
 (t/register-plus-unit! :spool.time/instant
-  (fn [x n u] (instant (+ (inst-nanos x) (if (= u "DAYS") (* n 86400 nps) (* n (u/chrono-unit-nanos u)))))))
+  (fn [x n u] (instant (+ (inst-nanos x) (* n (exact u))))))
+(t/register-with-field! :spool.time/instant
+  (fn [x f v]
+    (let [n (inst-nanos x) nano (u/floor-mod n nps)]
+      (instant (if (= f "INSTANT_SECONDS") (+ (* v nps) nano)
+                   (+ (- n nano) (* v (case f "NANO_OF_SECOND" 1 "MICRO_OF_SECOND" 1000 "MILLI_OF_SECOND" 1000000))))))))
 (t/register-between! :spool.time/instant
-  (fn [u a b] (quot (- (inst-nanos b) (inst-nanos a)) (u/chrono-unit-nanos u))))
+  (fn [u a b] (quot (- (inst-nanos (java.time.Instant/from b)) (inst-nanos a)) (exact u))))
 (t/register-get-field! :spool.time/instant
   (fn [x f] (case f
               "INSTANT_SECONDS" (u/floor-div (inst-nanos x) nps)

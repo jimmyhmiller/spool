@@ -75,7 +75,7 @@ Spool follows Clojure 1.12, and the tests of Clojure itself run against it. Many
 Java classes that Clojure programs use are here, such as those of `java.io`,
 `java.util.concurrent` and `java.time`, but not all of Java. A member that is
 missing throws an error with its name; it never returns a wrong value silently.
-There is no reflection beyond that, and no Swing or JDBC. The guide tells
+There is no reflection beyond that, and no Swing. The guide tells
 [how to port a library](GUIDE.md#port-a-library).
 
 ## License

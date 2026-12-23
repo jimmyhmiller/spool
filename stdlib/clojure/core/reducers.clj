@@ -179,18 +179,27 @@
                   ([ret v] (swap! cnt dec) (if (neg? @cnt) (f1 ret v) ret))
                   ([ret k v] (swap! cnt dec) (if (neg? @cnt) (f1 ret k v) ret))))))))
 
-(defn- task ^java.util.concurrent.ForkJoinTask [f]
+;; The pool of the JVM's own fold. This one uses the common pool; libraries that
+;; fold their own collections use this.
+(def pool (delay (java.util.concurrent.ForkJoinPool.)))
+
+(defn- fjtask ^java.util.concurrent.ForkJoinTask [f]
   (proxy [java.util.concurrent.RecursiveTask] [] (compute [] (f))))
+(defn- fjinvoke [f]
+  (if (java.util.concurrent.ForkJoinTask/inForkJoinPool) (f)
+      (.invoke ^java.util.concurrent.ForkJoinPool @pool (fjtask f))))
+(defn- fjfork [task] (.fork ^java.util.concurrent.ForkJoinTask task))
+(defn- fjjoin [task] (.join ^java.util.concurrent.ForkJoinTask task))
 
 ;; (combinef (left) (right)), with right for whoever has time for it.
 (defn- fork-join [combinef left right]
   (let [run (fn []
-              (let [other (.fork (task (bound-fn* right)))
+              (let [other (.fork (fjtask (bound-fn* right)))
                     mine (left)]
                 (combinef mine (.join other))))]
     (if (java.util.concurrent.ForkJoinTask/inForkJoinPool)
       (run)
-      (.invoke (java.util.concurrent.ForkJoinPool/commonPool) (task (bound-fn* run))))))
+      (.invoke (java.util.concurrent.ForkJoinPool/commonPool) (fjtask (bound-fn* run))))))
 
 (defn- foldvec [v n combinef reducef]
   (cond

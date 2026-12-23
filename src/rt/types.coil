@@ -3,6 +3,8 @@
 (module clj.types)
 (import "jvm.bridge" :as bytecode)
 (import "clj.strings" :as strings)
+(import "clj.members" :as members)
+(import "clj.java-parents" :as java)
 (import "clj.throwable" :as err)
 (import "clj.utf" :as utf)
 (import "coil.string" :use [format!])
@@ -40,11 +42,15 @@
   (let [short (bare name) n (- (len name) (len short))
         space (if (= n 0) 0 (v/lookup (load (reg/namespaces)) (sub name 0 (- n 1))))]
     (when (and (!= space 0) (= v/ABSENT (v/lookup (v/d space) short))) (v/add! (v/d space) (v/intern short) 0) (do))))
+; Only the namespace is munged, a type a-b of my-ns is my_ns.a-b.
+(defn binary-name [(name String)] (-> u64)
+  (let [short (bare name) n (- (len name) (len short))]
+    (if (= n 0) (v/intern name) (v/intern (v/string (v/join (v/string (strings/munge (sub name 0 n))) short))))))
 (defn add-class! [(name u64) (fields u64)] (-> u64)
   (remap! (v/string name))
   ; Store both the source namespace spelling and the JVM binary name.
   ; The two spellings identify the very same class, also after a redefinition.
-  (let [binary (if (= 0 fields) name (strings/munge (v/string name)))
+  (let [binary (if (= 0 fields) name (binary-name (v/string name)))
         cl (v/make v/CLASS 0 binary (v/table) (v/table) fields)]
     (when (!= 0 (v/lookup (load (classes)) (v/string binary))) (gc/publish! (kinds) (v/slots KINDS)))
     (when (!= (v/string binary) (v/string name)) (v/add! (load (classes)) name cl))
@@ -55,7 +61,43 @@
     (if (!= old 0) old
       (let [took (sched/take!) name (v/intern s) again (v/lookup (load (classes)) s)
             r (if (!= 0 again) again (new-class! name 0))]
+        (when (and (= 0 again) (!= 0 (load (direct)))) (inherit-java! r s))
         (sched/drop! took) r))))
+(defn byte-order [(a String) (b String)] (-> i64)
+  (block :found
+    (let [(mut i) 0]
+      (while (and (< i (len a)) (< i (len b)))
+        (let [d (- (cast i64 (get a i)) (cast i64 (get b i)))] (when (!= d 0) (return-from :found d)))
+        (set! i (+ i 1)))
+      (- (len a) (len b)))))
+;;; The line of a class in the table of what the classes of Java extend, or "". The
+;;; lines are in the order of their bytes.
+(defn java-line [(s String)] (-> String)
+  (block :found
+    (unless (or (utf/starts? s "java") (utf/starts? s "org.xml.sax.")) (return-from :found ""))
+    (let [text (java/table) (mut low) 0 (mut high) (len text)]
+      (while (< low high)
+        (let [(mut at) (/ (+ low high) 2)]
+          (while (and (> at low) (!= 10 (get text (- at 1)))) (set! at (- at 1)))
+          (let [end (utf/find-byte text 10 at (len text)) line (sub text at end)
+                space (utf/find-byte line 32 0 (len line)) name (if (< space 0) line (sub line 0 space))
+                order (byte-order name s)]
+            (cond (= order 0) (return-from :found line)
+                  (< order 0) (set! low (+ end 1))
+                  :else (set! high at)))))
+      "")))
+;;; The classes that have their parents from this table. A namespace that supplies
+;;; one of them can say something else.
+(defn from-java [] (-> (ptr u64)) (p/alloc-static u64))
+(defn inherit-java! [(cl u64) (s String)] (-> void)
+  (let [line (if (= 0 (v/lookup (load (direct)) s)) (java-line s) "") parents (v/buffer 4) (mut first) true]
+    (when (!= line "")
+      (for [word (split line " ")]
+        (if first (set! first false)
+          (do (named word) (v/append! parents (v/intern word)))))
+      (bases! cl (vec/from-buffer parents))
+      (v/add! (load (from-java)) (v/a cl) v/TRUE)
+      (do))))
 (defn primitive? [(nm String)] (-> bool)
   (or (= nm "boolean") (= nm "byte") (= nm "short") (= nm "char") (= nm "int")
       (= nm "long") (= nm "float") (= nm "double") (= nm "void")))
@@ -65,7 +107,9 @@
     (cond (!= 0 mod) (v/number mod)
           (or (primitive? nm) (and (> (len nm) 0) (= 91 (get nm 0)))) 1041
           (!= 0 (v/d cl)) 17
-          :else 1)))
+          :else (let [known (members/class-modifiers nm)]
+                  (if (< known 0) 1
+                    (let [took (sched/take!)] (v/add! (load (flags)) (v/a cl) (v/small known)) (sched/drop! took) known))))))
 (defn interface? [(cl u64)] (-> bool) (!= 0 (& 512 (modifiers cl))))
 (defn local [(name String)] (-> u64)
   (v/lookup (load (classes)) (v/string (local-name (reg/active) name))))
@@ -75,7 +119,12 @@
         imp (if (= space 0) 0 (v/lookup (v/d space) name))]
     ; ABSENT is what ns-unmap leaves.
     (cond (= imp v/ABSENT) 0 (!= 0 local) local (v/is? imp v/CLASS) imp
-          :else (v/lookup (load (classes)) name))))
+          :else (let [cl (v/lookup (load (classes)) name)]
+                  (if (and (= cl 0) (dollar? name)) (class-of-function name) cl)))))
+; The class of the function that a name like user$f stands for, or 0. It has
+; none until a program asks.
+(defn class-of-function [(name String)] (-> u64)
+  (let [f (function-constructor name)] (if (= f 0) 0 (function-class f))))
 ;;; The class of most values follows from their tag and a few of their words,
 ;;; the variant. A kind is a number for both. The variant is -1 if the class
 ;;; is stored in the value itself.
@@ -393,10 +442,26 @@
                       (v/illegal! (v/string (v/join "Cannot set immutable field: " name)))
                       :else (let [z (typed-value (col/field-of (v/meta cl) "field-tags") i val)]
                               (if (= z v/FAIL) z (do (v/put! (v/d x) i z) z)))))))
+;;; The number of the last fields with a name that Clojure keeps for records. A
+;;; deftype* form can have them, and then its class has constructors without them.
+(defn hidden-fields [(ks u64)] (-> i64)
+  (let [(mut n) 0 size (v/length ks)]
+    (while (and (< n size)
+                (let [s (v/string (vec/nth ks (- (- size n) 1)))]
+                  (or (= s "__meta") (= s "__extmap") (= s "__hash") (= s "__hasheq"))))
+      (set! n (+ n 1)))
+    n))
 (defn create [(cl u64) (xs (slice u64))] (-> u64)
   (let [ks (v/d cl) n (v/length ks)]
     (cond
-      (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
+      (!= n (len xs))
+      (let [hidden (hidden-fields ks) given (len xs)]
+        (if (or (and (> hidden 0) (= given (- n hidden))) (and (= hidden 4) (= given (- n 2))))
+            (let [all (v/buffer n)]
+              (for [x xs] (v/append! all x))
+              (for [i (range given n)] (v/append! all (if (utf/starts? (v/string (vec/nth ks i)) "__hash") (v/small 0) 0)))
+              (create cl (v/view all)))
+            (v/arity! given (cls-name cl))))
       (= 1 (v/length cl))
       (let [info (info-of ks) tags (v/b info) mask (p/cast u64 (v/length info))]
         (if (<= n 2)
@@ -479,14 +544,14 @@
     (if (and (= (v/length cl) 1) (= (+ 2 n) (len xs)))
       (let [r (create cl (subslice xs 0 n)) ext (get xs (+ n 1))]
         (cond (= r v/FAIL) r
-              (and (!= 0 ext) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
+              (and (!= 0 ext) (not (v/is? ext v/MAP))) (err/cast-error! ext "clojure.lang.IPersistentMap")
               :else (do (when (and (!= 0 ext) (> (v/length ext) 0)) (v/put-b! r ext))
                         (v/set-meta! r (get xs n)))))
       (create cl xs)))))
 (defn from-map [(cl u64) (m u64)] (-> u64)
   (let [ks (v/d cl) n (v/length ks) args (v/buffer (+ 2 n))
         (mut ext) (if (v/is? m v/RECORD) (col/record-map m) m)]
-    (cond (and (!= ext 0) (not (v/is? ext v/MAP))) (v/type-error! "Expected IPersistentMap")
+    (cond (and (!= ext 0) (not (v/is? ext v/MAP))) (err/cast-error! ext "clojure.lang.IPersistentMap")
           :else (do (for [i (range 0 n)]
                       (let [key (vec/nth ks i)]
                         (v/append! args (col/get-key ext key 0))
@@ -559,6 +624,27 @@
               (set! best s) (set! impl (v/at entries (+ 1 (* i 2)))))))
         (when (!= best 0) (return-from :found impl)))
       (if (= cl 0) 0 (let [ob (v/lookup ext "Object")] (if (= ob 0) (v/lookup ext "java.lang.Object") ob))))))
+;;; reduce and reduce-kv use the methods of a type that extends CollReduce or
+;;; IKVReduce, which most programs have none of. The defaults of the protocols,
+;;; which are for nil and Object, are reduce itself. ASKED has what was found for
+;;; a class.
+(const REDUCERS 64)
+(defn extending [] (-> (ptr u64)) (p/alloc-static u64))
+(defn defaults [] (-> (ptr u64)) (p/alloc-static u64))
+(defn asked [] (-> (ptr u64)) (p/alloc-static u64))
+(defn reduce-protocol [(kind i64)] (-> String) (if (= kind 0) "clojure.core.protocols/CollReduce" "clojure.core.protocols/IKVReduce"))
+(defn note-reducer! [(name String) (f u64)] (-> void)
+  (for [kind (range 0 2)]
+    (when (and (= name (reduce-protocol kind)) (!= f (v/at (load (defaults)) kind))) (store! (extending) 1))))
+(defn reducer :inline (Always) [(x u64) (kind i64)] (-> u64) (if (= 0 (load (extending))) 0 (own-reducer x kind)))
+(defn own-reducer :inline (Never) [(x u64) (kind i64)] (-> u64)
+  (let [cl (of x) nm (if (= kind 0) "coll-reduce" "kv-reduce") own (method-named x nm)
+        i (+ kind (* 2 (cast i64 (>> (p/imul cl MIX) 59)))) e (v/at (load (asked)) i)]
+    (cond (!= 0 own) own
+          (and (!= e 0) (= cl (v/a e)) (= (epoch) (v/c e))) (v/b e)
+          :else
+          (let [now (epoch) f (extension (reduce-protocol kind) nm cl) r (if (= f (v/at (load (defaults)) kind)) 0 f)]
+            (v/put! (load (asked)) i (v/make v/BOX 0 cl r now 0)) r))))
 ;;; The name of the method of an object that is a function, or 0.
 (defn own-name [(x u64) (f u64)] (-> u64)
   (block :found
@@ -781,7 +867,7 @@
 ;;; members as clj.members reads them, PARENTS the names of what it extends.
 (defn lines [] (-> (ptr u64)) (p/alloc-static u64))
 (defn define-interface! [(name String) (line u64) (parents u64)] (-> u64)
-  (let [took (sched/take!) source (if (contains? name ".") (v/intern name) (local-name (reg/active) name)) cl (named (v/string (strings/munge (v/string source))))]
+  (let [took (sched/take!) source (if (contains? name ".") (v/intern name) (local-name (reg/active) name)) cl (named (v/string (binary-name (v/string source))))]
     (v/add! (load (classes)) source cl)
     (v/add! (load (flags)) (v/a cl) (v/small 1537))
     (v/add! (load (lines)) (v/a cl) line)
@@ -1005,7 +1091,7 @@
 (defn class-arg [(x u64)] (-> u64)
   (cond (or (v/is? x v/CLASS) (and (v/is? x v/BUILTIN) (v/is? (v/c x) v/CLASS))) x
         (= x 0) (v/error! "java.lang.NullPointerException" "Cannot call isInstance on nil")
-        :else (bind/wrong-type! "Expected java.lang.Class" x)))
+        :else (err/cast-error! x "java.lang.Class")))
 (defn class-arg-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64) (class-arg (load argv)))
 ; What instance? is as a value.
 (defn instance-of :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
@@ -1078,12 +1164,13 @@
       (let [cl (local s)]
         (if (= cl 0) (v/illegal! (v/string (v/join "Unknown type " s)))
           (do (add-interface! cl y)
-              (when (= name "register-inline-method") (v/add! (v/b cl) z w)) (changed!) 0)))
+              (when (= name "register-inline-method") (note-reducer! (v/string y) w) (v/add! (v/b cl) z w)) (changed!) 0)))
+      (= name "reduce-defaults!") (do (v/put! (load (defaults)) 0 x) (v/put! (load (defaults)) 1 y) 0)
       (= name "register-method")
       (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key))]
         (if (direct-implementer? key t) (already-implements! key t)
           (let [table (if (= impl 0) (v/add! ext key (v/table)) impl)]
-            (v/add! table z w) (changed!) 0)))
+            (note-reducer! t w) (v/add! table z w) (changed!) 0)))
       ; An extension replaces the one before it: these are all its methods.
       (= name "register-extension!")
       (let [ext (v/a (protocol t)) key (extended-name x) impl (v/lookup ext (v/string key)) table (v/table)]
@@ -1113,7 +1200,8 @@
       (= name "extenders")
       (let [ext (v/rows-of (v/a (protocol (v/string (col/field-of x "name"))))) buf (v/buffer 4)]
         (for [i (range 0 (v/rows ext))]
-          (let [k (v/item ext (* 2 i))] (when (!= 0 k) (v/append! buf (v/symbol "" (v/string k))))))
+          (let [k (v/item ext (* 2 i))]
+            (when (!= 0 k) (v/append! buf (if (= "nil" (v/string k)) 0 (named (v/string k)))))))
         (col/seq (vec/from-buffer buf)))
       :else (panic "unknown type operation {}" name))))
 (defn install-classes! [(ns String) (names String) (implicit bool)] (-> void)
@@ -1128,6 +1216,8 @@
   (gc/root! (checks)) (store! (checks) (v/buffer 2)) (gc/root! (tests)) (gc/root! (named-classes))
   (gc/root! (kinds)) (store! (kinds) (v/slots KINDS)) (store! (tests) (v/slots TESTS)) (store! (named-classes) (v/slots 256))
   (gc/root! (varied)) (store! (varied) (v/table))
+  (gc/root! (defaults)) (store! (defaults) (v/slots 2)) (gc/root! (asked)) (store! (asked) (v/slots REDUCERS))
+  (gc/root! (from-java)) (store! (from-java) (v/table))
   (gc/root! (interfaces)) (store! (interfaces) (v/table)) (gc/root! (lines)) (store! (lines) (v/table)) (gc/root! (classes)) (gc/root! (protocols)) (gc/root! (method-vars))
   (store! (classes) (v/table)) (store! (tab/untyped) (v/make v/CLASS 0 (v/intern "java.lang.Object") (v/table) (v/table) 0)) (store! (protocols) (v/table)) (store! (method-vars) (v/table))
   (install-classes! "java.lang" "Object Class Long Short Double Byte Integer Boolean Float Character Void String StringBuilder StringBuffer CharSequence Number Comparable Iterable Runnable Thread Math System Runtime Throwable Error AssertionError Exception RuntimeException NullPointerException IndexOutOfBoundsException ArrayIndexOutOfBoundsException StringIndexOutOfBoundsException UnsupportedOperationException IllegalArgumentException ClassCastException IllegalStateException ArithmeticException NumberFormatException ClassNotFoundException StackOverflowError" true)
@@ -1149,9 +1239,15 @@
   (link/install! link/PROTOCOL-SITE (fnptr-of protocol-site))
   (link/install! link/DISPATCH-META (fnptr-of meta-method))
   (link/install! link/INSTANCE-SITE (fnptr-of instance-site))
-  (bind/host! "register-class-supers! reify-site-shape" (fnptr-of op))
+  (bind/host! "register-class-supers! reify-site-shape reduce-defaults!" (fnptr-of op))
   (bind/parallel-host! "jrec-method? protocol-interface callable-host? deftype-value-tag record-value-tag deftype-ctor-class type-satisfies? class-object? class-value? retired-class?" (fnptr-of op)))
+;;; Whether a Var stands for a class that its namespace defines, as deftype makes one,
+;;; and is no Var for the program. (def MapEntry clojure.lang.MapEntry) makes an ordinary one.
 (defn class-cell? [(vr u64)] (-> bool)
   (and (v/is? vr v/VAR) (v/is? (v/a vr) v/CLASS)
        (let [name (v/string (v/c vr)) full (cls-name (v/a vr))]
-         (or (= name full) (= name (bare full))))))
+         (or (= name full)
+             (and (= name (bare full))
+                  (let [space (v/string (v/a (v/b vr)))]
+                    (or (= space "clojure.core")
+                        (= (v/string (strings/munge space)) (sub full 0 (max 0 (- (len full) (+ 1 (len name)))))))))))))

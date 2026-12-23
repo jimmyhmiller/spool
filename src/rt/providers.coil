@@ -61,6 +61,8 @@
   (let [g (decl/group name) f (if (= g 0) 0 (v/lookup (v/d g) "<init>"))]
     (if (!= f 0) (v/one v/BOX f) (by-name (load (constructors)) name))))
 
+;;; An executable made with --no-jit can load no more providers.
+(defn closed [] (-> (ptr bool)) (p/alloc-static bool))
 ;;; A provider has the name of the namespace that installs its classes, the
 ;;; coordinate of the library or nil, a delay that loads it, and the
 ;;; registrations of others that wait for this. Its n word is 1 from the
@@ -75,7 +77,7 @@
 (defn copied [] (-> (ptr u64)) (p/alloc-static u64))
 (defn provider-of [(name String)] (-> u64)
   (let [pr (v/lookup (load (claims)) name)]
-    (if (!= pr 0) pr
+    (if (!= pr 0) (if (and (core? pr) (= name (ty/bare name)) (native/short? name)) 0 pr)
       (block :found
         (for [e (v/view (load (copied)))] (when (utf/ends? name (v/string (v/a e))) (return-from :found (v/b e))))
         0))))
@@ -92,7 +94,10 @@
     (Err [_] false)))
 ;;; Declare the classes that a library provides. The ones that the runtime
 ;;; implements are not the library's, which can be from before the runtime had
-;;; them. The rest of its claim stands.
+;;; them. The rest of its claim stands. The runtime's own claims, without a
+;;; coordinate, never have such a class, which tools/check-claims.py makes sure
+;;; of. Their simple names are only compared when one is looked for, as every
+;;; program begins with these claims.
 (defn provide! [(installer String) (coordinate u64) (classes u64)] (-> void)
   (let [took (sched/take!) name (v/intern installer)
         pr (v/make v/BOX 0 name coordinate 0 (v/buffer 2)) (mut kept) false]
@@ -101,9 +106,9 @@
       (let [full (v/string c) short (ty/bare full)]
         (when (utf/starts? full "*.")
           (v/append! (load (copied)) (v/two v/BOX (v/text (sub full 1 (len full))) pr)) (do))
-        (if (if (= full short) (native/short? short) (native/native? full)) (overtaken! installer coordinate full)
+        (if (and (!= 0 coordinate) (if (= full short) (native/short? short) (native/native? full))) (overtaken! installer coordinate full)
           (do (v/add! (load (claims)) (v/intern full) pr)
-              (unless (native/short? short) (v/add! (load (claims)) (v/intern short) pr) (do))
+              (unless (and (!= 0 coordinate) (native/short? short)) (v/add! (load (claims)) (v/intern short) pr) (do))
               (set! kept true)))))
     (when kept (v/add! (load (installers)) name pr) (do))
     (ty/changed!)

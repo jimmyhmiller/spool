@@ -14,9 +14,11 @@
 (import "clj.forms" :as forms)
 (import "clj.vector" :as vec)
 (import "clj.types" :as ty)
+(import "clj.throwable" :as err)
 (import "clj.providers" :as prov)
 (import "clj.ffi-deferred" :as later)
 (import "clj.registry" :as reg)
+(import "clj.scheduler" :as sched)
 (import "clj.invoke" :as inv)
 (import "clj.eval" :as ev)
 (import "clj.image" :as im)
@@ -81,7 +83,7 @@
 (const OWN ["stdlib" "compatibility"])
 ;;; Except for these, which have to win over a copy on a path: it could be
 ;;; another version of what is in use here, or need a Java library.
-(const BUILTIN ["clojure/core/async" "clojure/core/rrb_vector" "cheshire/core" "clojure/data/json" "jsonista/core"])
+(const BUILTIN ["clojure/core/async" "clojure/core/rrb_vector" "cheshire/core" "cheshire/generate" "cheshire/factory" "cheshire/parse" "clojure/data/json" "jsonista/core"])
 ;;; A project can still name those it supplies, with :spool/replaces.
 (defn replaced [] (-> (ptr u64)) (p/alloc-static u64))
 (defn replace! [(name u64)] (-> u64)
@@ -137,10 +139,18 @@
         (let [x (locate-in (v/string root) path)] (when (!= x 0) (return-from :found x)))))
     (locate-in (v/string (home "compatibility")) path)))
 (defn space [(x u64)] (-> u64)
-  (if (v/is? x v/NS) x (v/lookup (load (reg/namespaces)) (v/string x))))
+  (if (v/is? x v/NS) x (reg/space-named (v/string x))))
+; Loads a namespace that programs use without requiring it. It is 0 for the
+; code that the namespace itself needs while it is loaded.
+(defn boot! :cc (cc/NativeCc::C) [(name u64)] (-> u64)
+  (if (member? (load (prov/loading)) (v/symbol "" (v/string name))) 0
+      ; The analyzer asks without the lock.
+      (let [took (sched/take!) ns (load-lib! name false)]
+        (sched/drop! took)
+        (if (= ns v/FAIL) (do (v/take-error!) 0) ns))))
 (defn need-space [(x u64)] (-> u64)
   (cond (= 0 x) (v/error! "java.lang.NullPointerException" "Namespace is nil")
-        (not (or (v/is? x v/SYM) (v/is? x v/NS))) (v/type-error! "Expected namespace or symbol")
+        (not (or (v/is? x v/SYM) (v/is? x v/NS))) (err/cast-error! x "clojure.lang.Symbol")
         :else (let [ns (space x)]
                 (if (= 0 ns) (v/error! "java.lang.Exception"
                               (v/string (v/join (v/string (v/join "No namespace: " (v/string x))) " found"))) ns))))
@@ -286,7 +296,7 @@
 ;;; The methods of a clojure.lang.Namespace.
 (defn simple [(sym u64)] (-> u64)
   (cond (= 0 sym) (v/error! "java.lang.NullPointerException" "Symbol is nil")
-        (not (v/is? sym v/SYM)) (v/type-error! "Expected symbol")
+        (not (v/is? sym v/SYM)) (err/cast-error! sym "clojure.lang.Symbol")
         (!= 0 (v/b sym)) (v/illegal! "Can't intern namespace-qualified symbol") :else sym))
 (defn member [(ns u64) (nm String) (args (slice u64))] (-> u64)
   (block :done
@@ -297,7 +307,7 @@
         (and (= n 0) (= nm "getMappings")) (ns-map ns "ns-map")
         (and (= n 0) (= nm "getAliases")) (ns-map ns "ns-aliases")
         (and (= n 1) (not (v/is? x v/SYM)) (or (= nm "getMapping") (= nm "lookupAlias") (= nm "removeAlias")))
-        (if (= x 0) 0 (v/type-error! "Expected symbol"))
+        (if (= x 0) 0 (err/cast-error! x "clojure.lang.Symbol"))
         (and (= n 1) (= nm "getMapping"))
         (let [own (v/lookup (v/b ns) (v/string x))]
           (cond (ty/class-cell? own) (v/a own) (!= own 0) own :else (referred ns (v/string x))))
@@ -306,12 +316,12 @@
         (and (= n 1) (= nm "unmap")) (inv/two (reg/core "ns-unmap") ns x)
         (and (= n 1) (= nm "intern")) (inv/two (reg/core "intern") ns x)
         (and (= n 2) (= nm "refer"))
-        (if (v/is? y v/VAR) (refer-var! ns (v/intern (v/string x)) y) (v/error! "java.lang.ClassCastException" "Expected a Var"))
+        (if (v/is? y v/VAR) (refer-var! ns (v/intern (v/string x)) y) (err/cast-error! y "clojure.lang.Var"))
         (and (= n 2) (= nm "addAlias"))
         (if (v/is? y v/NS) (alias-in! ns (v/intern (v/string x)) y) (v/error! "java.lang.NullPointerException" "Expecting Symbol + Namespace"))
         (and (= nm "importClass") (or (= n 1) (= n 2)))
         (let [cl (if (= n 1) x y)]
-          (if (not (v/is? cl v/CLASS)) (v/error! "java.lang.ClassCastException" "Expected a class")
+          (if (not (v/is? cl v/CLASS)) (err/cast-error! cl "java.lang.Class")
             (let [short (if (= n 1) (v/intern (ty/bare (ty/cls-name cl))) (simple x))]
               (if (= short v/FAIL) short (do (v/add! (v/d ns) (v/intern (v/string short)) cl) cl)))))
         :else v/ABSENT))))
@@ -395,7 +405,7 @@
 ;;; The namespace of a library, or 0 for one of those.
 (defn load-lib! [(lib u64) (force bool)] (-> u64)
   (block :done
-    (let [name (v/string lib) old (space lib) sym (v/symbol "" name)]
+    (let [name (v/string lib) old (v/lookup (load (reg/namespaces)) (v/string lib)) sym (v/symbol "" name)]
       (when (and (not force) (= 0 old) (!= 0 (v/lookup (load (nameless)) name)))
         (return-from :done 0))
       (when (and (not force) (!= 0 old) (!= 0 (col/get-key (loaded) sym 0)))
@@ -414,7 +424,7 @@
           (return-from :done v/FAIL))
         (let [prior (load (prov/loading)) known (col/get-key (loaded) sym 0)]
           (store! (prov/loading) (col/cons sym prior))
-          (let [val (scoped-unit! lib file unit) ns (space lib)]
+          (let [val (scoped-unit! lib file unit) ns (v/lookup (load (reg/namespaces)) name)]
             (store! (prov/loading) prior)
             (when (= val v/FAIL)
               (when (= old 0) (v/add! (load (reg/namespaces)) lib 0))
@@ -566,6 +576,7 @@
 (defn resolve [(ns u64) (sym u64)] (-> u64)
   (cond (= ns v/FAIL) ns
         (= 0 sym) (v/error! "java.lang.NullPointerException" "Symbol is nil")
+        (not (v/is? sym v/SYM)) (err/cast-error! sym "clojure.lang.Symbol")
         :else (let [here (reg/ns-name ns) vr (reg/resolve here sym)]
       (cond (ty/class-cell? vr) (v/a vr)
             (!= 0 vr) vr (and (v/is? sym v/SYM) (= (v/b sym) 0)) (class-of here (v/string sym))
@@ -577,7 +588,7 @@
     (cond
       (= name "the-ns") (need-space x)
       (= name "find-ns") (cond (= 0 x) (v/error! "java.lang.NullPointerException" "Namespace is nil")
-                               (not (v/is? x v/SYM)) (v/type-error! "Expected symbol")
+                               (not (v/is? x v/SYM)) (err/cast-error! x "clojure.lang.Symbol")
                                :else (space x))
       (= name "refer-clojure-register!")
       (let [opts (col/from-pairs [(v/kw "exclude") x (v/kw "only") y (v/kw "rename") z] false)]
@@ -604,6 +615,7 @@
       (= name "ns-unmap")
       (let [ns (need-space x)]
         (if (= ns v/FAIL) ns (let [key (v/intern (v/string y))] (v/add! (v/b ns) key 0) (v/add! (v/d ns) key v/ABSENT) 0)))
+      (and (= name "remove-ns") (not (v/is? x v/SYM))) (err/cast-error! x "clojure.lang.Symbol")
       (= name "remove-ns")
       (let [old (space x)]
         (if (= (v/string x) "clojure.core") (v/illegal! "Cannot remove clojure.core ns")
@@ -623,19 +635,21 @@
                       (if (and (>= n 3) (= v/FAIL (reg/set-root! vr z))) v/FAIL vr))))
       (= name "find-var")
       (if (and (v/is? x v/SYM) (!= 0 (v/b x)))
-        (reg/find-var (v/string (v/b x)) (v/string (v/c x))) (v/illegal! "Symbol must be namespace-qualified"))
+        (if (= 0 (reg/space-named (v/string (v/b x)))) (v/illegal! (v/string (v/join "No such namespace: " (v/string (v/b x)))))
+            (reg/find-var (v/string (v/b x)) (v/string (v/c x))))
+        (v/illegal! "Symbol must be namespace-qualified"))
       (= name "resolve") (if (and (= n 2) (bound? x y)) 0 (resolve here (if (= n 2) y x)))
       (= name "ns-resolve") (if (and (= n 3) (bound? y z)) 0 (resolve (need-space x) (if (= n 3) z y)))
       (= name "ns-name") (let [ns (need-space x)] (if (= v/FAIL ns) ns (v/a ns)))
       :else (ns-map (if (and (= name "ns-aliases") (= n 0)) here (need-space x)) name))))
 ;;; Whether a symbol is a local of &env.
 (defn bound? [(env u64) (sym u64)] (-> bool) (!= v/ABSENT (col/get-key env sym v/ABSENT)))
-;;; The code in an executable refers to Vars of namespaces that it contains
-;;; but has not loaded. Such a Var is there, without its value.
+;;; The code in an executable, or a library in the compiler, refers to Vars of
+;;; namespaces that are there but have not been loaded. Such a Var is there, without its value.
 (defn awaited? [(vr u64)] (-> bool)
   (if (or (not (v/is? vr v/VAR)) (!= v/UNBOUND (reg/value vr))) false
     (let [name (reg/ns-name (v/b vr)) sym (v/symbol "" name)]
-      (and (!= 0 (im/unit name)) (= 0 (col/get-key (loaded) sym 0)) (not (member? (load (prov/loading)) sym))))))
+      (and (or (!= 0 (im/unit name)) (!= 0 (im/bundled name))) (= 0 (col/get-key (loaded) sym 0)) (not (member? (load (prov/loading)) sym))))))
 ; Finding what is there already needs no lock.
 (defn requiring-op :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (let [x (if (= n 1) (load argv) 0) found (if (and (v/is? x v/SYM) (!= 0 (v/b x))) (resolve (load (reg/current)) x) 0)]
@@ -713,7 +727,7 @@
     (when (> (v/length (v/b ns)) 0)
       (let [k (v/a ns)] (add-loaded! k)))))
 (defn init! [] (-> void)
-  (coilmod/init!)
+  (coilmod/init!) (set! (.run (reg/loader)) (fnptr-of boot!))
   (bind/core! "__import" (fnptr-of import-op))
   (gc/root! (prov/loading)) (gc/root! (roots)) (gc/root! (nameless)) (store! (nameless) (v/table))
   (store! (roots) (v/buffer 8)) (gc/root! (replaced)) (store! (replaced) (v/buffer 1)) (gc/root! (project)) (store! (project) (v/buffer 1)) (gc/root! (include)) (store! (include) (v/buffer 1)) (gc/root! (packer))
@@ -732,20 +746,52 @@
   (prov/core! "spool.java.nrepl" "nrepl.QuotaExceeded nrepl.DaemonThreadFactory nrepl.SessionThread nrepl.JvmtiAgent nrepl.out.QuotaExceeded nrepl.out.QuotaBoundWriter nrepl.out.TeeOutputStream nrepl.out.CallbackBufferedOutputStream nrepl.in.QueuePollingReader")
   (prov/core! "spool.java.cider" "mx.cider.orchard.TruncatingStringWriter mx.cider.orchard.TruncatingStringWriter$TotalLimitExceeded mx.cider.orchard.LruMap cider.nrepl.middleware.DebugSupport")
   (prov/core! "spool.java.difflib" "difflib.DiffUtils *.difflib.DiffUtils")
-  (prov/core! "spool.java.security" "java.security.Key java.security.KeyFactory java.security.KeyStore java.security.PrivateKey java.security.PublicKey java.security.cert.Certificate java.security.cert.CertificateException java.security.cert.CertificateFactory java.security.cert.X509Certificate java.security.spec.PKCS8EncodedKeySpec javax.net.ssl.HandshakeCompletedListener javax.net.ssl.KeyManager javax.net.ssl.KeyManagerFactory javax.net.ssl.SSLContext javax.net.ssl.SSLException javax.net.ssl.SSLHandshakeException javax.net.ssl.SSLServerSocket javax.net.ssl.SSLSocket javax.net.ssl.TrustManager javax.net.ssl.TrustManagerFactory javax.net.ssl.X509KeyManager javax.net.ssl.X509TrustManager")
+  (prov/core! "spool.java.security" "java.security.Key java.security.KeyStoreException java.security.PrivateKey java.security.PublicKey java.security.UnrecoverableEntryException java.security.UnrecoverableKeyException java.security.cert.Certificate java.security.cert.CertificateException java.security.cert.X509Certificate java.security.cert.X509Extension javax.net.ssl.HandshakeCompletedListener javax.net.ssl.KeyManager javax.net.ssl.SSLException javax.net.ssl.SSLHandshakeException javax.net.ssl.SSLServerSocket javax.net.ssl.SSLSocket javax.net.ssl.TrustManager javax.net.ssl.X509KeyManager javax.net.ssl.X509TrustManager")
+  (prov/core! "spool.java.certificates" "java.security.Principal java.security.cert.CertificateEncodingException java.security.cert.CertificateExpiredException java.security.cert.CertificateFactory java.security.cert.CertificateNotYetValidException java.security.cert.CertificateParsingException javax.security.auth.x500.X500Principal")
+  (prov/core! "spool.java.key-store" "java.security.KeyStore java.security.KeyStore$Entry java.security.KeyStore$LoadStoreParameter java.security.KeyStore$PasswordProtection java.security.KeyStore$PrivateKeyEntry java.security.KeyStore$ProtectionParameter java.security.KeyStore$TrustedCertificateEntry javax.security.auth.DestroyFailedException")
+  (prov/core! "spool.java.idn" "java.net.IDN")
+  (prov/core! "spool.java.ssl" "java.security.KeyManagementException javax.net.ServerSocketFactory javax.net.SocketFactory javax.net.ssl.HandshakeCompletedEvent javax.net.ssl.HostnameVerifier javax.net.ssl.KeyManagerFactory javax.net.ssl.ManagerFactoryParameters javax.net.ssl.SNIHostName javax.net.ssl.SNIServerName javax.net.ssl.SSLContext javax.net.ssl.SSLEngine javax.net.ssl.SSLEngineResult javax.net.ssl.SSLEngineResult$HandshakeStatus javax.net.ssl.SSLEngineResult$Status javax.net.ssl.SSLKeyException javax.net.ssl.SSLParameters javax.net.ssl.SSLPeerUnverifiedException javax.net.ssl.SSLProtocolException javax.net.ssl.SSLServerSocketFactory javax.net.ssl.SSLSession javax.net.ssl.SSLSessionContext javax.net.ssl.SSLSocketFactory javax.net.ssl.TrustManagerFactory javax.net.ssl.X509ExtendedKeyManager javax.net.ssl.X509ExtendedTrustManager")
   (prov/core! "spool.java.modules" "java.lang.module.ModuleFinder java.lang.module.ModuleReference java.lang.module.ModuleReader java.lang.module.ModuleDescriptor")
   (prov/core! "spool.java.javadoc" "javax.swing.text.html.HTML$Tag javax.swing.text.html.HTMLEditorKit$Parser javax.swing.text.html.HTMLEditorKit$ParserCallback javax.swing.text.html.parser.ParserDelegator javax.lang.model.AnnotatedConstruct javax.lang.model.element.Element javax.lang.model.element.ElementKind javax.lang.model.element.ExecutableElement javax.lang.model.element.TypeElement javax.lang.model.element.VariableElement javax.tools.ToolProvider jdk.javadoc.doclet.Doclet jdk.javadoc.doclet.DocletEnvironment")
   (prov/core! "spool.java.text" "java.text.MessageFormat")
+  (prov/core! "spool.java.normalizer" "java.text.Normalizer")
+  (prov/core! "spool.java.qname" "javax.xml.namespace.QName javax.xml.namespace.NamespaceContext javax.xml.XMLConstants")
+  (prov/core! "spool.java.stax" "javax.xml.stream.Location javax.xml.stream.XMLStreamException javax.xml.stream.XMLStreamConstants javax.xml.stream.XMLStreamReader javax.xml.stream.XMLStreamWriter javax.xml.stream.XMLInputFactory javax.xml.stream.XMLOutputFactory")
+  (prov/core! "spool.java.transform" "javax.xml.transform.Source javax.xml.transform.Result javax.xml.transform.OutputKeys javax.xml.transform.Transformer javax.xml.transform.TransformerException javax.xml.transform.TransformerFactory javax.xml.transform.stream.StreamSource javax.xml.transform.stream.StreamResult")
+  (prov/core! "spool.java.cookies" "java.net.HttpCookie java.net.CookieHandler java.net.CookieManager java.net.CookiePolicy java.net.CookieStore java.net.InMemoryCookieStore")
+  (prov/core! "spool.java.compiler" "clojure.lang.Compiler$Expr clojure.lang.Compiler$ObjExpr clojure.lang.Compiler$ObjMethod clojure.lang.Compiler$LocalBinding riddley.Util")
+  (prov/core! "spool.java.sql-dates" "spool.sql.Dates")
+  (prov/core! "spool.java.sql" "java.sql.DriverManager java.sql.Wrapper java.sql.Connection java.sql.Statement java.sql.PreparedStatement java.sql.CallableStatement java.sql.ResultSet java.sql.ResultSetMetaData java.sql.ParameterMetaData java.sql.DatabaseMetaData java.sql.Driver java.sql.Savepoint java.sql.Blob java.sql.Clob java.sql.NClob java.sql.Array java.sql.Ref java.sql.RowId java.sql.Struct java.sql.SQLXML java.sql.SQLType java.sql.Types javax.sql.CommonDataSource javax.sql.DataSource javax.sql.PooledConnection javax.sql.ConnectionPoolDataSource org.sqlite.JDBC org.sqlite.SQLiteException org.sqlite.SQLiteDataSource org.postgresql.Driver org.postgresql.util.PSQLException org.postgresql.util.PGobject org.postgresql.ds.PGSimpleDataSource org.postgresql.PGConnection org.postgresql.PGNotification org.postgresql.core.BaseConnection org.postgresql.copy.CopyManager org.postgresql.copy.CopyOperation org.postgresql.copy.CopyIn org.postgresql.copy.CopyOut")
+  (prov/core! "spool.sql.pool" "com.zaxxer.hikari.HikariConfig com.zaxxer.hikari.HikariDataSource com.zaxxer.hikari.HikariPoolMXBean com.zaxxer.hikari.pool.HikariPool$PoolInitializationException")
+  (prov/core! "spool.java.beans" "java.beans.Introspector java.beans.BeanInfo java.beans.PropertyDescriptor java.beans.FeatureDescriptor java.beans.IntrospectionException")
+  (prov/core! "spool.java.changes" "java.beans.PropertyChangeEvent java.beans.IndexedPropertyChangeEvent java.beans.PropertyChangeListener java.beans.PropertyChangeListenerProxy java.beans.PropertyChangeSupport java.beans.PropertyVetoException java.beans.VetoableChangeListener java.beans.VetoableChangeListenerProxy java.beans.VetoableChangeSupport java.util.EventListenerProxy")
+  (prov/core! "spool.java.unsafe" "sun.misc.Unsafe")
+  (prov/core! "spool.java.checked" "java.util.zip.CheckedOutputStream java.util.zip.CheckedInputStream")
+  (prov/core! "spool.java.keys" "java.security.SignatureException java.security.NoSuchProviderException java.security.spec.InvalidKeySpecException java.security.spec.InvalidParameterSpecException java.security.spec.KeySpec java.security.spec.AlgorithmParameterSpec java.security.interfaces.RSAKey java.security.interfaces.RSAPublicKey java.security.interfaces.RSAPrivateKey java.security.interfaces.RSAPrivateCrtKey java.security.interfaces.ECKey java.security.interfaces.ECPublicKey java.security.interfaces.ECPrivateKey java.security.interfaces.EdECKey java.security.interfaces.EdECPublicKey java.security.interfaces.EdECPrivateKey java.security.interfaces.XECKey java.security.interfaces.XECPublicKey java.security.interfaces.XECPrivateKey java.security.spec.ECField java.security.spec.ECFieldFp java.security.spec.EllipticCurve java.security.spec.ECPoint java.security.spec.ECParameterSpec java.security.spec.ECGenParameterSpec java.security.spec.NamedParameterSpec java.security.spec.EncodedKeySpec java.security.spec.X509EncodedKeySpec java.security.spec.PKCS8EncodedKeySpec java.security.spec.RSAPublicKeySpec java.security.spec.RSAPrivateKeySpec java.security.spec.RSAPrivateCrtKeySpec java.security.spec.RSAKeyGenParameterSpec java.security.spec.ECPublicKeySpec java.security.spec.ECPrivateKeySpec java.security.spec.MGF1ParameterSpec java.security.spec.PSSParameterSpec java.security.KeyPair java.security.KeyPairGenerator java.security.KeyFactory java.security.Signature javax.crypto.KeyAgreement java.security.AlgorithmParameters java.security.Permission java.security.BasicPermission java.lang.RuntimePermission java.lang.reflect.ReflectPermission java.util.PropertyPermission java.net.NetPermission java.security.Provider org.bouncycastle.jce.provider.BouncyCastleProvider java.security.Security")
+  (prov/core! "spool.java.crypto" "javax.crypto.SecretKey javax.crypto.Mac javax.crypto.Cipher javax.crypto.KeyGenerator javax.crypto.SecretKeyFactory javax.crypto.BadPaddingException javax.crypto.AEADBadTagException javax.crypto.IllegalBlockSizeException javax.crypto.NoSuchPaddingException javax.crypto.ShortBufferException javax.crypto.spec.SecretKeySpec javax.crypto.spec.IvParameterSpec javax.crypto.spec.GCMParameterSpec javax.crypto.spec.PBEKeySpec javax.crypto.spec.OAEPParameterSpec javax.crypto.spec.PSource javax.crypto.spec.PSource$PSpecified")
+  ; Those in a library come first, see (jvm.loader/resolve!).
+  (prov/core! "spool.java.jackson" "com.fasterxml.jackson.core.JsonLocation com.fasterxml.jackson.core.JsonParser com.fasterxml.jackson.core.JsonGenerator com.fasterxml.jackson.databind.JavaType com.fasterxml.jackson.core.JacksonException com.fasterxml.jackson.core.JsonProcessingException com.fasterxml.jackson.core.exc.StreamReadException com.fasterxml.jackson.core.exc.StreamWriteException com.fasterxml.jackson.databind.DatabindException com.fasterxml.jackson.core.JsonParseException com.fasterxml.jackson.core.io.JsonEOFException com.fasterxml.jackson.core.JsonGenerationException com.fasterxml.jackson.databind.JsonMappingException com.fasterxml.jackson.databind.exc.MismatchedInputException com.fasterxml.jackson.databind.exc.InvalidDefinitionException")
+  (prov/core! "spool.java.console" "java.io.Console")
+  (prov/core! "spool.java.management" "javax.management.JMException javax.management.JMRuntimeException javax.management.OperationsException javax.management.MBeanException javax.management.ReflectionException javax.management.MBeanRegistrationException javax.management.MalformedObjectNameException javax.management.InstanceNotFoundException javax.management.InstanceAlreadyExistsException javax.management.NotCompliantMBeanException javax.management.AttributeNotFoundException javax.management.InvalidAttributeValueException javax.management.IntrospectionException javax.management.RuntimeOperationsException javax.management.RuntimeMBeanException javax.management.QueryExp javax.management.DynamicMBean javax.management.MBeanRegistration javax.management.MBeanServerConnection javax.management.MBeanServer javax.management.openmbean.CompositeData javax.management.openmbean.TabularData javax.management.ObjectName javax.management.Attribute javax.management.AttributeList javax.management.MBeanFeatureInfo javax.management.MBeanParameterInfo javax.management.MBeanAttributeInfo javax.management.MBeanOperationInfo javax.management.MBeanConstructorInfo javax.management.MBeanNotificationInfo javax.management.MBeanInfo javax.management.ObjectInstance javax.management.MBeanServerFactory javax.management.remote.JMXServiceURL javax.management.remote.JMXConnector javax.management.remote.JMXConnectorFactory java.lang.management.RuntimeMXBean java.lang.management.MemoryMXBean java.lang.management.OperatingSystemMXBean java.lang.management.MemoryUsage")
+  (prov/core! "spool.java.bases" "java.security.AccessController java.security.PrivilegedAction java.security.PrivilegedExceptionAction java.security.PrivilegedActionException java.util.EventObject java.util.Spliterators$AbstractSpliterator java.lang.ClassValue java.util.concurrent.AbstractExecutorService java.nio.file.SimpleFileVisitor java.text.FieldPosition java.text.Format")
+  (prov/core! "spool.java.service-loader" "java.util.ServiceLoader")
+  (prov/core! "spool.java.date-format" "java.text.DateFormat java.text.DateFormatSymbols")
   (prov/core! "spool.java.swing-models" "javax.swing.tree.TreeModel javax.swing.table.TableModel javax.swing.table.AbstractTableModel")
-  (prov/core! "spool.java.sax" "org.xml.sax.SAXException org.xml.sax.SAXParseException org.xml.sax.SAXNotRecognizedException org.xml.sax.ContentHandler org.xml.sax.Attributes org.xml.sax.XMLReader javax.xml.parsers.SAXParser javax.xml.parsers.SAXParserFactory")
-  (prov/core! "spool.java.time-format" "java.time.format.DateTimeFormatter java.time.format.DateTimeFormatterBuilder")
-  (prov/core! "spool.java.time-offset" "java.time.ZoneOffset java.time.OffsetDateTime")
+  (prov/core! "spool.java.sax" "org.xml.sax.SAXException org.xml.sax.SAXNotSupportedException org.xml.sax.InputSource org.xml.sax.DTDHandler org.xml.sax.EntityResolver org.xml.sax.ErrorHandler org.xml.sax.Locator org.xml.sax.ext.LexicalHandler org.xml.sax.helpers.DefaultHandler org.xml.sax.SAXParseException org.xml.sax.SAXNotRecognizedException org.xml.sax.ContentHandler org.xml.sax.Attributes org.xml.sax.XMLReader javax.xml.parsers.SAXParser javax.xml.parsers.SAXParserFactory")
+  ; Their method parse needs the formatters.
+  (prov/core! "spool.time.format" "java.time.format.DateTimeFormatter java.time.format.DateTimeFormatterBuilder java.time.ZonedDateTime java.time.OffsetDateTime java.time.OffsetTime")
+  (prov/core! "spool.time.zone" "java.time.ZoneId java.time.ZoneOffset java.time.Clock java.time.InstantSource java.time.zone.ZoneRules java.time.zone.ZoneOffsetTransition")
+  (prov/core! "spool.time.fields" "java.time.temporal.IsoFields java.time.temporal.WeekFields java.time.temporal.JulianFields java.time.temporal.TemporalQueries")
+  (prov/core! "spool.time.styles" "java.time.format.TextStyle java.time.format.FormatStyle java.time.format.SignStyle java.time.format.ResolverStyle")
   (prov/core! "spool.java.locale" "java.util.Locale")
   (prov/core! "spool.java.resource-bundle" "java.util.ResourceBundle java.util.PropertyResourceBundle java.util.MissingResourceException")
+  (prov/core! "spool.java.currency" "java.util.Currency")
   (prov/core! "spool.java.locale-category" "java.util.Locale$Category")
   (prov/core! "spool.java.lang" "clojure.lang.Box")
+  (prov/core! "spool.java.http-client" "java.net.http.HttpClient java.net.http.HttpClient$Builder java.net.http.HttpClient$Version java.net.http.HttpClient$Redirect java.net.http.HttpHeaders java.net.http.HttpRequest java.net.http.HttpRequest$Builder java.net.http.HttpRequest$BodyPublisher java.net.http.HttpRequest$BodyPublishers java.net.http.HttpResponse java.net.http.HttpResponse$BodyHandler java.net.http.HttpResponse$BodyHandlers")
+  (prov/core! "spool.java.http-connection" "sun.net.www.protocol.http.Handler java.net.HttpURLConnection javax.net.ssl.HttpsURLConnection sun.net.www.protocol.http.HttpURLConnection sun.net.www.protocol.https.HttpsURLConnectionImpl")
   (prov/core! "spool.java.logging" "java.util.logging.Level java.util.logging.LogRecord java.util.logging.Filter java.util.logging.Formatter java.util.logging.SimpleFormatter java.util.logging.ErrorManager java.util.logging.Handler java.util.logging.StreamHandler java.util.logging.ConsoleHandler java.util.logging.FileHandler java.util.logging.Logger java.util.logging.LogManager")
-  (prov/core! "spool.java.net" "java.net.SocketAddress java.net.InetAddress java.net.Inet4Address java.net.Inet6Address java.net.InterfaceAddress java.net.NetworkInterface java.net.Socket java.net.ServerSocket java.net.InetSocketAddress java.net.StandardSocketOptions java.net.UnixDomainSocketAddress java.nio.channels.SocketChannel java.nio.channels.ServerSocketChannel java.nio.channels.Channels")
+  (prov/core! "spool.java.net" "java.net.SocketAddress java.net.InetAddress java.net.Inet4Address java.net.Inet6Address java.net.InterfaceAddress java.net.NetworkInterface java.net.Socket java.net.ServerSocket java.net.InetSocketAddress java.net.StandardSocketOptions java.net.UnixDomainSocketAddress java.nio.channels.SocketChannel java.nio.channels.ServerSocketChannel java.nio.channels.Channels java.nio.channels.Selector java.nio.channels.SelectionKey java.nio.channels.SelectableChannel java.nio.channels.spi.AbstractSelectableChannel")
   (add-root! (environment "SPOOL_PATH")) (add-root! (environment "CLASSPATH"))
   (add-root! ".:src")
   (let [own (home "stdlib")] (add-root! (v/string own)) (gc/root! (library)) (store! (library) own))

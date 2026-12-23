@@ -4,11 +4,24 @@
 (module clj.zones)
 (import "clj.value" :as v)
 (import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
 (import "coil.primitive" :as p)
 (import "coil.fs" :as fs)
 
 (defn cache [] (-> (ptr u64)) (p/alloc-static u64))
 (defn init! [] (-> void) (gc/root! (cache)) (store! (cache) (v/table)))
+;;; The name that a zone with an old one has now, or nothing. Some systems have
+;;; no files with the old names, but the list has them, as in
+;;; "L America/New_York US/Eastern".
+(defn linked [(name String)] (-> String)
+  (block :found
+    (match (fs/read-file (gc/byte-allocator) "/usr/share/zoneinfo/tzdata.zi")
+      (Ok [b] (for [line (split (cast String b) "\n")]
+                (when (and (utf/starts? line "L ") (utf/ends? line name))
+                  (let [at (- (- (len line) (len name)) 1)]
+                    (when (and (> at 2) (= 32 (get line at)) (!= name (sub line 2 at))) (return-from :found (sub line 2 at)))))))
+      (Err [_] (do)))
+    ""))
 (defn zone-data [(name String)] (-> String)
   (block :done
     (let [table (load (cache)) old (v/lookup table name)]
@@ -19,7 +32,8 @@
                     (= c 43) (= c 45) (= c 47) (= c 95)) (return-from :done "")))
       (let [path (v/qualified "/usr/share/zoneinfo" name)
             result (match (fs/read-file (gc/byte-allocator) (v/string path))
-                     (Ok [b] (v/text (cast String b))) (Err [_] (v/intern "")))]
+                     (Ok [b] (v/text (cast String b)))
+                     (Err [_] (let [now (linked name)] (if (= now "") (v/intern "") (v/text (zone-data now))))))]
         (v/string (v/memo! table (v/text name) result))))))
 (defn be [(s String) (i i64) (n i64)] (-> i64)
   (let [(mut word) (: 0 u64)]
@@ -54,10 +68,35 @@
   (let [(mut i) (- (len s) 2) (mut plain) true]
     (while (and (>= i 0) (!= (get s i) 10)) (when (= (get s i) 44) (set! plain false)) (set! i (- i 1)))
     (and (>= (get s 4) 50) (= (get s (- (len s) 1)) 10) plain)))
-(defn abbreviation [(zone String) (ms i64)] (-> String)
-  (let [s (zone-data zone) (mut last) 0 (mut names) 0
-        at (type-at s (- (/ ms 1000) (if (< (% ms 1000) 0) 1 0)) (mut last) (mut names))]
-    (if (< at 0) ""
+;;; The end of a name in the rules, which has letters or is in angle brackets.
+(defn name-end [(rules String) (from i64)] (-> i64)
+  (if (and (< from (len rules)) (= 60 (get rules from))) (+ 1 (utf/find-byte rules 62 from (len rules)))
+    (let [(mut i) from]
+      (while (and (< i (len rules)) (let [c (get rules i)] (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))) (set! i (+ i 1)))
+      i)))
+;;; The name of the local time after the last transition, when the rules in the last
+;;; line, like EST5EDT,M3.2.0,M11.1.0, say it. A zone can call its winter the
+;;; summer, so OFFSET, in seconds, decides.
+(defn name-by-rules [(s String) (offset i64)] (-> String)
+  (let [(mut start) (- (len s) 1)]
+    (while (and (> start 0) (!= 10 (get s (- start 1)))) (set! start (- start 1)))
+    (let [rules (sub s start (- (len s) 1)) end (name-end rules 0) (mut i) end (mut sign) -1 (mut unit) 3600 (mut n) 0 (mut standard) 0]
+      (while (and (< i (len rules)) (let [c (get rules i)] (or (= c 43) (= c 45) (= c 58) (and (>= c 48) (<= c 57)))))
+        (let [c (get rules i)]
+          (cond (= c 45) (set! sign 1) (= c 43) (do)
+                (= c 58) (do (set! standard (+ standard (* n unit))) (set! n 0) (set! unit (/ unit 60)))
+                :else (set! n (+ (* n 10) (cast i64 (- c 48))))))
+        (set! i (+ i 1)))
+      (set! standard (* sign (+ standard (* n unit))))
+      (let [name (if (= offset standard) (sub rules 0 end) (sub rules i (name-end rules i)))]
+        (if (and (> (len name) 1) (= 60 (get name 0))) (sub name 1 (- (len name) 1)) name)))))
+(defn abbreviation [(zone String) (ms i64) (offset i64)] (-> String)
+  (let [s (zone-data zone) (mut last) 0 (mut names) 0 time (- (/ ms 1000) (if (< (% ms 1000) 0) 1 0))
+        at (type-at s time (mut last) (mut names))]
+    (cond
+      (< at 0) ""
+      (and (>= time last) (>= (get s 4) 50) (= 10 (get s (- (len s) 1))) (not (settled? s))) (name-by-rules s offset)
+      :else
       (let [start (+ names (p/cast i64 (get s (+ at 5)))) (mut end) start]
         (if (>= start (len s)) ""
           (do (while (and (< end (len s)) (!= (get s end) 0)) (set! end (+ end 1)))

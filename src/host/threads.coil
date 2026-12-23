@@ -22,6 +22,7 @@
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.atomic" :as atomic)
+(import "coil.libc" :as c)
 (import "coil.math" :use [min max])
 (import "coil.string" :use [format!])
 (const NEW 0)
@@ -35,7 +36,11 @@
    (status i64) (priority i64) (daemon bool) (virtual bool) (managed bool) (permit i64) (interrupt i64)
    (recent-key u64) (recent-value u64)
    ; The promise, future or thread that it waits for, while it sleeps.
-   (awaits u64)])
+   (awaits u64)
+   ; The descriptor that an interrupt writes to, for a thread that waits in
+   ; the kernel for descriptors: 0 without one, or BUSY while it is written to.
+   (wake i64)])
+(const BUSY -1)
 (defn state [(x u64)] (-> (ptr Thread)) (p/cast (ptr Thread) (v/d x)))
 (defn current [] (-> u64) (sched/owner))
 (defn self [] (-> (ptr Thread)) (state (current)))
@@ -88,11 +93,29 @@
                     (sched/disturb-thread! x) 0))))
 ;;; A thread checks its flag after it has announced what it waits for, and
 ;;; the flag is set before looking for that, so no interrupt is lost.
+(defn wake-cell [(t (ptr Thread))] (-> (ptr i64)) (p/cast (ptr i64) (mut (.wake t))))
+;;; Wake a thread that has said which descriptor it listens to. Whoever closes
+;;; that descriptor withdraws it first, which waits for a write under way, so
+;;; the number still names what it did.
+(defn poke! [(t (ptr Thread))] (-> void)
+  (let [fd (atomic/read (wake-cell t)) (mut one) 1]
+    (when (and (> fd 0) (= fd (atomic/cas (wake-cell t) fd BUSY)))
+      (c/write (cast i32 fd) (p/cast (ptr i8) (mut one)) 8)
+      (atomic/xchg (wake-cell t) 0) (do))))
+(defn listen-op :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64)
+  (let [t (self) fd (v/number (load argv))]
+    (loop
+      (let [old (atomic/read (wake-cell t))]
+        (cond (= old BUSY) (do (sched/sched_yield) (do))
+              (= old (atomic/cas (wake-cell t) old fd)) (break)
+              :else (do))))
+    0))
 (defn interrupt! [(x u64)] (-> void)
   (let [t (state x)]
     (atomic/xchg (p/cast (ptr i64) (mut (.interrupt t))) 1)
     (let [f (.fiber t) wake (p/cast (fnptr (cc/NativeCc::C) [u64] void) (p/cast (ptr i8) (load (on-interrupt))))]
       (when (!= 0 f) (wake f)))
+    (poke! t)
     (sched/disturb-thread! x)))
 ;;; The second step of waiting, with the state that other threads see.
 (defn rest! [(until i64)] (-> void)
@@ -464,6 +487,7 @@
 (defn cpu :cc (cc/NativeCc::C) [(f u64) (n i64) (argv (ptr u64))] (-> u64) (v/small (processors)))
 (defn init! [] (-> void)
   (bind/parallel-host! "stop-thread!" (fnptr-of stop-op))
+  (bind/parallel-host! "wake-on-interrupt!" (fnptr-of listen-op))
   (gc/root! (thread-bean))
   (store! (thread-bean) (obj/parallel "com.sun.management.internal.HotSpotThreadImpl" v/TRUE
       "getCurrentThreadUserTime getCurrentThreadCpuTime isCurrentThreadCpuTimeSupported isThreadCpuTimeSupported isThreadCpuTimeEnabled setThreadCpuTimeEnabled getCurrentThreadAllocatedBytes isThreadAllocatedMemorySupported isThreadAllocatedMemoryEnabled setThreadAllocatedMemoryEnabled"

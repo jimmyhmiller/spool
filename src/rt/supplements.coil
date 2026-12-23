@@ -1,0 +1,163 @@
+;;; Members that Clojure namespaces add to classes of the runtime itself. A
+;;; program asks for few of them, so nothing is loaded before that: a call that
+;;; the runtime cannot answer comes here, and only for a member in the list
+;;; below. A build puts the namespaces that a program can need into the
+;;; executable.
+(module clj.supplements)
+(import "clj.value" :as v)
+(import "clj.types" :as ty)
+(import "clj.heap" :as gc)
+(import "clj.utf" :as utf)
+(import "clj.collections" :as col)
+(import "clj.providers" :as prov)
+(import "clj.scheduler" :as sched)
+(import "clj.bind" :as bind)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format!])
+
+;;; The entries by member, as "/name/2" for a static method with two arguments
+;;; and ".name/2" for one of instances. An entry has the name of the class, the
+;;; namespace, the number of arguments, and the function once that is loaded.
+(defn members [] (-> (ptr u64)) (p/alloc-static u64))
+(defstruct Entry [(cls u64) (space u64) (function u64)])
+(defn entries [(static bool) (name String) (n i64)] (-> u64)
+  (let [(mut key) (utf/builder)]
+    (format! (mut key) "{}{}/{}" (if static "/" ".") name n)
+    (v/lookup (load (members)) (as-str key))))
+(defn list! [(space u64) (cls u64) (static bool) (word String)] (-> void)
+  (let [at (utf/find-byte word 47 0 (len word)) name (sub word 0 at)]
+    (for [count (split (sub word (+ at 1) (len word)) ",")]
+      (let [(mut key) (utf/builder)]
+        (format! (mut key) "{}{}/{}" (if static "/" ".") name count)
+        (let [k (v/intern (as-str key)) old (v/lookup (load (members)) (v/string k))
+              all (if (= old 0) (v/add! (load (members)) k (v/buffer 1)) old)]
+          (v/append! all (v/make v/BOX 0 cls space (v/intern name) 0)) (do))))))
+;;; A line begins with a class, and one with a # has the namespace for the
+;;; following. The static methods are after a /, those of instances after a dot.
+(defn init! [] (-> void)
+  (gc/root! (members)) (store! (members) (v/table))
+  (let [(mut space) (: 0 u64)]
+    (for [line (split LIST "\n")]
+      (let [(mut cls) (: 0 u64) (mut static) false (mut skip) false]
+        (for [word (split (trim line) " ")]
+          (cond (= word "") (do)
+                (= word "#") (set! skip true)
+                skip (do (set! space (v/intern word)) (prov/core! word word))
+                (= word "/") (set! static true) (= word ".") (set! static false)
+                (= cls 0) (set! cls (v/intern word))
+                :else (list! space cls static word))))))
+  (bind/host! "supplement!" (fnptr-of register)))
+;;; (supplement! class statics methods), two maps from names to functions. A
+;;; name that the list lacks would never be found.
+(defn file! [(cls String) (static bool) (members u64)] (-> u64)
+  (block :done
+    (let [(mut s) (col/seq members)]
+      (while (!= s 0)
+        (let [pair (col/first-of s) name (v/string (col/nth pair 0 0)) (mut found) false]
+          (for [n (range 0 9)]
+            (let [all (entries static name n)]
+              (when (!= all 0)
+                (for [e (v/view all)] (when (= cls (v/string (v/a e))) (v/put-d! e (col/nth pair 1 0)) (set! found true))))))
+          (unless found (return-from :done (v/illegal! (v/string (v/join "This member is not in the list of src/rt/supplements.coil: " name))))))
+        (set! s (col/next-of s)))
+      0)))
+(defn register :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
+  (if (!= n 3) (v/arity! n "supplement!")
+    (let [cls (v/string (load argv)) took (sched/take!) a (file! cls true (load (p/index argv 1)))
+          b (if (= a v/FAIL) a (file! cls false (load (p/index argv 2))))]
+      (sched/drop! took) b)))
+; The function of an entry, or FAIL if its namespace cannot be loaded.
+(defn function-of [(e u64)] (-> u64)
+  (if (!= 0 (v/d e)) (v/d e)
+    (let [took (sched/take!) r (prov/install! (v/string (v/b e)))]
+      (sched/drop! took)
+      (cond (= r v/FAIL) r
+            (!= 0 (v/d e)) (v/d e)
+            ; This thread is loading the namespace now, or it lacks the member.
+            :else 0))))
+(defn static-entry [(cls String) (name String) (n i64)] (-> u64)
+  (block :found
+    (let [all (entries true name n) full (>= (utf/find-byte cls 46 0 (len cls)) 0)]
+      (when (!= all 0)
+        (for [e (v/view all)]
+          (let [own (v/string (v/a e))] (when (= cls (if full own (ty/bare own))) (return-from :found e)))))
+      0)))
+(defn method-entry [(x u64) (name String) (n i64)] (-> u64)
+  (block :found
+    (let [all (entries false name n)]
+      (when (and (!= x 0) (!= all 0))
+        (let [cl (ty/of x)] (for [e (v/view all)] (when (ty/isa? cl (v/string (v/a e))) (return-from :found e)))))
+      0)))
+;;; The namespaces that a call in a program can need. The class of an instance
+;;; is not known, and a static member can be a value of any arity.
+(defn spaces [(static bool) (cls String) (name String) (n i64)] (-> u64)
+  (let [out (v/buffer 2)]
+    (for [i (if static (range 0 9) (range n (+ n 1)))]
+      (if static (let [e (static-entry cls name i)] (when (!= e 0) (v/append! out (v/b e)) (do)))
+        (let [all (entries false name i)] (when (!= all 0) (for [e (v/view all)] (v/append! out (v/b e)) (do))))))
+    out))
+
+(const LIST "
+# spool.more.util
+java.util.Collections / addAll/2 shuffle/1,2 swap/3 fill/2 copy/2 rotate/2 replaceAll/3 disjoint/2 indexOfSubList/2 lastIndexOfSubList/2 emptySortedMap/0 emptySortedSet/0 emptyNavigableMap/0 emptyNavigableSet/0 emptyListIterator/0
+java.util.Random . ints/0,1,2,3 longs/0,1,2,3 doubles/0,1,2,3
+java.util.Objects / toIdentityString/1
+java.util.WeakHashMap / newWeakHashMap/1
+java.util.Properties . list/1
+java.util.concurrent.TimeUnit / of/1 . toChronoUnit/0 convert/1
+java.util.concurrent.Executors / callable/1,2 unconfigurableExecutorService/1 unconfigurableScheduledExecutorService/1
+java.util.concurrent.CompletableFuture / completedStage/1 failedStage/1 . minimalCompletionStage/0
+java.util.concurrent.ConcurrentHashMap / newKeySet/0,1 . forEach/2,3 forEachKey/2,3 forEachValue/2,3 forEachEntry/2,3 search/2 searchKeys/2 searchValues/2 searchEntries/2 reduce/3 reduceKeys/2,3 reduceValues/2,3 reduceEntries/2,3 reduceToLong/4 reduceToInt/4 reduceToDouble/4 reduceKeysToLong/4 reduceKeysToInt/4 reduceKeysToDouble/4 reduceValuesToLong/4 reduceValuesToInt/4 reduceValuesToDouble/4 reduceEntriesToLong/4 reduceEntriesToInt/4 reduceEntriesToDouble/4
+# spool.more.streams
+java.util.stream.Collectors / averagingInt/1 averagingLong/1 averagingDouble/1 summingInt/1 summingLong/1 summingDouble/1 summarizingInt/1 summarizingLong/1 summarizingDouble/1 mapping/2 filtering/2 flatMapping/2 collectingAndThen/2 teeing/3 reducing/1,2,3 maxBy/1 minBy/1 toUnmodifiableMap/2,3 toConcurrentMap/2,3,4 groupingByConcurrent/1,2,3
+java.util.stream.Stream / builder/0
+java.util.stream.IntStream / builder/0
+java.util.stream.LongStream / builder/0
+java.util.stream.DoubleStream / builder/0
+# spool.more.text
+java.lang.String . lines/0 indent/1 stripIndent/0 translateEscapes/0 transform/1 contentEquals/1 splitWithDelimiters/2
+java.lang.CharSequence / compare/2
+java.util.regex.Pattern . asPredicate/0 asMatchPredicate/0 splitAsStream/1 splitWithDelimiters/2
+java.util.regex.Matcher . results/0 toMatchResult/0
+java.io.BufferedReader . lines/0
+java.io.Reader / nullReader/0 . transferTo/1
+java.io.Writer / nullWriter/0
+java.io.InputStream / nullInputStream/0
+java.io.OutputStream / nullOutputStream/0
+java.nio.charset.Charset . encode/1 decode/1
+# spool.more.lang
+java.lang.Class . arrayType/0 componentType/0 descriptorString/0 asSubclass/1 isRecord/0 isSealed/0
+java.lang.Thread / dumpStack/0
+java.io.File / listRoots/0
+java.net.URL / of/2 . sameFile/1
+java.util.TimeZone / getAvailableIDs/0,1 . getDisplayName/0,1,2,3 getOffset/1 inDaylightTime/1 useDaylightTime/0 observesDaylightTime/0 getDSTSavings/0 hasSameRules/1 toZoneId/0
+java.util.Date . clone/0
+java.time.Month . firstDayOfYear/1
+# spool.java.management
+java.lang.management.ManagementFactory / getPlatformMBeanServer/0 getRuntimeMXBean/0 getMemoryMXBean/0 getOperatingSystemMXBean/0
+# spool.more.calendar
+java.util.Calendar . getActualMaximum/1 getActualMinimum/1 getMaximum/1 getMinimum/1 getLeastMaximum/1 getGreatestMinimum/1 getFirstDayOfWeek/0 getMinimalDaysInFirstWeek/0 isLenient/0 getWeekYear/0 getWeeksInWeekYear/0 isWeekDateSupported/0 getCalendarType/0 isSet/1 toInstant/0 clone/0
+java.util.GregorianCalendar / from/1 . isLeapYear/1 toZonedDateTime/0
+# spool.more.clojure
+clojure.lang.Reflector / invokeNoArgInstanceMember/2,3 invokeInstanceMember/2,3 getInstanceField/2 prepRet/2 getMethods/4
+clojure.lang.LispReader / read/2,4,5
+clojure.lang.EdnReader / readString/2 read/2
+clojure.lang.Delay / force/1
+clojure.lang.Namespace / find/1 findOrCreate/1 remove/1 all/0
+clojure.lang.IReference . alterMeta/2 resetMeta/1
+clojure.lang.Var . setMeta/1
+clojure.lang.BigInt . toBigInteger/0 toBigDecimal/0 add/1 multiply/1 quotient/1 remainder/1 lt/1
+clojure.lang.Ratio . bigIntegerValue/0 decimalValue/0,1
+clojure.lang.PersistentTreeMap . minKey/0 maxKey/0
+clojure.lang.LazySeq . isRealized/0
+clojure.lang.ISeq . more/0
+clojure.lang.PersistentArrayMap / createAsIfByAssoc/1 mapEquals/2 mapHash/1 mapHasheq/1
+clojure.lang.PersistentHashMap / create/2 mapEquals/2 mapHash/1 mapHasheq/1
+clojure.lang.PersistentTreeMap / create/2 mapEquals/2 mapHash/1 mapHasheq/1
+clojure.lang.PersistentHashSet / setEquals/2
+clojure.lang.AFn / applyToHelper/2 . call/0 run/0 throwArity/1
+clojure.lang.MapEntry . setValue/1
+clojure.lang.Numbers / shiftLeftInt/2 shiftRightInt/2 unsignedShiftRightInt/2
+java.util.Collection . containsAll/1
+")
