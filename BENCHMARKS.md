@@ -109,8 +109,11 @@ linked text, set `SPOOL_PACK=0` when building the application.
 The application and kernel image formats changed together. Rebuild the
 compiler with `make build/spool` before rebuilding applications.
 
-On Linux nothing is compressed: the native code is ordinary linked text, and an
-application is about three times as large.
+On Linux an application is about three times as large, for two reasons.
+Coil's ELF objects hold all functions in one section, so the linker can't
+discard the compiler and machine backend from a `--no-jit` application: that is
+7.2 MB of the 21 MB of "Hello, world". Nothing is compressed either, which
+accounts for about 6 MB more.
 
 On Darwin arm64, `spool.ffi` resolves a C symbol once. Eligible fixed
 integer and pointer calls use the function address directly. A native
