@@ -227,16 +227,28 @@
 
 (defn- sc-mode [sc] (if (sorted-map? sc) 0 1))
 
+;; Not a collection of a library that implements Sorted itself.
+(defn- own-sorted? [sc] (some? (spool.host/sorted-kind sc)))
+
 ;; clojure.core/mk-bound-fn
 (defn- mk-bound-fn [sc test k]
-  (let [cmp (the-cmp sc) map? (sorted-map? sc)]
-    (fn [e] (test (cmp (if map? (key e) e) k) 0))))
+  (if (own-sorted? sc)
+    (let [cmp (the-cmp sc) map? (sorted-map? sc)]
+      (fn [e] (test (cmp (if map? (key e) e) k) 0)))
+    (fn [e]
+      (test (.compare ^java.util.Comparator (.comparator ^clojure.lang.Sorted sc)
+                      (.entryKey ^clojure.lang.Sorted sc e) k)
+            0))))
 
 (defn- seq-from [sc k asc?]
-  (spool.host/sorted-seq-from (spool.host/sorted-tree sc) asc? (sc-mode sc) (the-cmp sc) k))
+  (if (own-sorted? sc)
+    (spool.host/sorted-seq-from (spool.host/sorted-tree sc) asc? (sc-mode sc) (the-cmp sc) k)
+    (.seqFrom ^clojure.lang.Sorted sc k asc?)))
 
 (defn- sc-seq [sc asc?]
-  (spool.host/sorted-seq (spool.host/sorted-tree sc) asc? (sc-mode sc)))
+  (if (own-sorted? sc)
+    (spool.host/sorted-seq (spool.host/sorted-tree sc) asc? (sc-mode sc))
+    (.seq ^clojure.lang.Sorted sc asc?)))
 
 (defn- assert-sorted [sc]
   (when-not (sorted? sc)

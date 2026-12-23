@@ -950,3 +950,57 @@
    (try (.get fut timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)
         (catch java.util.concurrent.TimeoutException e
           timeout-val))))
+
+;; What libraries call of clojure.lang.RT and clojure.lang.Util, apart from what the
+;; host answers itself (src/host/clojure-rt.coil and src/rt/interop.coil).
+(__register-class-statics! "clojure.lang.RT"
+  {"T" true "F" false "LOADER_SUFFIX" "__init" "CLOJURE_NS" (the-ns 'clojure.core)
+   "UTF8" java.nio.charset.StandardCharsets/UTF_8
+   "OUT" #'*out* "IN" #'*in* "ERR" #'*err* "AGENT" #'*agent* "READEVAL" #'*read-eval* "ASSERT" #'*assert*
+   "MATH_CONTEXT" #'*math-context* "CURRENT_NS" #'*ns* "UNCHECKED_MATH" #'*unchecked-math*
+   "DATA_READERS" #'*data-readers* "DEFAULT_DATA_READERS" #'default-data-readers
+   "DEFAULT_DATA_READER_FN" #'*default-data-reader-fn* "SUPPRESS_READ" #'*suppress-read*
+   "USE_CONTEXT_CLASSLOADER" #'*use-context-classloader*
+   "second" second
+   "third" (fn [x] (first (nnext x)))
+   "fourth" (fn [x] (first (next (nnext x))))
+   "length" (fn [s] (count s))
+   "canSeq" seqable?
+   "seqOrElse" (fn [x] (when (seq x) x))
+   "chunkIteratorSeq" iterator-seq
+   "findKey" (fn [k s] (loop [s (seq s)] (when s (if (identical? k (first s)) (next s) (recur (nnext s))))))
+   "assocN" (fn [i x coll] (assoc coll i x))
+   "box" identity
+   "listStar" list*
+   "arrayToList" seq
+   "object_array" object-array
+   "seqToArray" to-array
+   "seqToPassedArray" (fn [s ^objects passed]
+                        (let [n (count s)
+                              ^objects r (if (> n (alength passed)) (make-array (.getComponentType (class passed)) n) passed)]
+                          (loop [i 0 s (seq s)] (when s (aset r i (first s)) (recur (inc i) (next s))))
+                          (when (< n (alength passed)) (aset r n nil))
+                          r))
+   "seqToTypedArray" into-array
+   "mapUniqueKeys" (fn [& kvs] (apply hash-map (if (and (nil? (next kvs)) (some-> (first kvs) class .isArray)) (first kvs) kvs)))
+   "keyword" keyword
+   "var" (fn ([ns name] (intern (create-ns (symbol ns)) (symbol name)))
+             ([ns name init] (intern (create-ns (symbol ns)) (symbol name) init)))
+   "load" (fn [path] (load (str "/" path)))
+   "loadClassForName" (fn [name] (try (Class/forName name) (catch ClassNotFoundException _ nil)))
+   "resolveClassNameInContext" identity
+   "suppressRead" (fn [] (boolean *suppress-read*))
+   "errPrintWriter" (fn [] (if (instance? java.io.PrintWriter *err*) *err* (java.io.PrintWriter. ^java.io.Writer *err* true)))
+   "printString" pr-str
+   "print" (fn [x w] (binding [*out* w] (pr x)))
+   "readString" (fn ([s] (read-string s)) ([s opts] (read-string opts s)))})
+
+(__register-class-statics! "clojure.lang.Util"
+  {"identical" (fn [a b] (identical? a b))
+   "classOf" class
+   "pcequiv" (fn [a b] (= a b))
+   "isPrimitive" (fn [^Class c] (and (some? c) (.isPrimitive c) (not (identical? c Void/TYPE))))
+   "ret1" (fn [x _] x)
+   "runtimeException" (fn ([message] (RuntimeException. ^String message))
+                          ([message cause] (RuntimeException. ^String message ^Throwable cause)))
+   "sneakyThrow" (fn [e] (throw (or e (NullPointerException.))))})

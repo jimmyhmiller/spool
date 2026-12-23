@@ -1,84 +1,77 @@
-;; clojure.core.rrb-vector — a thin mapping onto spool's native RRB pvec.
-;;
-;; The host (host-table.ss) binds spool.host/catvec and spool.host/slice to the
-;; O(log n) pvec-catvec / pvec-slice in collections.ss; this namespace exposes
-;; them with the core.rrb-vector API (catvec, subvec, vector, vector-of, vec).
-;; spool's pvec carries relaxedness in its nodes rather than as a distinct type,
-;; so every result here is an ordinary spool vector and interops with the rest of
-;; clojure.core without conversion.
-;;
-;; DIVERGENCE from the JVM core.rrb-vector: vector-of. The JVM library packs
-;; primitives into unboxed typed arrays (a genuine gvec). spool has no per-type
-;; unboxed vector, so vector-of coerces each element where a cast exists
-;; (long/double) and stores a plain vector of the coerced values. The element
-;; type is NOT retained — the result answers :object behavior throughout — so a
-;; :long vector-of holds boxed longs, not packed longs. catvec/subvec over one
-;; stay correct (they are ordinary vectors); only storage density differs.
-;;
-;; subvec here is the RRB slice (spool.host/slice), NOT clojure.core/subvec
-;; (which copies). Both agree on values for valid ranges.
-;; catvec/subvec delegate to the O(log n) host pvec ops. They are called
-;; fully-qualified (spool.host/catvec, not :as host) because spool's compiler
-;; resolves a Prefix/member qualified symbol only against actual namespaces —
-;; an :as alias is treated as a class and fails with "Unknown class". This
-;; matches how the rest of spool-core references spool.host.
+;; clojure.core.rrb-vector over the vectors of Spool, which can be joined and cut in
+;; logarithmic time themselves. What these functions return are ordinary vectors, or,
+;; from vector-of, those of clojure.core/vector-of.
 (ns clojure.core.rrb-vector
   (:refer-clojure :exclude [vector vector-of vec subvec]))
 
+(defn- typed? [v] (instance? clojure.core.Vec v))
+
+(defn- check [what v]
+  (when-not (vector? v)
+    (throw (IllegalArgumentException. (str what " takes vectors, not " (if (nil? v) "nil" (.getName (class v))))))))
+
+(defn- plain
+  "V as a vector that the host joins and cuts: a map entry, or a vector of another
+  implementation, is copied."
+  [v]
+  (if (and (instance? clojure.lang.APersistentVector v) (not (map-entry? v))) v (into [] v)))
+
+(defn- join [a b]
+  (check "catvec" a)
+  (check "catvec" b)
+  (cond
+    (zero? (count a)) b
+    (zero? (count b)) a
+    (typed? a) (into a b)
+    :else (with-meta (spool.host/catvec (plain a) (plain b)) (meta a))))
+
 (defn catvec
-  "Concatenates the given vectors in logarithmic time."
+  "Concatenates the given vectors in logarithmic time. The first that is not empty
+  decides the type of the elements, and the metadata. To one of vector-of the others
+  are added element by element."
   ([] [])
   ([v1] v1)
-  ([v1 v2] (spool.host/catvec v1 v2))
-  ([v1 v2 v3] (catvec (spool.host/catvec v1 v2) v3))
-  ([v1 v2 v3 v4] (catvec (spool.host/catvec v1 v2) (spool.host/catvec v3 v4)))
-  ([v1 v2 v3 v4 & vn]
-   (apply catvec (spool.host/catvec (spool.host/catvec v1 v2) (spool.host/catvec v3 v4)) vn)))
+  ([v1 v2] (join v1 v2))
+  ([v1 v2 v3] (join (join v1 v2) v3))
+  ([v1 v2 v3 v4] (join (join v1 v2) (join v3 v4)))
+  ([v1 v2 v3 v4 & vn] (join (join (join v1 v2) (join v3 v4)) (apply catvec vn))))
 
 (defn subvec
-  "Returns a new vector containing the elements of v from start (inclusive)
-  to end (exclusive) in logarithmic time. end defaults to the end of v. The
-  result shares structure with v and does not retain elements outside the
-  range."
-  ([v start] (spool.host/slice v start (count v)))
-  ([v start end] (spool.host/slice v start end)))
+  "Returns a new vector containing the elements of the given vector v
+  lying between the start (inclusive) and end (exclusive) indices in
+  logarithmic time. end defaults to end of vector. The result shares
+  structure with v and holds on to all of it, but what vector-of returned
+  is copied."
+  ([v start]
+   (check "subvec" v)
+   (subvec v start (count v)))
+  ([v start end]
+   (check "subvec" v)
+   (let [start (int start) end (int end)]
+     (when (or (neg? start) (> end (count v)))
+       (throw (IndexOutOfBoundsException. (str "There is no " start " to " end " in a vector of " (count v)))))
+     (when (> start end)
+       (throw (IllegalStateException. "start index greater than end index")))
+     (with-meta (if (typed? v)
+                  (into (empty v) (clojure.core/subvec v start end))
+                  (spool.host/slice (plain v) start end))
+       (meta v)))))
 
 (defn vector
   "Creates a new vector containing the args."
-  ([] [])
-  ([x1] [x1])
-  ([x1 x2] [x1 x2])
-  ([x1 x2 x3] [x1 x2 x3])
-  ([x1 x2 x3 x4] [x1 x2 x3 x4])
-  ([x1 x2 x3 x4 & xn] (reduce conj [x1 x2 x3 x4] xn)))
-
-(def ^:private coerce-for
-  {;; spool casts where it can; the rest keep :object storage.
-   :long long :double double
-   ;; :int/:short/:byte narrow to long on spool (no fixed-width int vector).
-   :int long :short long :byte long
-   ;; :float widens to double (spool has no 32-bit float vector).
-   :float double
-   ;; :char/:boolean/:object store as-is.
-   :char identity :boolean identity :object identity})
+  [& args]
+  (into [] args))
 
 (defn vector-of
-  "Creates a vector of homogeneous primitive type t, one of :object :int :long
-  :float :double :byte :short :char :boolean. Optionally takes elements.
+  "Creates a new vector capable of storing homogenous items of type t,
+  which should be one of :object, :int, :long, :float, :double, :byte,
+  :short, :char, :boolean. Primitives are stored unboxed.
 
-  Divergence: spool has no unboxed typed vector, so elements are coerced where a
-  cast exists and stored in a plain (object) vector. See the namespace docstring."
-  ([t] [])
-  ([t x1] (clojure.core/vec (map (coerce-for t) [x1])))
-  ([t x1 x2] (clojure.core/vec (map (coerce-for t) [x1 x2])))
-  ([t x1 x2 x3] (clojure.core/vec (map (coerce-for t) [x1 x2 x3])))
-  ([t x1 x2 x3 x4] (clojure.core/vec (map (coerce-for t) [x1 x2 x3 x4])))
-  ([t x1 x2 x3 x4 & xn]
-   (clojure.core/vec (map (coerce-for t) (list* x1 x2 x3 x4 xn)))))
+  Optionally takes one or more elements to populate the vector."
+  [t & elements]
+  (into (if (identical? t :object) [] (clojure.core/vector-of t)) elements))
 
 (defn vec
-  "Returns a vector containing the contents of coll.
-  If coll is a vector, returns it (its tree already carries any relaxedness).
-  Otherwise realizes coll into a vector."
+  "Returns a vector containing the contents of coll. A vector is returned as it is."
   [coll]
-  (if (vector? coll) coll (clojure.core/vec coll)))
+  (if (vector? coll) coll (into [] coll)))
