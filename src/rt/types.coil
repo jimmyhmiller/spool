@@ -326,10 +326,18 @@
       (when (> n 8) (set! index (col/assoc index (vec/nth ks i) (v/small i))))
       (when (primitive-tag? (v/string (col/nth tags i 0)))
         (set! conversions tags)
-        (when (< i 64) (set! mask (| mask (<< (: 1 u64) (cast u64 i)))))))
+        (when (< i KINDED) (set! mask (| mask (<< (field-kind (v/string (col/nth tags i 0))) (cast u64 (* 2 i))))))))
     ; This is an internal vector. Keep the layout on a private copy,
     ; including for the shared, empty vector.
     (v/with-meta ks (v/make v/BOX (p/cast i64 mask) index conversions 0 (vec/from-buffer basis)))))
+;;; A layout has the kinds of its first fields in one word, two bits for each,
+;;; so that a constructor need not look at their hints.
+(const KINDED 32)
+(const LONG-FIELD (: 1 u64))
+(const DOUBLE-FIELD (: 2 u64))
+(const PRIMITIVE-FIELD (: 3 u64))
+(defn field-kind [(tag String)] (-> u64)
+  (cond (= tag "long") LONG-FIELD (= tag "double") DOUBLE-FIELD :else PRIMITIVE-FIELD))
 ;;; The hints that make a field one of Java's primitive types.
 (defn primitive-tag? [(s String)] (-> bool)
   (and (<= (len s) 7) (!= s "void") (primitive? s)))
@@ -352,10 +360,17 @@
           (= tag "char") (if (v/is? x v/CHAR) x (err/cast-error! x class))
           (not (num/number? x)) (err/cast-error! x class)
           :else (inv/one (reg/core tag) x))))
-;;; The value for field I of a class with this layout. MASK has a bit for each
-;;; field that needs one, of the first 64.
-(defn field-value :inline (Always) [(info u64) (mask u64) (i i64) (x u64)] (-> u64)
-  (if (= 0 (& mask (<< (: 1 u64) (cast u64 i)))) x (typed-value (v/b info) i x)))
+;;; What layout keeps with the keys of a class: a vector always has its
+;;; metadata in the header.
+(defn info-of :inline (Always) [(keys u64)] (-> u64) (.meta (v/obj keys)))
+;;; The value for field I, below KINDED, of a class with this layout.
+(defn field-value :inline (Always) [(info u64) (kinds u64) (i i64) (x u64)] (-> u64)
+  (let [kind (& (: 3 u64) (>> kinds (cast u64 (* 2 i))))]
+    (cond (= kind 0) x
+          (and (= kind LONG-FIELD) (v/small? x)) x
+          (and (= kind DOUBLE-FIELD) (v/is? x v/DOUBLE)) x
+          (and (= kind DOUBLE-FIELD) (v/small? x)) (v/floating (cast f64 (v/number x)))
+          :else (typed-value (v/b info) i x))))
 (defn member-index [(cl u64) (key u64) (hint i64)] (-> i64)
   (block :found
     (let [i (col/field-index cl key hint) ks (v/d cl) name (v/string key)]
@@ -383,26 +398,26 @@
     (cond
       (!= n (len xs)) (v/arity! (len xs) (cls-name cl))
       (= 1 (v/length cl))
-      (let [info (v/meta ks) tags (v/b info) mask (p/cast u64 (v/length info))]
+      (let [info (info-of ks) tags (v/b info) mask (p/cast u64 (v/length info))]
         (if (<= n 2)
             (let [a (field-value info mask 0 (arg xs 0)) b (if (= a v/FAIL) a (field-value info mask 1 (arg xs 1)))]
               (if (= b v/FAIL) b (v/make v/RECORD n cl 0 a b)))
             (let [r (v/wide-record n cl 0 0 (p/cast u64 (data xs))) (mut todo) mask (mut ok) true]
               ; Only visit fields whose layout requires a conversion.
               (while (!= 0 todo)
-                (let [i (cast i64 (p/ctz todo)) x (get xs i) z (typed-value tags i x)]
+                (let [i (/ (cast i64 (p/ctz todo)) 2) x (get xs i) z (field-value info mask i x)]
                   (cond (= z v/FAIL) (do (set! ok false) (set! todo 0))
-                        :else (do (when (!= z x) (v/put! (v/c r) i z)) (set! todo (& todo (- todo 1)))))))
-              (when (and ok (> n 64) (!= tags 0))
-                (for [i (range 64 n)]
+                        :else (do (when (!= z x) (v/put! (v/c r) i z)) (set! todo (& todo (^ (<< (: 3 u64) (cast u64 (* 2 i))) (p/cast u64 -1))))))))
+              (when (and ok (> n KINDED) (!= tags 0))
+                (for [i (range KINDED n)]
                   (let [z (typed-value tags i (get xs i))]
                     (when (= z v/FAIL) (set! ok false) (break))
                     (v/put! (v/c r) i z))))
               (if ok r v/FAIL))))
       :else
-      (let [info (v/meta ks) tags (v/b info) mask (p/cast u64 (v/length info)) vals (v/slots n) (mut ok) true]
+      (let [info (info-of ks) tags (v/b info) mask (p/cast u64 (v/length info)) vals (v/slots n) (mut ok) true]
         (for [i (range 0 n)]
-          (let [z (cond (= tags 0) (get xs i) (< i 64) (field-value info mask i (get xs i)) :else (typed-value tags i (get xs i)))]
+          (let [z (cond (= tags 0) (get xs i) (< i KINDED) (field-value info mask i (get xs i)) :else (typed-value tags i (get xs i)))]
             (when (= z v/FAIL) (set! ok false) (break))
             (v/put! vals i z)))
         (if ok (v/typed-object n cl (!= 0 tags) vals) v/FAIL)))))
@@ -446,8 +461,12 @@
     (if (= (v/length target) DECLARED) (construct target (slice::new args n))
     (let [keys (v/d target)]
       (if (and (<= n 3) (= 1 (v/length target)) (= n (v/length keys)))
-        (let [info (v/meta keys) mask (p/cast u64 (v/length info))]
-          (cond (!= mask 0) (create target (slice::new args n))
+        (let [info (info-of keys) mask (p/cast u64 (v/length info))]
+          (cond (and (!= mask 0) (= n 3))
+                (let [x (field-value info mask 0 (load args)) y (if (= x v/FAIL) x (field-value info mask 1 (load (index args 1))))
+                      z (if (= y v/FAIL) y (field-value info mask 2 (load (index args 2)))) fields [x y z]]
+                  (if (= z v/FAIL) z (v/wide-record 3 target 0 0 (p/cast u64 (data fields)))))
+                (!= mask 0) (create target (slice::new args n))
                 (<= n 2) (v/make v/RECORD n target 0 (if (> n 0) (load args) 0) (if (> n 1) (load (index args 1)) 0))
                 :else (v/wide-record 3 target 0 0 (p/cast u64 args))))
         (create target (slice::new args n)))))
