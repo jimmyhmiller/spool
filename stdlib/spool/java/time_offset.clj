@@ -92,10 +92,17 @@
             ([y m d h minutes s n z] (with-offset (LocalDateTime/of y m d h minutes s n) z)))})
 
 (__register-class-methods! :spool.time/local-date-time {"atOffset" with-offset})
+(__register-class-methods! :spool.time/instant
+  {"atOffset" (fn [x z]
+                (when (nil? z) (throw (NullPointerException. "offset")))
+                (with-offset (LocalDateTime/ofEpochSecond (.getEpochSecond x) (.getNano x) z) z))})
 (__register-class-methods! :spool.time/offset-date-time
   {"getOffset" zone "toInstant" to-instant "toEpochSecond" epoch-second "toString" stamp
    "toLocalDateTime" date-time "toLocalDate" #(local/ldt-date (date-time %))
    "toLocalTime" #(local/ldt-time (date-time %)) "getNano" #(.getNano (date-time %))
+   "getYear" #(.getYear (date-time %)) "getMonth" #(.getMonth (date-time %)) "getMonthValue" #(.getMonthValue (date-time %))
+   "getDayOfMonth" #(.getDayOfMonth (date-time %)) "getDayOfYear" #(.getDayOfYear (date-time %)) "getDayOfWeek" #(.getDayOfWeek (date-time %))
+   "getHour" #(.getHour (date-time %)) "getMinute" #(.getMinute (date-time %)) "getSecond" #(.getSecond (date-time %))
    "compareTo" compare "isEqual" (fn [a b] (= (to-instant a) (to-instant b)))
    "isSupported" (fn [x f] (or (= f ChronoField/INSTANT_SECONDS) (= f ChronoField/OFFSET_SECONDS)
                                (.isSupported (date-time x) f)))

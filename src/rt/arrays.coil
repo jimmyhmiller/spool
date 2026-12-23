@@ -91,6 +91,17 @@
 (defn storage-code [(desc String)] (-> u64)
   (cond (= desc "[B") v/A-BYTE (= desc "[S") v/A-SHORT (= desc "[I") v/A-INT
         (= desc "[J") v/A-LONG (= desc "[F") v/A-FLOAT (= desc "[D") v/A-DOUBLE (= desc "[C") v/A-CHAR :else 0))
+;;; An element for (into-array Byte/TYPE ...), which casts with a test of
+;;; the range, or else takes only what the type holds without a loss.
+(defn typed-element [(desc String) (x u64)] (-> u64)
+  (cond (or (= x 0) (> (len desc) 2)) (element desc x)
+        (= desc "[B") (nums/casts "byte" x) (= desc "[S") (nums/casts "short" x)
+        (= desc "[I") (nums/casts "int" x) (= desc "[F") (nums/casts "float" x)
+        (= desc "[C") (nums/casts "char" x)
+        (or (and (= desc "[Z") (v/is? x v/BOOL))
+            (and (= desc "[J") (or (v/is? x v/LONG) (v/is? x v/CHAR)))
+            (and (= desc "[D") (or (v/is? x v/LONG) (v/is? x v/CHAR) (number/float? x)))) (element desc x)
+        :else (v/illegal! "argument type mismatch")))
 ; Whether this is the name that arrays of objects share. The runtime makes
 ; some arrays before it has the table of names.
 (defn objects? [(kind u64)] (-> bool)
@@ -162,7 +173,9 @@
         (v/error! "java.lang.ArrayIndexOutOfBoundsException" "Array index out of bounds")
         (= val v/ABSENT) (v/item x (v/number idx))
         (exact? x val) (do (v/put-item! x (v/number idx) val) val)
-        :else (let [y (element (v/string (v/b x)) val)]
+        ; A number that does not fit is an error, never cut off.
+        :else (let [y (if (and (v/is? val v/LONG) (or (= (v/c x) v/A-BYTE) (= (v/c x) v/A-SHORT) (= (v/c x) v/A-INT)))
+                          (typed-element (v/string (v/b x)) val) (element (v/string (v/b x)) val))]
                 (when (!= v/FAIL y) (v/put-item! x (v/number idx) y)) y))))
 (defn aset :cc (cc/NativeCc::C) [(self u64) (n i64) (argv (ptr u64))] (-> u64)
   (if (= n 3)
@@ -248,7 +261,7 @@
           (let [(mut s) seq (mut i) 0]
             (while (and (!= 0 s) (< i size))
               (when (= s v/FAIL) (return-from :done s))
-              (let [item (element (v/string kind) (col/first-of s))]
+              (let [item (if (and into? (= n 2)) (typed-element (v/string kind) (col/first-of s)) (element (v/string kind) (col/first-of s)))]
                 (when (= item v/FAIL)
                   (when (and into? (> (len (v/string kind)) 2))
                     (v/take-error!) (return-from :done (v/illegal! "array element type mismatch")))

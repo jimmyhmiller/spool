@@ -192,7 +192,7 @@
   a LineNumberingPushbackReader's line counter, and a spool reader keeps none."
   {:added "1.10"}
   ([opts reader line-number]
-   (if (spool-reader? reader)
+   (if-not (instance? clojure.lang.LineNumberingPushbackReader reader)
      (read opts reader)
      (let [pre-line (.getLineNumber ^LineNumberingPushbackReader reader)
            [pre-read s] (read+string opts reader)
